@@ -137,6 +137,7 @@ interface Snapshot {
   downloadDir: string | null;
   notificationsEnabled: boolean;
   notificationSound: boolean;
+  autoApprove: boolean;
   sidebarOpen: boolean;
   /** Agent radar snapshot: map accountId -> status, or a list of
    *  { accountId/account_id/id, status }. Either naming accepted. */
@@ -461,7 +462,9 @@ function backendActivity(snap: Snapshot): ActivityEntry[] {
                       ? "activityUpdateFound"
                       : obj.kind === "download-done"
                         ? "activityDownloadDone"
-                        : null;
+                        : obj.kind === "auto-approved"
+                          ? "activityAutoApproved"
+                          : null;
       if (key) {
         out.push({ at, key, vars: { name, detail } });
         continue;
@@ -1010,16 +1013,10 @@ function escapeHtml(text: string): string {
 
 // --------------------------------------------------------------- render
 
-function applyTheme(theme: string) {
-  const dark =
-    theme === "dark" ||
-    (theme === "auto" && window.matchMedia("(prefers-color-scheme: dark)").matches);
-  document.documentElement.dataset.theme = dark ? "dark" : "light";
-  document.querySelectorAll<HTMLButtonElement>(".theme-seg").forEach((button) => {
-    const active = button.dataset.theme === theme;
-    button.classList.toggle("active", active);
-    button.setAttribute("aria-pressed", String(active));
-  });
+function applyTheme(_theme: string) {
+  // Dark only: the app ships one theme, so the stored value is kept
+  // for old state files and backups but never changes the look.
+  document.documentElement.dataset.theme = "dark";
 }
 
 // List rebuild signatures: render() runs on every state-changed
@@ -1482,6 +1479,7 @@ function render(snap: Snapshot, force = false) {
   syncDrawer();
   setChecked("set-notifications", snap.notificationsEnabled);
   setChecked("set-notification-sound", snap.notificationSound);
+  setChecked("set-auto-approve", snap.autoApprove);
   const startupNote = $("startup-error-note");
   if (snap.startupErrorFile) {
     startupNote.textContent = t("startupErrorNote", { file: snap.startupErrorFile });
@@ -2914,16 +2912,6 @@ function wireEvents() {
     });
   });
 
-  document.querySelectorAll<HTMLButtonElement>(".theme-seg").forEach((button) => {
-    button.addEventListener("click", async () => {
-      try {
-        await invoke("set_theme", { theme: button.dataset.theme ?? "auto" });
-      } catch (error) {
-        fail(error);
-      }
-    });
-  });
-
   for (const [id, action] of [
     ["nav-back", "back"],
     ["nav-forward", "forward"],
@@ -3129,6 +3117,35 @@ function wireEvents() {
   });
   $("set-notifications").addEventListener("change", applyNotificationSettings);
   $("set-notification-sound").addEventListener("change", applyNotificationSettings);
+
+  // Auto-approve is consent-clicking: turning it on goes through an
+  // explicit confirmation, turning it off is immediate.
+  const applyAutoApprove = (enabled: boolean) => serializeSettings(async () => {
+    try {
+      await invoke("set_auto_approve", { enabled });
+      toast(enabled ? t("autoApproveOnToast") : t("autoApproveOffToast"));
+    } catch (error) {
+      fail(error);
+      if (snapshot) render(snapshot, true);
+    }
+  });
+  $("set-auto-approve").addEventListener("change", () => {
+    const box = $<HTMLInputElement>("set-auto-approve");
+    if (!box.checked) {
+      void applyAutoApprove(false);
+      return;
+    }
+    // Stay off unless the user confirms in the dialog.
+    box.checked = false;
+    showModal({
+      title: t("autoApproveTitle"),
+      bodyHtml: `<p>${t("autoApproveWarning")}</p>`,
+      okLabel: t("autoApproveTurnOn"),
+      onOk: async () => {
+        await applyAutoApprove(true);
+      },
+    });
+  });
 
   busyClick("clean-up", async () => {
     try {

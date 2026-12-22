@@ -253,12 +253,6 @@
     <section id="panel-settings" class="panel hidden" data-i18n-aria="appBackupLock" aria-label="App, backup &amp; lock">
       <details id="app-box" open>
         <summary data-i18n="appBackupLock">App, backup &amp; lock</summary>
-        <label class="field-label" data-i18n="themeLabel">Theme</label>
-        <div class="segmented" role="group" data-i18n-aria="themeLabel" aria-label="Theme">
-          <button class="seg theme-seg" data-theme="auto" type="button" data-i18n="themeAuto">Auto</button>
-          <button class="seg theme-seg" data-theme="light" type="button" data-i18n="themeLight">Light</button>
-          <button class="seg theme-seg" data-theme="dark" type="button" data-i18n="themeDark">Dark</button>
-        </div>
         <label class="field-label" for="set-ui-language" data-i18n="appLanguage">App language</label>
         <select id="set-ui-language">
           <option value="en">English</option>
@@ -333,6 +327,11 @@
           <input id="set-notification-sound" type="checkbox">
           <span data-i18n="notificationSoundLabel">Play a short sound with notifications</span>
         </label>
+        <label class="check-row" for="set-auto-approve">
+          <input id="set-auto-approve" type="checkbox">
+          <span data-i18n="autoApproveLabel">Auto-approve Muse prompts (clicks Allow/Approve for you)</span>
+        </label>
+        <p class="note" data-i18n="autoApproveNote">Off by default. Only approve buttons next to a deny button on a Muse approval card are clicked; microphone, camera, location and notification prompts are never touched.</p>
         <p class="note" data-i18n="shortcutsNote">Shortcuts: Ctrl+1…9 switch account, Ctrl+Tab next account, Ctrl+Shift+Tab previous.</p>
         <p class="note" data-i18n="quotaNote">Muse does not offer a stable way for other apps to read account quota/credits, so Muse Deck shows session status and last active instead of inventing numbers.</p>
         <p class="note" id="lock-note">App lock is off. While locked, account pages are hidden and account traffic is blocked until you unlock.</p>

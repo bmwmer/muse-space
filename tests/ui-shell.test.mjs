@@ -46,6 +46,7 @@ for (const id of [
   "iso-tz-mode", "iso-lang-mode", "iso-geo", "iso-webrtc",
   "leak-test", "clean-up", "backup-export", "backup-import",
   "lock-set", "download-dir-pick", "set-ui-language", "take-tour",
+  "set-auto-approve",
   "drawer-toggle", "nav-back", "nav-forward", "nav-home",
   "zoom-in", "zoom-out", "activity-log",
 ]) {

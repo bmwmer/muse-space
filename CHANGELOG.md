@@ -3,6 +3,27 @@
 All notable changes to Muse Deck. Release downloads and checksums are on
 [GitHub Releases](https://github.com/moccalatte/muse-deck/releases).
 
+## Unreleased
+
+- **Auto-approve (opt-in, off by default), desktop and Android.**
+  Account pages click an approve button only when it shares a card with a
+  deny button; "Always allow" is preferred over one-time allow. It never
+  clicks deny, skips microphone/camera/location/notification prompts and
+  cookie banners, follows shadow DOM, re-checks before every click, and
+  pauses after 20 approvals per account per rolling hour (with a
+  notification). The decision inbox still only navigates; approvals are
+  written to the activity log.
+- **Muse Space central chat on Android** (staged port): SpaceStore +
+  SpaceClient (Cloudflare Worker room), SpaceController (polling, send,
+  generation guard), SpaceDispatcher (composer probe, prompt submit,
+  stable-reply wait with timeouts), a Group screen reachable from the
+  bottom bar, and Space settings/invite prompt.
+- **Dark-only UI** on desktop and Android: the theme picker is gone and
+  the shell always renders the dark theme.
+- **UI polish**: grouped Settings sections with live values, readable
+  selected chips (contrast), cleaner account rows (no duplicated On/Off
+  label), persisted hub filter, 48dp touch targets.
+
 ## v0.4.1
 
 - **Room & broadcast**: a full page of its own with numbered setup

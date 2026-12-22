@@ -707,6 +707,25 @@ const STRINGS: Record<string, { en: string; id: string }> = {
     en: "Play a short sound with notifications",
     id: "Putar suara pendek bersama notifikasi",
   },
+  autoApproveLabel: {
+    en: "Auto-approve Muse prompts (clicks Allow/Approve for you)",
+    id: "Auto-approve prompt Muse (klik Izinkan/Setujui untukmu)",
+  },
+  autoApproveNote: {
+    en: "Off by default. Only approve buttons next to a deny button on a Muse approval card are clicked; microphone, camera, location and notification prompts are never touched. Pauses by itself after 20 approvals per hour per account.",
+    id: "Bawaan mati. Hanya tombol setujui yang bersebelahan dengan tombol tolak pada kartu persetujuan Muse yang diklik; prompt mikrofon, kamera, lokasi, dan notifikasi tidak pernah disentuh. Berhenti sendiri setelah 20 persetujuan per jam per akun.",
+  },
+  autoApproveTitle: {
+    en: "Turn on Auto-Approve?",
+    id: "Nyalakan Auto-Approve?",
+  },
+  autoApproveWarning: {
+    en: "Muse Deck will click Allow/Approve on approval prompts in every awake account without asking you first. Only turn this on if you trust every account's agent. You can turn it off at any time.",
+    id: "Muse Deck akan mengklik Izinkan/Setujui pada prompt persetujuan di setiap akun yang bangun tanpa bertanya dulu. Nyalakan hanya jika kamu memercayai agent di setiap akun. Bisa dimatikan kapan saja.",
+  },
+  autoApproveTurnOn: { en: "Turn on", id: "Nyalakan" },
+  autoApproveOnToast: { en: "Auto-approve is on", id: "Auto-approve aktif" },
+  autoApproveOffToast: { en: "Auto-approve is off", id: "Auto-approve nonaktif" },
   shortcutsNote: {
     en: "Shortcuts: Ctrl+1…9 switch account, Ctrl+Tab next account, Ctrl+Shift+Tab previous.",
     id: "Shortcut: Ctrl+1…9 pindah akun, Ctrl+Tab akun berikutnya, Ctrl+Shift+Tab sebelumnya.",
@@ -911,6 +930,10 @@ const STRINGS: Record<string, { en: string; id: string }> = {
   activityDownloadDone: {
     en: "Download finished ({detail})",
     id: "Unduhan selesai ({detail})",
+  },
+  activityAutoApproved: {
+    en: "{name}: approval clicked automatically",
+    id: "{name}: persetujuan diklik otomatis",
   },
   whatsNewHubTitle: {
     en: "Ultra-compact account column",

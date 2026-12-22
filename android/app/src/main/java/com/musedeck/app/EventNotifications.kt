@@ -26,6 +26,7 @@ object EventNotifications {
     private const val ID_VPN = 3001
     private const val ID_DOWNLOAD = 3002
     private const val ID_AGENT_BASE = 4000
+    private const val ID_AUTO_APPROVE_BASE = 5000
 
     /** Extra intent: buka akun ini (dari notifikasi radar). */
     const val EXTRA_OPEN_ACCOUNT_ID = "openAccountId"
@@ -243,6 +244,52 @@ object EventNotifications {
             } else {
                 NotificationManager.IMPORTANCE_DEFAULT
             },
+            contentIntent = intent
+        )
+    }
+
+    /**
+     * Auto-approve berhenti karena batas per jam. Sama seperti
+     * notifikasi agent: ketuk hanya membuka akunnya, tidak pernah
+     * menyetujui apa pun dari notifikasi.
+     */
+    fun notifyAutoApprovePaused(
+        context: Context,
+        store: Store,
+        accountId: String,
+        accountName: String,
+        cap: Int
+    ) {
+        if (!store.notifyAgentEvents) return
+        val id = indonesian(store)
+        val title = if (id) {
+            "$accountName: auto-approve dijeda"
+        } else {
+            "$accountName: auto-approve paused"
+        }
+        val body = if (id) {
+            "Batas $cap persetujuan otomatis per jam tercapai. Fitur " +
+                "menyala lagi sendiri saat jendela bergulir. Persetujuan " +
+                "tetap bisa kamu klik manual di halaman akun."
+        } else {
+            "The limit of $cap automatic approvals per hour was " +
+                "reached. It turns back on by itself as the window " +
+                "rolls over. You can still approve manually on the " +
+                "account page."
+        }
+        val intent = Intent(context, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                Intent.FLAG_ACTIVITY_CLEAR_TOP
+            putExtra(EXTRA_OPEN_ACCOUNT_ID, accountId)
+        }
+        post(
+            context, store,
+            ID_AUTO_APPROVE_BASE + (accountId.hashCode() and 0x3FF),
+            channelBase = "auto_approve",
+            channelName = "Auto-approve",
+            title = title, body = body,
+            priority = NotificationCompat.PRIORITY_DEFAULT,
+            importance = NotificationManager.IMPORTANCE_DEFAULT,
             contentIntent = intent
         )
     }

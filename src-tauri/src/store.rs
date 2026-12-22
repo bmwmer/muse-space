@@ -193,6 +193,11 @@ pub struct State {
     /// explicit choice in an existing state file always wins).
     #[serde(default = "default_true")]
     pub notification_sound: bool,
+    /// Opt-in auto-approve of Muse approval prompts in account pages
+    /// (off by default). The page script never clicks deny and skips
+    /// microphone/camera/location cards.
+    #[serde(default)]
+    pub auto_approve: bool,
     /// Wide-window sidebar column shown (the ☰ toggle). Narrow
     /// windows always start with the drawer closed regardless; this
     /// preference is what a wide window returns to.
@@ -234,6 +239,7 @@ pub const ACTIVITY_KINDS: &[&str] = &[
     "profile-import",
     "update-found",
     "download-done",
+    "auto-approved",
 ];
 
 impl State {
@@ -335,6 +341,7 @@ impl Default for State {
             download_dir: None,
             notifications_enabled: true,
             notification_sound: true,
+            auto_approve: false,
             sidebar_open: true,
             activity: Vec::new(),
         }
@@ -1297,5 +1304,19 @@ mod tests {
         // User who explicitly turned it off keeps it off.
         let off: State = serde_json::from_str(r#"{"notificationSound":false}"#).unwrap();
         assert!(!off.notification_sound);
+    }
+
+    #[test]
+    fn auto_approve_off_by_default_but_explicit_choice_wins() {
+        assert!(!State::default().auto_approve);
+        // State file from before the field existed: stays off.
+        let old: State = serde_json::from_str("{}").unwrap();
+        assert!(!old.auto_approve);
+        // An explicit choice (also from a backup) survives.
+        let on: State = serde_json::from_str(r#"{"autoApprove":true}"#).unwrap();
+        assert!(on.auto_approve);
+        // The audit kind is whitelisted for the activity log.
+        let mut state = State::default();
+        assert!(state.record_activity("auto-approved", Some("a1"), "", 1));
     }
 }

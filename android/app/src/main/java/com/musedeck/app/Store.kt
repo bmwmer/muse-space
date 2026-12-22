@@ -440,6 +440,24 @@ class Store(context: Context) {
         get() = prefs.getBoolean(KEY_NOTIFY_AGENT, true)
         set(value) = prefs.edit().putBoolean(KEY_NOTIFY_AGENT, value).apply()
 
+    /**
+     * Auto-approve prompt persetujuan Muse di halaman akun. Bawaan
+     * mati: fitur ini mengeklik tombol setujui tanpa bertanya, jadi
+     * hanya aktif bila pengguna menyalakannya sendiri.
+     */
+    var autoApprove: Boolean
+        get() = prefs.getBoolean(KEY_AUTO_APPROVE, false)
+        set(value) = prefs.edit().putBoolean(KEY_AUTO_APPROVE, value).apply()
+
+    /**
+     * Jendela batas approval per akun (format ringkas dari
+     * AutoApprove.encodeWindows), awet restart supaya kuota per jam
+     * tidak hilang hanya karena aplikasi dibuka ulang.
+     */
+    var autoApproveEventsRaw: String?
+        get() = prefs.getString(KEY_AA_EVENTS, null)
+        set(value) = prefs.edit().putString(KEY_AA_EVENTS, value).apply()
+
     // ---------- hub akun + tour "Yang baru" ----------
     // Baris hub hanya ultra-compact: tidak ada preferensi
     // kepadatan. Kunci lama "hubDensity" di prefs pengguna
@@ -449,6 +467,11 @@ class Store(context: Context) {
     var hubSortRaw: String?
         get() = prefs.getString(KEY_HUB_SORT, null)
         set(value) = prefs.edit().putString(KEY_HUB_SORT, value).apply()
+
+    /** Filter chip hub terpilih, awet restart. */
+    var hubFilterRaw: String?
+        get() = prefs.getString(KEY_HUB_FILTER, null)
+        set(value) = prefs.edit().putString(KEY_HUB_FILTER, value).apply()
 
     /** Versi tour "Yang baru" yang sudah dilihat/dilewati. */
     var whatsNewSeenVersion: String?
@@ -552,7 +575,10 @@ class Store(context: Context) {
         private const val KEY_NOTIFY_DOWNLOAD = "notifyDownloads"
         private const val KEY_NOTIFY_SOUND = "notifySound"
         private const val KEY_NOTIFY_AGENT = "notifyAgentEvents"
+        private const val KEY_AUTO_APPROVE = "autoApprove"
+        private const val KEY_AA_EVENTS = "autoApproveEvents"
         private const val KEY_HUB_SORT = "hubSort"
+        private const val KEY_HUB_FILTER = "hubFilter"
         private const val KEY_WHATS_NEW_SEEN = "whatsNewSeenVersion"
         private const val KEY_ACTIVITY_LOG = "activityLog"
         private const val KEY_RECENT_DOWNLOADS = "recentDownloads"

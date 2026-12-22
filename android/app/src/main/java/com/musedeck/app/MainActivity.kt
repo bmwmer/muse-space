@@ -76,6 +76,13 @@ import java.util.Date
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.Executors
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlin.coroutines.resume
 
 /**
  * Muse Deck Android: banyak akun Muse (WebView profil terisolasi) + VPN
@@ -85,7 +92,7 @@ import java.util.concurrent.Executors
  * shouldInterceptRequest menolak semua muatan, dan muse.ai tidak dimuat
  * sebelum IP terbukti berganti lewat tunnel.
  */
-class MainActivity : AppCompatActivity() {
+class MainActivity : AppCompatActivity(), SpacePageHost {
 
     private lateinit var store: Store
     private lateinit var tunnelManager: TunnelManager
@@ -228,6 +235,18 @@ class MainActivity : AppCompatActivity() {
     private var activityLog: List<ActivityEntry> = emptyList()
     private var activityResumed: Boolean = false
     private var agentProbeCursor: Int = 0
+    /**
+     * Auto-approve (opt-in, bawaan mati): klik tombol setujui di halaman
+     * akun yang bangun. Cursor round-robin supaya 50 akun tidak
+     * ditembak JS serentak.
+     */
+    private var autoApproveEnabled: Boolean = false
+    private var autoApproveCursor: Int = 0
+    /** Jendela bergulir approval otomatis per akun (memori saja). */
+    private val autoApproveWindows =
+        mutableMapOf<String, AutoApprove.ApprovalWindow>()
+    /** Waktu scan terakhir per akun (throttle akun non-prioritas). */
+    private val lastAutoApproveScanMs = mutableMapOf<String, Long>()
     private var tourMode: TourMode = TourMode.FIRST_RUN
     private var pendingWhatsNew: Boolean = false
 
@@ -538,7 +557,15 @@ class MainActivity : AppCompatActivity() {
         store = Store(this)
         tunnelManager = TunnelManager(this)
         hubSort = parseHubSort(store.hubSortRaw)
+        hubFilter = parseHubFilter(store.hubFilterRaw)
         activityLog = store.activityLog()
+        autoApproveEnabled = store.autoApprove
+        // Kuota batas per jam bertahan setelah restart.
+        autoApproveWindows.putAll(
+            AutoApprove.decodeWindows(
+                store.autoApproveEventsRaw, System.currentTimeMillis()
+            )
+        )
         // Cek data lama SEBELUM akun bawaan dibuat: pengguna baru harus
         // ketemu layar pilih bahasa + tour, pengguna lama hasil update
         // tidak boleh dipaksa onboarding.
@@ -746,6 +773,8 @@ class MainActivity : AppCompatActivity() {
         if (tourOnDone == null) maybeAutoUpdateCheck()
         // Radar status agent: probe berkala halaman akun bangun.
         mainHandler.postDelayed(agentProbeRunnable, AGENT_PROBE_MS)
+        // Auto-approve (bila dinyalakan): scan berkala tombol persetujuan.
+        mainHandler.postDelayed(autoApproveRunnable, AUTO_APPROVE_MS)
         // Ketuk notifikasi radar: lompat ke akun itu (keputusan
         // tetap diklik di halamannya sendiri, bukan dari sini).
         intent?.getStringExtra(
@@ -1016,7 +1045,47 @@ class MainActivity : AppCompatActivity() {
             navLabels[tab] = labelView
             nav.addView(item)
         }
+        // Pintasan Grup (central chat) di menu utama, bukan di dalam Setelan.
+        nav.addView(navShortcut("🗣", s("Grup", "Group")) { spaceDialog() })
         return nav
+    }
+
+    /** Item menu utama yang membuka pintasan (bukan tab baru). */
+    private fun navShortcut(
+        icon: String,
+        text: String,
+        action: () -> Unit
+    ): FrameLayout {
+        val inner = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            setPadding(dp(2), dp(4), dp(2), dp(4))
+            minimumHeight = dp(52)
+            addView(label(icon, 20f).apply { gravity = Gravity.CENTER })
+            addView(
+                label(text, 11f, bold = true).apply {
+                    gravity = Gravity.CENTER
+                    isSingleLine = true
+                    ellipsize = null
+                }
+            )
+        }
+        return FrameLayout(this).apply {
+            isClickable = true
+            isFocusable = true
+            contentDescription = text
+            layoutParams = LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f
+            )
+            addView(
+                inner,
+                FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                )
+            )
+            setOnClickListener { action() }
+        }
     }
 
     /** Pindah tab: hanya visibilitas + segarkan isi tab tujuan. */
@@ -1165,7 +1234,7 @@ class MainActivity : AppCompatActivity() {
             ).apply { marginStart = dp(8) }
             isClickable = true
             isFocusable = true
-            minHeight = dp(44)
+            minHeight = dp(48)
             gravity = Gravity.CENTER_VERTICAL
             contentDescription = s(
                 "Akun aktif. Ketuk untuk membuka daftar semua akun.",
@@ -1180,9 +1249,9 @@ class MainActivity : AppCompatActivity() {
             textSize = 17f
             setTextColor(ink)
             background = roundedBg(Color.TRANSPARENT, 12)
-            minWidth = dp(44)
-            minimumWidth = dp(44)
-            minHeight = dp(44)
+            minWidth = dp(48)
+            minimumWidth = dp(48)
+            minHeight = dp(48)
             setPadding(dp(2), dp(2), dp(2), dp(2))
             contentDescription = desc
         }
@@ -1218,7 +1287,7 @@ class MainActivity : AppCompatActivity() {
         // keputusanmu. Ketuk membuka Akun tersaring keputusan;
         // persetujuan tetap diklik di halaman akun itu.
         val bellFrame = FrameLayout(this).apply {
-            layoutParams = LinearLayout.LayoutParams(dp(44), dp(44))
+            layoutParams = LinearLayout.LayoutParams(dp(48), dp(48))
         }
         val bellButton = navButton(
             "🔔",
@@ -1257,7 +1326,7 @@ class MainActivity : AppCompatActivity() {
             maxLines = 2
             ellipsize = null
             gravity = Gravity.CENTER
-            minHeight = dp(44)
+            minHeight = dp(48)
             setPadding(dp(12), dp(6), dp(12), dp(6))
             isClickable = true
             isFocusable = true
@@ -1810,29 +1879,51 @@ class MainActivity : AppCompatActivity() {
             setPadding(dp(16), dp(10), dp(16), dp(24))
         }
         content.addView(pageTitle(s("Setelan", "Settings")))
-        val rows: List<Pair<String, () -> Unit>> = listOf(
-            s("Jalur internet / VPN", "Internet route / VPN") to {
-                showTab(DeckTab.PRIVACY)
-            },
-            s("Privasi", "Privacy") to { privacyDialog() },
-            s("Tes kebocoran", "Leak test") to { leakTestDialog() },
-            s("Bahasa", "Language") to { languageDialog() },
-            s("Pembaruan", "Updates") to { updatesDialog() },
-            s("Diagnostik", "Diagnostics") to { diagnosticsDialog() },
-            s("Unduhan", "Downloads") to { showTab(DeckTab.FILES) },
-            s("Notifikasi", "Notifications") to {
-                notificationsDialog()
-            },
-            s("Room & broadcast", "Room & broadcast") to {
-                roomBroadcastDialog()
-            },
-            s("Ulangi tour", "Replay the tour") to {
-                showTourReplay()
+        // Toggle langsung di depan Setelan: tanpa dialog konfirmasi.
+        content.addView(
+            SwitchCompat(this).apply {
+                isChecked = store.autoApprove
+                text = s("Auto-approve", "Auto-approve")
+                textSize = 16f
+                setTextColor(ink)
+                minHeight = dp(48)
+                setPadding(dp(16), dp(6), dp(16), dp(6))
+                setOnCheckedChangeListener { _, checked ->
+                    store.autoApprove = checked
+                    autoApproveEnabled = checked
+                }
             }
         )
-        for ((text, action) in rows) {
-            content.addView(menuRow(text, action))
-        }
+        // Dikelompokkan per domain (Configure surface): grup dulu,
+        // baru baris; nilai aktif terlihat tanpa membuka dialog.
+        content.addView(sectionTitle(s("Jaringan & privasi", "Network & privacy")))
+        content.addView(
+            menuRow(s("Jalur internet / VPN  ›", "Internet route / VPN  ›")) {
+                showTab(DeckTab.PRIVACY)
+            }
+        )
+        content.addView(menuRow(s("Privasi", "Privacy")) { privacyDialog() })
+        content.addView(menuRow(s("Tes kebocoran", "Leak test")) { leakTestDialog() })
+        content.addView(sectionTitle(s("Tampilan & bahasa", "Display & language")))
+        content.addView(menuRow(s("Bahasa", "Language")) { languageDialog() })
+        content.addView(sectionTitle(s("Sistem", "System")))
+        content.addView(
+            menuRow(
+                s("Pembaruan · v", "Updates · v") + BuildConfig.VERSION_NAME
+            ) { updatesDialog() }
+        )
+        content.addView(menuRow(s("Diagnostik", "Diagnostics")) { diagnosticsDialog() })
+        content.addView(
+            menuRow(s("Unduhan  ›", "Downloads  ›")) { showTab(DeckTab.FILES) }
+        )
+        content.addView(menuRow(s("Notifikasi", "Notifications")) { notificationsDialog() })
+        content.addView(
+            menuRow(s("Room & broadcast", "Room & broadcast")) {
+                roomBroadcastDialog()
+            }
+        )
+        content.addView(menuRow(s("Grup (Space)", "Group (Space)")) { spaceDialog() })
+        content.addView(menuRow(s("Ulangi tour", "Replay the tour")) { showTourReplay() })
         content.addView(
             label(
                 "Muse Deck ${BuildConfig.VERSION_NAME}",
@@ -2672,10 +2763,13 @@ class MainActivity : AppCompatActivity() {
         count: Int
     ): Button = smallButton("$text $count") {
         hubFilter = filter
+        // Pilihan chip eksplisit pengguna: awet restart (bukan filter
+        // sementara dari lonceng keputusan).
+        store.hubFilterRaw = filter.name
         refreshHub()
     }.apply {
         textSize = 13f
-        minHeight = dp(44)
+        minHeight = dp(48)
         setPadding(dp(10), dp(4), dp(10), dp(4))
         layoutParams = LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.WRAP_CONTENT,
@@ -2713,7 +2807,7 @@ class MainActivity : AppCompatActivity() {
         titleRow.addView(hubTitleText)
         hubSortButton = smallButton("") { hubSortDialog() }.apply {
             textSize = 13f
-            minHeight = dp(44)
+            minHeight = dp(48)
             setPadding(dp(10), dp(4), dp(10), dp(4))
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
@@ -2930,7 +3024,9 @@ class MainActivity : AppCompatActivity() {
                     if (selected) accent else fillControl, 10
                 )
                 chip.setTextColor(
-                    if (selected) Color.WHITE else ink
+                    // Hitam di atas aksen #2997ff = ~7:1 (putih hanya
+                    // ~3:1, gagal AA untuk teks 13sp).
+                    if (selected) Color.BLACK else ink
                 )
                 row.addView(chip)
             }
@@ -3128,7 +3224,6 @@ class MainActivity : AppCompatActivity() {
             val name: TextView,
             val status: TextView,
             val country: TextView,
-            val onOff: TextView,
             val switch: SwitchCompat,
             val menu: Button
         )
@@ -3205,9 +3300,6 @@ class MainActivity : AppCompatActivity() {
                     setPadding(dp(5), dp(2), dp(5), dp(2))
                     minWidth = dp(30)
                 }
-                val onOff = label(
-                    "", 12f, bold = true, color = inkSecondary
-                ).apply { setPadding(dp(4), 0, dp(2), 0) }
                 val switch = SwitchCompat(this@MainActivity).apply {
                     showText = false
                     thumbTintList =
@@ -3240,7 +3332,6 @@ class MainActivity : AppCompatActivity() {
                     addView(avatar)
                     addView(main)
                     addView(country)
-                    addView(onOff)
                     addView(switch)
                     addView(menu)
                 }
@@ -3256,7 +3347,7 @@ class MainActivity : AppCompatActivity() {
                 }
                 holder = Holder(
                     inner, dot, avatar, name, status, country,
-                    onOff, switch, menu
+                    switch, menu
                 )
                 row.tag = holder
             } else {
@@ -3272,7 +3363,10 @@ class MainActivity : AppCompatActivity() {
             val account = accounts.firstOrNull { it.id == item.id }
             holder.inner.background = roundedBg(
                 if (selected) {
-                    Color.argb(31, 0, 113, 227)
+                    // Turunan token aksen, bukan warna hardcoded.
+                    Color.argb(
+                        31, Color.red(accent), Color.green(accent), Color.blue(accent)
+                    )
                 } else {
                     Color.TRANSPARENT
                 },
@@ -3352,12 +3446,11 @@ class MainActivity : AppCompatActivity() {
                 )
             }
             val on = !item.sleeping
-            holder.onOff.text = if (on) "On" else "Off"
             // Lepas listener sebelum bind: baris recycle tidak
             // boleh menembakkan tidur/bangun akun sebelumnya.
             holder.switch.setOnCheckedChangeListener(null)
             holder.switch.isChecked = on
-            holder.switch.minHeight = dp(44)
+            holder.switch.minHeight = dp(48)
             holder.switch.minWidth = dp(52)
             holder.switch.contentDescription = if (on) {
                 s(
@@ -3383,9 +3476,9 @@ class MainActivity : AppCompatActivity() {
                 if (checked) wakeAccount(target)
                 else sleepAccount(target)
             }
-            holder.menu.minWidth = dp(44)
-            holder.menu.minimumWidth = dp(44)
-            holder.menu.minHeight = dp(44)
+            holder.menu.minWidth = dp(48)
+            holder.menu.minimumWidth = dp(48)
+            holder.menu.minHeight = dp(48)
             holder.menu.contentDescription = s(
                 "Menu akun ${item.name}",
                 "Account menu for ${item.name}"
@@ -3458,6 +3551,9 @@ class MainActivity : AppCompatActivity() {
             ActivityKind.DONE -> s("selesai", "finished")
             ActivityKind.WAITING_APPROVAL -> s(
                 "menunggu persetujuan", "waiting for approval"
+            )
+            ActivityKind.AUTO_APPROVED -> s(
+                "disetujui otomatis", "auto-approved"
             )
             ActivityKind.STUCK_SUSPECTED -> s(
                 "diduga macet", "may be stuck"
@@ -3778,6 +3874,113 @@ class MainActivity : AppCompatActivity() {
             ) {
                 refreshHub()
             }
+        }
+    }
+
+    // ---------------- Auto-approve (opt-in) ----------------
+
+    /**
+     * Scan berkala WebView akun yang bangun saat auto-approve nyala.
+     * Tidak digantung pada activityResumed: inti fiturnya justru
+     * menangani persetujuan saat pengguna tidak menatap layar. Tetap
+     * berhenti saat VPN fail-closed, karena halaman yang diblokir
+     * tidak boleh dibaca atau diklaim apa-apa.
+     */
+    private val autoApproveRunnable = object : Runnable {
+        override fun run() {
+            if (!mainUiStarted) return
+            if (autoApproveEnabled && !vpnState.blocked) {
+                val awake = accounts.filter {
+                    !it.sleeping && webViews[it.id] != null
+                }
+                if (awake.isNotEmpty()) {
+                    // Pass prioritas: akun yang radar-nya menunggu
+                    // persetujuan discan setiap tick.
+                    val waiting = awake.filter {
+                        agentTracker.statusFor(it.id, false) ==
+                            AgentStatus.WAITING_APPROVAL
+                    }
+                    waiting.take(2).forEach { account ->
+                        if (autoApproveAllowed(account.id)) {
+                            webViews[account.id]?.let { web ->
+                                scanForApproval(web, account)
+                            }
+                        }
+                    }
+                    // Sisanya round-robin dengan throttle: scan DOM
+                    // penuh tiap 5 detik untuk semua akun membuang
+                    // baterai tanpa manfaat.
+                    val waitingIds = waiting.map { it.id }.toSet()
+                    val rest = awake.filter { it.id !in waitingIds }
+                    if (rest.isNotEmpty()) {
+                        repeat(minOf(2, rest.size)) {
+                            val account = rest[
+                                autoApproveCursor % rest.size
+                            ]
+                            autoApproveCursor++
+                            val now = System.currentTimeMillis()
+                            val cold = now -
+                                (lastAutoApproveScanMs[account.id] ?: 0L) >=
+                                AUTO_APPROVE_COLD_MS
+                            if (cold && autoApproveAllowed(account.id)) {
+                                lastAutoApproveScanMs[account.id] = now
+                                webViews[account.id]?.let { web ->
+                                    scanForApproval(web, account)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            mainHandler.postDelayed(this, AUTO_APPROVE_MS)
+        }
+    }
+
+    /**
+     * Masih boleh approval otomatis untuk akun ini? Jendela bergulir
+     * satu jam: event yang lebih tua dipangkas, jadi fitur menyala lagi
+     * sendiri tanpa restart atau reload.
+     */
+    private fun autoApproveAllowed(accountId: String): Boolean =
+        autoApproveWindows[accountId]?.allowed(System.currentTimeMillis())
+            ?: true
+
+    /**
+     * Jalankan [AutoApprove.scanScript] di satu halaman akun dan
+     * catat jumlah klik ke log aktivitas. Script sendiri yang menolak
+     * mengeklik tolak / prompt media; di sini hanya host yang dicek.
+     */
+    private fun scanForApproval(web: WebView, account: Account) {
+        if (vpnState.blocked) return
+        val host = web.url?.let { Uri.parse(it).host } ?: return
+        if (!isInAppHost(host)) return
+        web.evaluateJavascript(AutoApprove.scanScript()) { raw ->
+            val clicked = raw?.trim('"')?.toIntOrNull() ?: 0
+            if (clicked <= 0) return@evaluateJavascript
+            // Akun bisa dihapus selagi scan berjalan.
+            if (accounts.none { it.id == account.id }) {
+                return@evaluateJavascript
+            }
+            recordActivity(ActivityKind.AUTO_APPROVED, account, clicked)
+            val capped = autoApproveWindows.getOrPut(account.id) {
+                AutoApprove.ApprovalWindow()
+            }.record(System.currentTimeMillis(), clicked)
+            store.autoApproveEventsRaw = AutoApprove.encodeWindows(
+                autoApproveWindows, System.currentTimeMillis()
+            )
+            if (capped) {
+                toast(
+                    s(
+                        "Auto-approve dijeda untuk akun ini (batas per jam).",
+                        "Auto-approve paused for this account (hourly limit)."
+                    )
+                )
+                EventNotifications.notifyAutoApprovePaused(
+                    this, store, account.id, account.name,
+                    AutoApprove.HOURLY_CAP
+                )
+            }
+            if (currentTab == DeckTab.ACCOUNTS) refreshHub()
         }
     }
 
@@ -8331,6 +8534,438 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    /**
+     * Auto-approve: opt-in, bawaan mati. Menyalakan lewat konfirmasi
+     * eksplisit karena fitur ini mengeklik tombol persetujuan tanpa
+     * bertanya; mematikan langsung berlaku.
+     */
+    private fun autoApproveDialog() {
+        val body = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(8), dp(20), dp(8))
+        }
+        val status = label("", 14f, color = inkSecondary).apply {
+            isSingleLine = false
+        }
+        fun refreshStatus() {
+            val limits = s(
+                "Batas: ${AutoApprove.HOURLY_CAP} klik approval per akun " +
+                    "per jam bergulir · maks ${AutoApprove.MAX_CLICKS_PER_SCAN} " +
+                    "klik per scan · scan tiap 5 detik.",
+                "Limits: ${AutoApprove.HOURLY_CAP} approval clicks per " +
+                    "account per rolling hour · max " +
+                    "${AutoApprove.MAX_CLICKS_PER_SCAN} clicks per scan · " +
+                    "scan every 5 s."
+            ) + autoApprovePausedSummary()
+            status.text = limits
+        }
+        val toggle = SwitchCompat(this).apply {
+            isChecked = store.autoApprove
+            text = s("Auto-approve", "Auto-approve")
+            textSize = 16f
+            setTextColor(ink)
+            minHeight = dp(48)
+        }
+        fun attachListener() {
+            toggle.setOnCheckedChangeListener { view, checked ->
+                if (checked == store.autoApprove) {
+                    return@setOnCheckedChangeListener
+                }
+                if (!checked) {
+                    store.autoApprove = false
+                    autoApproveEnabled = false
+                    toast(s("Auto-approve mati.", "Auto-approve is off."))
+                    refreshStatus()
+                    return@setOnCheckedChangeListener
+                }
+                val revert = {
+                    view.setOnCheckedChangeListener(null)
+                    view.isChecked = false
+                    attachListener()
+                }
+                AlertDialog.Builder(this)
+                    .setTitle(s("Nyalakan Auto-Approve?", "Turn on Auto-Approve?"))
+                    .setMessage(
+                        s(
+                            "Halaman akun akan mengklik Izinkan/Setujui tanpa " +
+                                "bertanya dulu. Nyalakan hanya jika kamu " +
+                                "memercayai agent di setiap akun. Bisa dimatikan " +
+                                "kapan saja.",
+                            "Account pages will click Allow/Approve without " +
+                                "asking first. Only turn this on if you trust " +
+                                "every account's agent. It can be turned off " +
+                                "any time."
+                        )
+                    )
+                    .setPositiveButton(s("Nyalakan", "Turn on")) { _, _ ->
+                        store.autoApprove = true
+                        autoApproveEnabled = true
+                        toast(s("Auto-approve nyala.", "Auto-approve is on."))
+                        refreshStatus()
+                    }
+                    .setNegativeButton(s("Batal", "Cancel")) { _, _ -> revert() }
+                    .setOnCancelListener { revert() }
+                    .show()
+            }
+        }
+        attachListener()
+        body.addView(toggle)
+        body.addView(status)
+        refreshStatus()
+        AlertDialog.Builder(this)
+            .setTitle(s("Auto-approve", "Auto-approve"))
+            .setView(body)
+            .setPositiveButton(s("Tutup", "Close"), null)
+            .show()
+    }
+
+    /**
+     * Nama akun yang sedang dijeda batas per jam, untuk dialog
+     * Auto-approve (kosong bila tidak ada).
+     */
+    private fun autoApprovePausedSummary(): String {
+        val now = System.currentTimeMillis()
+        val paused = autoApproveWindows.filterValues { !it.allowed(now) }
+        if (paused.isEmpty()) return ""
+        val names = paused.keys.take(4).map { id ->
+            accounts.firstOrNull { it.id == id }?.name ?: id
+        }
+        return "\n\n" + s(
+            "Dijeda (batas per jam): " + names.joinToString(", "),
+            "Paused (hourly limit): " + names.joinToString(", ")
+        )
+    }
+
+    // ---------------- Muse Space (central chat) ----------------
+
+    private val spaceClient by lazy { CloudflareSpaceClient(this) }
+    private val spaceController by lazy { SpaceController(spaceClient) }
+    private val spaceDispatcher by lazy { SpaceDispatcher(this) }
+    private val spaceScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+    private var spaceDialogRef: AlertDialog? = null
+    private var spaceList: LinearLayout? = null
+    private var spaceInput: EditText? = null
+    private var spaceStatusView: TextView? = null
+    private var spaceTargets: MutableSet<String> = mutableSetOf()
+    @Volatile
+    private var spacePolling = false
+
+    /**
+     * Pastikan halaman akun siap: buka akunnya bila belum terbuka atau
+     * sedang tidur (switchAccount membuat/menampilkan WebView-nya),
+     * lalu tunggu WebView muncul. Maks ~8 detik.
+     */
+    override suspend fun prepare(accountId: String): Boolean =
+        suspendCancellableCoroutine { cont ->
+            mainHandler.post {
+                val account = accounts.firstOrNull { it.id == accountId }
+                if (account == null) {
+                    if (cont.isActive) cont.resume(false)
+                    return@post
+                }
+                if (account.sleeping || webViews[accountId] == null) {
+                    switchAccount(accountId)
+                }
+                waitForSpaceWebView(accountId, 0) { web ->
+                    if (cont.isActive) cont.resume(web != null)
+                }
+            }
+        }
+
+    private fun waitForSpaceWebView(
+        accountId: String,
+        tries: Int,
+        done: (WebView?) -> Unit
+    ) {
+        val web = webViews[accountId]
+        if (web != null || tries >= 16) {
+            done(web)
+            return
+        }
+        mainHandler.postDelayed(
+            { waitForSpaceWebView(accountId, tries + 1, done) },
+            500
+        )
+    }
+
+    /** Jalankan JS tetap milik app di halaman Muse akun (bukan eval kode lokal). */
+    override suspend fun eval(accountId: String, script: String): String? =
+        suspendCancellableCoroutine { cont ->
+            mainHandler.post {
+                val web = webViews[accountId]
+                if (web == null) {
+                    if (cont.isActive) cont.resume(null)
+                } else {
+                    try {
+                        web.evaluateJavascript(script) { raw ->
+                            if (cont.isActive) cont.resume(raw)
+                        }
+                    } catch (e: Exception) {
+                        if (cont.isActive) cont.resume(null)
+                    }
+                }
+            }
+        }
+
+    private fun spaceMention(name: String): String =
+        name.lowercase().replace(Regex("[^a-z0-9]+"), "-")
+            .trim('-').ifEmpty { "muse" }
+
+    private fun spaceDialog() {
+        if (spaceDialogRef?.isShowing == true) return
+        val initialConfig = spaceClient.loadConfig()
+        spaceController.updateConfig(initialConfig)
+        if (!initialConfig.isConfigured) {
+            // Belum dikonfigurasi: tampilkan Setup saja, jangan menumpuk
+            // dialog Grup kosong di belakangnya.
+            spaceSetupDialog()
+            return
+        }
+        val body = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(12), dp(8), dp(12), dp(8))
+        }
+        spaceStatusView = label("", 14f, color = inkSecondary).apply {
+            isSingleLine = false
+        }.also { body.addView(it) }
+        val scroll = ScrollView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(260)
+            )
+        }
+        spaceList = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        scroll.addView(spaceList)
+        body.addView(scroll)
+        spaceInput = EditText(this).apply {
+            hint = s("Ketik pesan…", "Message…")
+            minHeight = dp(48)
+            setSingleLine(false)
+        }
+        body.addView(spaceInput)
+        val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        row.addView(smallButton(s("Kirim", "Send")) { sendSpaceMessage() })
+        row.addView(smallButton(s("Akun", "Accounts")) { pickSpaceAccounts() })
+        row.addView(smallButton(s("Undang", "Invite")) { showSpaceInvite() })
+        row.addView(smallButton(s("Atur", "Setup")) { spaceSetupDialog() })
+        body.addView(row)
+        spaceDialogRef = AlertDialog.Builder(this)
+            .setTitle(s("Grup (Muse Space)", "Group (Muse Space)"))
+            .setView(body)
+            .setPositiveButton(s("Tutup", "Close"), null)
+            .setOnDismissListener {
+                spacePolling = false
+                spaceController.onChange = null
+            }
+            .show()
+        spaceController.onChange = { mainHandler.post { renderSpace() } }
+        if (spaceTargets.isEmpty()) {
+            spaceTargets = accounts.map { it.id }.toMutableSet()
+        }
+        renderSpace()
+        startSpacePolling()
+    }
+
+    private fun startSpacePolling() {
+        if (spacePolling) return
+        spacePolling = true
+        spaceScope.launch {
+            while (spacePolling) {
+                spaceController.poll()
+                delay(4_000L)
+            }
+        }
+    }
+
+    private fun renderSpace() {
+        val connected = spaceController.isConnected
+        spaceStatusView?.apply {
+            text = when {
+                spaceController.status != null -> spaceController.status
+                connected ->
+                    "● " + s("Terhubung", "Connected") + " · " +
+                        spaceController.config.normalizedRoom
+                else -> "○ " + s("Belum terhubung", "Not connected")
+            }
+            setTextColor(
+                when {
+                    spaceController.status != null -> warning
+                    connected -> success
+                    else -> inkSecondary
+                }
+            )
+        }
+        val list = spaceList ?: return
+        list.removeAllViews()
+        if (spaceController.messages.isEmpty()) {
+            list.addView(
+                label(
+                    s(
+                        "Belum ada pesan. Kirim pesan pertama.",
+                        "No messages yet. Send the first one."
+                    ),
+                    13f, color = inkSecondary
+                ).apply { setPadding(dp(4), dp(8), dp(4), dp(8)) }
+            )
+            return
+        }
+        for (msg in spaceController.messages.takeLast(60)) {
+            val isUser = msg.role == "user"
+            val bubble = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(dp(10), dp(8), dp(10), dp(8))
+                background = roundedBg(if (isUser) fillControl else card, 12)
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply {
+                    topMargin = dp(6)
+                    if (isUser) marginEnd = dp(24) else marginStart = dp(24)
+                }
+            }
+            bubble.addView(
+                label(
+                    msg.sender, 11f, bold = true,
+                    color = if (isUser) inkSecondary else accent
+                )
+            )
+            bubble.addView(
+                label(msg.text, 14f).apply { isSingleLine = false }
+            )
+            list.addView(bubble)
+        }
+    }
+
+    private fun sendSpaceMessage() {
+        val input = spaceInput ?: return
+        val text = input.text.toString().trim()
+        if (text.isEmpty()) return
+        input.setText("")
+        spaceScope.launch {
+            spaceController.send(text)
+            val config = spaceController.config
+            if (!config.isConfigured) return@launch
+            val targets = spaceTargets.ifEmpty { accounts.map { it.id }.toSet() }
+            for (accountId in targets) {
+                val account = accounts.firstOrNull { it.id == accountId } ?: continue
+                val member = SpaceMember(account.id, account.name, spaceMention(account.name))
+                val outcome = spaceDispatcher.dispatch(
+                    member,
+                    buildSpacePrompt(config, text)
+                ) { progress ->
+                    mainHandler.post { spaceStatusView?.text = progress }
+                }
+                when (outcome) {
+                    is SpaceDispatcher.Outcome.Reply ->
+                        spaceClient.postMessage(
+                            config, account.name, outcome.text, emptyList(), "agent"
+                        )
+                    is SpaceDispatcher.Outcome.Failure ->
+                        mainHandler.post { spaceStatusView?.text = outcome.message }
+                }
+            }
+        }
+    }
+
+    private fun buildSpacePrompt(config: SpaceConfig, text: String): String =
+        buildString {
+            appendLine("Kamu anggota grup Muse Space room #${config.normalizedRoom}.")
+            appendLine("Pesan pengguna terbaru: \"$text\"")
+            appendLine("Balas singkat dan jelas sebagai bagian dari grup. Jangan mengubah pengaturan akun.")
+        }
+
+    private fun pickSpaceAccounts() {
+        val items = accounts.map { it.name }.toTypedArray()
+        val checked = accounts.map { it.id in spaceTargets }.toBooleanArray()
+        AlertDialog.Builder(this)
+            .setTitle(s("Akun untuk dispatch", "Accounts to dispatch"))
+            .setMultiChoiceItems(items, checked) { _, which, isChecked ->
+                val id = accounts[which].id
+                if (isChecked) spaceTargets.add(id) else spaceTargets.remove(id)
+            }
+            .setPositiveButton(s("Selesai", "Done"), null)
+            .show()
+    }
+
+    private fun showSpaceInvite() {
+        val config = spaceController.config
+        if (!config.isConfigured) {
+            spaceSetupDialog()
+            return
+        }
+        val account = accounts.firstOrNull { webViews[it.id] != null }
+            ?: accounts.firstOrNull()
+        val name = account?.name ?: "Muse"
+        val prompt = spaceClient.buildAgentInstructionPrompt(
+            config, SpaceAgent(name, spaceMention(name))
+        )
+        AlertDialog.Builder(this)
+            .setTitle(s("Undang akun Muse", "Invite a Muse account"))
+            .setMessage(prompt)
+            .setPositiveButton(s("Tutup", "Close"), null)
+            .show()
+    }
+
+    private fun spaceSetupDialog() {
+        val config = spaceController.config
+        val body = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(8), dp(16), dp(8))
+        }
+        val url = EditText(this).apply {
+            hint = "Worker URL (https://…)"
+            setText(config.normalizedBaseUrl)
+        }
+        val room = EditText(this).apply {
+            hint = s("Nama room", "Room name")
+            setText(config.normalizedRoom)
+        }
+        val token = EditText(this).apply {
+            hint = s("Token room", "Room token")
+            setText(config.token)
+            // Token itu rahasia: jangan tampil sebagai teks biasa.
+            inputType = android.text.InputType.TYPE_CLASS_TEXT or
+                android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD
+        }
+        val sender = EditText(this).apply {
+            hint = s("Nama pengirim", "Sender name")
+            setText(config.displayName)
+        }
+        body.addView(url)
+        body.addView(room)
+        body.addView(token)
+        body.addView(sender)
+        AlertDialog.Builder(this)
+            .setTitle(s("Pengaturan Space", "Space settings"))
+            .setView(body)
+            .setPositiveButton(s("Simpan", "Save")) { _, _ ->
+                val saved = spaceClient.saveConfig(
+                    SpaceConfig(
+                        baseUrl = url.text.toString().trim(),
+                        roomName = room.text.toString().trim(),
+                        token = token.text.toString().trim(),
+                        displayName = sender.text.toString().trim().ifEmpty { "Anda" }
+                    )
+                )
+                spaceController.updateConfig(saved)
+                spaceScope.launch {
+                    spaceClient.testHealth(saved).onSuccess {
+                        spaceController.refresh()
+                        startSpacePolling()
+                        // Setup ditutup dulu, baru layar Grup dibuka.
+                        mainHandler.post { spaceDialog() }
+                    }.onFailure { err ->
+                        mainHandler.post {
+                            spaceStatusView?.text = err.localizedMessage
+                        }
+                    }
+                }
+            }
+            .setNegativeButton(s("Batal", "Cancel"), null)
+            .show()
+    }
+
     // ---------------- Pembaruan + diagnostik ----------------
 
     private fun updatesDialog() {
@@ -9046,6 +9681,10 @@ class MainActivity : AppCompatActivity() {
 
         /** Jeda probe radar status agent (round-robin). */
         private const val AGENT_PROBE_MS = 15_000L
+        /** Jeda scan auto-approve (hanya berjalan bila dinyalakan). */
+        private const val AUTO_APPROVE_MS = 5_000L
+        /** Jeda minimum scan akun non-prioritas (hemat baterai). */
+        private const val AUTO_APPROVE_COLD_MS = 15_000L
         private const val CONNECT_TIMEOUT_MS = 30_000L
         private const val MONITOR_INTERVAL_MS = 20_000L
         private const val UPDATE_CHECK_INTERVAL_MS = 24L * 60 * 60 * 1000

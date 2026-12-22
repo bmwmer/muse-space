@@ -46,6 +46,11 @@ fun parseHubSort(raw: String?): HubSort =
     HubSort.entries.firstOrNull { it.name == raw }
         ?: HubSort.NAME_ASC
 
+/** Filter chip terakhir yang dipilih pengguna, awet restart. */
+fun parseHubFilter(raw: String?): HubFilter =
+    HubFilter.entries.firstOrNull { it.name == raw }
+        ?: HubFilter.ALL
+
 /** Status agent satu akun, dari sinyal halamannya sendiri. */
 enum class AgentStatus {
     /** Belum ada bukti halaman (belum dibuka / halaman login). */
@@ -408,6 +413,7 @@ class AgentTracker {
 /** Jenis baris log aktivitas hub (tanpa isi chat, tanpa rahasia). */
 enum class ActivityKind {
     DONE, WAITING_APPROVAL, STUCK_SUSPECTED,
+    AUTO_APPROVED,
     SLEPT, WOKEN, BULK_SLEPT, BULK_WOKEN
 }
 

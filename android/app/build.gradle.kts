@@ -1,7 +1,41 @@
+import java.security.MessageDigest
+import java.util.Properties
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
 }
+
+// Space (central chat) values are optional: a local space.properties or
+// MUSESPACE_URL / MUSESPACE_CLIENT_KEY in the environment. The secret is
+// stored obfuscated in BuildConfig, never as plaintext.
+val spacePropertiesFile = rootProject.file("space.properties")
+val spaceProperties = Properties().apply {
+    if (spacePropertiesFile.exists()) {
+        spacePropertiesFile.inputStream().use { stream -> load(stream) }
+    }
+}
+val rawSpaceUrl = spaceProperties.getProperty("space.url", "").trim()
+    .ifEmpty { System.getenv("MUSESPACE_URL").orEmpty().trim() }
+val rawSpaceClientKey = spaceProperties.getProperty("space.clientKey", "").trim()
+    .ifEmpty { System.getenv("MUSESPACE_CLIENT_KEY").orEmpty().trim() }
+val spaceMask = MessageDigest.getInstance("SHA-256")
+    .digest("$rawSpaceUrl|$rawSpaceClientKey|muse-space-vault-v1".toByteArray(Charsets.UTF_8))
+fun encodeSpaceSecretHex(plain: String, mask: ByteArray): String {
+    if (plain.isEmpty()) return ""
+    val bytes = plain.toByteArray(Charsets.UTF_8)
+    val sb = StringBuilder(bytes.size * 2)
+    for (i in bytes.indices) {
+        val salt = ((i * 31 + 17) and 0xFF)
+        val enc = ((bytes[i].toInt() and 0xFF) xor
+            (mask[i % mask.size].toInt() and 0xFF) xor salt) and 0xFF
+        sb.append(String.format("%02x", enc))
+    }
+    return sb.toString()
+}
+val spaceMaskHex = spaceMask.joinToString("") { String.format("%02x", it.toInt() and 0xFF) }
+val spaceEndpointHex = encodeSpaceSecretHex(rawSpaceUrl, spaceMask)
+val spaceClientKeyHex = encodeSpaceSecretHex(rawSpaceClientKey, spaceMask)
 
 // Release signing comes ONLY from environment variables (GitHub Actions
 // secrets in CI). The keystore and its passwords never live in this repo.
@@ -28,6 +62,10 @@ android {
         targetSdk = 35
         versionCode = 21
         versionName = "0.4.1"
+
+        buildConfigField("String", "SPACE_MASK_HEX", "\"$spaceMaskHex\"")
+        buildConfigField("String", "SPACE_EP_HEX", "\"$spaceEndpointHex\"")
+        buildConfigField("String", "SPACE_CK_HEX", "\"$spaceClientKeyHex\"")
     }
 
     signingConfigs {

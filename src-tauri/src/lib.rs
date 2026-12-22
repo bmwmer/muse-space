@@ -1,4 +1,5 @@
 mod altroute;
+mod autoapprove;
 mod autofill;
 mod backup;
 mod cookie;
@@ -157,6 +158,9 @@ struct AppState {
     /// Live per-account agent status from page signals (memory
     /// only; unknown after restart until pages report again).
     agent_radar: Mutex<radar::Tracker>,
+    /// Automatic approvals per account in a rolling hour, for the
+    /// hourly cap (memory only: a restart forgets it).
+    approval_windows: Mutex<std::collections::HashMap<String, autoapprove::ApprovalWindow>>,
     /// Kind of the last route that actually applied, so the
     /// activity log records route *changes* — not the startup
     /// restore or same-kind auto-reconnects.
@@ -237,6 +241,8 @@ struct Snapshot {
     download_dir: Option<String>,
     notifications_enabled: bool,
     notification_sound: bool,
+    /// Opt-in auto-approve of Muse approval prompts in account pages.
+    auto_approve: bool,
     sidebar_open: bool,
     /// Recent app events, oldest first, capped at 200. Machine
     /// labels only in detail — never names/e-mails/paths/hosts.
@@ -488,6 +494,7 @@ fn snapshot(app: &AppHandle) -> Snapshot {
         download_dir: store.state.download_dir.clone(),
         notifications_enabled: store.state.notifications_enabled,
         notification_sound: store.state.notification_sound,
+        auto_approve: store.state.auto_approve,
         sidebar_open: store.state.sidebar_open,
         activity: store.state.activity.clone(),
     }
@@ -917,7 +924,7 @@ fn create_account_webview(app: &AppHandle, account: &Account) -> Result<(), Stri
         let store = state.store.lock().unwrap();
         (
             format!(
-                "{}{}{}{}",
+                "{}{}{}{}{}",
                 isolation::init_script(&current_effective_for(&store, &account.id)),
                 autofill::init_script(
                     account.email.as_deref(),
@@ -925,7 +932,8 @@ fn create_account_webview(app: &AppHandle, account: &Account) -> Result<(), Stri
                     test_home_active(),
                 ),
                 extlink::init_script(),
-                radar::init_script()
+                radar::init_script(),
+                autoapprove::init_script()
             ),
             store.state.zoom,
         )
@@ -945,6 +953,64 @@ fn create_account_webview(app: &AppHandle, account: &Account) -> Result<(), Stri
                 if radar::signal_host_allowed(url, test_home_active()) {
                     if let Some(signal) = radar::parse_signal(url) {
                         apply_agent_signal(&app_nav, &nav_account_id, signal);
+                    }
+                }
+                return false;
+            }
+            // Auto-approve audit signal: the page script reports a
+            // scheduled approval click before making it. Accepted only
+            // from Muse hosts and only while the setting is on; the
+            // navigation is denied and nothing loads.
+            if autoapprove::is_signal_path(url.path()) {
+                if autoapprove::is_clicked_signal(url.path())
+                    && radar::signal_host_allowed(url, test_home_active())
+                {
+                    let state = app_nav.state::<AppState>();
+                    let enabled = {
+                        let store = state.store.lock().unwrap();
+                        store.state.auto_approve
+                    };
+                    if enabled {
+                        record_activity(
+                            &app_nav,
+                            "auto-approved",
+                            Some(nav_account_id.as_str()),
+                            "",
+                        );
+                        emit_state(&app_nav);
+                        // Hourly cap: a looping agent must not be approved
+                        // forever. Rolling window per account, memory only;
+                        // the page resumes by itself when it rolls over.
+                        let now = now_secs();
+                        let (paused, newly) = {
+                            let mut windows = state.approval_windows.lock().unwrap();
+                            let window =
+                                windows.entry(nav_account_id.clone()).or_default();
+                            let was = window.paused_until(now).is_some();
+                            let until = window.record(now);
+                            (until, until.is_some() && !was)
+                        };
+                        if let Some(until) = paused {
+                            if let Some(webview) =
+                                app_nav.get_webview(&account_label(&nav_account_id))
+                            {
+                                let _ = webview.eval(&autoapprove::update_script(
+                                    true,
+                                    until.saturating_mul(1000),
+                                ));
+                            }
+                            if newly {
+                                toast(
+                                    &app_nav,
+                                    "Auto-approve paused for this account (hourly limit).",
+                                );
+                                notify(
+                                    &app_nav,
+                                    "Muse Deck — auto-approve paused",
+                                    "This account reached 20 automatic approvals within an hour. It resumes automatically when the oldest one expires.",
+                                );
+                            }
+                        }
                     }
                 }
                 return false;
@@ -1177,10 +1243,22 @@ fn create_account_webview(app: &AppHandle, account: &Account) -> Result<(), Stri
                 // reporting the old timezone for the whole session.
                 {
                     let state = app_load.state::<AppState>();
-                    let store = state.store.lock().unwrap();
-                    let eff = current_effective_for(&store, &account_id);
-                    drop(store);
+                    let locked = *state.locked.lock().unwrap();
+                    let (eff, auto_approve) = {
+                        let store = state.store.lock().unwrap();
+                        (
+                            current_effective_for(&store, &account_id),
+                            store.state.auto_approve,
+                        )
+                    };
+                    let paused_ms = auto_approve_paused_ms(&state, &account_id, now_secs());
                     let _ = webview.eval(isolation::reassert_script(&eff));
+                    // The setting is memory-only in the page script:
+                    // every load starts disabled until this push.
+                    let _ = webview.eval(&autoapprove::update_script(
+                        auto_approve && !locked,
+                        paused_ms,
+                    ));
                 }
                 // Only muse.ai pages become last_url (see
                 // is_account_page_url): auth-provider URLs carry
@@ -1424,6 +1502,51 @@ fn refresh_autofill(app: &AppHandle) {
     for (account_id, script) in &scripts {
         if let Some(webview) = app.get_webview(&account_label(account_id)) {
             let _ = webview.eval(script);
+        }
+    }
+}
+
+/// Milliseconds until the hourly auto-approve cap lifts for this
+/// account (0 = not paused). Prunes the rolling window.
+fn auto_approve_paused_ms(state: &AppState, account_id: &str, now: u64) -> u64 {
+    state
+        .approval_windows
+        .lock()
+        .unwrap()
+        .get_mut(account_id)
+        .and_then(|window| window.paused_until(now))
+        .map(|secs| secs.saturating_mul(1000))
+        .unwrap_or(0)
+}
+
+/// Push the auto-approve setting into every loaded account page. No
+/// reload needed: the page script reads the live flag before every
+/// scan and re-checks it before clicking. While the app is locked the
+/// flag stays off: a locked app must not click approvals either.
+fn refresh_autoapprove(app: &AppHandle) {
+    // Same lock order as `snapshot`: locked first, then the store.
+    let locked = {
+        let state = app.state::<AppState>();
+        *state.locked.lock().unwrap()
+    };
+    let (enabled, account_ids) = {
+        let state = app.state::<AppState>();
+        let store = state.store.lock().unwrap();
+        (
+            store.state.auto_approve && !locked,
+            store
+                .state
+                .accounts
+                .iter()
+                .map(|account| account.id.clone())
+                .collect::<Vec<_>>(),
+        )
+    };
+    let now = now_secs();
+    for account_id in account_ids {
+        let paused_ms = auto_approve_paused_ms(&app.state::<AppState>(), &account_id, now);
+        if let Some(webview) = app.get_webview(&account_label(&account_id)) {
+            let _ = webview.eval(&autoapprove::update_script(enabled, paused_ms));
         }
     }
 }
@@ -3276,6 +3399,21 @@ async fn set_notification_settings(
     Ok(snapshot(&app))
 }
 
+/// Opt-in auto-approve of Muse approval prompts. The page script reads
+/// the live flag, so this is pushed without reloading any account page.
+#[tauri::command]
+async fn set_auto_approve(app: AppHandle, enabled: bool) -> Result<Snapshot, String> {
+    {
+        let state = app.state::<AppState>();
+        let mut store = state.store.lock().unwrap();
+        store.state.auto_approve = enabled;
+        store.save_state()?;
+    }
+    refresh_autoapprove(&app);
+    emit_state(&app);
+    Ok(snapshot(&app))
+}
+
 /// Frontend-originated app-event notification (update available).
 /// Title/body are app strings, never chat content.
 #[tauri::command]
@@ -3815,6 +3953,7 @@ fn lock_app(app: &AppHandle) {
     state.forwarder.set_mode(Upstream::Blocked);
     hide_account_webviews(app);
     close_auth_popups(app);
+    refresh_autoapprove(app);
     emit_state(app);
 }
 
@@ -3980,6 +4119,7 @@ async fn unlock_app(app: AppHandle, password: String) -> Result<Snapshot, String
     *state.lockout_until.lock().unwrap() = None;
     *state.locked.lock().unwrap() = false;
     *state.last_activity.lock().unwrap() = std::time::Instant::now();
+    refresh_autoapprove(&app);
     let pref = {
         let store = state.store.lock().unwrap();
         store.state.route.clone()
@@ -4456,6 +4596,9 @@ async fn import_backup(app: AppHandle, password: String) -> Result<Snapshot, Str
             }
         }
     }
+    // The backup may carry a different auto-approve choice; existing
+    // webviews keep the old live flag otherwise.
+    refresh_autoapprove(&app);
     emit_state(&app);
     toast(
         &app,
@@ -5010,6 +5153,7 @@ pub fn run() {
                 media_once: Mutex::new(std::collections::HashMap::new()),
                 media_prompted: Mutex::new(std::collections::HashMap::new()),
                 agent_radar: Mutex::new(radar::Tracker::default()),
+                approval_windows: Mutex::new(std::collections::HashMap::new()),
                 last_applied_route_kind: Mutex::new(None),
                 #[cfg(target_os = "windows")]
                 browser_args: browser_args.clone(),
@@ -5196,6 +5340,7 @@ pub fn run() {
             pick_download_dir,
             set_download_dir,
             set_notification_settings,
+            set_auto_approve,
             send_notification,
             set_theme,
             set_ui_language,

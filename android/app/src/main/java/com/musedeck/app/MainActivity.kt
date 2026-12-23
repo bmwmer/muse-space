@@ -1221,13 +1221,9 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
 
     /** Layar Chat: header akun + chip rute + halaman Muse. */
     private fun buildChatPage(): LinearLayout {
-        // Tarik ke bawah saat halaman Muse di posisi teratas = muat
-        // ulang halaman akun aktif (gesture yang sama dengan refresh).
-        val content = PullRefreshRoot(this).apply {
+        val content = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(canvas)
-            contentAtTop = { activeWebView()?.canScrollVertically(-1) != true }
-            onPull = { reloadActiveMuse() }
         }
         val header = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -3875,31 +3871,6 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
             }
             mainHandler.postDelayed(this, AGENT_PROBE_MS)
         }
-    }
-
-    /** Muat ulang halaman Muse akun aktif (tarik-ke-bawah di tab Chat). */
-    private fun reloadActiveMuse() {
-        if (vpnState.blocked) {
-            toast(
-                s(
-                    "VPN masih diblokir; halaman tidak dimuat ulang.",
-                    "VPN is still blocked; page not reloaded."
-                )
-            )
-            return
-        }
-        val web = activeWebView()
-        if (web == null || web.url == null) {
-            toast(
-                s(
-                    "Belum ada halaman Muse untuk dimuat ulang.",
-                    "No Muse page to reload yet."
-                )
-            )
-            return
-        }
-        web.reload()
-        toast(s("Memuat ulang…", "Reloading…"))
     }
 
     /**

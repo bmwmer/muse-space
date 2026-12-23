@@ -72,6 +72,16 @@ class AutoApproveScriptTest {
     }
 
     @Test
+    fun `kartu inline approval dan urutan always allow dulu`() {
+        assertTrue(script.contains("hatch-inline-approval-card"))
+        assertTrue(script.contains("data-hatch-approval-surface"))
+        assertTrue(script.contains("if(k!==want)return;"))
+        assertTrue(
+            script.indexOf("sweep('all')") < script.indexOf("sweep('once')")
+        )
+    }
+
+    @Test
     fun `banner cookie tidak disentuh`() {
         assertTrue(script.contains("if(CONSENT.test(text))return;"))
         assertTrue(script.contains("cookie"))

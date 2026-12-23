@@ -103,6 +103,7 @@ object AutoApprove {
           if(!(host==='muse.ai'||host.endsWith('.muse.ai')))return 0;
           var BTN='button, [role="button"], input[type="button"], input[type="submit"]';
           var PANEL='[data-testid="hatch-status-panel-sliding-surface"]';
+          var CARD='[data-testid="hatch-inline-approval-card"], [data-hatch-approval-surface]';
           var DLG='[role="dialog"], [role="alertdialog"], [aria-modal="true"]';
           var ALLOW_ALL=/^(allow all|always allow|allow always|allow everything|allow for all|allow for this chat|allow all (sites|actions|requests)|yes,? allow all|izinkan semua|setujui semua)\b/;
           var ALLOW=/^(allow|allow once|allow this time|allow access|yes,? allow|approve|approve once|accept|setujui|izinkan|terima)\b/;
@@ -151,6 +152,7 @@ object AutoApprove {
           }
           function contextOf(b){
             return {
+              card:b.closest?b.closest(CARD):null,
               dlg:b.closest?b.closest(DLG):null,
               panel:b.closest?b.closest(PANEL):null
             };
@@ -165,49 +167,56 @@ object AutoApprove {
             }catch(e){}
             el.click();
           }
-          function tryClick(b,allowZero){
+          function tryClick(b,allowZero,want){
             if(clicked>=10)return;
             var l=labelOf(b);
             var k=classify(l);
             // Hanya allow/approve yang boleh diklik; tolak & netral lewati.
             if(k!=='all'&&k!=='once')return;
+            // Satu sapuan hanya satu jenis: 'all' dulu, 'once' sebagai cadangan.
+            if(k!==want)return;
             if(!visible(b,allowZero))return;
             if(b.__museAutoClickedAt&&now-b.__museAutoClickedAt<3000)return;
             var ctx=contextOf(b);
-            // Bukti konteks: dialog, panel status Muse, atau 5 leluhur yang
-            // menyebut approval/permission (gaya muse-multi).
+            // Bukti konteks: kartu inline approval, dialog, panel status Muse,
+            // atau 5 leluhur (termasuk aria-label) yang menyebut approval.
             var anc=null;
             var node=b.parentElement;
             for(var d=0;node&&d<5;d++,node=node.parentElement){
-              var t=node.innerText||node.textContent||'';
+              var t=(node.innerText||node.textContent||'')+' '+((node.getAttribute&&node.getAttribute('aria-label'))||'');
               if(t.length<1400&&APPROVAL.test(t))anc=node;
             }
-            var card=anc||ctx.dlg||ctx.panel;
+            var card=ctx.card||anc||ctx.dlg||ctx.panel;
             if(!card)return;
             var text=(card.innerText||card.textContent||'')+' '+((card.getAttribute&&card.getAttribute('aria-label'))||'');
             if(UNSAFE.test(text)||UNSAFE.test(l))return;
             if(CONSENT.test(text))return;
             // 'all' (always allow) boleh tanpa kata approval; 'once' butuh
-            // bukti: pasangan tombol tolak di kartu, atau dialog/panel yang
-            // menyebut approval.
+            // bukti: kartu inline approval Muse, pasangan tombol tolak, atau
+            // dialog/panel yang menyebut approval.
             var dlgText=ctx.dlg?(ctx.dlg.innerText||ctx.dlg.textContent||''):'';
             var panelText=ctx.panel?(ctx.panel.innerText||ctx.panel.textContent||''):'';
-            var proven=hasDeny(card)||(dlgText&&APPROVAL.test(dlgText))||(panelText&&APPROVAL.test(panelText));
+            var proven=!!ctx.card||hasDeny(card)||(dlgText&&APPROVAL.test(dlgText))||(panelText&&APPROVAL.test(panelText));
             if(k!=='all'&&!proven)return;
             b.__museAutoClickedAt=now;
             click(b);
             clicked++;
           }
-          // 1) Panel status geser Muse: approval terbaru + tombol boleh
-          //    berukuran nol sebelum animasi selesai.
-          var panels=document.querySelectorAll(PANEL);
-          for(var p=0;p<panels.length&&clicked<${MAX_CLICKS_PER_SCAN};p++){
-            var pb=allButtons(panels[p],[]);
-            for(var i=0;i<pb.length&&clicked<${MAX_CLICKS_PER_SCAN};i++)tryClick(pb[i],true);
+          function sweep(want){
+            // 1) Panel status geser Muse: tombol boleh berukuran nol
+            //    sebelum animasi selesai.
+            var panels=document.querySelectorAll(PANEL);
+            for(var p=0;p<panels.length&&clicked<${MAX_CLICKS_PER_SCAN};p++){
+              var pb=allButtons(panels[p],[]);
+              for(var i=0;i<pb.length&&clicked<${MAX_CLICKS_PER_SCAN};i++)tryClick(pb[i],true,want);
+            }
+            // 2) Seluruh halaman termasuk shadow DOM, kartu inline, dialog.
+            var btns=allButtons(document,[]);
+            for(var i=0;i<btns.length&&i<400&&clicked<${MAX_CLICKS_PER_SCAN};i++)tryClick(btns[i],false,want);
           }
-          // 2) Seluruh halaman termasuk shadow DOM dan dialog.
-          var btns=allButtons(document,[]);
-          for(var i=0;i<btns.length&&i<400&&clicked<${MAX_CLICKS_PER_SCAN};i++)tryClick(btns[i],false);
+          // "Always allow" dulu; "Allow once" hanya bila tidak ada yang permanen.
+          sweep('all');
+          if(clicked===0)sweep('once');
           // 3) Belum ada tombol terlihat & panel approval terlipat: buka
           //    satu baris (Detail / Show more); scan berikutnya (ticker
           //    5 detik) yang mengeklik, supaya hitungan klik tetap jujur.

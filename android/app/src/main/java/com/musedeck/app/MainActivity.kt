@@ -227,6 +227,9 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
     private var hubBulkSleepButton: Button? = null
     private var hubBulkWakeButton: Button? = null
     private var hubSortButton: Button? = null
+    private var hubRefreshButton: TextView? = null
+    private var hubPullStatus: TextView? = null
+    private var hubRefreshRunning = false
     private var hubActivityFooter: LinearLayout? = null
     private var hubQuery: String = ""
     private var hubFilter: HubFilter = HubFilter.ALL
@@ -977,7 +980,7 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
         val nav = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             setBackgroundColor(card)
-            setPadding(dp(4), dp(4), dp(4), dp(4))
+            setPadding(dp(4), dp(2), dp(4), dp(2))
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
@@ -991,10 +994,10 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
             Triple(DeckTab.SETTINGS, "⚙", s("Setelan", "Settings"))
         )
         for ((tab, icon, text) in items) {
-            val iconView = label(icon, 20f).apply {
+            val iconView = label(icon, 18f).apply {
                 gravity = Gravity.CENTER
             }
-            val labelView = label(text, 11f, bold = true).apply {
+            val labelView = label(text, 10f, bold = true).apply {
                 gravity = Gravity.CENTER
                 isSingleLine = true
                 ellipsize = null
@@ -1002,8 +1005,8 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
             val inner = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
                 gravity = Gravity.CENTER
-                setPadding(dp(2), dp(4), dp(2), dp(4))
-                minimumHeight = dp(52)
+                setPadding(dp(2), dp(2), dp(2), dp(2))
+                minimumHeight = dp(44)
                 addView(iconView)
                 addView(labelView)
             }
@@ -1218,7 +1221,7 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
         val header = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(12), dp(6), dp(8), dp(2))
+            setPadding(dp(10), dp(2), dp(6), dp(0))
         }
         activeAvatar = label("", 14f, bold = true, color = Color.WHITE)
             .apply {
@@ -1326,14 +1329,14 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
             maxLines = 2
             ellipsize = null
             gravity = Gravity.CENTER
-            minHeight = dp(48)
-            setPadding(dp(12), dp(6), dp(12), dp(6))
+            minHeight = dp(36)
+            setPadding(dp(10), dp(3), dp(10), dp(3))
             isClickable = true
             isFocusable = true
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { setMargins(dp(12), dp(2), dp(12), dp(6)) }
+            ).apply { setMargins(dp(12), 0, dp(12), dp(4)) }
             setOnClickListener { showTab(DeckTab.PRIVACY) }
         }
         content.addView(routeChip)
@@ -2790,12 +2793,49 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
     // Listener sentuh untuk swipe-refresh mengembalikan false (tidak
     // pernah mengonsumsi event), jadi aksesibilitas klik ListView tetap
     // utuh; lint hanya melihat adanya setOnTouchListener.
+    /**
+     * Akar tab Akun yang mendeteksi tarikan ke bawah di mana pun pada
+     * halaman (bukan hanya di daftar) — pull-to-refresh tanpa dependency.
+     */
+    private inner class PullRefreshRoot(
+        context: android.content.Context
+    ) : LinearLayout(context) {
+        var onPull: (() -> Unit)? = null
+        private var startY = 0f
+        private var armed = false
+        private var fired = false
+
+        override fun dispatchTouchEvent(ev: android.view.MotionEvent): Boolean {
+            when (ev.actionMasked) {
+                android.view.MotionEvent.ACTION_DOWN -> {
+                    startY = ev.rawY
+                    val listAtTop =
+                        hubListView?.canScrollVertically(-1) != true
+                    armed = listAtTop
+                    fired = false
+                }
+                android.view.MotionEvent.ACTION_MOVE -> {
+                    if (armed && !fired && ev.rawY - startY > dp(80)) {
+                        fired = true
+                        onPull?.invoke()
+                    }
+                }
+                android.view.MotionEvent.ACTION_UP,
+                android.view.MotionEvent.ACTION_CANCEL -> {
+                    armed = false
+                }
+            }
+            return super.dispatchTouchEvent(ev)
+        }
+    }
+
     @android.annotation.SuppressLint("ClickableViewAccessibility")
     private fun buildHubSheet(): LinearLayout {
-        val content = LinearLayout(this).apply {
+        val content = PullRefreshRoot(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(canvas)
             setPadding(dp(16), dp(10), dp(16), dp(10))
+            onPull = { probeAllAgentsNow() }
         }
         val titleRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -2811,15 +2851,16 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
         titleRow.addView(hubTitleText)
         titleRow.addView(
             smallButton("⟳") { probeAllAgentsNow() }.apply {
-                textSize = 16f
+                textSize = 19f
                 gravity = Gravity.CENTER
                 minWidth = dp(48)
                 minHeight = dp(48)
                 setTextColor(accent)
-                background = roundedBg(fillControl, 12)
+                background = roundedBg(fillControl, 24)
                 contentDescription = s(
                     "Segarkan status akun", "Refresh account status"
                 )
+                hubRefreshButton = this
             }
         )
         hubSortButton = smallButton("") { hubSortDialog() }.apply {
@@ -2833,6 +2874,13 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
         }
         titleRow.addView(hubSortButton)
         content.addView(titleRow)
+        // Baris status penyegaran: memberi tahu kapan terakhir
+        // disegarkan, dan menampilkan status saat sedang memprobe.
+        hubPullStatus = label("", 12f, color = inkSecondary).apply {
+            setPadding(0, dp(2), 0, 0)
+            isSingleLine = true
+        }
+        content.addView(hubPullStatus)
         multiProfileNote = label(
             s(
                 "WebView di HP ini tidak mendukung profil " +
@@ -2954,27 +3002,6 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
             }
         }
         hubListView = list
-        // Swipe ke bawah dari posisi paling atas = refresh status,
-        // sama seperti tombol ⟳ (tanpa menambah dependency).
-        var touchStartY = 0f
-        var touchAtTop = false
-        list.setOnTouchListener { view, event ->
-            when (event.action) {
-                android.view.MotionEvent.ACTION_DOWN -> {
-                    touchStartY = event.y
-                    touchAtTop = !view.canScrollVertically(-1)
-                }
-                android.view.MotionEvent.ACTION_UP -> {
-                    if (touchAtTop && event.y - touchStartY > dp(72)) {
-                        probeAllAgentsNow()
-                    }
-                    // Lint ClickableViewAccessibility: tetap teruskan
-                    // klik normal ke ListView.
-                    view.performClick()
-                }
-            }
-            false
-        }
         content.addView(list)
         hubEmptyText = label("", 15f, color = inkSecondary).apply {
             gravity = Gravity.CENTER
@@ -3854,6 +3881,23 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
             )
             return
         }
+        if (hubRefreshRunning) return
+        hubRefreshRunning = true
+        val stamp = java.text.SimpleDateFormat(
+            "HH:mm", java.util.Locale.getDefault()
+        ).format(java.util.Date())
+        hubPullStatus?.text = s("Menyegarkan…", "Refreshing…")
+        hubRefreshButton?.let { btn ->
+            btn.animate().cancel()
+            btn.rotation = 0f
+            btn.animate()
+                .rotation(360f)
+                .setDuration(700)
+                .withEndAction {
+                    if (hubRefreshRunning) btn.rotation = 0f
+                }
+                .start()
+        }
         var probed = 0
         for (account in accounts) {
             if (account.sleeping) continue
@@ -3864,7 +3908,14 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
         }
         updateBellBadge()
         refreshHub()
-        // Umpan balik nyata: tanpa ini tombol terlihat "tidak terjadi apa-apa".
+        android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
+            hubRefreshRunning = false
+            hubRefreshButton?.rotation = 0f
+            hubPullStatus?.text = s(
+                "Terakhir disegarkan $stamp · $probed akun",
+                "Last refreshed $stamp · $probed accounts"
+            )
+        }, 900)
         toast(
             s(
                 "$probed akun diprobe ulang.",
@@ -4731,10 +4782,22 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
         )
     }
 
+    /**
+     * Kompakan baris aksi bawah halaman Muse (6 tautan setinggi 52px
+     * berlatar transparan yang tampak sebagai pita hitam di atas
+     * navigasi app). Hanya tinggi baris yang diubah; tidak ada tombol
+     * yang dihapus.
+     */
+    private val museCompactCssJs: String =
+        "(function(){try{if(document.getElementById('musedeck-compact'))return;" +
+            "var s=document.createElement('style');s.id='musedeck-compact';" +
+            "s.textContent='a.flex.min-w-0.flex-1[class*=\"cursor-pointer\"]{height:42px!important;min-height:42px!important}';" +
+            "(document.head||document.documentElement).appendChild(s)}catch(e){}})();"
+
     private fun applyIsolation(web: WebView) {
         if (!WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) return
         val script = isolationScript(currentEffectiveIsolation()) +
-            ExternalLinks.initScript + "(function(){try{var o=URL.revokeObjectURL;URL.revokeObjectURL=function(u){setTimeout(function(){try{o.call(URL,u)}catch(e){}},30000)}}catch(e){}})();"
+            ExternalLinks.initScript + "(function(){try{var o=URL.revokeObjectURL;URL.revokeObjectURL=function(u){setTimeout(function(){try{o.call(URL,u)}catch(e){}},30000)}}catch(e){}})();" + museCompactCssJs
         appliedIsolationScript[web] = script
         isolationHandlers.remove(web)?.remove()
         isolationHandlers[web] =
@@ -4744,7 +4807,7 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
     /** Pasang ulang script bila nilai efektif berubah; reload bila perlu. */
     private fun refreshIsolation(reload: Boolean = false) {
         val script = isolationScript(currentEffectiveIsolation()) +
-            ExternalLinks.initScript + "(function(){try{var o=URL.revokeObjectURL;URL.revokeObjectURL=function(u){setTimeout(function(){try{o.call(URL,u)}catch(e){}},30000)}}catch(e){}})();"
+            ExternalLinks.initScript + "(function(){try{var o=URL.revokeObjectURL;URL.revokeObjectURL=function(u){setTimeout(function(){try{o.call(URL,u)}catch(e){}},30000)}}catch(e){}})();" + museCompactCssJs
         // Per WebView, bukan satu bendera global: WebView baru yang
         // sudah memakai script baru tidak boleh membuat akun lama
         // yang masih memakai script sebelumnya terlewat.
@@ -5930,7 +5993,7 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
                 // dipasang walau terlambat (bukan document-start).
                 view.evaluateJavascript(
                     isolationScript(currentEffectiveIsolation()) +
-                        ExternalLinks.initScript + "(function(){try{var o=URL.revokeObjectURL;URL.revokeObjectURL=function(u){setTimeout(function(){try{o.call(URL,u)}catch(e){}},30000)}}catch(e){}})();",
+                        ExternalLinks.initScript + "(function(){try{var o=URL.revokeObjectURL;URL.revokeObjectURL=function(u){setTimeout(function(){try{o.call(URL,u)}catch(e){}},30000)}}catch(e){}})();" + museCompactCssJs,
                     null
                 )
             }

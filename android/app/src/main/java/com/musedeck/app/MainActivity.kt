@@ -8987,7 +8987,7 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
         }.also { body.addView(it) }
         val scroll = ScrollView(this).apply {
             layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(260)
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f
             )
         }
         spaceList = LinearLayout(this).apply {
@@ -9001,21 +9001,38 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
             setSingleLine(false)
         }
         body.addView(spaceInput)
-        val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        row.addView(smallButton(s("Kirim", "Send")) { sendSpaceMessage() })
-        row.addView(smallButton(s("Akun", "Accounts")) { pickSpaceAccounts() })
-        row.addView(smallButton(s("Undang", "Invite")) { showSpaceInvite() })
-        row.addView(smallButton(s("Atur", "Setup")) { spaceSetupDialog() })
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        row.addView(smallButton(s("Kirim", "Send")) { sendSpaceMessage() }.apply {
+            layoutParams = LinearLayout.LayoutParams(0, dp(48), 1f)
+        })
+        // Akun/Undang/Atur pindah ke overflow ⋯: satu baris aksi,
+        // tombol primer jelas, hemat lebar di layar sempit.
+        row.addView(smallButton("⋯") { spaceOverflowMenu() }.apply {
+            layoutParams = LinearLayout.LayoutParams(dp(48), dp(48))
+                .apply { marginStart = dp(6) }
+            contentDescription = s(
+                "Menu lain: akun, undang, atur",
+                "More: accounts, invite, setup"
+            )
+        })
         body.addView(row)
         spaceDialogRef = AlertDialog.Builder(this)
             .setTitle(s("Grup (Muse Space)", "Group (Muse Space)"))
             .setView(body)
-            .setPositiveButton(s("Tutup", "Close"), null)
             .setOnDismissListener {
                 spacePolling = false
                 spaceController.onChange = null
             }
             .show()
+        // Dialog memakai ±82% tinggi layar supaya ScrollView (weight 1)
+        // punya ruang nyata di HP pendek maupun tinggi.
+        spaceDialogRef?.window?.setLayout(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            (resources.displayMetrics.heightPixels * 0.82f).toInt()
+        )
         spaceController.onChange = { mainHandler.post { renderSpace() } }
         if (spaceTargets.isEmpty()) {
             spaceTargets = accounts.map { it.id }.toMutableSet()
@@ -9164,64 +9181,129 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
             .show()
     }
 
+    /** Menu overflow dialog Grup: dispatch akun, undang, atur Space. */
+    private fun spaceOverflowMenu() {
+        val items = arrayOf(
+            s("Akun untuk dispatch", "Accounts to dispatch"),
+            s("Undang akun Muse", "Invite a Muse account"),
+            s("Atur Space", "Space settings")
+        )
+        AlertDialog.Builder(this)
+            .setTitle(s("Menu Grup", "Group menu"))
+            .setItems(items) { _, which ->
+                when (which) {
+                    0 -> pickSpaceAccounts()
+                    1 -> showSpaceInvite()
+                    else -> spaceSetupDialog()
+                }
+            }
+            .show()
+    }
+
+    /**
+     * Form pengaturan Space: tiap field punya label permanen (hint saja
+     * hilang saat diketik), dan config baru disimpan SETELAH testHealth
+     * sukses. Error uji tampil di dalam dialog yang sama — tidak lagi
+     * ditulis ke layar yang sudah tertutup.
+     */
     private fun spaceSetupDialog() {
         val config = spaceController.config
         val body = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(16), dp(8), dp(16), dp(8))
+            setPadding(dp(18), dp(8), dp(18), dp(4))
         }
-        val url = EditText(this).apply {
-            hint = s("URL worker (https://…)", "Worker URL (https://…)")
-            setText(config.normalizedBaseUrl)
-        }
-        val room = EditText(this).apply {
-            hint = s("Nama room", "Room name")
-            setText(config.normalizedRoom)
-        }
-        val token = EditText(this).apply {
-            hint = s("Token room", "Room token")
-            setText(config.token)
-            // Token itu rahasia: jangan tampil sebagai teks biasa.
-            inputType = android.text.InputType.TYPE_CLASS_TEXT or
-                android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD
-        }
-        val sender = EditText(this).apply {
-            hint = s("Nama pengirim", "Sender name")
-            setText(config.displayName)
-        }
+        fun fieldLabel(text: String) = label(
+            text, 12f, bold = true, color = inkSecondary
+        ).apply { setPadding(0, dp(10), 0, dp(2)) }
+        fun field(hintText: String, value: String, secret: Boolean = false) =
+            EditText(this).apply {
+                hint = hintText
+                setText(value)
+                minHeight = dp(44)
+                background = roundedBg(fillControl, 10)
+                setPadding(dp(10), dp(6), dp(10), dp(6))
+                if (secret) {
+                    inputType = android.text.InputType.TYPE_CLASS_TEXT or
+                        android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD
+                }
+            }
+        body.addView(fieldLabel(s("URL worker (wajib)", "Worker URL (required)")))
+        val url = field(s("https://…", "https://…"), config.normalizedBaseUrl)
         body.addView(url)
+        body.addView(fieldLabel(s("Nama room (wajib)", "Room name (required)")))
+        val room = field(s("contoh: rumah", "e.g. home"), config.normalizedRoom)
         body.addView(room)
+        body.addView(fieldLabel(s("Token room (rahasia)", "Room token (secret)")))
+        val token = field(s("Token…", "Token…"), config.token, secret = true)
         body.addView(token)
+        body.addView(fieldLabel(s("Nama pengirim", "Sender name")))
+        val sender = field(
+            s("Nama pengirim (kosong = Anda)", "Sender name (empty = You)"),
+            config.displayName
+        )
         body.addView(sender)
-        AlertDialog.Builder(this)
+        val status = label(
+            s(
+                "Pengaturan diuji dan disimpan setelah koneksi berhasil.",
+                "Settings are tested and saved only once the connection succeeds."
+            ),
+            12f, color = inkSecondary
+        ).apply { setPadding(0, dp(8), 0, 0) }
+        body.addView(status)
+        val scroll = ScrollView(this).apply { addView(body) }
+        val dialog = AlertDialog.Builder(this)
             .setTitle(s("Pengaturan Space", "Space settings"))
-            .setView(body)
-            .setPositiveButton(s("Simpan", "Save")) { _, _ ->
-                val saved = spaceClient.saveConfig(
-                    SpaceConfig(
-                        baseUrl = url.text.toString().trim(),
-                        roomName = room.text.toString().trim(),
-                        token = token.text.toString().trim(),
-                        displayName = sender.text.toString().trim()
-                            .ifEmpty { s("Anda", "You") }
-                    )
+            .setView(scroll)
+            .setPositiveButton(s("Simpan & uji", "Save & test"), null)
+            .setNegativeButton(s("Batal", "Cancel"), null)
+            .create()
+        dialog.setOnShowListener {
+            val save = dialog.getButton(AlertDialog.BUTTON_POSITIVE)
+            save.setOnClickListener {
+                val candidate = SpaceConfig(
+                    baseUrl = url.text.toString().trim(),
+                    roomName = room.text.toString().trim(),
+                    token = token.text.toString().trim(),
+                    displayName = sender.text.toString().trim()
+                        .ifEmpty { s("Anda", "You") }
                 )
-                spaceController.updateConfig(saved)
+                if (candidate.normalizedBaseUrl.isEmpty() ||
+                    candidate.normalizedRoom.isEmpty()
+                ) {
+                    status.setTextColor(danger)
+                    status.text = s(
+                        "URL worker dan nama room wajib diisi.",
+                        "Worker URL and room name are required."
+                    )
+                    return@setOnClickListener
+                }
+                save.isEnabled = false
+                status.setTextColor(inkSecondary)
+                status.text = s("Menguji koneksi ke Space…", "Testing the Space connection…")
                 spaceScope.launch {
-                    spaceClient.testHealth(saved).onSuccess {
-                        spaceController.refresh()
-                        startSpacePolling()
-                        // Setup ditutup dulu, baru layar Grup dibuka.
-                        mainHandler.post { spaceDialog() }
-                    }.onFailure { err ->
-                        mainHandler.post {
-                            spaceStatusView?.text = err.localizedMessage
+                    val result = spaceClient.testHealth(candidate)
+                    mainHandler.post {
+                        if (!dialog.isShowing) return@post
+                        result.onSuccess {
+                            val saved = spaceClient.saveConfig(candidate)
+                            spaceController.updateConfig(saved)
+                            spaceController.refresh()
+                            startSpacePolling()
+                            dialog.dismiss()
+                            // Setup ditutup dulu, baru layar Grup dibuka.
+                            spaceDialog()
+                        }.onFailure { err ->
+                            save.isEnabled = true
+                            status.setTextColor(danger)
+                            status.text = s("Gagal: ", "Failed: ") +
+                                (err.localizedMessage
+                                    ?: s("koneksi ditolak", "connection refused"))
                         }
                     }
                 }
             }
-            .setNegativeButton(s("Batal", "Cancel"), null)
-            .show()
+        }
+        dialog.show()
     }
 
     // ---------------- Pembaruan + diagnostik ----------------

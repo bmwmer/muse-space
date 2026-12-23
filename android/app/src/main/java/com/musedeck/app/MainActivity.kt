@@ -206,6 +206,11 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
     private var settingsPage: ScrollView? = null
     private val navItems = mutableMapOf<DeckTab, FrameLayout>()
     private val navIcons = mutableMapOf<DeckTab, TextView>()
+    private var navRail: LinearLayout? = null
+    private var navHandle: TextView? = null
+    private var navRailOpen = false
+    private var navRailWidthPx = 0
+    private val navRailHideRunnable = Runnable { setNavRailOpen(false) }
     private val navLabels = mutableMapOf<DeckTab, TextView>()
     private var accountsBadge: TextView? = null
     private var activeAvatar: TextView? = null
@@ -927,13 +932,13 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
         navItems.clear()
         navIcons.clear()
         navLabels.clear()
-        val shell = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
+        val shell = FrameLayout(this).apply {
             setBackgroundColor(canvas)
         }
         val pages = FrameLayout(this).apply {
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
             )
         }
         chatPage = buildChatPage()
@@ -954,7 +959,7 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
             )
         }
         shell.addView(pages)
-        shell.addView(buildBottomNav())
+        shell.addView(buildNavRail())
         val frame = FrameLayout(this).apply {
             setBackgroundColor(canvas)
             addView(
@@ -976,16 +981,30 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
         showTab(currentTab)
     }
 
-    /** Bar navigasi bawah: ikon+label, target sentuh >= 56dp. */
-    private fun buildBottomNav(): LinearLayout {
-        val nav = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            setBackgroundColor(card)
-            setPadding(dp(4), dp(2), dp(4), dp(2))
-            layoutParams = LinearLayout.LayoutParams(
+    /**
+     * Rail menu kanan: overlay 56dp di tepi kanan + handle kecil.
+     * Tertutup default (translationX = lebar rail), auto-close 3 dtk
+     * sesudah dibuka, jadi halaman Muse tetap memakai seluruh layar.
+     */
+    private fun buildNavRail(): FrameLayout {
+        val overlay = FrameLayout(this).apply {
+            layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
+                ViewGroup.LayoutParams.MATCH_PARENT
             )
+            clipChildren = false
+        }
+        val railWidth = dp(56)
+        navRailWidthPx = railWidth
+        val rail = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(card)
+            elevation = dp(8).toFloat()
+            setPadding(dp(3), dp(8), dp(3), dp(8))
+            layoutParams = FrameLayout.LayoutParams(
+                railWidth, ViewGroup.LayoutParams.MATCH_PARENT, Gravity.END
+            )
+            translationX = railWidth.toFloat()
         }
         val items = listOf(
             Triple(DeckTab.CHAT, "💬", s("Chat", "Chat")),
@@ -994,14 +1013,9 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
             Triple(DeckTab.PRIVACY, "🛡", s("Privasi", "Privacy")),
             Triple(DeckTab.SETTINGS, "⚙", s("Setelan", "Settings"))
         )
-        // Layar sempit (< 360dp) dengan 6 item: label teks dibuang,
-        // ikon + contentDescription tetap ada supaya tidak terpotong.
-        val narrowNav = resources.configuration.screenWidthDp < 360
         for ((tab, icon, text) in items) {
-            val iconView = label(icon, 18f).apply {
-                gravity = Gravity.CENTER
-            }
-            val labelView = label(text, 10f, bold = true).apply {
+            val iconView = label(icon, 20f).apply { gravity = Gravity.CENTER }
+            val labelView = label(text, 9f, bold = true).apply {
                 gravity = Gravity.CENTER
                 isSingleLine = true
                 ellipsize = null
@@ -1010,35 +1024,37 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
                 orientation = LinearLayout.VERTICAL
                 gravity = Gravity.CENTER
                 setPadding(dp(2), dp(2), dp(2), dp(2))
-                minimumHeight = dp(44)
                 addView(iconView)
-                if (!narrowNav) addView(labelView)
+                addView(labelView)
             }
             val item = FrameLayout(this).apply {
                 isClickable = true
                 isFocusable = true
                 contentDescription = text
                 layoutParams = LinearLayout.LayoutParams(
-                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f
+                    ViewGroup.LayoutParams.MATCH_PARENT, dp(52)
                 )
                 addView(
                     inner,
                     FrameLayout.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT,
-                        ViewGroup.LayoutParams.WRAP_CONTENT
+                        ViewGroup.LayoutParams.MATCH_PARENT
                     )
                 )
-                setOnClickListener { showTab(tab) }
+                setOnClickListener {
+                    setNavRailOpen(false)
+                    showTab(tab)
+                }
             }
             if (tab == DeckTab.ACCOUNTS) {
                 // Badge jumlah akun di tab Akun.
                 accountsBadge = label(
-                    "", 11f, bold = true, color = Color.WHITE
+                    "", 10f, bold = true, color = Color.WHITE
                 ).apply {
                     gravity = Gravity.CENTER
                     background = roundedBg(accent, 10)
-                    setPadding(dp(5), dp(1), dp(5), dp(1))
-                    minWidth = dp(20)
+                    setPadding(dp(4), dp(0), dp(4), dp(0))
+                    minWidth = dp(18)
                     layoutParams = FrameLayout.LayoutParams(
                         ViewGroup.LayoutParams.WRAP_CONTENT,
                         ViewGroup.LayoutParams.WRAP_CONTENT,
@@ -1050,52 +1066,113 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
             navItems[tab] = item
             navIcons[tab] = iconView
             navLabels[tab] = labelView
-            nav.addView(item)
+            rail.addView(item)
         }
-        // Pintasan Grup (central chat) di menu utama, bukan di dalam Setelan.
-        nav.addView(navShortcut("🗣", s("Grup", "Group")) { spaceDialog() })
-        return nav
+        // Pintasan Grup (central chat) di rail, bukan di dalam Setelan.
+        rail.addView(navShortcut("🗣", s("Grup", "Group")) {
+            setNavRailOpen(false)
+            spaceDialog()
+        })
+        val handle = label("‹", 18f, bold = true, color = inkSecondary).apply {
+            gravity = Gravity.CENTER
+            background = roundedBg(fillControl, 24)
+            contentDescription = s("Buka menu", "Open menu")
+            isClickable = true
+            isFocusable = true
+            layoutParams = FrameLayout.LayoutParams(
+                dp(26), dp(72), Gravity.END or Gravity.CENTER_VERTICAL
+            )
+            setOnClickListener { setNavRailOpen(!navRailOpen) }
+        }
+        navRail = rail
+        navHandle = handle
+        overlay.addView(rail)
+        overlay.addView(handle)
+        return overlay
     }
 
-    /** Item menu utama yang membuka pintasan (bukan tab baru). */
+    /** Item rail yang membuka pintasan (bukan tab baru). */
     private fun navShortcut(
         icon: String,
         text: String,
         action: () -> Unit
     ): FrameLayout {
-        val narrowNav = resources.configuration.screenWidthDp < 360
         val inner = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER
             setPadding(dp(2), dp(2), dp(2), dp(2))
-            minimumHeight = dp(44)
-            addView(label(icon, 18f).apply { gravity = Gravity.CENTER })
-            if (!narrowNav) {
-                addView(
-                    label(text, 10f, bold = true).apply {
-                        gravity = Gravity.CENTER
-                        isSingleLine = true
-                        ellipsize = null
-                    }
-                )
-            }
+            addView(label(icon, 20f).apply { gravity = Gravity.CENTER })
+            addView(
+                label(text, 9f, bold = true).apply {
+                    gravity = Gravity.CENTER
+                    isSingleLine = true
+                    ellipsize = null
+                }
+            )
         }
         return FrameLayout(this).apply {
             isClickable = true
             isFocusable = true
             contentDescription = text
             layoutParams = LinearLayout.LayoutParams(
-                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(52)
             )
             addView(
                 inner,
                 FrameLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
-                    ViewGroup.LayoutParams.WRAP_CONTENT
+                    ViewGroup.LayoutParams.MATCH_PARENT
                 )
             )
             setOnClickListener { action() }
         }
+    }
+
+    /** Menu halaman Muse (⋮): beranda, kotak keputusan, muat ulang. */
+    private fun chatMenuDialog() {
+        val items = arrayOf(
+            s("⌂  Ke beranda Muse", "⌂  Muse home"),
+            s("🔔  Kotak keputusan", "🔔  Decision inbox"),
+            s("⟳  Muat ulang halaman", "⟳  Reload page")
+        )
+        AlertDialog.Builder(this)
+            .setTitle(s("Menu halaman", "Page menu"))
+            .setItems(items) { _, which ->
+                when (which) {
+                    0 -> if (!vpnState.blocked) {
+                        activeWebView()?.loadUrl(HOME_URL)
+                    }
+                    1 -> openHub(HubFilter.NEEDS_DECISION)
+                    else -> if (!vpnState.blocked) {
+                        activeWebView()?.reload()
+                    }
+                }
+            }
+            .show()
+    }
+
+    /** Buka/tutup rail; saat terbuka otomatis menutup lagi sesudah 3 dtk. */
+    private fun setNavRailOpen(open: Boolean) {
+        val rail = navRail ?: return
+        if (navRailOpen == open) return
+        navRailOpen = open
+        val w = navRailWidthPx.toFloat()
+        rail.animate()
+            .translationX(if (open) 0f else w)
+            .setDuration(180)
+            .start()
+        navHandle?.let { h ->
+            h.animate()
+                .translationX(if (open) -w else 0f)
+                .setDuration(180)
+                .start()
+            h.text = if (open) "›" else "‹"
+            h.contentDescription =
+                if (open) s("Tutup menu", "Close menu")
+                else s("Buka menu", "Open menu")
+        }
+        mainHandler.removeCallbacks(navRailHideRunnable)
+        if (open) mainHandler.postDelayed(navRailHideRunnable, 3000)
     }
 
     /** Pindah tab: hanya visibilitas + segarkan isi tab tujuan. */
@@ -1228,7 +1305,7 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
         val header = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(10), dp(2), dp(6), dp(0))
+            setPadding(dp(10), dp(2), dp(6), dp(2))
         }
         activeAvatar = label("", 14f, bold = true, color = Color.WHITE)
             .apply {
@@ -1236,23 +1313,52 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
                 layoutParams = LinearLayout.LayoutParams(dp(32), dp(32))
             }
         header.addView(activeAvatar)
-        activeAccountLabel = label("", 17f, bold = true).apply {
+        // Kolom nama + status rute satu baris ganda (tanpa baris chip
+        // terpisah): hemat ~48dp tinggi, nama dapat +96dp lebar.
+        val titleCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f
+            ).apply {
+                marginStart = dp(8)
+                marginEnd = dp(4)
+            }
+        }
+        activeAccountLabel = label("", 15f, bold = true).apply {
             isSingleLine = true
             ellipsize = android.text.TextUtils.TruncateAt.END
             layoutParams = LinearLayout.LayoutParams(
-                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f
-            ).apply { marginStart = dp(8) }
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        }
+        titleCol.addView(activeAccountLabel)
+        // Status rute: satu baris kecil di dalam header, tetap bisa diketuk
+        // menuju tab Privasi.
+        routeChip = label("", 11f, bold = true).apply {
+            isSingleLine = true
+            ellipsize = android.text.TextUtils.TruncateAt.END
+            gravity = Gravity.START or Gravity.CENTER_VERTICAL
+            minHeight = dp(18)
+            setPadding(dp(6), dp(1), dp(6), dp(1))
             isClickable = true
             isFocusable = true
-            minHeight = dp(48)
-            gravity = Gravity.CENTER_VERTICAL
-            contentDescription = s(
-                "Akun aktif. Ketuk untuk membuka daftar semua akun.",
-                "Active account. Tap to open the full account list."
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
             )
-            setOnClickListener { showTab(DeckTab.ACCOUNTS) }
+            setOnClickListener { showTab(DeckTab.PRIVACY) }
         }
-        header.addView(activeAccountLabel)
+        titleCol.addView(routeChip)
+        titleCol.contentDescription = s(
+            "Akun aktif. Ketuk untuk membuka daftar semua akun.",
+            "Active account. Tap to open the full account list."
+        )
+        titleCol.isClickable = true
+        titleCol.isFocusable = true
+        titleCol.setOnClickListener { showTab(DeckTab.ACCOUNTS) }
+        header.addView(titleCol)
         fun navButton(
             text: String, desc: String, action: () -> Unit
         ): Button = smallButton(text, action).apply {
@@ -1265,54 +1371,29 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
             setPadding(dp(2), dp(2), dp(2), dp(2))
             contentDescription = desc
         }
-        header.addView(navButton(
-            "‹",
-            s("Kembali ke halaman sebelumnya", "Back to the previous page")
-        ) {
-            if (!vpnState.blocked) {
-                activeWebView()?.let { if (it.canGoBack()) it.goBack() }
-            }
-        })
-        header.addView(navButton(
-            "›",
-            s("Maju ke halaman berikutnya", "Forward to the next page")
-        ) {
-            if (!vpnState.blocked) {
-                activeWebView()?.let {
-                    if (it.canGoForward()) it.goForward()
-                }
-            }
-        })
+        // Header ringkas: hanya ⟳ (reload halaman) dan ⋮ (menu halaman:
+        // beranda, kotak keputusan, reload). Kembali/maju lewat gesture
+        // sistem; lonceng pindah ke ⋮ + badge angka.
         header.addView(navButton(
             "⟳", s("Muat ulang halaman", "Reload the page")
         ) {
             if (!vpnState.blocked) activeWebView()?.reload()
         })
-        header.addView(navButton(
-            "⌂", s("Ke beranda Muse", "Go to the Muse home page")
-        ) {
-            if (!vpnState.blocked) activeWebView()?.loadUrl(HOME_URL)
-        })
-        // Lonceng decision inbox: angka = akun yang menunggu
-        // keputusanmu. Ketuk membuka Akun tersaring keputusan;
-        // persetujuan tetap diklik di halaman akun itu.
-        val bellFrame = FrameLayout(this).apply {
+        val menuFrame = FrameLayout(this).apply {
             layoutParams = LinearLayout.LayoutParams(dp(48), dp(48))
         }
-        val bellButton = navButton(
-            "🔔",
+        val menuButton = navButton(
+            "⋮",
             s(
-                "Kotak keputusan: akun yang menunggu persetujuan " +
-                    "atau diduga macet.",
-                "Decision inbox: accounts waiting for approval " +
-                    "or possibly stuck."
+                "Menu halaman: beranda Muse, kotak keputusan.",
+                "Page menu: Muse home, decision inbox."
             )
-        ) { openHub(HubFilter.NEEDS_DECISION) }
-        bellButton.layoutParams = FrameLayout.LayoutParams(
+        ) { chatMenuDialog() }
+        menuButton.layoutParams = FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT,
             ViewGroup.LayoutParams.MATCH_PARENT
         )
-        bellFrame.addView(bellButton)
+        menuFrame.addView(menuButton)
         bellBadge = label("", 11f, bold = true, color = Color.WHITE)
             .apply {
                 gravity = Gravity.CENTER
@@ -1326,27 +1407,9 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
                     Gravity.TOP or Gravity.END
                 )
             }
-        bellFrame.addView(bellBadge)
-        header.addView(bellFrame)
+        menuFrame.addView(bellBadge)
+        header.addView(menuFrame)
         content.addView(header)
-
-        // Chip rute selalu kelihatan di atas halaman chat.
-        routeChip = label("", 13f, bold = true).apply {
-            isSingleLine = false
-            maxLines = 2
-            ellipsize = null
-            gravity = Gravity.CENTER
-            minHeight = dp(48)
-            setPadding(dp(10), dp(3), dp(10), dp(3))
-            isClickable = true
-            isFocusable = true
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { setMargins(dp(12), 0, dp(12), 0) }
-            setOnClickListener { showTab(DeckTab.PRIVACY) }
-        }
-        content.addView(routeChip)
 
         // Coba lagi hanya tampil saat VPN gagal: satu baris penuh.
         retryButton = smallButton(
@@ -1704,7 +1767,9 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
         // Toggle-nya dikunci supaya tidak ada jalan diam-diam
         // membocorkan IP asli saat VPN diinginkan tapi belum
         // terbukti tersambung.
-        content.addView(sectionTitle("Fail-closed"))
+        content.addView(sectionTitle(
+            s("Gagal-tertutup (fail-closed)", "Fail-closed")
+        ))
         val failClosedSwitch = SwitchCompat(this).apply {
             setText(s(
                 "Fail-closed (selalu nyala)",
@@ -1919,7 +1984,7 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
         content.addView(sectionTitle(s("Sistem", "System")))
         content.addView(
             menuRow(
-                s("Pembaruan · v", "Updates · v") + BuildConfig.VERSION_NAME
+                s("Pembaruan", "Updates")
             ) { updatesDialog() }
         )
         content.addView(menuRow(s("Diagnostik", "Diagnostics")) { diagnosticsDialog() })
@@ -1929,7 +1994,7 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
             ) { musePageReportDialog() }
         )
         content.addView(
-            menuRow(s("Unduhan  ›", "Downloads  ›")) { showTab(DeckTab.FILES) }
+            menuRow(s("Unduhan", "Downloads")) { showTab(DeckTab.FILES) }
         )
         content.addView(menuRow(s("Notifikasi", "Notifications")) { notificationsDialog() })
         content.addView(
@@ -5366,15 +5431,13 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
             ),
             choices = listOf(
                 mark(UiLanguage.INDONESIAN, "Bahasa Indonesia"),
-                mark(UiLanguage.ENGLISH, "English"),
-                s("Lihat tour lagi", "Replay the tour")
+                mark(UiLanguage.ENGLISH, "English")
             ),
             negativeLabel = s("Tutup", "Close")
         ) { which ->
             when (which) {
                 0 -> setUiLanguage(UiLanguage.INDONESIAN)
                 1 -> setUiLanguage(UiLanguage.ENGLISH)
-                else -> showTourReplay()
             }
         }
     }
@@ -9108,7 +9171,7 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
             setPadding(dp(16), dp(8), dp(16), dp(8))
         }
         val url = EditText(this).apply {
-            hint = "Worker URL (https://…)"
+            hint = s("URL worker (https://…)", "Worker URL (https://…)")
             setText(config.normalizedBaseUrl)
         }
         val room = EditText(this).apply {
@@ -9139,7 +9202,8 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
                         baseUrl = url.text.toString().trim(),
                         roomName = room.text.toString().trim(),
                         token = token.text.toString().trim(),
-                        displayName = sender.text.toString().trim().ifEmpty { "Anda" }
+                        displayName = sender.text.toString().trim()
+                            .ifEmpty { s("Anda", "You") }
                     )
                 )
                 spaceController.updateConfig(saved)
@@ -9174,10 +9238,13 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
                 "Periodic notifications (about once a day)"
             ) + if (store.updateNotifyEnabled) " ✓" else ""
         )
+        var skipIndex = -1
+        var stopSkipIndex = -1
         if (known != null && known != skipped &&
             compareVersions(known, BuildConfig.VERSION_NAME) > 0
         ) {
             choices.add(s("Lewati versi $known", "Skip version $known"))
+            skipIndex = choices.size - 1
         }
         if (skipped != null) {
             choices.add(
@@ -9186,6 +9253,7 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
                     "Stop skipping version $skipped"
                 )
             )
+            stopSkipIndex = choices.size - 1
         }
         choiceDialog(
             title = s("Pembaruan", "Updates"),
@@ -9216,19 +9284,19 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
                 }
                 2 -> toggleUpdateNotifications()
                 else -> {
-                    val label = choices[which]
-                    if (label.startsWith(s("Lewati versi", "Skip version"))) {
-                        store.skippedUpdateVersion = known
-                        toast(
-                            s(
-                                "Versi $known dilewati. Versi yang lebih " +
-                                    "baru tetap diberitahukan.",
-                                "Version $known skipped. Newer versions " +
-                                    "will still be announced."
+                    when (which) {
+                        skipIndex -> {
+                            store.skippedUpdateVersion = known
+                            toast(
+                                s(
+                                    "Versi $known dilewati. Versi yang lebih " +
+                                        "baru tetap diberitahukan.",
+                                    "Version $known skipped. Newer versions " +
+                                        "will still be announced."
+                                )
                             )
-                        )
-                    } else {
-                        store.skippedUpdateVersion = null
+                        }
+                        stopSkipIndex -> store.skippedUpdateVersion = null
                     }
                     updatesDialog()
                 }

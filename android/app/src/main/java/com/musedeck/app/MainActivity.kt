@@ -1983,6 +1983,11 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
                 }
             }
         )
+        content.addView(
+            menuRow(s("Detail auto-approve", "Auto-approve details")) {
+                autoApproveDialog()
+            }
+        )
         // Dikelompokkan per domain (Configure surface): grup dulu,
         // baru baris; nilai aktif terlihat tanpa membuka dialog.
         content.addView(sectionTitle(s("Jaringan & privasi", "Network & privacy")))

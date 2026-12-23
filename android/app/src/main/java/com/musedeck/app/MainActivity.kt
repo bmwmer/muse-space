@@ -2006,7 +2006,7 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
         content.addView(menuRow(s("Ulangi tour", "Replay the tour")) { showTourReplay() })
         content.addView(
             label(
-                "Muse Deck ${BuildConfig.VERSION_NAME}",
+                "Muse Deck v${BuildConfig.VERSION_NAME} · ${BuildConfig.BUILD_STAMP}",
                 13f, color = inkSecondary
             ).apply {
                 gravity = Gravity.CENTER
@@ -4862,7 +4862,10 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
             mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
             // Hilangkan token "; wv" supaya login tidak ditolak sebagai webview.
             userAgentString = userAgentString.replace("; wv", "")
-            setSupportZoom(true)
+            // Pinch-zoom bikin visual viewport != layout viewport: elemen
+            // fixed (nav bawah Muse, komposer) terpotong & menyisakan pita
+            // kosong di bawah. Aplikasi ini app-like: kunci skala 1.
+            setSupportZoom(false)
             builtInZoomControls = false
             displayZoomControls = false
         }
@@ -9867,15 +9870,31 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
           var ta=document.querySelector('textarea,[contenteditable="true"]');
           var tb=ta?ta.getBoundingClientRect():null;
           var navs=document.querySelectorAll('nav').length;
+          function atY(y){
+            var a=document.elementsFromPoint(Math.round(innerWidth/2),y)||[];
+            return a.slice(0,3).map(function(e){
+              var r=e.getBoundingClientRect();
+              var c=getComputedStyle(e);
+              return e.tagName+'.'+String(e.className||'').slice(0,44)
+                +'@'+Math.round(r.top)+'-'+Math.round(r.bottom)
+                +'/'+c.position+'/'+c.paddingBottom;
+            });
+          }
+          var vv=window.visualViewport;
           return JSON.stringify({
             vw:innerWidth,vh:innerHeight,dpr:Math.round(devicePixelRatio*100)/100,
-            vvh:window.visualViewport?Math.round(window.visualViewport.height):null,
+            sw:document.documentElement.scrollWidth,
+            vvh:vv?Math.round(vv.height):null,
+            vvScale:vv?Math.round(vv.scale*1000)/1000:null,
+            vvTop:vv?Math.round(vv.offsetTop):null,
+            htmlH:Math.round(document.documentElement.getBoundingClientRect().height),
             bodyH:Math.round(document.body.getBoundingClientRect().height),
             navs:navs,
             nav:nb?{t:Math.round(nb.top),b:Math.round(nb.bottom),h:Math.round(nb.height),
               pos:cs.position,pb:cs.paddingBottom,cls:(nav.className||'').slice(0,80)}:null,
             composer:tb?{t:Math.round(tb.top),b:Math.round(tb.bottom)}:null,
             envB:envB,
+            atB:atY(innerHeight-6),at40:atY(innerHeight-40),at90:atY(innerHeight-90),
             style:!!document.getElementById('musedeck-compact')
           });
         }catch(e){return 'ERR '+e}})()"""
@@ -9885,9 +9904,13 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
             } catch (e: Exception) {
                 raw
             }
+            val meta = "webview ${web.width}x${web.height}px " +
+                "textZoom=${web.settings.textZoom} " +
+                "density=${resources.displayMetrics.densityDpi} " +
+                "fontScale=${resources.configuration.fontScale}"
             AlertDialog.Builder(this)
                 .setTitle(s("Ukur halaman Muse", "Measure Muse page"))
-                .setMessage(text)
+                .setMessage(meta + "\n" + text)
                 .setPositiveButton(s("Tutup", "Close"), null)
                 .show()
         }
@@ -9902,7 +9925,8 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
             }
             .setNeutralButton(s("Simpan file", "Save file")) { _, _ ->
                 saveDiagnosticsLauncher.launch(
-                    "musedeck-diagnostics-${BuildConfig.VERSION_NAME}.txt"
+                    "musedeck-diagnostics-${BuildConfig.VERSION_NAME}-" +
+                        "${BuildConfig.BUILD_STAMP}.txt"
                 )
             }
             .setNegativeButton(s("Tutup", "Close"), null)

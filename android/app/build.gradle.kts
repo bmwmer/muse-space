@@ -1,4 +1,7 @@
 import java.security.MessageDigest
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import java.util.Properties
 
 plugins {
@@ -45,6 +48,23 @@ val spaceClientKeyHex = encodeSpaceSecretHex(rawSpaceClientKey, spaceMask)
 // secret fails the build instead of silently shipping a debug-signed APK.
 val releaseKeystorePath: String? = System.getenv("MUSEDECK_KEYSTORE_PATH")?.takeIf { it.isNotBlank() }
 val requireReleaseSigning = System.getenv("MUSEDECK_REQUIRE_RELEASE_SIGNING") == "1"
+
+// Setiap build dapat nomor versi unik: yyMMdd-HHmm + git sha pendek.
+// Tampil di footer Setelan, dialog Pembaruan, dan nama file APK, supaya
+// build yang terpasang di perangkat selalu bisa dicocokkan.
+val buildStamp: String = run {
+    val ts = SimpleDateFormat("yyMMdd-HHmm", Locale.US).format(Date())
+    val sha = try {
+        val p = ProcessBuilder("git", "rev-parse", "--short", "HEAD")
+            .redirectErrorStream(true).start()
+        val v = p.inputStream.bufferedReader().readText().trim()
+        p.waitFor()
+        v.ifEmpty { "nogit" }
+    } catch (e: Exception) {
+        "nogit"
+    }
+    "$ts.$sha"
+}
 if (requireReleaseSigning && releaseKeystorePath == null) {
     throw GradleException(
         "MUSEDECK_REQUIRE_RELEASE_SIGNING=1 but MUSEDECK_KEYSTORE_PATH is not set. " +
@@ -60,8 +80,9 @@ android {
         applicationId = "com.musedeck.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 21
-        versionName = "0.4.1"
+        versionCode = 22
+        versionName = "0.4.2"
+        buildConfigField("String", "BUILD_STAMP", "\"$buildStamp\"")
 
         buildConfigField("String", "SPACE_MASK_HEX", "\"$spaceMaskHex\"")
         buildConfigField("String", "SPACE_EP_HEX", "\"$spaceEndpointHex\"")

@@ -2787,6 +2787,10 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
      * dengan fast-scroll, footer + Tambah akun + Tidurkan
      * idle nempel di bawah. Baris HANYA ultra-compact.
      */
+    // Listener sentuh untuk swipe-refresh mengembalikan false (tidak
+    // pernah mengonsumsi event), jadi aksesibilitas klik ListView tetap
+    // utuh; lint hanya melihat adanya setOnTouchListener.
+    @android.annotation.SuppressLint("ClickableViewAccessibility")
     private fun buildHubSheet(): LinearLayout {
         val content = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -2808,8 +2812,11 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
         titleRow.addView(
             smallButton("⟳") { probeAllAgentsNow() }.apply {
                 textSize = 16f
+                gravity = Gravity.CENTER
                 minWidth = dp(48)
                 minHeight = dp(48)
+                setTextColor(accent)
+                background = roundedBg(fillControl, 12)
                 contentDescription = s(
                     "Segarkan status akun", "Refresh account status"
                 )
@@ -2947,6 +2954,27 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
             }
         }
         hubListView = list
+        // Swipe ke bawah dari posisi paling atas = refresh status,
+        // sama seperti tombol ⟳ (tanpa menambah dependency).
+        var touchStartY = 0f
+        var touchAtTop = false
+        list.setOnTouchListener { view, event ->
+            when (event.action) {
+                android.view.MotionEvent.ACTION_DOWN -> {
+                    touchStartY = event.y
+                    touchAtTop = !view.canScrollVertically(-1)
+                }
+                android.view.MotionEvent.ACTION_UP -> {
+                    if (touchAtTop && event.y - touchStartY > dp(72)) {
+                        probeAllAgentsNow()
+                    }
+                    // Lint ClickableViewAccessibility: tetap teruskan
+                    // klik normal ke ListView.
+                    view.performClick()
+                }
+            }
+            false
+        }
         content.addView(list)
         hubEmptyText = label("", 15f, color = inkSecondary).apply {
             gravity = Gravity.CENTER
@@ -3817,15 +3845,32 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
      * setelah kartu approval-nya disetujui.
      */
     private fun probeAllAgentsNow() {
-        if (vpnState.blocked) return
+        if (vpnState.blocked) {
+            toast(
+                s(
+                    "VPN masih diblokir; status tidak bisa dicek.",
+                    "VPN is still blocked; status cannot be checked."
+                )
+            )
+            return
+        }
+        var probed = 0
         for (account in accounts) {
             if (account.sleeping) continue
             webViews[account.id]?.let { web ->
                 probeAgentStatus(web, account.id)
+                probed++
             }
         }
         updateBellBadge()
         refreshHub()
+        // Umpan balik nyata: tanpa ini tombol terlihat "tidak terjadi apa-apa".
+        toast(
+            s(
+                "$probed akun diprobe ulang.",
+                "$probed accounts re-probed."
+            )
+        )
     }
 
     private fun probeAgentStatus(web: WebView, accountId: String) {

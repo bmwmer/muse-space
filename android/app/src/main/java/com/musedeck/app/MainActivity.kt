@@ -2805,6 +2805,16 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
             ellipsize = null
         }
         titleRow.addView(hubTitleText)
+        titleRow.addView(
+            smallButton("⟳") { probeAllAgentsNow() }.apply {
+                textSize = 16f
+                minWidth = dp(48)
+                minHeight = dp(48)
+                contentDescription = s(
+                    "Segarkan status akun", "Refresh account status"
+                )
+            }
+        )
         hubSortButton = smallButton("") { hubSortDialog() }.apply {
             textSize = 13f
             minHeight = dp(48)
@@ -3801,6 +3811,23 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
      * teks halaman sebagai angka kemajuan. Isi chat tidak
      * pernah keluar dari halaman.
      */
+    /**
+     * Probe status semua akun bangun sekarang juga (tombol ⟳ di hub).
+     * Dipakai saat badge "menunggu persetujuan" terlanjur stuck
+     * setelah kartu approval-nya disetujui.
+     */
+    private fun probeAllAgentsNow() {
+        if (vpnState.blocked) return
+        for (account in accounts) {
+            if (account.sleeping) continue
+            webViews[account.id]?.let { web ->
+                probeAgentStatus(web, account.id)
+            }
+        }
+        updateBellBadge()
+        refreshHub()
+    }
+
     private fun probeAgentStatus(web: WebView, accountId: String) {
         if (vpnState.blocked) return
         val host = web.url?.let { Uri.parse(it).host } ?: return
@@ -3828,9 +3855,12 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
                    tx==='decline')deny=true;
               }
               if(!allow||!deny){
-                var body=(document.body&&
-                  document.body.innerText||'')
-                  .slice(0,6000).toLowerCase();
+                // Hanya teks dekat composer (ekor halaman): riwayat
+                // approval lama yang masih memuat frasa ini tidak boleh
+                // membuat badge "menunggu persetujuan" stuck selamanya.
+                var full=(document.body&&
+                  document.body.innerText||'').toLowerCase();
+                var body=full.slice(-1500);
                 waiting=body.indexOf('waiting for approval')>=0||
                   body.indexOf('menunggu persetujuan')>=0;
               }
@@ -4284,8 +4314,11 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
                 WebViewFeature.ALGORITHMIC_DARKENING
             )
         ) {
+            // Tema aplikasi sudah dark-only dan halaman Muse punya tema
+            // sendiri. Darkening paksa di atasnya membuat teks "gelap
+            // ganda" dan sulit dibaca (terlihat di emulator), jadi mati.
             androidx.webkit.WebSettingsCompat
-                .setAlgorithmicDarkeningAllowed(web.settings, night)
+                .setAlgorithmicDarkeningAllowed(web.settings, false)
         }
     }
 
@@ -4656,7 +4689,7 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
     private fun applyIsolation(web: WebView) {
         if (!WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) return
         val script = isolationScript(currentEffectiveIsolation()) +
-            ExternalLinks.initScript
+            ExternalLinks.initScript + "(function(){try{var o=URL.revokeObjectURL;URL.revokeObjectURL=function(u){setTimeout(function(){try{o.call(URL,u)}catch(e){}},30000)}}catch(e){}})();"
         appliedIsolationScript[web] = script
         isolationHandlers.remove(web)?.remove()
         isolationHandlers[web] =
@@ -4666,7 +4699,7 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
     /** Pasang ulang script bila nilai efektif berubah; reload bila perlu. */
     private fun refreshIsolation(reload: Boolean = false) {
         val script = isolationScript(currentEffectiveIsolation()) +
-            ExternalLinks.initScript
+            ExternalLinks.initScript + "(function(){try{var o=URL.revokeObjectURL;URL.revokeObjectURL=function(u){setTimeout(function(){try{o.call(URL,u)}catch(e){}},30000)}}catch(e){}})();"
         // Per WebView, bukan satu bendera global: WebView baru yang
         // sudah memakai script baru tidak boleh membuat akun lama
         // yang masih memakai script sebelumnya terlewat.
@@ -5852,7 +5885,7 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
                 // dipasang walau terlambat (bukan document-start).
                 view.evaluateJavascript(
                     isolationScript(currentEffectiveIsolation()) +
-                        ExternalLinks.initScript,
+                        ExternalLinks.initScript + "(function(){try{var o=URL.revokeObjectURL;URL.revokeObjectURL=function(u){setTimeout(function(){try{o.call(URL,u)}catch(e){}},30000)}}catch(e){}})();",
                     null
                 )
             }

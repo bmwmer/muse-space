@@ -1,5 +1,6 @@
 package com.musedeck.app
 
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -79,6 +80,27 @@ class AutoApproveScriptTest {
         assertTrue(
             script.indexOf("sweep('all')") < script.indexOf("sweep('once')")
         )
+    }
+
+    @Test
+    fun `kartu terlipat dibuka dulu tanpa dihitung klik approval`() {
+        assertTrue(script.contains("document.querySelectorAll(CARD)"))
+        assertTrue(script.contains("__museAutoOpenedAt"))
+        assertTrue(script.contains("<4000"))
+        assertTrue(
+            script.indexOf("if(clicked===0)sweep('once')") <
+                script.indexOf("__museAutoOpenedAt")
+        )
+    }
+
+    @Test
+    fun `daftar mati per profil diparse dan master wajib nyala`() {
+        val off = AutoApprove.parseOffAccounts("a, b;c\nd , ")
+        assertEquals(setOf("a", "b", "c", "d"), off)
+        assertTrue(AutoApprove.allowedFor(true, off, "x"))
+        assertFalse(AutoApprove.allowedFor(true, off, "a"))
+        assertFalse(AutoApprove.allowedFor(false, off, "x"))
+        assertTrue(AutoApprove.allowedFor(true, emptySet(), "a"))
     }
 
     @Test

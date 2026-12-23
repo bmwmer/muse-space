@@ -256,6 +256,8 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
         mutableMapOf<String, AutoApprove.ApprovalWindow>()
     /** Waktu scan terakhir per akun (throttle akun non-prioritas). */
     private val lastAutoApproveScanMs = mutableMapOf<String, Long>()
+    /** Id akun yang auto-approve-nya dimatikan khusus profil itu (Chat ⋮). */
+    private val autoApproveOffAccounts = mutableSetOf<String>()
     private var tourMode: TourMode = TourMode.FIRST_RUN
     private var pendingWhatsNew: Boolean = false
 
@@ -575,6 +577,7 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
                 store.autoApproveEventsRaw, System.currentTimeMillis()
             )
         )
+        autoApproveOffAccounts.addAll(parseAutoApproveOff(store.autoApproveOffRaw))
         // Cek data lama SEBELUM akun bawaan dibuat: pengguna baru harus
         // ketemu layar pilih bahasa + tour, pengguna lama hasil update
         // tidak boleh dipaksa onboarding.
@@ -1130,7 +1133,15 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
 
     /** Menu halaman Muse (⋮): beranda, kotak keputusan, muat ulang. */
     private fun chatMenuDialog() {
+        val account = accounts.firstOrNull { it.id == activeAccountId }
+        val profileOn = account != null && account.id !in autoApproveOffAccounts
+        val aaState = when {
+            !autoApproveEnabled -> s("master MATI", "master OFF")
+            profileOn -> s("NYALA", "ON")
+            else -> s("MATI", "OFF")
+        }
         val items = arrayOf(
+            s("Auto-approve akun ini: $aaState", "Auto-approve this account: $aaState"),
             s("⌂  Ke beranda Muse", "⌂  Muse home"),
             s("🔔  Kotak keputusan", "🔔  Decision inbox"),
             s("⟳  Muat ulang halaman", "⟳  Reload page")
@@ -1139,10 +1150,11 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
             .setTitle(s("Menu halaman", "Page menu"))
             .setItems(items) { _, which ->
                 when (which) {
-                    0 -> if (!vpnState.blocked) {
+                    0 -> toggleAutoApproveForActiveAccount()
+                    1 -> if (!vpnState.blocked) {
                         activeWebView()?.loadUrl(HOME_URL)
                     }
-                    1 -> openHub(HubFilter.NEEDS_DECISION)
+                    2 -> openHub(HubFilter.NEEDS_DECISION)
                     else -> if (!vpnState.blocked) {
                         activeWebView()?.reload()
                     }
@@ -4183,9 +4195,61 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
      * satu jam: event yang lebih tua dipangkas, jadi fitur menyala lagi
      * sendiri tanpa restart atau reload.
      */
+    /**
+     * Auto-approve boleh jalan untuk akun ini? Master di Setelan harus
+     * nyala DAN profil akun ini tidak dimatikan lewat menu ⋮ di Chat,
+     * lalu jendela bergulir satu jam masih punya kuota.
+     */
     private fun autoApproveAllowed(accountId: String): Boolean =
-        autoApproveWindows[accountId]?.allowed(System.currentTimeMillis())
-            ?: true
+        AutoApprove.allowedFor(
+            autoApproveEnabled, autoApproveOffAccounts, accountId
+        ) && (autoApproveWindows[accountId]?.allowed(System.currentTimeMillis())
+            ?: true)
+
+    private fun parseAutoApproveOff(raw: String?): Set<String> =
+        AutoApprove.parseOffAccounts(raw)
+
+    private fun saveAutoApproveOff() {
+        store.autoApproveOffRaw = autoApproveOffAccounts.joinToString(",")
+    }
+
+    /** Toggle auto-approve khusus akun aktif (menu ⋮ di Chat). */
+    private fun toggleAutoApproveForActiveAccount() {
+        val account = accounts.firstOrNull { it.id == activeAccountId }
+        if (account == null) {
+            toast(s("Tidak ada akun aktif.", "No active account."))
+            return
+        }
+        if (!autoApproveEnabled) {
+            toast(
+                s(
+                    "Auto-approve master mati. Nyalakan dulu di Setelan.",
+                    "Auto-approve master is off. Turn it on in Settings first."
+                )
+            )
+            return
+        }
+        val nowOn = if (autoApproveOffAccounts.remove(account.id)) {
+            true
+        } else {
+            autoApproveOffAccounts.add(account.id)
+            false
+        }
+        saveAutoApproveOff()
+        toast(
+            if (nowOn) {
+                s(
+                    "Auto-approve NYALA untuk ${account.name}",
+                    "Auto-approve ON for ${account.name}"
+                )
+            } else {
+                s(
+                    "Auto-approve MATI untuk ${account.name}",
+                    "Auto-approve OFF for ${account.name}"
+                )
+            }
+        )
+    }
 
     /**
      * Jalankan [AutoApprove.scanScript] di satu halaman akun dan
@@ -8820,6 +8884,11 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
             isSingleLine = false
         }
         fun refreshStatus() {
+            val master = if (store.autoApprove) s("NYALA", "ON") else s("MATI", "OFF")
+            val profileNote = s(
+                "Master untuk semua profil; tiap akun bisa dinyalakan/dimatikan sendiri lewat ⋮ di Chat.",
+                "Master for all profiles; each account can be switched on/off from ⋮ in Chat."
+            )
             val limits = s(
                 "Batas: ${AutoApprove.HOURLY_CAP} klik approval per akun " +
                     "per jam bergulir · maks ${AutoApprove.MAX_CLICKS_PER_SCAN} " +
@@ -8829,7 +8898,10 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
                     "${AutoApprove.MAX_CLICKS_PER_SCAN} clicks per scan · " +
                     "scan every 5 s."
             ) + autoApprovePausedSummary()
-            status.text = limits
+            status.text = s(
+                "Master: $master. $profileNote\n$limits",
+                "Master: $master. $profileNote\n$limits"
+            )
         }
         val toggle = SwitchCompat(this).apply {
             isChecked = store.autoApprove

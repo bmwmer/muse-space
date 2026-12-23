@@ -65,6 +65,26 @@ object AutoApprove {
     }
 
     /**
+     * Daftar id akun yang auto-approve-nya dimatikan per profil
+     * (disimpan sebagai teks dipisah koma/baris/titik koma).
+     */
+    fun parseOffAccounts(raw: String?): Set<String> =
+        raw.orEmpty().split(',', '\n', ';')
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .toSet()
+
+    /**
+     * Boleh auto-approve untuk akun ini? Master di Setelan harus nyala
+     * dan profil akun tidak ada di daftar mati.
+     */
+    fun allowedFor(
+        master: Boolean,
+        offAccounts: Set<String>,
+        accountId: String
+    ): Boolean = master && accountId !in offAccounts
+
+    /**
      * Format simpan ringkas: `akunId|ts,ts;akunId2|ts`. Id akun adalah
      * UUID (tanpa `|`/`;`), jadi pemisah ini aman dan bisa diuji murni.
      */
@@ -217,6 +237,37 @@ object AutoApprove {
           // "Always allow" dulu; "Allow once" hanya bila tidak ada yang permanen.
           sweep('all');
           if(clicked===0)sweep('once');
+          // 2b) Kartu approval ada tapi terlipat: tombol Allow/Deny
+          //     belum tampil sampai kartunya dibuka. Buka lipatannya
+          //     (kontrol aria-expanded=false, tombol Review/Details,
+          //     atau kartunya sendiri); ini bukan klik approval jadi
+          //     tidak dihitung. Scan berikutnya menekan Always allow.
+          if(clicked===0){
+            var cards=document.querySelectorAll(CARD);
+            for(var ci=0;ci<cards.length;ci++){
+              var card=cards[ci];
+              if(!visible(card,true))continue;
+              var cbs=allButtons(card,[]);
+              var hasVisible=false;
+              for(var cb=0;cb<cbs.length;cb++){
+                var ck=classify(labelOf(cbs[cb]));
+                if((ck==='all'||ck==='once')&&visible(cbs[cb],false)){hasVisible=true;break;}
+              }
+              if(hasVisible)continue;
+              if(card.__museAutoOpenedAt&&now-card.__museAutoOpenedAt<4000)continue;
+              card.__museAutoOpenedAt=now;
+              var opener=card.querySelector('[aria-expanded="false"]');
+              if(!opener){
+                for(var ck2=0;ck2<cbs.length;ck2++){
+                  var l2=labelOf(cbs[ck2]);
+                  if(/review|detail|show|expand|open|view|lihat|buka|tinjau/.test(l2)){opener=cbs[ck2];break;}
+                }
+              }
+              if(!opener)opener=card;
+              click(opener);
+              break;
+            }
+          }
           // 3) Belum ada tombol terlihat & panel approval terlipat: buka
           //    satu baris (Detail / Show more); scan berikutnya (ticker
           //    5 detik) yang mengeklik, supaya hitungan klik tetap jujur.

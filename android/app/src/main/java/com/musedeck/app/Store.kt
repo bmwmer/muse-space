@@ -458,6 +458,14 @@ class Store(context: Context) {
         get() = prefs.getString(KEY_AA_EVENTS, null)
         set(value) = prefs.edit().putString(KEY_AA_EVENTS, value).apply()
 
+    /**
+     * Id akun yang auto-approve-nya dimatikan per profil (dipisah koma).
+     * Kosong = semua akun ikut master Auto-approve di Setelan.
+     */
+    var autoApproveOffRaw: String?
+        get() = prefs.getString(KEY_AA_OFF, null)
+        set(value) = prefs.edit().putString(KEY_AA_OFF, value).apply()
+
     // ---------- hub akun + tour "Yang baru" ----------
     // Baris hub hanya ultra-compact: tidak ada preferensi
     // kepadatan. Kunci lama "hubDensity" di prefs pengguna
@@ -586,6 +594,7 @@ class Store(context: Context) {
         private const val KEY_NOTIFY_AGENT = "notifyAgentEvents"
         private const val KEY_AUTO_APPROVE = "autoApprove"
         private const val KEY_AA_EVENTS = "autoApproveEvents"
+        private const val KEY_AA_OFF = "autoApproveOffAccounts"
         private const val KEY_HUB_SORT = "hubSort"
         private const val KEY_HUB_FILTER = "hubFilter"
         private const val KEY_LAST_REFRESH = "lastRefreshMs"

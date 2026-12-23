@@ -1085,7 +1085,7 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
             isClickable = true
             isFocusable = true
             layoutParams = FrameLayout.LayoutParams(
-                dp(26), dp(72), Gravity.END or Gravity.CENTER_VERTICAL
+                dp(22), dp(64), Gravity.END or Gravity.CENTER_VERTICAL
             )
             setOnClickListener { setNavRailOpen(!navRailOpen) }
         }
@@ -2869,11 +2869,11 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
     }.apply {
         textSize = 13f
         minHeight = dp(48)
-        setPadding(dp(10), dp(4), dp(10), dp(4))
+        setPadding(dp(9), dp(4), dp(9), dp(4))
         layoutParams = LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.WRAP_CONTENT,
             ViewGroup.LayoutParams.WRAP_CONTENT
-        ).apply { marginEnd = dp(6) }
+        ).apply { marginEnd = dp(5) }
         contentDescription = s(
             "Saring: $text, $count akun",
             "Filter: $text, $count accounts"
@@ -3035,7 +3035,7 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
         // Chip filter — nempel di bawah search.
         hubChipsRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            setPadding(0, dp(8), 0, dp(2))
+            setPadding(0, dp(8), dp(12), dp(2))
         }
         content.addView(HorizontalScrollView(this).apply {
             isHorizontalScrollBarEnabled = false
@@ -3386,6 +3386,7 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
             val name: TextView,
             val status: TextView,
             val country: TextView,
+            val aaBox: FrameLayout,
             val aa: TextView,
             val switch: SwitchCompat,
             val menu: Button
@@ -3482,16 +3483,24 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
                             )
                         )
                 }
-                // Chip AA: status auto-approve per profil; ketuk untuk
-                // membalik (master di Setelan tetap syarat utama).
+                // Chip AA: status auto-approve per profil; kotak sentuh
+                // 48dp, pil visual 30dp supaya sejajar badge negara.
                 val aa = label("AA", 10f, bold = true).apply {
                     gravity = Gravity.CENTER
-                    minWidth = dp(34)
-                    minHeight = dp(48)
-                    setPadding(dp(4), dp(2), dp(4), dp(2))
+                    setPadding(dp(6), dp(2), dp(6), dp(2))
+                    layoutParams = FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                        Gravity.CENTER
+                    )
+                }
+                val aaBox = FrameLayout(this@MainActivity).apply {
+                    minimumWidth = dp(40)
+                    minimumHeight = dp(48)
                     isClickable = true
                     isFocusable = true
                     visibility = View.GONE
+                    addView(aa)
                 }
                 val menu = smallButton("…").apply {
                     textSize = 20f
@@ -3506,7 +3515,7 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
                     addView(avatar)
                     addView(main)
                     addView(country)
-                    addView(aa)
+                    addView(aaBox)
                     addView(switch)
                     addView(menu)
                 }
@@ -3522,7 +3531,7 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
                 }
                 holder = Holder(
                     inner, dot, avatar, name, status, country,
-                    aa, switch, menu
+                    aaBox, aa, switch, menu
                 )
                 row.tag = holder
             } else {
@@ -3655,7 +3664,7 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
             // ketuk untuk menyalakan/mematikan akun ini saja.
             val aaOn = autoApproveEnabled && item.id !in autoApproveOffAccounts
             if (autoApproveEnabled) {
-                holder.aa.visibility = View.VISIBLE
+                holder.aaBox.visibility = View.VISIBLE
                 holder.aa.setTextColor(if (aaOn) accent else inkSecondary)
                 holder.aa.background = roundedBg(
                     if (aaOn) {
@@ -3668,7 +3677,7 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
                     8
                 )
                 holder.aa.alpha = if (aaOn) 1f else 0.55f
-                holder.aa.contentDescription = if (aaOn) {
+                holder.aaBox.contentDescription = if (aaOn) {
                     s(
                         "Auto-approve NYALA untuk ${item.name}. Ketuk untuk mematikan.",
                         "Auto-approve ON for ${item.name}. Tap to turn off."
@@ -3679,14 +3688,14 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
                         "Auto-approve OFF for ${item.name}. Tap to turn on."
                     )
                 }
-                holder.aa.setOnClickListener {
+                holder.aaBox.setOnClickListener {
                     val target = accounts.firstOrNull { it.id == item.id }
                         ?: return@setOnClickListener
                     toggleAutoApproveForAccount(target)
                 }
             } else {
-                holder.aa.visibility = View.GONE
-                holder.aa.setOnClickListener(null)
+                holder.aaBox.visibility = View.GONE
+                holder.aaBox.setOnClickListener(null)
             }
             holder.menu.minWidth = dp(48)
             holder.menu.minimumWidth = dp(48)

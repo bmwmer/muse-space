@@ -473,6 +473,15 @@ class Store(context: Context) {
         get() = prefs.getString(KEY_HUB_FILTER, null)
         set(value) = prefs.edit().putString(KEY_HUB_FILTER, value).apply()
 
+    /**
+     * Waktu (epoch ms) terakhir status semua akun disegarkan dari tab
+     * Akun. 0 = belum pernah. Awet restart supaya baris "Terakhir
+     * disegarkan" tidak bohong setelah aplikasi dibuka ulang.
+     */
+    var lastRefreshMs: Long
+        get() = prefs.getLong(KEY_LAST_REFRESH, 0L)
+        set(value) = prefs.edit().putLong(KEY_LAST_REFRESH, value).apply()
+
     /** Versi tour "Yang baru" yang sudah dilihat/dilewati. */
     var whatsNewSeenVersion: String?
         get() = prefs.getString(KEY_WHATS_NEW_SEEN, null)
@@ -579,6 +588,7 @@ class Store(context: Context) {
         private const val KEY_AA_EVENTS = "autoApproveEvents"
         private const val KEY_HUB_SORT = "hubSort"
         private const val KEY_HUB_FILTER = "hubFilter"
+        private const val KEY_LAST_REFRESH = "lastRefreshMs"
         private const val KEY_WHATS_NEW_SEEN = "whatsNewSeenVersion"
         private const val KEY_ACTIVITY_LOG = "activityLog"
         private const val KEY_RECENT_DOWNLOADS = "recentDownloads"

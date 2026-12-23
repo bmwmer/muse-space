@@ -230,6 +230,7 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
     private var hubRefreshButton: TextView? = null
     private var hubPullStatus: TextView? = null
     private var hubRefreshRunning = false
+    private var hubRefreshSeq = 0L
     private var hubActivityFooter: LinearLayout? = null
     private var hubQuery: String = ""
     private var hubFilter: HubFilter = HubFilter.ALL
@@ -993,6 +994,9 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
             Triple(DeckTab.PRIVACY, "🛡", s("Privasi", "Privacy")),
             Triple(DeckTab.SETTINGS, "⚙", s("Setelan", "Settings"))
         )
+        // Layar sempit (< 360dp) dengan 6 item: label teks dibuang,
+        // ikon + contentDescription tetap ada supaya tidak terpotong.
+        val narrowNav = resources.configuration.screenWidthDp < 360
         for ((tab, icon, text) in items) {
             val iconView = label(icon, 18f).apply {
                 gravity = Gravity.CENTER
@@ -1008,7 +1012,7 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
                 setPadding(dp(2), dp(2), dp(2), dp(2))
                 minimumHeight = dp(44)
                 addView(iconView)
-                addView(labelView)
+                if (!narrowNav) addView(labelView)
             }
             val item = FrameLayout(this).apply {
                 isClickable = true
@@ -1059,19 +1063,22 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
         text: String,
         action: () -> Unit
     ): FrameLayout {
+        val narrowNav = resources.configuration.screenWidthDp < 360
         val inner = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER
-            setPadding(dp(2), dp(4), dp(2), dp(4))
-            minimumHeight = dp(52)
-            addView(label(icon, 20f).apply { gravity = Gravity.CENTER })
-            addView(
-                label(text, 11f, bold = true).apply {
-                    gravity = Gravity.CENTER
-                    isSingleLine = true
-                    ellipsize = null
-                }
-            )
+            setPadding(dp(2), dp(2), dp(2), dp(2))
+            minimumHeight = dp(44)
+            addView(label(icon, 18f).apply { gravity = Gravity.CENTER })
+            if (!narrowNav) {
+                addView(
+                    label(text, 10f, bold = true).apply {
+                        gravity = Gravity.CENTER
+                        isSingleLine = true
+                        ellipsize = null
+                    }
+                )
+            }
         }
         return FrameLayout(this).apply {
             isClickable = true
@@ -1214,9 +1221,13 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
 
     /** Layar Chat: header akun + chip rute + halaman Muse. */
     private fun buildChatPage(): LinearLayout {
-        val content = LinearLayout(this).apply {
+        // Tarik ke bawah saat halaman Muse di posisi teratas = muat
+        // ulang halaman akun aktif (gesture yang sama dengan refresh).
+        val content = PullRefreshRoot(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(canvas)
+            contentAtTop = { activeWebView()?.canScrollVertically(-1) != true }
+            onPull = { reloadActiveMuse() }
         }
         val header = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -1329,14 +1340,14 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
             maxLines = 2
             ellipsize = null
             gravity = Gravity.CENTER
-            minHeight = dp(36)
+            minHeight = dp(48)
             setPadding(dp(10), dp(3), dp(10), dp(3))
             isClickable = true
             isFocusable = true
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { setMargins(dp(12), 0, dp(12), dp(4)) }
+            ).apply { setMargins(dp(12), 0, dp(12), 0) }
             setOnClickListener { showTab(DeckTab.PRIVACY) }
         }
         content.addView(routeChip)
@@ -2801,29 +2812,20 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
         context: android.content.Context
     ) : LinearLayout(context) {
         var onPull: (() -> Unit)? = null
-        private var startY = 0f
-        private var armed = false
-        private var fired = false
+        var contentAtTop: () -> Boolean = {
+            hubListView?.canScrollVertically(-1) != true
+        }
+        private val gate = PullRefreshGate(dp(80).toFloat())
 
         override fun dispatchTouchEvent(ev: android.view.MotionEvent): Boolean {
             when (ev.actionMasked) {
-                android.view.MotionEvent.ACTION_DOWN -> {
-                    startY = ev.rawY
-                    val listAtTop =
-                        hubListView?.canScrollVertically(-1) != true
-                    armed = listAtTop
-                    fired = false
-                }
+                android.view.MotionEvent.ACTION_DOWN ->
+                    gate.onDown(ev.rawY, contentAtTop())
                 android.view.MotionEvent.ACTION_MOVE -> {
-                    if (armed && !fired && ev.rawY - startY > dp(80)) {
-                        fired = true
-                        onPull?.invoke()
-                    }
+                    if (gate.onMove(ev.rawY)) onPull?.invoke()
                 }
                 android.view.MotionEvent.ACTION_UP,
-                android.view.MotionEvent.ACTION_CANCEL -> {
-                    armed = false
-                }
+                android.view.MotionEvent.ACTION_CANCEL -> gate.onEnd()
             }
             return super.dispatchTouchEvent(ev)
         }
@@ -2879,6 +2881,16 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
         hubPullStatus = label("", 12f, color = inkSecondary).apply {
             setPadding(0, dp(2), 0, 0)
             isSingleLine = true
+            val prev = store.lastRefreshMs
+            if (prev > 0) {
+                val t = java.text.SimpleDateFormat(
+                    "HH:mm", java.util.Locale.getDefault()
+                ).format(java.util.Date(prev))
+                text = s(
+                    "Terakhir disegarkan $t",
+                    "Last refreshed $t"
+                )
+            }
         }
         content.addView(hubPullStatus)
         multiProfileNote = label(
@@ -3860,6 +3872,31 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
         }
     }
 
+    /** Muat ulang halaman Muse akun aktif (tarik-ke-bawah di tab Chat). */
+    private fun reloadActiveMuse() {
+        if (vpnState.blocked) {
+            toast(
+                s(
+                    "VPN masih diblokir; halaman tidak dimuat ulang.",
+                    "VPN is still blocked; page not reloaded."
+                )
+            )
+            return
+        }
+        val web = activeWebView()
+        if (web == null || web.url == null) {
+            toast(
+                s(
+                    "Belum ada halaman Muse untuk dimuat ulang.",
+                    "No Muse page to reload yet."
+                )
+            )
+            return
+        }
+        web.reload()
+        toast(s("Memuat ulang…", "Reloading…"))
+    }
+
     /**
      * Baca sinyal agent dari halaman akun itu sendiri: boolean
      * tombol Stop, pasangan Allow/Deny, kotak chat, + panjang
@@ -3883,9 +3920,7 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
         }
         if (hubRefreshRunning) return
         hubRefreshRunning = true
-        val stamp = java.text.SimpleDateFormat(
-            "HH:mm", java.util.Locale.getDefault()
-        ).format(java.util.Date())
+        val token = ++hubRefreshSeq
         hubPullStatus?.text = s("Menyegarkan…", "Refreshing…")
         hubRefreshButton?.let { btn ->
             btn.animate().cancel()
@@ -3893,29 +3928,55 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
             btn.animate()
                 .rotation(360f)
                 .setDuration(700)
-                .withEndAction {
-                    if (hubRefreshRunning) btn.rotation = 0f
-                }
                 .start()
         }
         var probed = 0
+        var finished = 0
         for (account in accounts) {
             if (account.sleeping) continue
-            webViews[account.id]?.let { web ->
-                probeAgentStatus(web, account.id)
-                probed++
+            val web = webViews[account.id] ?: continue
+            probed++
+            probeAgentStatus(web, account.id) {
+                finished++
+                if (token == hubRefreshSeq) {
+                    hubPullStatus?.text = s(
+                        "Menyegarkan… $finished/$probed",
+                        "Refreshing… $finished/$probed"
+                    )
+                }
+                if (finished >= probed) finishHubRefresh(token, probed)
             }
         }
+        if (probed == 0) {
+            finishHubRefresh(token, 0)
+            return
+        }
+        // Jaring pengaman: callback WebView bisa tidak pernah datang
+        // (halaman hancur/ditutup). Jangan biarkan status menggantung.
+        android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
+            if (token == hubRefreshSeq && hubRefreshRunning) {
+                finishHubRefresh(token, probed)
+            }
+        }, 4000)
+    }
+
+    /** Selesaikan satu putaran refresh (idempoten per token). */
+    private fun finishHubRefresh(token: Long, probed: Int) {
+        if (token != hubRefreshSeq || !hubRefreshRunning) return
+        hubRefreshRunning = false
+        hubRefreshButton?.animate()?.cancel()
+        hubRefreshButton?.rotation = 0f
+        val now = System.currentTimeMillis()
+        store.lastRefreshMs = now
+        val stamp = java.text.SimpleDateFormat(
+            "HH:mm", java.util.Locale.getDefault()
+        ).format(java.util.Date(now))
+        hubPullStatus?.text = s(
+            "Terakhir disegarkan $stamp · $probed akun",
+            "Last refreshed $stamp · $probed accounts"
+        )
         updateBellBadge()
         refreshHub()
-        android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
-            hubRefreshRunning = false
-            hubRefreshButton?.rotation = 0f
-            hubPullStatus?.text = s(
-                "Terakhir disegarkan $stamp · $probed akun",
-                "Last refreshed $stamp · $probed accounts"
-            )
-        }, 900)
         toast(
             s(
                 "$probed akun diprobe ulang.",
@@ -3924,10 +3985,20 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
         )
     }
 
-    private fun probeAgentStatus(web: WebView, accountId: String) {
-        if (vpnState.blocked) return
-        val host = web.url?.let { Uri.parse(it).host } ?: return
-        if (!isInAppHost(host)) return
+    private fun probeAgentStatus(
+        web: WebView,
+        accountId: String,
+        onFinished: (() -> Unit)? = null
+    ) {
+        if (vpnState.blocked) {
+            onFinished?.invoke()
+            return
+        }
+        val host = web.url?.let { Uri.parse(it).host }
+        if (host == null || !isInAppHost(host)) {
+            onFinished?.invoke()
+            return
+        }
         val script = """
             (function(){try{
               var stop=false,allow=false,deny=false,waiting=false;
@@ -3969,6 +4040,7 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
             }catch(e){return ''}})()
         """.trimIndent()
         web.evaluateJavascript(script) { raw ->
+          try {
             val parts = raw?.trim('"')?.split(",")
                 ?: return@evaluateJavascript
             if (parts.size != 4) return@evaluateJavascript
@@ -4000,6 +4072,9 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
             ) {
                 refreshHub()
             }
+          } finally {
+            onFinished?.invoke()
+          }
         }
     }
 

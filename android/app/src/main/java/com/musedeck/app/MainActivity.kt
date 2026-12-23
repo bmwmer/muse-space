@@ -4866,7 +4866,8 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
     private val museCompactCssJs: String =
         "(function(){try{if(document.getElementById('musedeck-compact'))return;" +
             "var s=document.createElement('style');s.id='musedeck-compact';" +
-            "s.textContent='a.flex.min-w-0.flex-1[class*=\"cursor-pointer\"]{height:42px!important;min-height:42px!important}';" +
+            "s.textContent='a.flex.min-w-0.flex-1[class*=\\\"cursor-pointer\\\"]{height:42px!important;min-height:42px!important}'" +
+            "+'nav.absolute.bottom-0{position:fixed!important;bottom:0!important;left:0!important;right:0!important}';" +
             "(document.head||document.documentElement).appendChild(s)}catch(e){}})();"
 
     private fun applyIsolation(web: WebView) {

@@ -258,6 +258,8 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
     private val lastAutoApproveScanMs = mutableMapOf<String, Long>()
     /** Id akun yang auto-approve-nya dimatikan khusus profil itu (Chat ⋮). */
     private val autoApproveOffAccounts = mutableSetOf<String>()
+    /** Jumlah scan ulang otomatis sesudah kartu approval terlipat dibuka. */
+    private val autoApproveOpenedRetries = mutableMapOf<String, Int>()
     private var tourMode: TourMode = TourMode.FIRST_RUN
     private var pendingWhatsNew: Boolean = false
 
@@ -3379,6 +3381,7 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
             val name: TextView,
             val status: TextView,
             val country: TextView,
+            val aa: TextView,
             val switch: SwitchCompat,
             val menu: Button
         )
@@ -3474,6 +3477,17 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
                             )
                         )
                 }
+                // Chip AA: status auto-approve per profil; ketuk untuk
+                // membalik (master di Setelan tetap syarat utama).
+                val aa = label("AA", 10f, bold = true).apply {
+                    gravity = Gravity.CENTER
+                    minWidth = dp(34)
+                    minHeight = dp(48)
+                    setPadding(dp(4), dp(2), dp(4), dp(2))
+                    isClickable = true
+                    isFocusable = true
+                    visibility = View.GONE
+                }
                 val menu = smallButton("…").apply {
                     textSize = 20f
                     background = roundedBg(Color.TRANSPARENT, 10)
@@ -3487,6 +3501,7 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
                     addView(avatar)
                     addView(main)
                     addView(country)
+                    addView(aa)
                     addView(switch)
                     addView(menu)
                 }
@@ -3502,7 +3517,7 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
                 }
                 holder = Holder(
                     inner, dot, avatar, name, status, country,
-                    switch, menu
+                    aa, switch, menu
                 )
                 row.tag = holder
             } else {
@@ -3630,6 +3645,43 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
                 } ?: return@setOnCheckedChangeListener
                 if (checked) wakeAccount(target)
                 else sleepAccount(target)
+            }
+            // Chip AA per profil: tampil hanya saat master nyala;
+            // ketuk untuk menyalakan/mematikan akun ini saja.
+            val aaOn = autoApproveEnabled && item.id !in autoApproveOffAccounts
+            if (autoApproveEnabled) {
+                holder.aa.visibility = View.VISIBLE
+                holder.aa.setTextColor(if (aaOn) accent else inkSecondary)
+                holder.aa.background = roundedBg(
+                    if (aaOn) {
+                        Color.argb(
+                            38, Color.red(accent), Color.green(accent), Color.blue(accent)
+                        )
+                    } else {
+                        fillControl
+                    },
+                    8
+                )
+                holder.aa.alpha = if (aaOn) 1f else 0.55f
+                holder.aa.contentDescription = if (aaOn) {
+                    s(
+                        "Auto-approve NYALA untuk ${item.name}. Ketuk untuk mematikan.",
+                        "Auto-approve ON for ${item.name}. Tap to turn off."
+                    )
+                } else {
+                    s(
+                        "Auto-approve MATI untuk ${item.name}. Ketuk untuk menyalakan.",
+                        "Auto-approve OFF for ${item.name}. Tap to turn on."
+                    )
+                }
+                holder.aa.setOnClickListener {
+                    val target = accounts.firstOrNull { it.id == item.id }
+                        ?: return@setOnClickListener
+                    toggleAutoApproveForAccount(target)
+                }
+            } else {
+                holder.aa.visibility = View.GONE
+                holder.aa.setOnClickListener(null)
             }
             holder.menu.minWidth = dp(48)
             holder.menu.minimumWidth = dp(48)
@@ -4173,9 +4225,20 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
                             ]
                             autoApproveCursor++
                             val now = System.currentTimeMillis()
+                            // Adaptif: akun yang agent-nya sedang bekerja
+                            // discan lebih rapat; akun idle/done lebih
+                            // jarang supaya baterai tidak habis untuk
+                            // DOM scan yang sama-sama tidak berubah.
+                            val gap = if (
+                                agentTracker.statusFor(account.id, false) ==
+                                AgentStatus.WORKING
+                            ) {
+                                AUTO_APPROVE_ACTIVE_MS
+                            } else {
+                                AUTO_APPROVE_IDLE_MS
+                            }
                             val cold = now -
-                                (lastAutoApproveScanMs[account.id] ?: 0L) >=
-                                AUTO_APPROVE_COLD_MS
+                                (lastAutoApproveScanMs[account.id] ?: 0L) >= gap
                             if (cold && autoApproveAllowed(account.id)) {
                                 lastAutoApproveScanMs[account.id] = now
                                 webViews[account.id]?.let { web ->
@@ -4213,6 +4276,99 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
         store.autoApproveOffRaw = autoApproveOffAccounts.joinToString(",")
     }
 
+    /** Baca hasil JSON scanScript (fallback: angka lama). */
+    private fun parseAutoApprovePayload(raw: String?): org.json.JSONObject? {
+        if (raw.isNullOrBlank()) return null
+        val text = try {
+            org.json.JSONTokener(raw).nextValue() as? String
+        } catch (e: Exception) {
+            null
+        }
+        val json = text ?: raw
+        return try {
+            org.json.JSONObject(json)
+        } catch (e: Exception) {
+            null
+        }
+    }
+
+    /** Kartu baru saja dibuka script: pindai lagi cepat (maks 3×). */
+    private fun retryScanAfterCardOpen(web: WebView, account: Account) {
+        val tries = autoApproveOpenedRetries[account.id] ?: 0
+        if (tries >= 3) return
+        autoApproveOpenedRetries[account.id] = tries + 1
+        mainHandler.postDelayed({
+            if (vpnState.blocked) return@postDelayed
+            if (!autoApproveAllowed(account.id)) return@postDelayed
+            if (accounts.none { it.id == account.id }) return@postDelayed
+            scanForApproval(web, account)
+        }, 1200L)
+    }
+
+    /** Ringkasan kartu terakhir yang ditangani otomatis (untuk dialog). */
+    private fun autoApproveLastSummary(): String {
+        val raw = store.autoApproveLastRaw ?: return ""
+        val parts = raw.split("|", limit = 4)
+        if (parts.size < 4) return ""
+        val ts = parts[3].toLongOrNull() ?: return ""
+        val time = java.text.SimpleDateFormat(
+            "HH:mm", java.util.Locale.US
+        ).format(java.util.Date(ts))
+        val kind = when (parts[1]) {
+            "all" -> s("Always allow", "Always allow")
+            "once" -> s("Allow once", "Allow once")
+            else -> parts[1]
+        }
+        val label = parts[2].take(48)
+        return s(
+            "Terakhir: ${parts[0]} · $kind · $label · $time",
+            "Last: ${parts[0]} · $kind · $label · $time"
+        )
+    }
+
+    /**
+     * Salin HTML kartu approval yang ada di WebView aktif supaya bentuk
+     * kartu yang belum dikenali bisa didiagnosis tanpa screenshot manual.
+     */
+    private fun copyApprovalCardHtml() {
+        val web = activeWebView() ?: webViews.values.firstOrNull()
+        if (web == null) {
+            toast(s("Tidak ada WebView akun.", "No account WebView."))
+            return
+        }
+        val js = """(function(){try{
+          var sels=['[data-testid="hatch-inline-approval-card"]','[data-hatch-approval-surface]','[data-testid="hatch-status-panel-sliding-surface"]','[aria-label*="pproval" i]'];
+          var out=[];
+          for(var i=0;i<sels.length;i++){
+            var e=document.querySelector(sels[i]);
+            if(e)out.push('/* '+sels[i]+' */\\n'+e.outerHTML.slice(0,3000));
+          }
+          return out.join('\\n\\n')||'(tidak ada elemen approval di halaman)';
+        }catch(e){return 'ERR '+e}})()"""
+        web.evaluateJavascript(js) { raw ->
+            val text = try {
+                org.json.JSONTokener(raw).nextValue() as? String ?: raw
+            } catch (e: Exception) {
+                raw
+            }
+            AlertDialog.Builder(this)
+                .setTitle(s("HTML kartu approval", "Approval card HTML"))
+                .setMessage(text)
+                .setPositiveButton(s("Salin", "Copy")) { _, _ ->
+                    val cm = getSystemService(CLIPBOARD_SERVICE) as
+                        android.content.ClipboardManager
+                    cm.setPrimaryClip(
+                        android.content.ClipData.newPlainText(
+                            "musedeck-approval-card", text
+                        )
+                    )
+                    toast(s("Disalin ke papan klip.", "Copied to clipboard."))
+                }
+                .setNegativeButton(s("Tutup", "Close"), null)
+                .show()
+        }
+    }
+
     /** Toggle auto-approve khusus akun aktif (menu ⋮ di Chat). */
     private fun toggleAutoApproveForActiveAccount() {
         val account = accounts.firstOrNull { it.id == activeAccountId }
@@ -4220,6 +4376,11 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
             toast(s("Tidak ada akun aktif.", "No active account."))
             return
         }
+        toggleAutoApproveForAccount(account)
+    }
+
+    /** Balik flag auto-approve satu akun (dipakai Chat ⋮ dan chip AA di hub). */
+    private fun toggleAutoApproveForAccount(account: Account) {
         if (!autoApproveEnabled) {
             toast(
                 s(
@@ -4249,6 +4410,7 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
                 )
             }
         )
+        refreshHub()
     }
 
     /**
@@ -4261,12 +4423,28 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
         val host = web.url?.let { Uri.parse(it).host } ?: return
         if (!isInAppHost(host)) return
         web.evaluateJavascript(AutoApprove.scanScript()) { raw ->
-            val clicked = raw?.trim('"')?.toIntOrNull() ?: 0
-            if (clicked <= 0) return@evaluateJavascript
+            val payload = parseAutoApprovePayload(raw)
+            val clicked = payload?.optInt("n", 0) ?: 0
+            val opened = payload?.optInt("o", 0) ?: 0
+            if (clicked <= 0) {
+                // Kartu approval terlipat: script baru saja membukanya.
+                // Ulangi sebentar lagi supaya tombol Allow yang baru
+                // tampil langsung ditekan tanpa menunggu tick 5 dtk.
+                if (opened > 0) retryScanAfterCardOpen(web, account)
+                return@evaluateJavascript
+            }
+            autoApproveOpenedRetries.remove(account.id)
             // Akun bisa dihapus selagi scan berjalan.
             if (accounts.none { it.id == account.id }) {
                 return@evaluateJavascript
             }
+            val kind = payload?.optString("k").orEmpty()
+            val label = payload?.optString("b").orEmpty()
+            val cardHost = payload?.optString("h").orEmpty()
+                .ifBlank { host }
+            store.autoApproveLastRaw = cardHost + "|" + kind + "|" +
+                label.replace("|", "/").replace("\n", " ") + "|" +
+                System.currentTimeMillis()
             recordActivity(ActivityKind.AUTO_APPROVED, account, clicked)
             val capped = autoApproveWindows.getOrPut(account.id) {
                 AutoApprove.ApprovalWindow()
@@ -8898,9 +9076,13 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
                     "${AutoApprove.MAX_CLICKS_PER_SCAN} clicks per scan · " +
                     "scan every 5 s."
             ) + autoApprovePausedSummary()
-            status.text = s(
+            val base = s(
                 "Master: $master. $profileNote\n$limits",
                 "Master: $master. $profileNote\n$limits"
+            )
+            val last = autoApproveLastSummary()
+            status.text = if (last.isEmpty()) base else s(
+                "$base\n$last", "$base\n$last"
             )
         }
         val toggle = SwitchCompat(this).apply {
@@ -8959,6 +9141,9 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
         AlertDialog.Builder(this)
             .setTitle(s("Auto-approve", "Auto-approve"))
             .setView(body)
+            .setNeutralButton(s("Salin HTML kartu", "Copy card HTML")) { _, _ ->
+                copyApprovalCardHtml()
+            }
             .setPositiveButton(s("Tutup", "Close"), null)
             .show()
     }
@@ -10191,8 +10376,10 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
         private const val AGENT_PROBE_MS = 15_000L
         /** Jeda scan auto-approve (hanya berjalan bila dinyalakan). */
         private const val AUTO_APPROVE_MS = 5_000L
-        /** Jeda minimum scan akun non-prioritas (hemat baterai). */
-        private const val AUTO_APPROVE_COLD_MS = 15_000L
+        /** Akun yang agent-nya sedang bekerja: scan ulang tiap 8 dtk. */
+        private const val AUTO_APPROVE_ACTIVE_MS = 8_000L
+        /** Akun idle/done/unknown: scan ulang tiap 20 dtk (hemat baterai). */
+        private const val AUTO_APPROVE_IDLE_MS = 20_000L
         private const val CONNECT_TIMEOUT_MS = 30_000L
         private const val MONITOR_INTERVAL_MS = 20_000L
         private const val UPDATE_CHECK_INTERVAL_MS = 24L * 60 * 60 * 1000

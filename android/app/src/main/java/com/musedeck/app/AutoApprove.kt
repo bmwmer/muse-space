@@ -133,6 +133,9 @@ object AutoApprove {
           var CONSENT=/(cookie|consent|privacy policy|gdpr|kuki|persetujuan privasi)/i;
           var now=Date.now();
           var clicked=0;
+          var opened=0;
+          var lastKind='';
+          var lastLabel='';
           function norm(s){return String(s||'').replace(/[\u2018\u2019]/g,"'").replace(/\s+/g,' ').trim().toLowerCase();}
           // Label seperti muse-multi: aria-label/title, teks sr-only, judul
           // SVG, data-testid, baru innerText.
@@ -221,6 +224,8 @@ object AutoApprove {
             b.__museAutoClickedAt=now;
             click(b);
             clicked++;
+            lastKind=k;
+            lastLabel=l.slice(0,80);
           }
           function sweep(want){
             // 1) Panel status geser Muse: tombol boleh berukuran nol
@@ -265,7 +270,22 @@ object AutoApprove {
               }
               if(!opener)opener=card;
               click(opener);
+              opened=1;
               break;
+            }
+            // 2c) Varian lain: elemen berlabel approval yang terlipat
+            //     (aria-expanded=false) walau bukan CARD.
+            if(opened===0){
+              var trigs=document.querySelectorAll('[aria-label*="pproval" i][aria-expanded="false"],[aria-label*="ersetujuan" i][aria-expanded="false"],[data-testid*="approval" i][aria-expanded="false"]');
+              for(var ti=0;ti<trigs.length;ti++){
+                var tg=trigs[ti];
+                if(!visible(tg,false))continue;
+                if(tg.__museAutoOpenedAt&&now-tg.__museAutoOpenedAt<4000)continue;
+                tg.__museAutoOpenedAt=now;
+                click(tg);
+                opened=1;
+                break;
+              }
             }
           }
           // 3) Belum ada tombol terlihat & panel approval terlipat: buka
@@ -279,11 +299,12 @@ object AutoApprove {
                 if(row.getAttribute&&row.getAttribute('aria-expanded')!=='false')continue;
                 if(!/detail|show more|expand|lihat/i.test(labelOf(row)))continue;
                 row.click();
+                opened=1;
                 break;
               }
             }
           }
-          return clicked;
+          return JSON.stringify({n:clicked,k:lastKind,b:lastLabel,o:opened,h:location.hostname});
         }catch(e){return 0}})()
     """.trimIndent()
 }

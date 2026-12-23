@@ -94,6 +94,22 @@ class AutoApproveScriptTest {
     }
 
     @Test
+    fun `hasil scan berupa JSON dengan detail kartu dan penanda buka kartu`() {
+        assertTrue(
+            script.contains(
+                "JSON.stringify({n:clicked,k:lastKind,b:lastLabel,o:opened,h:location.hostname})"
+            )
+        )
+        assertTrue(script.contains("lastKind=k;"))
+        assertTrue(script.contains("opened=1;"))
+        assertTrue(
+            script.contains(
+                "[aria-label*=\"pproval\" i][aria-expanded=\"false\"]"
+            )
+        )
+    }
+
+    @Test
     fun `daftar mati per profil diparse dan master wajib nyala`() {
         val off = AutoApprove.parseOffAccounts("a, b;c\nd , ")
         assertEquals(setOf("a", "b", "c", "d"), off)

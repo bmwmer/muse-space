@@ -459,6 +459,14 @@ class Store(context: Context) {
         set(value) = prefs.edit().putString(KEY_AA_EVENTS, value).apply()
 
     /**
+     * Kartu approval terakhir yang ditangani otomatis, ringkas:
+     * `host|all-atau-once|label tombol|timestamp`.
+     */
+    var autoApproveLastRaw: String?
+        get() = prefs.getString(KEY_AA_LAST, null)
+        set(value) = prefs.edit().putString(KEY_AA_LAST, value).apply()
+
+    /**
      * Id akun yang auto-approve-nya dimatikan per profil (dipisah koma).
      * Kosong = semua akun ikut master Auto-approve di Setelan.
      */
@@ -595,6 +603,7 @@ class Store(context: Context) {
         private const val KEY_AUTO_APPROVE = "autoApprove"
         private const val KEY_AA_EVENTS = "autoApproveEvents"
         private const val KEY_AA_OFF = "autoApproveOffAccounts"
+        private const val KEY_AA_LAST = "autoApproveLast"
         private const val KEY_HUB_SORT = "hubSort"
         private const val KEY_HUB_FILTER = "hubFilter"
         private const val KEY_LAST_REFRESH = "lastRefreshMs"

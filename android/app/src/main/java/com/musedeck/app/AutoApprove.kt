@@ -136,6 +136,7 @@ object AutoApprove {
           var opened=0;
           var lastKind='';
           var lastLabel='';
+          var panels=document.querySelectorAll(PANEL);
           function norm(s){return String(s||'').replace(/[\u2018\u2019]/g,"'").replace(/\s+/g,' ').trim().toLowerCase();}
           // Label seperti muse-multi: aria-label/title, teks sr-only, judul
           // SVG, data-testid, baru innerText.
@@ -230,7 +231,6 @@ object AutoApprove {
           function sweep(want){
             // 1) Panel status geser Muse: tombol boleh berukuran nol
             //    sebelum animasi selesai.
-            var panels=document.querySelectorAll(PANEL);
             for(var p=0;p<panels.length&&clicked<${MAX_CLICKS_PER_SCAN};p++){
               var pb=allButtons(panels[p],[]);
               for(var i=0;i<pb.length&&clicked<${MAX_CLICKS_PER_SCAN};i++)tryClick(pb[i],true,want);

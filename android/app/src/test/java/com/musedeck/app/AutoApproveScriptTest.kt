@@ -5,10 +5,11 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
- * Kontrak keamanan script auto-approve. Perilaku klik penuh diuji di
- * desktop lewat DOM palsu; di Android script yang sama diverifikasi
- * di sini sebagai kontrak teks (WebView tidak bisa dijalankan di unit
- * test JVM).
+ * Kontrak keamanan script auto-approve Android. Perilaku klik penuh
+ * diuji di desktop lewat DOM palsu; di Android script diverifikasi
+ * sebagai kontrak teks (WebView tidak bisa dijalankan di unit test JVM).
+ * Struktur scan mengikuti muse-multi: panel status, dialog, shadow DOM,
+ * label sr-only/svg/data-testid, dan buka baris terlipat.
  */
 class AutoApproveScriptTest {
     private val script = AutoApprove.scanScript()
@@ -21,23 +22,26 @@ class AutoApproveScriptTest {
 
     @Test
     fun `tidak pernah mengeklik tolak`() {
-        // Tolak hanya diklasifikasi, tidak pernah menjadi target klik.
         assertTrue(script.contains("return 'deny'"))
         assertFalse(script.contains("click(deny"))
-        // Target klik hanya tombol allow/approve.
-        assertTrue(script.contains("if(k!=='all'&&k!=='once')continue;"))
+        assertTrue(script.contains("if(k!=='all'&&k!=='once')return;"))
     }
 
     @Test
-    fun `butuh kartu dengan tombol tolak`() {
-        // approve tanpa deny di kartu yang sama dilewati.
-        assertTrue(script.contains("if(!card)continue;"))
-        assertTrue(script.contains("classify(bs[i])==='deny'"))
+    fun `butuh bukti konteks approval`() {
+        assertTrue(script.contains("hasDeny(card)"))
+        assertTrue(script.contains("if(k!=='all'&&!proven)return;"))
+        assertTrue(
+            script.contains(
+                "[data-testid=\"hatch-status-panel-sliding-surface\"]"
+            )
+        )
+        assertTrue(script.contains("aria-expanded"))
     }
 
     @Test
     fun `prompt media dan notifikasi dilewati`() {
-        assertTrue(script.contains("if(UNSAFE.test(text))continue;"))
+        assertTrue(script.contains("if(UNSAFE.test(text)||UNSAFE.test(l))return;"))
         for (word in listOf("microphone", "camera", "location", "notification")) {
             assertTrue("UNSAFE harus menyebut $word", script.contains(word))
         }
@@ -46,7 +50,7 @@ class AutoApproveScriptTest {
     @Test
     fun `klik dibatasi dan dijeda`() {
         assertTrue(
-            script.contains("n<${AutoApprove.MAX_CLICKS_PER_SCAN}")
+            script.contains("clicked<${AutoApprove.MAX_CLICKS_PER_SCAN}")
         )
         assertTrue(script.contains("__museAutoClickedAt"))
         assertTrue(script.contains("<3000"))
@@ -59,13 +63,17 @@ class AutoApproveScriptTest {
     }
 
     @Test
-    fun `always allow dipilih dan shadow DOM dicari`() {
-        // Tombol "always allow" diterima tanpa kata approval tambahan…
-        assertTrue(script.contains("k!=='all'&&!APPROVAL.test(text)"))
-        // …tapi banner cookie tetap dilewati.
-        assertTrue(script.contains("if(CONSENT.test(text))continue;"))
-        // Tombol di dalam shadow root ikut ditemukan.
+    fun `label kaya dan shadow DOM dibaca`() {
+        assertTrue(script.contains("sr-only"))
+        assertTrue(script.contains("svg title"))
+        assertTrue(script.contains("data-testid"))
         assertTrue(script.contains("allButtons(document,[])"))
         assertTrue(script.contains("nodes[n].shadowRoot"))
+    }
+
+    @Test
+    fun `banner cookie tidak disentuh`() {
+        assertTrue(script.contains("if(CONSENT.test(text))return;"))
+        assertTrue(script.contains("cookie"))
     }
 }

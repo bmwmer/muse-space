@@ -1928,6 +1928,11 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
         )
         content.addView(menuRow(s("Diagnostik", "Diagnostics")) { diagnosticsDialog() })
         content.addView(
+            menuRow(
+                s("Ukur halaman Muse", "Measure Muse page")
+            ) { musePageReportDialog() }
+        )
+        content.addView(
             menuRow(s("Unduhan  ›", "Downloads  ›")) { showTab(DeckTab.FILES) }
         )
         content.addView(menuRow(s("Notifikasi", "Notifications")) { notificationsDialog() })
@@ -4867,7 +4872,8 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
         "(function(){try{if(document.getElementById('musedeck-compact'))return;" +
             "var s=document.createElement('style');s.id='musedeck-compact';" +
             "s.textContent='a.flex.min-w-0.flex-1[class*=\\\"cursor-pointer\\\"]{height:42px!important;min-height:42px!important}'" +
-            "+'nav.absolute.bottom-0{position:fixed!important;bottom:0!important;left:0!important;right:0!important}';" +
+            "+'nav.absolute.bottom-0{position:fixed!important;bottom:0!important;left:0!important;right:0!important;height:auto!important;min-height:0!important;padding-bottom:0!important}'" +
+            "+'nav.absolute.bottom-0 *{padding-bottom:0!important}';" +
             "(document.head||document.documentElement).appendChild(s)}catch(e){}})();"
 
     private fun applyIsolation(web: WebView) {
@@ -9708,6 +9714,60 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
             ),
             uiLang
         )
+    }
+
+    /**
+     * Ukur geometri halaman Muse di perangkat ini: viewport, visual
+     * viewport, kotak nav toolbar, komposer, dan env(safe-area-inset-bottom).
+     * Dipakai untuk mendiagnosis pita kosong di bawah toolbar Muse.
+     */
+    private fun musePageReportDialog() {
+        val web = activeWebView()
+        if (web == null || vpnState.blocked) {
+            toast(
+                s(
+                    "Buka tab Chat dengan halaman Muse dulu.",
+                    "Open the Chat tab with a Muse page first."
+                )
+            )
+            return
+        }
+        val js = """(function(){try{
+          var nav=document.querySelector('nav.absolute.bottom-0');
+          var nb=nav?nav.getBoundingClientRect():null;
+          var cs=nav?getComputedStyle(nav):null;
+          var probe=document.createElement('div');
+          probe.style.cssText='position:fixed;left:0;bottom:0;padding-bottom:env(safe-area-inset-bottom);visibility:hidden';
+          document.body.appendChild(probe);
+          var envB=parseFloat(getComputedStyle(probe).paddingBottom)||0;
+          probe.remove();
+          var ta=document.querySelector('textarea,[contenteditable="true"]');
+          var tb=ta?ta.getBoundingClientRect():null;
+          var navs=document.querySelectorAll('nav').length;
+          return JSON.stringify({
+            vw:innerWidth,vh:innerHeight,dpr:Math.round(devicePixelRatio*100)/100,
+            vvh:window.visualViewport?Math.round(window.visualViewport.height):null,
+            bodyH:Math.round(document.body.getBoundingClientRect().height),
+            navs:navs,
+            nav:nb?{t:Math.round(nb.top),b:Math.round(nb.bottom),h:Math.round(nb.height),
+              pos:cs.position,pb:cs.paddingBottom,cls:(nav.className||'').slice(0,80)}:null,
+            composer:tb?{t:Math.round(tb.top),b:Math.round(tb.bottom)}:null,
+            envB:envB,
+            style:!!document.getElementById('musedeck-compact')
+          });
+        }catch(e){return 'ERR '+e}})()"""
+        web.evaluateJavascript(js) { raw ->
+            val text = try {
+                org.json.JSONTokener(raw).nextValue() as? String ?: raw
+            } catch (e: Exception) {
+                raw
+            }
+            AlertDialog.Builder(this)
+                .setTitle(s("Ukur halaman Muse", "Measure Muse page"))
+                .setMessage(text)
+                .setPositiveButton(s("Tutup", "Close"), null)
+                .show()
+        }
     }
 
     private fun diagnosticsDialog() {

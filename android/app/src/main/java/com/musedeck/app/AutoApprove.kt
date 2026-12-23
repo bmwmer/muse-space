@@ -102,41 +102,128 @@ object AutoApprove {
           var host=location.hostname.toLowerCase();
           if(!(host==='muse.ai'||host.endsWith('.muse.ai')))return 0;
           var BTN='button, [role="button"], input[type="button"], input[type="submit"]';
+          var PANEL='[data-testid="hatch-status-panel-sliding-surface"]';
+          var DLG='[role="dialog"], [role="alertdialog"], [aria-modal="true"]';
           var ALLOW_ALL=/^(allow all|always allow|allow always|allow everything|allow for all|allow for this chat|allow all (sites|actions|requests)|yes,? allow all|izinkan semua|setujui semua)\b/;
           var ALLOW=/^(allow|allow once|allow this time|allow access|yes,? allow|approve|approve once|accept|setujui|izinkan|terima)\b/;
           var DENY=/^(deny|don'?t allow|do not allow|block|reject|decline|not now|no thanks|cancel|tolak|batalkan|jangan izinkan)\b/;
-          // Kartu approval Muse asli hanya berlabel Allow/Deny tanpa kata
-          // "approval", jadi label allow yang persis sudah cukup bila
-          // sibling tolak dan cek keamanan lain setuju.
-          var EXACT=/^(approve|approve once|allow|allow once|accept|approve all|allow all|accept all|izinkan|setujui|terima)$/;
           var APPROVAL=/(approv|permission|persetujuan|perizinan|proceed|confirm|run anyway|command|tool call)/i;
           var UNSAFE=/(microphone|camera|location|geolocation|notification|clipboard|mikrofon|kamera|lokasi|notifikasi|papan klip)/i;
-          // Banner cookie juga memasangkan Accept dengan Reject: jangan disentuh.
           var CONSENT=/(cookie|consent|privacy policy|gdpr|kuki|persetujuan privasi)/i;
+          var now=Date.now();
+          var clicked=0;
           function norm(s){return String(s||'').replace(/[\u2018\u2019]/g,"'").replace(/\s+/g,' ').trim().toLowerCase();}
-          function labelOf(el){var raw=(el.getAttribute&&(el.getAttribute('aria-label')||el.title))||'';if(!raw)raw=el.innerText||el.textContent||el.value||'';return norm(raw);}
-          function visible(el){if(!el.isConnected)return false;if(el.disabled||el.getAttribute('aria-disabled')==='true')return false;var r=el.getBoundingClientRect();if(r.width<2||r.height<2)return false;var cs=getComputedStyle(el);return cs.visibility!=='hidden'&&cs.display!=='none'&&cs.pointerEvents!=='none'&&Number(cs.opacity)>0.05;}
-          function classify(b){var l=labelOf(b);if(!l||l.length>60)return null;if(ALLOW_ALL.test(l))return 'all';if(ALLOW.test(l))return 'once';if(DENY.test(l))return 'deny';return null;}
-          function allButtons(root,out){var list=root.querySelectorAll(BTN);for(var i=0;i<list.length;i++)out.push(list[i]);var nodes=root.querySelectorAll('*');for(var n=0;n<nodes.length&&n<4000&&out.length<400;n++){if(nodes[n].shadowRoot)allButtons(nodes[n].shadowRoot,out);}return out;}
-          function findCard(btn){var node=btn.parentElement;for(var d=0;node&&d<10;d++,node=node.parentElement){if(node===document.body||node===document.documentElement)return null;var bs=allButtons(node,[]);if(bs.length>12)return null;for(var i=0;i<bs.length;i++){if(bs[i]!==btn&&classify(bs[i])==='deny')return node;}}return null;}
-          function click(el){var o={bubbles:true,cancelable:true,composed:true,view:window};try{el.dispatchEvent(new PointerEvent('pointerdown',o));el.dispatchEvent(new MouseEvent('mousedown',o));el.dispatchEvent(new PointerEvent('pointerup',o));el.dispatchEvent(new MouseEvent('mouseup',o));}catch(e){}el.click();}
-          var now=Date.now();var n=0;var btns=allButtons(document,[]);
-          for(var i=0;i<btns.length&&i<400&&n<$MAX_CLICKS_PER_SCAN;i++){
-            var b=btns[i];if(!visible(b))continue;
-            var k=classify(b);if(k!=='all'&&k!=='once')continue;
-            if(b.__museAutoClickedAt&&now-b.__museAutoClickedAt<3000)continue;
-            var card=findCard(b);if(!card)continue;
-            var text=(card.innerText||'')+' '+(card.getAttribute('aria-label')||'');
-            if(UNSAFE.test(text))continue;
-            if(CONSENT.test(text))continue;
-            var dlg=b.closest?b.closest('[role="dialog"], [role="alertdialog"], [aria-modal="true"]'):null;
-            var dtext=dlg?dlg.innerText||'':'';
-            // "Always allow"-style = consent permanen, tidak perlu kata
-            // approval tambahan; tombol sekali-klik tetap butuh bukti.
-            if(k!=='all'&&!APPROVAL.test(text)&&!APPROVAL.test(dtext)&&!EXACT.test(labelOf(b)))continue;
-            b.__museAutoClickedAt=now;click(b);n++;
+          // Label seperti muse-multi: aria-label/title, teks sr-only, judul
+          // SVG, data-testid, baru innerText.
+          function labelOf(el){
+            var label=(el.getAttribute&&(el.getAttribute('aria-label')||el.title))||'';
+            if(!label&&el.querySelector){var sr=el.querySelector('.sr-only, [class*="sr-only"]');if(sr)label=sr.textContent||'';}
+            if(!label&&el.querySelector){var st=el.querySelector('svg title');if(st)label=st.textContent||'';}
+            if(!label&&el.getAttribute){var tid=el.getAttribute('data-testid');if(tid)label=String(tid).replace(/[-_]+/g,' ');}
+            if(!label)label=el.innerText||el.textContent||el.value||'';
+            return norm(label);
           }
-          return n;
+          // Tolak hanya diklasifikasi, tidak pernah menjadi target klik.
+          function classify(l){if(DENY.test(l))return 'deny';if(ALLOW_ALL.test(l))return 'all';if(ALLOW.test(l))return 'once';return null;}
+          function visible(el,allowZero){
+            if(!el.isConnected)return false;
+            if(el.disabled||(el.getAttribute&&el.getAttribute('aria-disabled')==='true'))return false;
+            if(!allowZero){var r=el.getBoundingClientRect();if(r.width<2||r.height<2)return false;}
+            var cs=getComputedStyle(el);
+            return cs.visibility!=='hidden'&&cs.display!=='none'&&cs.pointerEvents!=='none'&&Number(cs.opacity)>0.05;
+          }
+          function allButtons(root,out){
+            var list=root.querySelectorAll(BTN);
+            for(var i=0;i<list.length;i++)out.push(list[i]);
+            var nodes=root.querySelectorAll('*');
+            for(var n=0;n<nodes.length&&n<4000&&out.length<400;n++){
+              if(nodes[n].shadowRoot)allButtons(nodes[n].shadowRoot,out);
+            }
+            return out;
+          }
+          function hasDeny(card){
+            var bs=allButtons(card,[]);
+            if(bs.length>14)return false;
+            for(var i=0;i<bs.length;i++){
+              if(classify(labelOf(bs[i]))==='deny')return true;
+            }
+            return false;
+          }
+          function contextOf(b){
+            return {
+              dlg:b.closest?b.closest(DLG):null,
+              panel:b.closest?b.closest(PANEL):null
+            };
+          }
+          function click(el){
+            var o={bubbles:true,cancelable:true,composed:true,view:window};
+            try{
+              el.dispatchEvent(new PointerEvent('pointerdown',o));
+              el.dispatchEvent(new MouseEvent('mousedown',o));
+              el.dispatchEvent(new PointerEvent('pointerup',o));
+              el.dispatchEvent(new MouseEvent('mouseup',o));
+            }catch(e){}
+            el.click();
+          }
+          function tryClick(b,allowZero){
+            if(clicked>=10)return;
+            var l=labelOf(b);
+            var k=classify(l);
+            // Hanya allow/approve yang boleh diklik; tolak & netral lewati.
+            if(k!=='all'&&k!=='once')return;
+            if(!visible(b,allowZero))return;
+            if(b.__museAutoClickedAt&&now-b.__museAutoClickedAt<3000)return;
+            var ctx=contextOf(b);
+            // Bukti konteks: dialog, panel status Muse, atau 5 leluhur yang
+            // menyebut approval/permission (gaya muse-multi).
+            var anc=null;
+            var node=b.parentElement;
+            for(var d=0;node&&d<5;d++,node=node.parentElement){
+              var t=node.innerText||node.textContent||'';
+              if(t.length<1400&&APPROVAL.test(t))anc=node;
+            }
+            var card=anc||ctx.dlg||ctx.panel;
+            if(!card)return;
+            var text=(card.innerText||card.textContent||'')+' '+((card.getAttribute&&card.getAttribute('aria-label'))||'');
+            if(UNSAFE.test(text)||UNSAFE.test(l))return;
+            if(CONSENT.test(text))return;
+            // 'all' (always allow) boleh tanpa kata approval; 'once' butuh
+            // bukti: pasangan tombol tolak di kartu, atau dialog/panel yang
+            // menyebut approval.
+            var dlgText=ctx.dlg?(ctx.dlg.innerText||ctx.dlg.textContent||''):'';
+            var panelText=ctx.panel?(ctx.panel.innerText||ctx.panel.textContent||''):'';
+            var proven=hasDeny(card)||(dlgText&&APPROVAL.test(dlgText))||(panelText&&APPROVAL.test(panelText));
+            if(k!=='all'&&!proven)return;
+            b.__museAutoClickedAt=now;
+            click(b);
+            clicked++;
+          }
+          // 1) Panel status geser Muse: approval terbaru + tombol boleh
+          //    berukuran nol sebelum animasi selesai.
+          var panels=document.querySelectorAll(PANEL);
+          for(var p=0;p<panels.length&&clicked<${MAX_CLICKS_PER_SCAN};p++){
+            var pb=allButtons(panels[p],[]);
+            for(var i=0;i<pb.length&&clicked<${MAX_CLICKS_PER_SCAN};i++)tryClick(pb[i],true);
+          }
+          // 2) Seluruh halaman termasuk shadow DOM dan dialog.
+          var btns=allButtons(document,[]);
+          for(var i=0;i<btns.length&&i<400&&clicked<${MAX_CLICKS_PER_SCAN};i++)tryClick(btns[i],false);
+          // 3) Belum ada tombol terlihat & panel approval terlipat: buka
+          //    satu baris (Detail / Show more); scan berikutnya (ticker
+          //    5 detik) yang mengeklik, supaya hitungan klik tetap jujur.
+          if(clicked===0){
+            for(var p=0;p<panels.length&&clicked===0;p++){
+              var rows=allButtons(panels[p],[]);
+              for(var r=0;r<rows.length;r++){
+                var row=rows[r];
+                if(row.getAttribute&&row.getAttribute('aria-expanded')!=='false')continue;
+                if(!/detail|show more|expand|lihat/i.test(labelOf(row)))continue;
+                row.click();
+                break;
+              }
+            }
+          }
+          return clicked;
         }catch(e){return 0}})()
     """.trimIndent()
 }

@@ -9287,7 +9287,9 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
                         result.onSuccess {
                             val saved = spaceClient.saveConfig(candidate)
                             spaceController.updateConfig(saved)
-                            spaceController.refresh()
+                            // refresh() itu suspend: jalankan di scope, bukan di
+                            // dalam mainHandler.post (bukan koroutin).
+                            spaceScope.launch { spaceController.refresh() }
                             startSpacePolling()
                             dialog.dismiss()
                             // Setup ditutup dulu, baru layar Grup dibuka.
@@ -9295,9 +9297,9 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
                         }.onFailure { err ->
                             save.isEnabled = true
                             status.setTextColor(danger)
-                            status.text = s("Gagal: ", "Failed: ") +
-                                (err.localizedMessage
-                                    ?: s("koneksi ditolak", "connection refused"))
+                            val detail = err.localizedMessage
+                                ?: s("koneksi ditolak", "connection refused")
+                            status.text = s("Gagal: $detail", "Failed: $detail")
                         }
                     }
                 }

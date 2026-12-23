@@ -4902,18 +4902,30 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
     }
 
     /**
-     * Kompakan baris aksi bawah halaman Muse (6 tautan setinggi 52px
-     * berlatar transparan yang tampak sebagai pita hitam di atas
-     * navigasi app). Hanya tinggi baris yang diubah; tidak ada tombol
-     * yang dihapus.
+     * Kompakan baris aksi bawah halaman Muse dan rapatkan jarak antara
+     * komposer dengan nav Muse. Penyebab pita kosong di bawah komposer:
+     * pembungkus komposer (`div.fixed.pointer-events-none`, position
+     * fixed) punya padding-bottom sebesar tinggi nav Muse yang
+     * di-reserve halaman; setelah nav dipadatkan, sisa padding itu
+     * menjadi pita hitam. Di sini padding disetel ulang persis setinggi
+     * nav yang terukur (CSS var --musedeck-nav-h, fallback 42px).
      */
     private val museCompactCssJs: String =
         "(function(){try{if(document.getElementById('musedeck-compact'))return;" +
             "var s=document.createElement('style');s.id='musedeck-compact';" +
-            "s.textContent='a.flex.min-w-0.flex-1[class*=\\\"cursor-pointer\\\"]{height:42px!important;min-height:42px!important}'" +
+            "s.textContent='a.flex.min-w-0.flex-1.cursor-pointer{height:42px!important;min-height:42px!important}'" +
+            "+'div.fixed.pointer-events-none:has(textarea){padding-bottom:var(--musedeck-nav-h,42px)!important}'" +
             "+'nav.absolute.bottom-0{position:fixed!important;bottom:0!important;left:0!important;right:0!important;height:auto!important;min-height:0!important;padding-bottom:0!important}'" +
             "+'nav.absolute.bottom-0 *{padding-bottom:0!important}';" +
-            "(document.head||document.documentElement).appendChild(s)}catch(e){}})();"
+            "(document.head||document.documentElement).appendChild(s);" +
+            "var tries=0;" +
+            "function start(){var nav=document.querySelector('nav.absolute.bottom-0');" +
+            "if(!nav){if(tries++<30)setTimeout(start,400);return;}" +
+            "var sync=function(){var h=Math.round(nav.getBoundingClientRect().height);" +
+            "if(h>0)document.documentElement.style.setProperty('--musedeck-nav-h',h+'px')};" +
+            "sync();setTimeout(sync,700);setTimeout(sync,2000);" +
+            "if(window.ResizeObserver){try{new ResizeObserver(sync).observe(nav)}catch(e){}}" +
+            "window.addEventListener('resize',sync)}start()}catch(e){}})();"
 
     private fun applyIsolation(web: WebView) {
         if (!WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) return

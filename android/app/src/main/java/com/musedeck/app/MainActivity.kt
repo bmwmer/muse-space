@@ -5226,15 +5226,12 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
             "function sync(){" +
             "var nav=findNav();if(!nav)return;" +
             "var h=Math.round(nav.getBoundingClientRect().height);" +
-            "var ta=document.querySelector('textarea,[contenteditable]');" +
-            "var w=ta?ta.closest('div.fixed'):null;" +
-            "if(h<=0){if(seen){setV(0);if(w)w.style.setProperty('padding-bottom','0px','important')}return}" +
-            "seen=true;var base=h;setV(base);" +
-            "if(w){w.style.setProperty('padding-bottom',base+'px','important');" +
+            "if(h<=0){if(seen)setV(0);return}seen=true;" +
+            "var base=h;setV(base);" +
+            "var ta=document.querySelector('textarea,[contenteditable=\"true\"]');" +
             "if(ta){var slack=Math.round(nav.getBoundingClientRect().top-" +
             "ta.getBoundingClientRect().bottom-6);" +
-            "if(slack>1)base=Math.max(0,h-slack);" +
-            "w.style.setProperty('padding-bottom',base+'px','important')}setV(base)}}" +
+            "if(slack>1)base=Math.max(0,h-slack)}setV(base)}" +
             "function syncSoon(){if(pend)return;pend=true;" +
             "setTimeout(function(){pend=false;sync()},250)}" +
             "sync();var n=0;var iv=setInterval(function(){sync();if(++n>40)clearInterval(iv)},500);" +

@@ -5210,15 +5210,21 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
         "(function(){try{if(document.getElementById('musedeck-compact'))return;" +
             "var s=document.createElement('style');s.id='musedeck-compact';" +
             "s.textContent='a.flex.min-w-0.flex-1.cursor-pointer{height:42px!important;min-height:42px!important}'" +
-            "+'div.fixed.pointer-events-none:has(textarea){padding-bottom:var(--musedeck-nav-h,42px)!important}'" +
+            "+'div.fixed:has(textarea){padding-bottom:var(--musedeck-nav-h,42px)!important}'" +
             "+'div.flex.shrink-0.flex-col.py-3:has(textarea){padding-bottom:0!important}'" +
-            "+'nav.absolute.bottom-0{position:fixed!important;bottom:0!important;left:0!important;right:0!important;height:auto!important;min-height:0!important;padding-bottom:0!important}'" +
-            "+'nav.absolute.bottom-0 *{padding-bottom:0!important}';" +
+            "+'nav.absolute.bottom-0,nav[class*=\"absolute\"][class*=\"bottom-0\"]{position:fixed!important;bottom:0!important;left:0!important;right:0!important;height:auto!important;min-height:0!important;padding-bottom:0!important}'" +
+            "+'nav.absolute.bottom-0 *,nav[class*=\"absolute\"][class*=\"bottom-0\"] *{padding-bottom:0!important}';" +
             "(document.head||document.documentElement).appendChild(s);" +
             "var seen=false,pend=false;" +
             "function setV(v){document.documentElement.style.setProperty('--musedeck-nav-h',v+'px')}" +
+            "function findNav(){var n=document.querySelector('nav.absolute.bottom-0');" +
+            "if(n)return n;" +
+            "n=document.querySelector('nav[class*=\"absolute\"][class*=\"bottom-0\"]');" +
+            "if(n)return n;" +
+            "var a=document.querySelector('a.flex.min-w-0.flex-1.cursor-pointer');" +
+            "return a?a.closest('nav'):null}" +
             "function sync(){" +
-            "var nav=document.querySelector('nav.absolute.bottom-0');if(!nav)return;" +
+            "var nav=findNav();if(!nav)return;" +
             "var h=Math.round(nav.getBoundingClientRect().height);" +
             "if(h<=0){if(seen)setV(0);return}seen=true;" +
             "var base=h;setV(base);" +

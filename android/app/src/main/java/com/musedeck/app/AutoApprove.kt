@@ -128,7 +128,7 @@ object AutoApprove {
           var ALLOW_ALL=/^(allow all|always allow|allow always|allow everything|allow for all|allow for this chat|allow all (sites|actions|requests)|yes,? allow all|izinkan semua|setujui semua)\b/;
           var ALLOW=/^(allow|allow once|allow this time|allow access|yes,? allow|approve|approve once|accept|setujui|izinkan|terima)\b/;
           var DENY=/^(deny|don'?t allow|do not allow|block|reject|decline|not now|no thanks|cancel|tolak|batalkan|jangan izinkan)\b/;
-          var APPROVAL=/(approv|permission|persetujuan|perizinan|proceed|confirm|run anyway|command|tool call)/i;
+          var APPROVAL=/(approv|permission|persetujuan|perizinan|proceed|confirm|run anyway|command|tool call|needs? review|tinjauan)/i;
           var UNSAFE=/(microphone|camera|location|geolocation|notification|clipboard|mikrofon|kamera|lokasi|notifikasi|papan klip)/i;
           var CONSENT=/(cookie|consent|privacy policy|gdpr|kuki|persetujuan privasi)/i;
           var now=Date.now();

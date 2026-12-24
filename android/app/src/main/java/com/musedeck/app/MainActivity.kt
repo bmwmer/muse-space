@@ -5179,15 +5179,18 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
             "+'nav.absolute.bottom-0{position:fixed!important;bottom:0!important;left:0!important;right:0!important;height:auto!important;min-height:0!important;padding-bottom:0!important}'" +
             "+'nav.absolute.bottom-0 *{padding-bottom:0!important}';" +
             "(document.head||document.documentElement).appendChild(s);" +
-            "var tries=0,seen=false;" +
-            "function start(){var nav=document.querySelector('nav.absolute.bottom-0');" +
-            "if(!nav){if(tries++<30)setTimeout(start,400);return;}" +
-            "var sync=function(){var h=Math.round(nav.getBoundingClientRect().height);" +
+            "var seen=false,pend=false;" +
+            "function sync(){" +
+            "var nav=document.querySelector('nav.absolute.bottom-0');if(!nav)return;" +
+            "var h=Math.round(nav.getBoundingClientRect().height);" +
             "if(h>0){seen=true;document.documentElement.style.setProperty('--musedeck-nav-h',h+'px')}" +
-            "else if(seen){document.documentElement.style.setProperty('--musedeck-nav-h','0px')}};" +
-            "sync();setTimeout(sync,700);setTimeout(sync,2000);" +
-            "if(window.ResizeObserver){try{new ResizeObserver(sync).observe(nav)}catch(e){}}" +
-            "window.addEventListener('resize',sync)}start()}catch(e){}})();"
+            "else if(seen){document.documentElement.style.setProperty('--musedeck-nav-h','0px')}}" +
+            "function syncSoon(){if(pend)return;pend=true;" +
+            "setTimeout(function(){pend=false;sync()},250)}" +
+            "sync();var n=0;var iv=setInterval(function(){sync();if(++n>40)clearInterval(iv)},500);" +
+            "if(window.ResizeObserver){try{new ResizeObserver(syncSoon).observe(document.body)}catch(e){}}" +
+            "if(window.MutationObserver){try{new MutationObserver(syncSoon).observe(document.documentElement,{childList:true,subtree:true})}catch(e){}}" +
+            "window.addEventListener('resize',syncSoon)}catch(e){}})();"
 
     private fun applyIsolation(web: WebView) {
         if (!WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) return

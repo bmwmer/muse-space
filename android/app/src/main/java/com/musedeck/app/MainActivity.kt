@@ -1007,8 +1007,10 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
             elevation = dp(8).toFloat()
             setPadding(dp(3), dp(8), dp(3), dp(8))
             layoutParams = FrameLayout.LayoutParams(
-                railWidth, ViewGroup.LayoutParams.MATCH_PARENT, Gravity.END
-            )
+                railWidth,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.END or Gravity.BOTTOM
+            ).apply { bottomMargin = dp(46) }
             translationX = railWidth.toFloat()
         }
         val items = listOf(
@@ -1085,8 +1087,8 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
             isClickable = true
             isFocusable = true
             layoutParams = FrameLayout.LayoutParams(
-                dp(22), dp(64), Gravity.END or Gravity.CENTER_VERTICAL
-            )
+                dp(22), dp(64), Gravity.END or Gravity.BOTTOM
+            ).apply { bottomMargin = dp(46) }
             setOnClickListener { setNavRailOpen(!navRailOpen) }
         }
         navRail = rail
@@ -1176,8 +1178,10 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
             .setDuration(180)
             .start()
         navHandle?.let { h ->
+            // Saat terbuka handle bergeser ke kiri rail (bukan menutupi
+            // item) supaya bisa dipakai menutup lagi.
             h.animate()
-                .translationX(if (open) -w else 0f)
+                .translationX(if (open) -(w + dp(6)) else 0f)
                 .setDuration(180)
                 .start()
             h.text = if (open) "›" else "‹"
@@ -5171,14 +5175,16 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
             "var s=document.createElement('style');s.id='musedeck-compact';" +
             "s.textContent='a.flex.min-w-0.flex-1.cursor-pointer{height:42px!important;min-height:42px!important}'" +
             "+'div.fixed.pointer-events-none:has(textarea){padding-bottom:var(--musedeck-nav-h,42px)!important}'" +
+            "+'div.flex.shrink-0.flex-col.py-3:has(textarea){padding-bottom:0!important}'" +
             "+'nav.absolute.bottom-0{position:fixed!important;bottom:0!important;left:0!important;right:0!important;height:auto!important;min-height:0!important;padding-bottom:0!important}'" +
             "+'nav.absolute.bottom-0 *{padding-bottom:0!important}';" +
             "(document.head||document.documentElement).appendChild(s);" +
-            "var tries=0;" +
+            "var tries=0,seen=false;" +
             "function start(){var nav=document.querySelector('nav.absolute.bottom-0');" +
             "if(!nav){if(tries++<30)setTimeout(start,400);return;}" +
             "var sync=function(){var h=Math.round(nav.getBoundingClientRect().height);" +
-            "if(h>0)document.documentElement.style.setProperty('--musedeck-nav-h',h+'px')};" +
+            "if(h>0){seen=true;document.documentElement.style.setProperty('--musedeck-nav-h',h+'px')}" +
+            "else if(seen){document.documentElement.style.setProperty('--musedeck-nav-h','0px')}};" +
             "sync();setTimeout(sync,700);setTimeout(sync,2000);" +
             "if(window.ResizeObserver){try{new ResizeObserver(sync).observe(nav)}catch(e){}}" +
             "window.addEventListener('resize',sync)}start()}catch(e){}})();"

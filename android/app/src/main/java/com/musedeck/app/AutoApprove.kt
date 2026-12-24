@@ -287,6 +287,32 @@ object AutoApprove {
                 break;
               }
             }
+            // 2d) Bar terlipat di atas komposer ("A task needs review  [
+            //     Review]"): klik kontrol Review-nya (bukan allow/deny).
+            //     Kartu/tombol persetujuan terbuka lalu scan berikutnya
+            //     menekan Always allow.
+            if(opened===0){
+              var revs=allButtons(document,[]);
+              var extra=document.querySelectorAll('a,[class*="cursor-pointer"]');
+              for(var ex=0;ex<extra.length&&ex<120;ex++)revs.push(extra[ex]);
+              for(var rv=0;rv<revs.length;rv++){
+                var rb=revs[rv];
+                var rl=labelOf(rb);
+                if(rl.length>90||!/review|tinjau|lihat/.test(rl))continue;
+                if(!visible(rb,false))continue;
+                if(rb.__museAutoOpenedAt&&now-rb.__museAutoOpenedAt<4000)continue;
+                var anc2=rb.parentElement,ctx2=(rb.innerText||rb.textContent||'');
+                for(var d2=0;anc2&&d2<6;d2++,anc2=anc2.parentElement){
+                  var t2=(anc2.innerText||anc2.textContent||'');
+                  if(t2.length<400)ctx2=t2;
+                }
+                if(!/needs? (review|approval)|approval (needed|required|pending)|pending review|perlu (ditinjau|persetujuan)|menunggu persetujuan/i.test(ctx2))continue;
+                rb.__museAutoOpenedAt=now;
+                click(rb);
+                opened=1;
+                break;
+              }
+            }
           }
           // 3) Belum ada tombol terlihat & panel approval terlipat: buka
           //    satu baris (Detail / Show more); scan berikutnya (ticker

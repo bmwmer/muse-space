@@ -110,6 +110,20 @@ class AutoApproveScriptTest {
     }
 
     @Test
+    fun `bar review terlipat di atas komposer diklik`() {
+        assertTrue(script.contains("needs? (review|approval)"))
+        assertTrue(
+            script.contains(
+                "document.querySelectorAll('a,[class*=\"cursor-pointer\"]')"
+            )
+        )
+        assertTrue(
+            script.indexOf("if(clicked===0)sweep('once')") <
+                script.indexOf("needs? (review|approval)")
+        )
+    }
+
+    @Test
     fun `daftar mati per profil diparse dan master wajib nyala`() {
         val off = AutoApprove.parseOffAccounts("a, b;c\nd , ")
         assertEquals(setOf("a", "b", "c", "d"), off)

@@ -1135,6 +1135,41 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
         }
     }
 
+    /** Dropdown ganti akun dari header Chat (titik `▾`). */
+    private fun accountSwitchDialog() {
+        val list = accounts.toList()
+        if (list.isEmpty()) {
+            addAccountDialog()
+            return
+        }
+        val labels = list.map { a ->
+            val active = a.id == activeAccountId
+            val status = if (a.sleeping) {
+                s("tidur", "sleeping")
+            } else {
+                agentStatusLabel(agentTracker.statusFor(a.id, false))
+                    ?: s("siap", "ready")
+            }
+            (if (active) "✓ " else "   ") + a.name + " · $status"
+        }.toMutableList()
+        labels.add(s("Kelola akun…", "Manage accounts…"))
+        AlertDialog.Builder(this)
+            .setTitle(s("Ganti akun", "Switch account"))
+            .setItems(labels.toTypedArray()) { _, which ->
+                if (which < list.size) {
+                    val target = list[which]
+                    if (target.id != activeAccountId) {
+                        switchAccount(target.id)
+                        renderAccounts()
+                    }
+                    if (currentTab != DeckTab.CHAT) showTab(DeckTab.CHAT)
+                } else {
+                    showTab(DeckTab.ACCOUNTS)
+                }
+            }
+            .show()
+    }
+
     /** Menu halaman Muse (⋮): beranda, kotak keputusan, muat ulang. */
     private fun chatMenuDialog() {
         val account = accounts.firstOrNull { it.id == activeAccountId }
@@ -1370,12 +1405,12 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
         }
         titleCol.addView(routeChip)
         titleCol.contentDescription = s(
-            "Akun aktif. Ketuk untuk membuka daftar semua akun.",
-            "Active account. Tap to open the full account list."
+            "Akun aktif. Ketuk untuk ganti akun.",
+            "Active account. Tap to switch account."
         )
         titleCol.isClickable = true
         titleCol.isFocusable = true
-        titleCol.setOnClickListener { showTab(DeckTab.ACCOUNTS) }
+        titleCol.setOnClickListener { accountSwitchDialog() }
         header.addView(titleCol)
         fun navButton(
             text: String, desc: String, action: () -> Unit
@@ -2767,7 +2802,8 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
     private fun updateActiveAccountLabel() {
         if (!::activeAccountLabel.isInitialized) return
         val active = accounts.firstOrNull { it.id == activeAccountId }
-        activeAccountLabel.text = active?.name ?: "Muse Deck"
+        val activeName = active?.name ?: "Muse Deck"
+        activeAccountLabel.text = s("$activeName ▾", "$activeName ▾")
         activeAvatar?.apply {
             text = active?.name?.trim()?.firstOrNull()
                 ?.uppercase() ?: "M"

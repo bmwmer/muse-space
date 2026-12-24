@@ -1010,7 +1010,7 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
                 railWidth,
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 Gravity.END or Gravity.BOTTOM
-            ).apply { bottomMargin = dp(46) }
+            ).apply { bottomMargin = dp(96) }
             translationX = railWidth.toFloat()
         }
         val items = listOf(
@@ -1088,7 +1088,7 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
             isFocusable = true
             layoutParams = FrameLayout.LayoutParams(
                 dp(22), dp(64), Gravity.END or Gravity.BOTTOM
-            ).apply { bottomMargin = dp(46) }
+            ).apply { bottomMargin = dp(96) }
             setOnClickListener { setNavRailOpen(!navRailOpen) }
         }
         navRail = rail
@@ -5216,11 +5216,16 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
             "+'nav.absolute.bottom-0 *{padding-bottom:0!important}';" +
             "(document.head||document.documentElement).appendChild(s);" +
             "var seen=false,pend=false;" +
+            "function setV(v){document.documentElement.style.setProperty('--musedeck-nav-h',v+'px')}" +
             "function sync(){" +
             "var nav=document.querySelector('nav.absolute.bottom-0');if(!nav)return;" +
             "var h=Math.round(nav.getBoundingClientRect().height);" +
-            "if(h>0){seen=true;document.documentElement.style.setProperty('--musedeck-nav-h',h+'px')}" +
-            "else if(seen){document.documentElement.style.setProperty('--musedeck-nav-h','0px')}}" +
+            "if(h<=0){if(seen)setV(0);return}seen=true;" +
+            "var base=h;setV(base);" +
+            "var ta=document.querySelector('textarea,[contenteditable=\"true\"]');" +
+            "if(ta){var slack=Math.round(nav.getBoundingClientRect().top-" +
+            "ta.getBoundingClientRect().bottom-6);" +
+            "if(slack>1)base=Math.max(0,h-slack)}setV(base)}" +
             "function syncSoon(){if(pend)return;pend=true;" +
             "setTimeout(function(){pend=false;sync()},250)}" +
             "sync();var n=0;var iv=setInterval(function(){sync();if(++n>40)clearInterval(iv)},500);" +

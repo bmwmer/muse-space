@@ -978,7 +978,13 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
         rootFrame = frame
         ViewCompat.setOnApplyWindowInsetsListener(frame) { v, insets ->
             val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars())
-            v.setPadding(bars.left, bars.top, bars.right, bars.bottom)
+            // Android 15+ (targetSdk 35) edge-to-edge: adjustResize tidak
+            // menyusutkan jendela saat IME terbuka, jadi padding bawah
+            // harus mengikuti inset IME supaya komposer tidak tertutup
+            // keyboard. Di versi lama inset IME sudah dikonsumsi sistem
+            // (0) sehingga max() tetap = tinggi system bar.
+            val ime = insets.getInsets(WindowInsetsCompat.Type.ime())
+            v.setPadding(bars.left, bars.top, bars.right, maxOf(bars.bottom, ime.bottom))
             insets
         }
         setContentView(frame)

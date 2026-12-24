@@ -4397,13 +4397,26 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
             return
         }
         val js = """(function(){try{
-          var sels=['[data-testid="hatch-inline-approval-card"]','[data-hatch-approval-surface]','[data-testid="hatch-status-panel-sliding-surface"]','[aria-label*="pproval" i]'];
+          var sels=['[data-testid="hatch-inline-approval-card"]','[data-hatch-approval-surface]','[data-testid="hatch-status-panel-sliding-surface"]','[aria-label*="pproval" i]','[data-testid*="approval" i]','[data-testid*="review" i]'];
           var out=[];
           for(var i=0;i<sels.length;i++){
             var e=document.querySelector(sels[i]);
             if(e)out.push('/* '+sels[i]+' */\\n'+e.outerHTML.slice(0,3000));
           }
-          return out.join('\\n\\n')||'(tidak ada elemen approval di halaman)';
+          if(!out.length){
+            var seen=0,cands=document.querySelectorAll('button,[role="button"],a,[class*="cursor-pointer"]');
+            for(var k=0;k<cands.length&&seen<6;k++){
+              var b=cands[k],t=((b.innerText||b.textContent||'')+' '+(b.getAttribute('aria-label')||'')+' '+(b.getAttribute('data-testid')||'')).replace(/\\s+/g,' ').trim();
+              if(t.length>0&&t.length<120&&/review|approv|allow|deny|tinjau|setujui|izinkan/i.test(t)){
+                var r=b.getBoundingClientRect();
+                if(r.width<2||r.height<2)continue;
+                out.push('/* REVIEW-CAND '+t.slice(0,80)+' @'+Math.round(r.top)+','+Math.round(r.left)+' */\\n'+b.outerHTML.slice(0,600));
+                seen++;
+              }
+            }
+            if(!out.length)out.push('/* NO APPROVAL ELEMENT; body text */\\n'+(document.body?document.body.innerText.slice(0,800):''));
+          }
+          return out.join('\\n\\n');
         }catch(e){return 'ERR '+e}})()"""
         web.evaluateJavascript(js) { raw ->
             val text = try {

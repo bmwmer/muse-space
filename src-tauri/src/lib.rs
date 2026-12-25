@@ -994,7 +994,7 @@ fn create_account_webview(app: &AppHandle, account: &Account) -> Result<(), Stri
                             if let Some(webview) =
                                 app_nav.get_webview(&account_label(&nav_account_id))
                             {
-                                let _ = webview.eval(&autoapprove::update_script(
+                                let _ = webview.eval(autoapprove::update_script(
                                     true,
                                     until.saturating_mul(1000),
                                 ));
@@ -1255,7 +1255,7 @@ fn create_account_webview(app: &AppHandle, account: &Account) -> Result<(), Stri
                     let _ = webview.eval(isolation::reassert_script(&eff));
                     // The setting is memory-only in the page script:
                     // every load starts disabled until this push.
-                    let _ = webview.eval(&autoapprove::update_script(
+                    let _ = webview.eval(autoapprove::update_script(
                         auto_approve && !locked,
                         paused_ms,
                     ));
@@ -1547,7 +1547,7 @@ fn refresh_autoapprove(app: &AppHandle) {
     for account_id in account_ids {
         let paused_ms = auto_approve_paused_ms(&app.state::<AppState>(), &account_id, now);
         if let Some(webview) = app.get_webview(&account_label(&account_id)) {
-            let _ = webview.eval(&autoapprove::update_script(enabled, paused_ms));
+            let _ = webview.eval(autoapprove::update_script(enabled, paused_ms));
         }
     }
 }

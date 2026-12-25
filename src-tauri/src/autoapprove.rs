@@ -139,15 +139,9 @@ mod tests {
             assert_eq!(window.record(1_000 + i), None);
         }
         // The 20th reaches the cap: paused until the oldest + 1 hour.
-        assert_eq!(
-            window.record(1_019),
-            Some(1_000 + CAP_WINDOW_SECS)
-        );
+        assert_eq!(window.record(1_019), Some(1_000 + CAP_WINDOW_SECS));
         // Still paused mid-window.
-        assert_eq!(
-            window.paused_until(3_000),
-            Some(1_000 + CAP_WINDOW_SECS)
-        );
+        assert_eq!(window.paused_until(3_000), Some(1_000 + CAP_WINDOW_SECS));
         // One second after the oldest expires, one slot is free again.
         assert_eq!(window.paused_until(1_000 + CAP_WINDOW_SECS), None);
     }

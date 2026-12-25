@@ -1527,7 +1527,8 @@ fn refresh_autoapprove(app: &AppHandle) {
     // Same lock order as `snapshot`: locked first, then the store.
     let locked = {
         let state = app.state::<AppState>();
-        *state.locked.lock().unwrap()
+        let locked = *state.locked.lock().unwrap();
+        locked
     };
     let (enabled, account_ids) = {
         let state = app.state::<AppState>();

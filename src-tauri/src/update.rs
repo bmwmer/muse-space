@@ -51,6 +51,24 @@ pub fn is_newer(current: &str, latest_tag: &str) -> bool {
     }
 }
 
+/// Only this repo's own https URLs on github.com are ever
+/// opened or fetched for an update. The release JSON is remote
+/// input: a compromised/mirrored response must not point the
+/// opener — or the package/checksum download, which would then
+/// "verify" against its own sums — at another host, plain http,
+/// or a loopback/private address.
+pub fn trusted_github_url(raw: &str) -> bool {
+    let Ok(url) = tauri::Url::parse(raw) else {
+        return false;
+    };
+    url.scheme() == "https"
+        && url.host_str() == Some("github.com")
+        && url.username().is_empty()
+        && url.password().is_none()
+        && (url.path() == "/moccalatte/muse-deck"
+            || url.path().starts_with("/moccalatte/muse-deck/"))
+}
+
 /// Extract (tag, html_url) from a GitHub releases/latest JSON body.
 pub fn parse_release_json(body: &str) -> Option<(String, String)> {
     let value: serde_json::Value = serde_json::from_str(body).ok()?;
@@ -63,6 +81,7 @@ pub fn parse_release_json(body: &str) -> Option<(String, String)> {
     let url = value
         .get("html_url")
         .and_then(|v| v.as_str())
+        .filter(|url| trusted_github_url(url))
         .unwrap_or(RELEASES_URL)
         .to_string();
     Some((tag, url))
@@ -126,6 +145,7 @@ pub fn pick_asset<'a>(
         ("macos", "aarch64") => &["aarch64.dmg"],
         ("macos", _) => &["x64.dmg"],
         ("linux", "x86_64") => &["amd64.AppImage", "amd64.deb"],
+        ("linux", "aarch64") => &["aarch64.AppImage", "arm64.AppImage", "arm64.deb"],
         _ => return None,
     };
     for suffix in want {
@@ -268,6 +288,12 @@ pub fn download_verified_update(current_version: &str) -> Result<std::path::Path
         .iter()
         .find(|a| a.name == "SHA256SUMS.txt")
         .ok_or_else(|| "The release has no SHA256SUMS.txt to verify against.".to_string())?;
+    if !trusted_github_url(&asset.url) || !trusted_github_url(&sums_asset.url) {
+        return Err(
+            "The update download address is not this project's GitHub release; nothing was downloaded."
+                .to_string(),
+        );
+    }
     let sums = fetch_text(&sums_asset.url)?;
     let expected = expected_checksum(&sums, &asset.name)
         .ok_or_else(|| format!("{} is not listed in SHA256SUMS.txt.", asset.name))?;
@@ -429,14 +455,26 @@ mod tests {
 
     #[test]
     fn release_json_parsing() {
+        // A release URL outside this repo on github.com is never
+        // handed to the UI/opener; fall back to the releases page.
         let body = r#"{"tag_name":"v0.2.0","html_url":"https://example.invalid/r","draft":false,"prerelease":false}"#;
         assert_eq!(
             parse_release_json(body),
-            Some((
-                "v0.2.0".to_string(),
-                "https://example.invalid/r".to_string()
-            ))
+            Some(("v0.2.0".to_string(), RELEASES_URL.to_string()))
         );
+        let body = r#"{"tag_name":"v0.2.0","html_url":"https://github.com/moccalatte/muse-deck/releases/tag/v0.2.0"}"#;
+        assert_eq!(
+            parse_release_json(body).unwrap().1,
+            "https://github.com/moccalatte/muse-deck/releases/tag/v0.2.0"
+        );
+        assert!(trusted_github_url(
+            "https://github.com/moccalatte/muse-deck/releases/download/v0.2.0/x.exe"
+        ));
+        assert!(!trusted_github_url(
+            "http://github.com/moccalatte/muse-deck/x"
+        ));
+        assert!(!trusted_github_url("https://github.com/other/repo/x"));
+        assert!(!trusted_github_url("https://127.0.0.1/x"));
         let pre = r#"{"tag_name":"v0.2.0","prerelease":true}"#;
         assert!(parse_release_json(pre).is_none());
         assert!(parse_release_json("not json").is_none());

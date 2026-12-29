@@ -1,4 +1,4 @@
-//! Extra features: broadcast composer injection, chat export,
+//! Extra features: broadcast composer injection,
 //! find-in-page, VPN endpoint ping. Scripts run inside the
 //! account page only; they never touch other accounts.
 
@@ -26,29 +26,15 @@ pub fn broadcast_script(text: &str) -> String {
   }}
   setTimeout(() => {{
     const btns = [...document.querySelectorAll('button')];
-    const send = btns.find(b => /send|kirim/i.test(b.getAttribute('aria-label') || ''))
-      || btns.filter(b => !b.disabled).pop();
+    // Only a send-labelled button is ever clicked. The old
+    // fallback (last enabled button on the page) could hit an
+    // unrelated, possibly destructive control when Muse renames
+    // the send button; a missed send leaves the text in the
+    // composer for the user instead.
+    const send = btns.find(b => !b.disabled &&
+      /send|kirim/i.test(b.getAttribute('aria-label') || ''));
     if (send) send.click();
   }}, 350);
-}})()"#
-    )
-}
-
-/// JS that downloads the visible conversation as Markdown through
-/// the normal download path (correct name/extension, in-app).
-pub fn export_chat_script(account_name: &str) -> String {
-    let json = serde_json::to_string(account_name).unwrap_or_else(|_| "\"account\"".into());
-    format!(
-        r#"(() => {{
-  const name = {json};
-  const main = document.querySelector('main') || document.body;
-  const text = (main.innerText || '').trim();
-  const md = '# Muse chat export — ' + name + '\n\nExported ' +
-    new Date().toISOString() + '\n\n' + text + '\n';
-  const a = document.createElement('a');
-  a.href = URL.createObjectURL(new Blob([md], {{ type: 'text/markdown' }}));
-  a.download = 'muse-chat-' + name.replace(/[^\w-]+/g, '-').toLowerCase() + '.md';
-  document.body.appendChild(a); a.click(); a.remove();
 }})()"#
     )
 }
@@ -84,11 +70,9 @@ mod tests {
         let s = broadcast_script("hi \"x\" </script>");
         assert!(s.contains("\\\"x\\\""));
         assert!(!s.contains("hi \"x\""));
-    }
-
-    #[test]
-    fn export_script_names_markdown() {
-        assert!(export_chat_script("Alpha").contains(".md"));
+        // No blind fallback to the last enabled button: when no
+        // send-labelled button exists, nothing is clicked.
+        assert!(!s.contains(".pop()"), "{s}");
     }
 
     #[test]

@@ -26,7 +26,18 @@ data class Account(
     /** WebView dimatikan hemat RAM; sesi profil tetap tersimpan. */
     var sleeping: Boolean = false,
     /** Pin: selalu di atas daftar hub akun. */
-    var pinned: Boolean = false
+    var pinned: Boolean = false,
+    /**
+     * Auto-approve kartu persetujuan muse.ai. Nyala +
+     * approve ALL secara bawaan (DWYOR); data lama tanpa
+     * field ini ikut nyala ALL, enabled=false lama tanpa
+     * penanda migrasi dimigrasi nyala sekali, opt-out
+     * berpenanda tetap mati (lihat AutoApprove.kt).
+     */
+    var autoApprove: AutoApproveConfig = AutoApproveConfig(),
+    /** Folder pengelompok akun; null = tanpa folder. Hapus
+     *  folder mengosongkan ini, akunnya tidak ikut terhapus. */
+    var folderId: String? = null
 )
 
 /** Profil VPN: metadata aman untuk UI. Isi .conf tidak ada di sini. */
@@ -72,7 +83,38 @@ class Store(context: Context) {
                         } ?: SessionStatus.NOT_OPENED,
                         o.optBoolean("sleeping", false),
                         // Data lama tanpa field pin = belum di-pin.
-                        o.optBoolean("pinned", false)
+                        o.optBoolean("pinned", false),
+                        // Auto-approve: field hilang (data
+                        // lama) = bawaan baru nyala ALL;
+                        // enabled=false lama tanpa penanda
+                        // migrasi dimigrasi nyala sekali.
+                        autoApproveConfigFromStored(
+                            enabled = o.storedBoolean(
+                                "autoApproveEnabled"
+                            ),
+                            approveAll = o.storedBoolean(
+                                "autoApproveAll"
+                            ),
+                            warned = o.storedBoolean(
+                                "autoApproveWarned"
+                            ),
+                            smart = o.storedBoolean(
+                                "autoApproveSmart"
+                            ),
+                            trustedSites = jsonStringList(
+                                o.optJSONArray("trustedSites")
+                            ),
+                            trustedCategories = jsonStringList(
+                                o.optJSONArray("trustedCategories")
+                            ),
+                            trustedChats = jsonStringList(
+                                o.optJSONArray("trustedChats")
+                            ),
+                            allDefaultMigrated = o.storedBoolean(
+                                "autoApproveAllDefaultMigrated"
+                            )
+                        ),
+                        o.optString("folderId", "").ifBlank { null }
                     )
                 )
             }
@@ -95,6 +137,27 @@ class Store(context: Context) {
                     .put("sessionStatus", a.sessionStatus.name)
                     .put("sleeping", a.sleeping)
                     .put("pinned", a.pinned)
+                    .put("autoApproveEnabled", a.autoApprove.enabled)
+                    .put("autoApproveAll", a.autoApprove.approveAll)
+                    .put("autoApproveWarned", a.autoApprove.warned)
+                    .put("autoApproveSmart", a.autoApprove.smart)
+                    .put(
+                        "autoApproveAllDefaultMigrated",
+                        a.autoApprove.allDefaultMigrated
+                    )
+                    .put(
+                        "trustedSites",
+                        JSONArray(a.autoApprove.trustedSites)
+                    )
+                    .put(
+                        "trustedCategories",
+                        JSONArray(a.autoApprove.trustedCategories)
+                    )
+                    .put(
+                        "trustedChats",
+                        JSONArray(a.autoApprove.trustedChats)
+                    )
+                    .put("folderId", a.folderId ?: "")
             )
         }
         prefs.edit().putString(KEY_ACCOUNTS, arr.toString()).commit()
@@ -151,6 +214,19 @@ class Store(context: Context) {
 
     fun hasAccountCookies(accountId: String): Boolean =
         cookieFile(accountId).exists()
+
+    // ---------- rahasia kecil terenkripsi (token roomchat) ----------
+    // Blob AES-GCM kunci Keystore yang sama dengan .conf/cookie,
+    // untuk nilai yang harus hidup di SharedPreferences (daftar
+    // room + pending simpan file SAF): token tidak pernah lagi
+    // plaintext di prefs. Dekripsi melempar bila blob/kunci rusak;
+    // pemanggil memutuskan, tidak ada fallback plaintext.
+
+    fun encryptSecret(plaintext: String): String =
+        Crypto.encrypt(keystoreKey(), plaintext)
+
+    fun decryptSecret(blob: String): String =
+        Crypto.decrypt(keystoreKey(), blob)
 
     fun deleteAccountCookies(accountId: String) {
         cookieFile(accountId).delete()
@@ -223,6 +299,11 @@ class Store(context: Context) {
         // terdaftar yang config-nya hilang.
         saveProfiles(loadProfiles().filter { it.id != id })
         if (selectedProfileId == id) selectedProfileId = null
+        // Deleting the remembered previous profile while direct
+        // must leave nothing to restore: turning the no-VPN mode
+        // off then stays on with an honest message instead of
+        // resurrecting a deleted profile id.
+        if (lastVpnProfileId == id) lastVpnProfileId = null
         profileFile(id).delete()
     }
 
@@ -245,7 +326,10 @@ class Store(context: Context) {
             tzMode = parseMode(prefs.getString(KEY_TZ_MODE, null)),
             tzCustom = prefs.getString(KEY_TZ_CUSTOM, null) ?: "Asia/Singapore",
             langMode = parseMode(prefs.getString(KEY_LANG_MODE, null)),
-            langCustom = prefs.getString(KEY_LANG_CUSTOM, null) ?: "en-SG"
+            langCustom = prefs.getString(KEY_LANG_CUSTOM, null) ?: "en-SG",
+            // Hilang = false (panggilan TCP-only nyala); hanya
+            // opt-out eksplisit user yang memblokir penuh.
+            blockVoiceCall = prefs.getBoolean(KEY_BLOCK_VOICE_CALL, false)
         )
         set(value) {
             prefs.edit()
@@ -253,6 +337,7 @@ class Store(context: Context) {
             .putString(KEY_TZ_CUSTOM, value.tzCustom)
             .putString(KEY_LANG_MODE, value.langMode.name)
             .putString(KEY_LANG_CUSTOM, value.langCustom)
+            .putBoolean(KEY_BLOCK_VOICE_CALL, value.blockVoiceCall)
             .commit()
         }
 
@@ -311,6 +396,16 @@ class Store(context: Context) {
         set(value) { prefs.edit().putString(KEY_UI_LANGUAGE, value).commit() }
 
     /** Tour selesai atau dilewati; tidak ditampilkan paksa lagi. */
+    /**
+     * Keep-alive foreground service (akun + auto-approve tetap
+     * jalan saat aplikasi ditutup/di-swipe). Bawaan MATI: opt-in
+     * karena notifikasi permanen + biaya baterai/RAM. commit()
+     * supaya service yang di-restart sistem membaca nilai benar.
+     */
+    var keepAliveEnabled: Boolean
+        get() = prefs.getBoolean(KEY_KEEP_ALIVE, false)
+        set(value) { prefs.edit().putBoolean(KEY_KEEP_ALIVE, value).commit() }
+
     var onboardingTourDone: Boolean
         get() = prefs.getBoolean(KEY_ONBOARDING_DONE, false)
         set(value) { prefs.edit().putBoolean(KEY_ONBOARDING_DONE, value).commit() }
@@ -421,6 +516,11 @@ class Store(context: Context) {
             .apply()
     }
 
+    /** Clear the recent-downloads list only; files stay put. */
+    fun clearRecentDownloads() {
+        prefs.edit().remove(KEY_RECENT_DOWNLOADS).apply()
+    }
+
     var notifyDownloads: Boolean
         get() = prefs.getBoolean(KEY_NOTIFY_DOWNLOAD, true)
         set(value) = prefs.edit().putBoolean(KEY_NOTIFY_DOWNLOAD, value).apply()
@@ -431,7 +531,7 @@ class Store(context: Context) {
         set(value) = prefs.edit().putBoolean(KEY_NOTIFY_SOUND, value).apply()
 
     /**
-     * Notifikasi radar agent: selesai / diduga macet / menunggu
+     * Notifikasi radar agent: selesai / senyap lama / menunggu
      * persetujuan. Bawaan menyala (tetap butuh izin notifikasi
      * Android); ketuk notifikasi hanya membuka akunnya —
      * persetujuan tidak pernah bisa diklik dari notifikasi.
@@ -441,38 +541,24 @@ class Store(context: Context) {
         set(value) = prefs.edit().putBoolean(KEY_NOTIFY_AGENT, value).apply()
 
     /**
-     * Auto-approve prompt persetujuan Muse di halaman akun. Bawaan
-     * mati: fitur ini mengeklik tombol setujui tanpa bertanya, jadi
-     * hanya aktif bila pengguna menyalakannya sendiri.
+     * Notifikasi pesan room (global): ALL / MENTIONS / MUTED,
+     * bawaan ALL. Per-room override tersimpan di state notifikasi
+     * room (RoomNotify.kt); lihat RoomNotifyEngine.
      */
-    var autoApprove: Boolean
-        get() = prefs.getBoolean(KEY_AUTO_APPROVE, false)
-        set(value) = prefs.edit().putBoolean(KEY_AUTO_APPROVE, value).apply()
+    var roomNotifyModeRaw: String?
+        get() = prefs.getString(KEY_ROOM_NOTIFY_MODE, null)
+        set(value) = prefs.edit()
+            .putString(KEY_ROOM_NOTIFY_MODE, value).apply()
 
     /**
-     * Jendela batas approval per akun (format ringkas dari
-     * AutoApprove.encodeWindows), awet restart supaya kuota per jam
-     * tidak hilang hanya karena aplikasi dibuka ulang.
+     * Nada notifikasi pesan room: PREMIUM (nada bawaan aplikasi) /
+     * DEFAULT (nada HP) / SILENT. Saklar suara global
+     * [notifySound] tetap menang atas pilihan ini.
      */
-    var autoApproveEventsRaw: String?
-        get() = prefs.getString(KEY_AA_EVENTS, null)
-        set(value) = prefs.edit().putString(KEY_AA_EVENTS, value).apply()
-
-    /**
-     * Kartu approval terakhir yang ditangani otomatis, ringkas:
-     * `host|all-atau-once|label tombol|timestamp`.
-     */
-    var autoApproveLastRaw: String?
-        get() = prefs.getString(KEY_AA_LAST, null)
-        set(value) = prefs.edit().putString(KEY_AA_LAST, value).apply()
-
-    /**
-     * Id akun yang auto-approve-nya dimatikan per profil (dipisah koma).
-     * Kosong = semua akun ikut master Auto-approve di Setelan.
-     */
-    var autoApproveOffRaw: String?
-        get() = prefs.getString(KEY_AA_OFF, null)
-        set(value) = prefs.edit().putString(KEY_AA_OFF, value).apply()
+    var roomNotifyToneRaw: String?
+        get() = prefs.getString(KEY_ROOM_NOTIFY_TONE, null)
+        set(value) = prefs.edit()
+            .putString(KEY_ROOM_NOTIFY_TONE, value).apply()
 
     // ---------- hub akun + tour "Yang baru" ----------
     // Baris hub hanya ultra-compact: tidak ada preferensi
@@ -549,10 +635,85 @@ class Store(context: Context) {
         prefs.edit().putString(KEY_ACTIVITY_LOG, arr.toString()).apply()
     }
 
+    private fun jsonStringList(arr: JSONArray?): List<String> {
+        if (arr == null) return emptyList()
+        val out = mutableListOf<String>()
+        for (i in 0 until minOf(arr.length(), AUTO_APPROVE_TRUST_CAP)) {
+            val value = arr.optString(i, "")
+            if (value.isNotEmpty()) out.add(value)
+        }
+        return out
+    }
+
+    /**
+     * Log auto-klik auto-approve (maks [AUTO_APPROVE_LOG_CAP]):
+     * waktu, akun, situs/aksi/chat, ringkasan kartu. Lokal saja,
+     * bisa dilihat + dihapus di dialog akun.
+     */
+    fun autoApproveLog(): MutableList<AutoApproveLogEntry> {
+        val raw = prefs.getString(KEY_AUTO_APPROVE_LOG, null)
+            ?: return mutableListOf()
+        return try {
+            val arr = JSONArray(raw)
+            val entries = mutableListOf<AutoApproveLogEntry>()
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                entries.add(
+                    AutoApproveLogEntry(
+                        tsMs = o.optLong("ts"),
+                        accountId = o.optString("accountId"),
+                        site = o.optString("site"),
+                        category = o.optString("category")
+                            .takeIf { it.isNotEmpty() },
+                        chat = o.optString("chat"),
+                        summary = o.optString("summary"),
+                        matchedBy = o.optString("matchedBy")
+                    )
+                )
+            }
+            sanitizeAutoApproveLog(entries)
+        } catch (e: Exception) {
+            mutableListOf()
+        }
+    }
+
+    fun saveAutoApproveLog(log: List<AutoApproveLogEntry>) {
+        val arr = JSONArray()
+        for (entry in log.takeLast(AUTO_APPROVE_LOG_CAP)) {
+            arr.put(
+                JSONObject()
+                    .put("ts", entry.tsMs)
+                    .put("accountId", entry.accountId)
+                    .put("site", entry.site)
+                    .put("category", entry.category ?: "")
+                    .put("chat", entry.chat)
+                    .put("summary", entry.summary)
+                    .put("matchedBy", entry.matchedBy)
+            )
+        }
+        prefs.edit()
+            .putString(KEY_AUTO_APPROVE_LOG, arr.toString())
+            .apply()
+    }
+
     // ---------- keadaan VPN terakhir (untuk startup fail-closed) ----------
     var vpnDesiredOn: Boolean
         get() = prefs.getBoolean(KEY_VPN_DESIRED, false)
         set(value) { prefs.edit().putBoolean(KEY_VPN_DESIRED, value).commit() }
+
+    /**
+     * The previous VPN profile, remembered persistently so
+     * turning the no-VPN/proxy mode off can restore it across
+     * restart and process death. Only the profile id is stored,
+     * never config contents. Synchronous commit, like
+     * [vpnDesiredOn]: the value must be on disk before the route
+     * change it describes becomes visible.
+     */
+    var lastVpnProfileId: String?
+        get() = prefs.getString(KEY_LAST_VPN_PROFILE, null)
+        set(value) {
+            prefs.edit().putString(KEY_LAST_VPN_PROFILE, value).commit()
+        }
 
     private fun profileFile(id: String): File {
         // id selalu UUID dari kita; tetap saring supaya tidak ada path traversal.
@@ -577,6 +738,159 @@ class Store(context: Context) {
         return generator.generateKey()
     }
 
+    // ---------- folder + project (organize) ----------
+    // Hanya metadata tampilan (nama, lipat, judul/link chat,
+    // akun terkait) — tanpa rahasia. Validasi/sanitasi aturan
+    // ada di Organize.kt dan dijalankan saat muat di UI.
+
+    fun loadFolders(): MutableList<AccountFolder> {
+        val raw = prefs.getString(KEY_FOLDERS, null)
+            ?: return mutableListOf()
+        return try {
+            val arr = JSONArray(raw)
+            val result = mutableListOf<AccountFolder>()
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                val id = o.optString("id", "")
+                if (id.isBlank()) continue
+                result.add(
+                    AccountFolder(
+                        id,
+                        o.optString("name", ""),
+                        o.optBoolean("collapsed", false)
+                    )
+                )
+            }
+            result
+        } catch (e: Exception) {
+            mutableListOf()
+        }
+    }
+
+    fun saveFolders(folders: List<AccountFolder>) {
+        val arr = JSONArray()
+        for (f in folders) {
+            arr.put(
+                JSONObject()
+                    .put("id", f.id)
+                    .put("name", f.name)
+                    .put("collapsed", f.collapsed)
+            )
+        }
+        prefs.edit().putString(KEY_FOLDERS, arr.toString()).commit()
+    }
+
+    fun loadProjects(): MutableList<Project> {
+        val raw = prefs.getString(KEY_PROJECTS, null)
+            ?: return mutableListOf()
+        return try {
+            val arr = JSONArray(raw)
+            val result = mutableListOf<Project>()
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                val id = o.optString("id", "")
+                if (id.isBlank()) continue
+                val chats = mutableListOf<SavedChat>()
+                val chatArr = o.optJSONArray("chats")
+                if (chatArr != null) {
+                    for (j in 0 until chatArr.length()) {
+                        val c = chatArr.optJSONObject(j) ?: continue
+                        val chatId = c.optString("id", "")
+                        if (chatId.isBlank()) continue
+                        // Data lama tanpa tags/status tetap
+                        // masuk (default kosong); nilai rusak
+                        // dibersihkan sanitizeOrganize di UI.
+                        val tags = mutableListOf<String>()
+                        val tagArr = c.optJSONArray("tags")
+                        if (tagArr != null) {
+                            for (k in 0 until tagArr.length()) {
+                                val tag = tagArr.optString(k, "")
+                                if (tag.isNotEmpty()) tags.add(tag)
+                            }
+                        }
+                        chats.add(
+                            SavedChat(
+                                chatId,
+                                c.optString("title", ""),
+                                c.optString("url", ""),
+                                c.optString("accountId", ""),
+                                tags,
+                                c.optString("status", "")
+                            )
+                        )
+                    }
+                }
+                val decisions = mutableListOf<DecisionNote>()
+                val decisionArr = o.optJSONArray("decisions")
+                if (decisionArr != null) {
+                    for (j in 0 until decisionArr.length()) {
+                        val d = decisionArr.optJSONObject(j)
+                            ?: continue
+                        val noteId = d.optString("id", "")
+                        if (noteId.isBlank()) continue
+                        decisions.add(
+                            DecisionNote(
+                                noteId,
+                                d.optString("text", ""),
+                                d.optLong("createdAt", 0L),
+                                d.optLong("updatedAt", 0L)
+                            )
+                        )
+                    }
+                }
+                result.add(
+                    Project(
+                        id,
+                        o.optString("name", ""),
+                        o.optBoolean("collapsed", false),
+                        chats,
+                        decisions
+                    )
+                )
+            }
+            result
+        } catch (e: Exception) {
+            mutableListOf()
+        }
+    }
+
+    fun saveProjects(projects: List<Project>) {
+        val arr = JSONArray()
+        for (project in projects) {
+            val chats = JSONArray()
+            for (chat in project.chats) {
+                chats.put(
+                    JSONObject()
+                        .put("id", chat.id)
+                        .put("title", chat.title)
+                        .put("url", chat.url)
+                        .put("accountId", chat.accountId)
+                        .put("tags", JSONArray(chat.tags))
+                        .put("status", chat.status)
+                )
+            }
+            val decisions = JSONArray()
+            for (note in project.decisions) {
+                decisions.put(
+                    JSONObject()
+                        .put("id", note.id)
+                        .put("text", note.text)
+                        .put("createdAt", note.createdAt)
+                        .put("updatedAt", note.updatedAt)
+                )
+            }
+            arr.put(
+                JSONObject()
+                    .put("id", project.id)
+                    .put("name", project.name)
+                    .put("collapsed", project.collapsed)
+                    .put("chats", chats)
+                    .put("decisions", decisions)
+            )
+        }
+        prefs.edit().putString(KEY_PROJECTS, arr.toString()).commit()
+    }
+
     companion object {
         private const val KEY_ALIAS = "musedeck-conf-key"
         private const val KEY_ACCOUNTS = "accounts"
@@ -584,12 +898,15 @@ class Store(context: Context) {
         private const val KEY_PROFILES = "profiles"
         private const val KEY_SELECTED_PROFILE = "selectedProfileId"
         private const val KEY_VPN_DESIRED = "vpnDesiredOn"
+        private const val KEY_LAST_VPN_PROFILE = "lastVpnProfileId"
         private const val KEY_TZ_MODE = "isolationTzMode"
         private const val KEY_TZ_CUSTOM = "isolationTzCustom"
         private const val KEY_LANG_MODE = "isolationLangMode"
         private const val KEY_LANG_CUSTOM = "isolationLangCustom"
+        private const val KEY_BLOCK_VOICE_CALL = "isolationBlockVoiceCall"
         private const val KEY_UI_LANGUAGE = "uiLanguage"
         private const val KEY_ONBOARDING_DONE = "onboardingTourDone"
+        private const val KEY_KEEP_ALIVE = "keepAliveEnabled"
         private const val KEY_UPDATE_AUTO = "updateAutoCheck"
         private const val KEY_UPDATE_NOTIFY = "updateNotifyEnabled"
         private const val KEY_UPDATE_SKIPPED = "skippedUpdateVersion"
@@ -600,15 +917,32 @@ class Store(context: Context) {
         private const val KEY_NOTIFY_DOWNLOAD = "notifyDownloads"
         private const val KEY_NOTIFY_SOUND = "notifySound"
         private const val KEY_NOTIFY_AGENT = "notifyAgentEvents"
-        private const val KEY_AUTO_APPROVE = "autoApprove"
-        private const val KEY_AA_EVENTS = "autoApproveEvents"
-        private const val KEY_AA_OFF = "autoApproveOffAccounts"
-        private const val KEY_AA_LAST = "autoApproveLast"
+        private const val KEY_ROOM_NOTIFY_MODE = "roomNotifyMode"
+        private const val KEY_ROOM_NOTIFY_TONE = "roomNotifyTone"
         private const val KEY_HUB_SORT = "hubSort"
         private const val KEY_HUB_FILTER = "hubFilter"
         private const val KEY_LAST_REFRESH = "lastRefreshMs"
         private const val KEY_WHATS_NEW_SEEN = "whatsNewSeenVersion"
         private const val KEY_ACTIVITY_LOG = "activityLog"
         private const val KEY_RECENT_DOWNLOADS = "recentDownloads"
+        private const val KEY_AUTO_APPROVE_LOG = "autoApproveLog"
+        private const val KEY_FOLDERS = "accountFolders"
+        private const val KEY_PROJECTS = "projects"
     }
 }
+
+/**
+ * Boolean tersimpan apa adanya; hilang/rusak = null (bawaan
+ * pemanggil). String "true"/"false" dari data lama tetap
+ * dihormati supaya opt-out tidak pernah hidup lagi.
+ */
+private fun JSONObject.storedBoolean(key: String): Boolean? =
+    when (val value = opt(key)) {
+        is Boolean -> value
+        is String -> when (value.lowercase()) {
+            "true" -> true
+            "false" -> false
+            else -> null
+        }
+        else -> null
+    }

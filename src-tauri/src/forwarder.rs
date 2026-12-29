@@ -26,6 +26,20 @@
 //!
 //! Switching the upstream aborts every live connection, so a connection
 //! opened on the old route can never linger into the new one.
+//!
+//! One narrow exception: the built-in leak-test page is served from
+//! loopback and loaded inside the account webview. Chromium and
+//! WKWebView bypass the proxy for loopback/local destinations, but
+//! WebKitGTK does not — it sends `127.0.0.1:<leak port>` through
+//! this forwarder, where an upstream SOCKS5/HTTP route would dial
+//! that loopback address at the far end (inside the VPN / on the
+//! proxy host) and the page could never load on Linux. So exactly
+//! one registered loopback port (the leak server) is dialed
+//! locally — and only while a route is actually allowed: in
+//! `Blocked` mode it is refused like everything else, so the
+//! fail-closed state has no loopback hole. No other loopback or
+//! LAN target is exempt; account pages cannot reach local
+//! services through here in any mode.
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use std::collections::HashMap;
@@ -33,7 +47,7 @@ use std::io::{self, Read, Write};
 use std::net::{
     IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs,
 };
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -79,6 +93,9 @@ impl Target {
 
 struct Inner {
     mode: Mutex<(Upstream, u64)>,
+    /// The one loopback port dialed locally in non-Blocked modes
+    /// (the leak-test server; see module docs). None until set.
+    allowed_loopback_port: Mutex<Option<u16>>,
     /// Epoch seconds of the last accepted connection (idle/auto-lock).
     last_activity: AtomicU64,
     /// Live sockets per connection so a mode switch can abort them all.
@@ -89,6 +106,7 @@ struct Inner {
 pub struct Forwarder {
     port: u16,
     inner: Arc<Inner>,
+    shutdown: Arc<AtomicBool>,
 }
 
 impl Forwarder {
@@ -100,17 +118,35 @@ impl Forwarder {
         let port = listener.local_addr().map_err(|e| e.to_string())?.port();
         let inner = Arc::new(Inner {
             mode: Mutex::new((Upstream::Blocked, 0)),
+            allowed_loopback_port: Mutex::new(None),
             last_activity: AtomicU64::new(0),
             connections: Mutex::new(HashMap::new()),
             next_id: AtomicU64::new(1),
         });
+        let shutdown = Arc::new(AtomicBool::new(false));
         let accept_inner = inner.clone();
+        let accept_shutdown = shutdown.clone();
         std::thread::spawn(move || {
             for stream in listener.incoming() {
+                if accept_shutdown.load(Ordering::SeqCst) {
+                    break;
+                }
                 match stream {
                     Ok(client) => {
+                        // Capture the route epoch and register the
+                        // socket at accept time, not whenever the
+                        // handler thread gets scheduled: a handshake
+                        // held across a mode switch must be refused
+                        // under its old epoch, never served by the
+                        // new route (e.g. a connection opened while
+                        // Blocked/VPN completing on Direct).
+                        let generation = accept_inner.mode.lock().unwrap().1;
+                        let id = accept_inner.next_id.fetch_add(1, Ordering::SeqCst);
+                        register(&accept_inner, id, &client);
                         let inner = accept_inner.clone();
-                        std::thread::spawn(move || handle_connection(client, inner));
+                        std::thread::spawn(move || {
+                            handle_connection(client, inner, id, generation)
+                        });
                     }
                     Err(_) => {
                         // Transient accept error; keep listening.
@@ -119,7 +155,11 @@ impl Forwarder {
                 }
             }
         });
-        Ok(Arc::new(Forwarder { port, inner }))
+        Ok(Arc::new(Forwarder {
+            port,
+            inner,
+            shutdown,
+        }))
     }
 
     pub fn last_activity_epoch(&self) -> u64 {
@@ -133,6 +173,14 @@ impl Forwarder {
     #[allow(dead_code)] // used by tests and diagnostics
     pub fn port(&self) -> u16 {
         self.port
+    }
+
+    /// Register the leak-test server's loopback port as the single
+    /// locally-dialed target in non-Blocked modes (module docs).
+    pub fn allow_loopback_port(&self, port: u16) {
+        if port != 0 {
+            *self.inner.allowed_loopback_port.lock().unwrap() = Some(port);
+        }
     }
 
     /// Switch the upstream and abort every live connection so nothing
@@ -155,6 +203,17 @@ impl Forwarder {
     }
 }
 
+impl Drop for Forwarder {
+    fn drop(&mut self) {
+        // Temporary forwarders (route verification probes) must not
+        // leak a listener thread + port per apply. Abort live
+        // connections, then wake the accept loop so it can exit.
+        self.set_mode(Upstream::Blocked);
+        self.shutdown.store(true, Ordering::SeqCst);
+        let _ = TcpStream::connect(("127.0.0.1", self.port));
+    }
+}
+
 fn register(inner: &Inner, id: u64, stream: &TcpStream) {
     if let Ok(clone) = stream.try_clone() {
         inner
@@ -171,7 +230,7 @@ fn unregister(inner: &Inner, id: u64) {
     inner.connections.lock().unwrap().remove(&id);
 }
 
-fn handle_connection(mut client: TcpStream, inner: Arc<Inner>) {
+fn handle_connection(mut client: TcpStream, inner: Arc<Inner>, id: u64, generation: u64) {
     inner.last_activity.store(
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -179,15 +238,13 @@ fn handle_connection(mut client: TcpStream, inner: Arc<Inner>) {
             .unwrap_or(0),
         Ordering::SeqCst,
     );
-    let id = inner.next_id.fetch_add(1, Ordering::SeqCst);
-    register(&inner, id, &client);
-    let result = serve(&mut client, &inner, id);
+    let result = serve(&mut client, &inner, id, generation);
     let _ = client.shutdown(Shutdown::Both);
     unregister(&inner, id);
     let _ = result;
 }
 
-fn serve(client: &mut TcpStream, inner: &Inner, id: u64) -> io::Result<()> {
+fn serve(client: &mut TcpStream, inner: &Inner, id: u64, generation: u64) -> io::Result<()> {
     client.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
     client.set_write_timeout(Some(HANDSHAKE_TIMEOUT))?;
     let _ = client.set_nodelay(true);
@@ -253,12 +310,31 @@ fn serve(client: &mut TcpStream, inner: &Inner, id: u64) -> io::Result<()> {
         return Ok(());
     }
 
-    let (mode, generation) = inner.mode.lock().unwrap().clone();
+    let (mode, current_generation) = inner.mode.lock().unwrap().clone();
+    if current_generation != generation {
+        // The route changed while this handshake was in flight.
+        // Refuse rather than serve it on a route the connection
+        // was not opened under; the browser retries fresh.
+        reply(client, 0x02)?;
+        return Ok(());
+    }
+    // Leak-test loopback exception (module docs): exact registered
+    // port, loopback target only, and never in Blocked mode.
+    let allowed_loopback = *inner.allowed_loopback_port.lock().unwrap();
+    let is_allowed_loopback = allowed_loopback == Some(port)
+        && match &target {
+            Target::Ip(ip) => ip.is_loopback(),
+            Target::Domain(domain) => {
+                let domain = domain.trim_end_matches('.').to_ascii_lowercase();
+                domain == "localhost" || domain.ends_with(".localhost")
+            }
+        };
     let upstream = match &mode {
         Upstream::Blocked => {
             reply(client, 0x02)?; // connection not allowed by ruleset
             return Ok(());
         }
+        _ if is_allowed_loopback => dial_direct(&target, port),
         Upstream::Direct => dial_direct(&target, port),
         Upstream::Socks5 {
             host,
@@ -282,6 +358,13 @@ fn serve(client: &mut TcpStream, inner: &Inner, id: u64) -> io::Result<()> {
         }
     };
 
+    // Register before rechecking the epoch: a mode switch either
+    // drains this upstream socket, or lands before the recheck
+    // and is caught by it. Checking first left a window where the
+    // switch drained the client registration, this handler then
+    // registered an upstream nobody would abort, and relay ran
+    // against a shut-down client.
+    register(inner, id, &upstream);
     // The route changed while we were dialing: do not let this
     // connection (opened under the old mode) carry any traffic.
     if inner.mode.lock().unwrap().1 != generation {
@@ -290,7 +373,6 @@ fn serve(client: &mut TcpStream, inner: &Inner, id: u64) -> io::Result<()> {
         return Ok(());
     }
 
-    register(inner, id, &upstream);
     reply(client, 0x00)?;
 
     client.set_read_timeout(None)?;
@@ -612,6 +694,43 @@ mod tests {
     }
 
     #[test]
+    fn leak_loopback_port_dials_locally_only_when_route_allowed() {
+        // WebKitGTK has no loopback proxy bypass, so the leak page
+        // arrives here even in VPN mode. With a dead upstream it
+        // must still reach the local leak server — but only that
+        // exact port, and never while Blocked (fail-closed).
+        let echo = echo_server();
+        let other = echo_server();
+        let forwarder = Forwarder::start().unwrap();
+        forwarder.allow_loopback_port(echo);
+        let target = Target::Ip(IpAddr::V4(Ipv4Addr::LOCALHOST));
+
+        // Blocked: refused like everything else, no loopback hole.
+        let (_stream, code) = socks_connect(forwarder.port(), &target, echo);
+        assert_eq!(code, 0x02, "blocked mode must refuse the leak port too");
+
+        // Upstream route with nothing listening upstream: the leak
+        // port dials locally, any other loopback port goes upstream
+        // and fails instead of reaching the local service.
+        forwarder.set_mode(Upstream::Socks5 {
+            host: "127.0.0.1".to_string(),
+            port: 1,
+            username: String::new(),
+            password: String::new(),
+        });
+        let (mut stream, code) = socks_connect(forwarder.port(), &target, echo);
+        assert_eq!(code, 0x00, "leak port must load in VPN mode on Linux");
+        echo_roundtrip(&mut stream, b"leak page");
+        let (_stream, code) = socks_connect(forwarder.port(), &target, other);
+        assert_ne!(code, 0x00, "other loopback ports must not dial locally");
+
+        // A public target on the leak port number is not exempt.
+        let public = Target::Ip(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7)));
+        let (_stream, code) = socks_connect(forwarder.port(), &public, echo);
+        assert_ne!(code, 0x00, "only loopback targets are exempt");
+    }
+
+    #[test]
     fn direct_mode_forwards_tcp() {
         let echo = echo_server();
         let forwarder = Forwarder::start().unwrap();
@@ -805,5 +924,67 @@ mod tests {
         let mut reply = [0u8; 10];
         stream.read_exact(&mut reply).unwrap();
         assert_eq!(reply[1], 0x07, "UDP must not bypass the route");
+    }
+    #[test]
+    fn held_handshake_across_mode_switch_is_refused() {
+        // A connection opened under one route epoch must not be
+        // served by the next: Blocked -> Direct would let a page
+        // request queued while fail-closed exit on the real IP
+        // without a reload, and Direct -> Blocked/VPN is the same
+        // epoch confusion in reverse. The browser retries fresh.
+        let echo = echo_server();
+        for (first, second) in [
+            (Upstream::Blocked, Upstream::Direct),
+            (Upstream::Direct, Upstream::Blocked),
+        ] {
+            let forwarder = Forwarder::start().unwrap();
+            forwarder.set_mode(first);
+            let mut stream = TcpStream::connect(("127.0.0.1", forwarder.port())).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            stream.write_all(&[0x05, 0x01, 0x00]).unwrap();
+            let mut greeting = [0u8; 2];
+            stream.read_exact(&mut greeting).unwrap();
+            assert_eq!(greeting, [0x05, 0x00]);
+            // Hold the CONNECT request across the switch. Give the
+            // accept loop a moment to capture the old epoch first:
+            // greeting reply already proves the handler ran, and
+            // the epoch is captured before the handler spawns.
+            forwarder.set_mode(second);
+            let mut request = vec![0x05, 0x01, 0x00, 0x01, 127, 0, 0, 1];
+            request.extend_from_slice(&echo.to_be_bytes());
+            let _ = stream.write_all(&request);
+            // Refusal may arrive as the 0x02 reply or as the mode
+            // switch aborting the registered client socket (EOF /
+            // reset) before the handler can reply. Either is
+            // fail-closed; a success reply or echoed bytes is not.
+            let mut reply = [0u8; 10];
+            if stream.read_exact(&mut reply).is_ok() {
+                assert_eq!(reply[1], 0x02, "stale-epoch handshake must be refused");
+            }
+        }
+    }
+
+    #[test]
+    fn dropped_forwarder_releases_its_port() {
+        // Verification probes use a temporary forwarder; dropping
+        // it must stop listening instead of leaking a port+thread
+        // per route apply.
+        let port = {
+            let forwarder = Forwarder::start().unwrap();
+            forwarder.set_mode(Upstream::Direct);
+            forwarder.port()
+        };
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            match TcpStream::connect(("127.0.0.1", port)) {
+                Err(_) => break,
+                Ok(_) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Ok(_) => panic!("dropped forwarder still accepts on {port}"),
+            }
+        }
     }
 }

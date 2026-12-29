@@ -1,5 +1,5 @@
 //! Privacy isolation for account pages: timezone, language, geolocation
-//! and WebRTC signals presented to muse.ai.
+//! and voice-call (WebRTC) signals presented to muse.ai.
 //!
 //! The route (VPN/manual/direct) decides the IP. This module decides
 //! what the *browser* claims about where the user is, so a Singapore
@@ -7,7 +7,10 @@
 //!
 //! Honest limits (also in the README): this is an initialization
 //! script, so it covers the JS-visible signals (Intl, Date,
-//! navigator.language, geolocation, RTCPeerConnection). It cannot
+//! navigator.language, geolocation, RTCPeerConnection). Voice calls
+//! run ICE-TCP only (see voice_tcp.js): UDP candidates, STUN, and
+//! UDP TURN are stripped so media cannot bypass the route over UDP,
+//! while dictation and calls keep working. It cannot
 //! change the timezone stored server-side on the Muse account itself,
 //! the Accept-Language header on macOS/Linux (Windows gets
 //! --accept-lang at startup), or hardware/screen fingerprint signals,
@@ -29,7 +32,15 @@ pub struct IsolationSettings {
     pub custom_language: String,
     /// "block" | "fake" | "system"
     pub geolocation: String,
-    pub block_webrtc: bool,
+    /// Explicit full-block opt-out for voice calls. Default false:
+    /// calls run TCP-only. The legacy `blockWebrtc` field (default
+    /// true in older versions, when WebRTC was blocked outright)
+    /// is recognised only to be ignored on load — a stored legacy
+    /// true must not keep the call blocked after the upgrade, so
+    /// it never maps onto this field.
+    pub block_voice_call: bool,
+    #[serde(rename = "blockWebrtc", default, skip_serializing)]
+    pub legacy_block_webrtc: Option<bool>,
 }
 
 impl Default for IsolationSettings {
@@ -40,7 +51,8 @@ impl Default for IsolationSettings {
             language_mode: "auto".to_string(),
             custom_language: "en-SG".to_string(),
             geolocation: "block".to_string(),
-            block_webrtc: true,
+            block_voice_call: false,
+            legacy_block_webrtc: None,
         }
     }
 }
@@ -62,6 +74,9 @@ impl IsolationSettings {
         if !valid_language(&self.custom_language) {
             self.custom_language = "en-SG".to_string();
         }
+        // Migration: the legacy WebRTC block is dropped, never
+        // carried into block_voice_call (see the field docs).
+        self.legacy_block_webrtc = None;
         self
     }
 }
@@ -460,7 +475,10 @@ pub struct EffectiveIsolation {
     pub geolocation: String,
     pub latitude: Option<f64>,
     pub longitude: Option<f64>,
-    pub block_webrtc: bool,
+    /// Final page-visible voice block: the user's full-block
+    /// opt-out, or true while the route is not proven / locked
+    /// (overlaid by lib.rs, which owns route state).
+    pub block_voice_call: bool,
     /// "granted" | "denied" | "prompt" for this account on muse.ai.
     /// Filled per account by the caller; `effective()` defaults both
     /// to "prompt" because it does not know the account.
@@ -545,7 +563,7 @@ pub fn effective(
         geolocation,
         latitude,
         longitude,
-        block_webrtc: settings.block_webrtc,
+        block_voice_call: settings.block_voice_call,
         microphone: "prompt".to_string(),
         camera: "prompt".to_string(),
         source,
@@ -553,13 +571,15 @@ pub fn effective(
 }
 
 /// Monotonic config generation. The init script embedded in a
-/// webview is frozen at creation time, while updates arrive later
-/// via localStorage — and a stored config from a previous profile
-/// (account slept through the switch, app restarted) must never win
-/// over the fresher embedded one. Field bug v0.3.6: Tokyo profile
-/// active, sidebar Asia/Tokyo, page still reported Asia/Singapore
-/// because the stored SG config unconditionally overrode the
-/// embedded Tokyo one. Generation decides: newer wins, either way.
+/// webview is frozen at creation time; updates arrive later as
+/// signed live applies, and the native reassert after every load
+/// is authoritative. A config stored in localStorage is NEVER
+/// read at boot: page script can read and re-plant any signed
+/// envelope it once saw, so accepting a stored envelope with a
+/// generation newer than the embedded one let a replayed
+/// pre-block config (voice unblocked, geolocation system) win
+/// the boot window until reassert healed it. Embedded wins at
+/// boot, always; generation only orders live applies.
 fn next_generation() -> u64 {
     use std::sync::atomic::{AtomicU64, Ordering};
     static GEN: AtomicU64 = AtomicU64::new(0);
@@ -592,30 +612,92 @@ fn config_json(eff: &EffectiveIsolation) -> String {
         "geolocation": eff.geolocation,
         "latitude": eff.latitude,
         "longitude": eff.longitude,
-        "blockWebrtc": eff.block_webrtc,
+        "blockVoiceCall": eff.block_voice_call,
         "microphone": eff.microphone,
         "camera": eff.camera,
     })
     .to_string()
 }
 
-/// Script evaluated on an already-loaded page to update the isolation
-/// config in place. The initialization script reads the same value
-/// from localStorage on the next load, so a settings change survives
-/// the reload that applies it — account webviews are never recreated
-/// for this (see AGENTS.md, the 0x8007139F lesson).
-pub fn update_script(eff: &EffectiveIsolation) -> String {
+/// Per-process key signing isolation configs pushed through
+/// localStorage / live eval. The key is embedded only inside the
+/// init script's closure, which page script cannot read, so a
+/// page-planted config (huge generation, blockVoiceCall/
+/// geolocation weakened) fails verification. Stored envelopes
+/// are ignored at boot entirely (embedded wins), so replaying
+/// a captured signed envelope through localStorage does
+/// nothing; replaying one through the live-apply channel is
+/// rejected once a newer generation has applied, and the
+/// native reassert after load is authoritative either way.
+/// Rotating per process also kills replay from a previous run.
+/// Native updates stay possible because Rust signs them.
+fn config_key() -> &'static [u8; 32] {
+    use std::sync::OnceLock;
+    static KEY: OnceLock<[u8; 32]> = OnceLock::new();
+    KEY.get_or_init(|| {
+        let mut key = [0u8; 32];
+        rand::fill(&mut key);
+        key
+    })
+}
+
+fn config_key_hex() -> String {
+    config_key().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// HMAC-SHA256 hex over the config JSON text; the JS twin is
+/// sha256_hmac.js (verified against node:crypto in tests).
+fn sign_config(config: &str) -> String {
+    use sha2::Digest;
+    let mut key = [0u8; 64];
+    key[..32].copy_from_slice(config_key());
+    let inner: Vec<u8> = key.iter().map(|b| b ^ 0x36).collect();
+    let outer: Vec<u8> = key.iter().map(|b| b ^ 0x5c).collect();
+    let mut inner_hash = sha2::Sha256::new();
+    inner_hash.update(&inner);
+    inner_hash.update(config.as_bytes());
+    let mut outer_hash = sha2::Sha256::new();
+    outer_hash.update(&outer);
+    outer_hash.update(inner_hash.finalize());
+    outer_hash
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// Signed envelope pushed by live eval (never read back from
+/// localStorage at boot): `{"cfg":"<config json>","sig":"<hmac hex>"}`. The config
+/// travels as a string so verification covers the exact bytes
+/// Rust signed, with no JS number/key-order re-serialisation.
+fn signed_config_json(eff: &EffectiveIsolation) -> String {
     let config = config_json(eff);
+    serde_json::json!({ "cfg": config, "sig": sign_config(&config) }).to_string()
+}
+
+/// Script evaluated on an already-loaded page to update the isolation
+/// config in place. Account webviews are never recreated for this
+/// (see AGENTS.md, the 0x8007139F lesson). The envelope is NOT
+/// written to localStorage: boot ignores stored envelopes
+/// (embedded wins, replay-proof) and the native reassert after
+/// every load re-pushes the current config live, so a settings
+/// change survives the reload that applies it without leaving a
+/// capturable signed envelope in page-readable storage. The live
+/// apply channel verifies the signature in the init closure;
+/// page script calling it with a forged envelope changes nothing.
+pub fn update_script(eff: &EffectiveIsolation) -> String {
+    let envelope = signed_config_json(eff);
+    let literal = serde_json::to_string(&envelope).unwrap_or_else(|_| "\"{}\"".to_string());
     format!(
-        "try{{localStorage.setItem('__museDeckIsolation',{});window.__museDeckIsolation={config};}}catch(e){{}}",
-        serde_json::to_string(&config).unwrap_or_else(|_| "\"{}\"".to_string()),
+        "try{{if(window.__museDeckApplyIsolation)\
+         window.__museDeckApplyIsolation({literal});}}catch(e){{}}"
     )
 }
 
-/// Update + reload in ONE eval. Splitting them (eval, then a native
-/// reload) races: the reload can win, the page re-reads the previous
-/// profile's stored config, and the old timezone sticks — the other
-/// half of the v0.3.6 field bug. Session cookies are untouched.
+/// Update + reload in ONE eval: the live apply lands before the
+/// reload, the page boots on its embedded config, and the native
+/// reassert after load pushes the current config live again.
+/// Session cookies are untouched.
 pub fn update_and_reload_script(eff: &EffectiveIsolation) -> String {
     format!(
         "{}try{{location.reload();}}catch(e){{}}",
@@ -623,31 +705,18 @@ pub fn update_and_reload_script(eff: &EffectiveIsolation) -> String {
     )
 }
 
-/// Self-heal after a page load: if the page booted with a stale
-/// config (stored config from a previous profile, missed update),
-/// store the current one and reload exactly once per generation.
-/// The page may already have reported the stale timezone at boot,
-/// so a live-config patch alone is not enough.
+/// Authoritative native push after every page load. Boot always
+/// uses the embedded config (stored envelopes are ignored, so a
+/// replayed pre-block envelope cannot win the boot window);
+/// this reassert then applies the current config live. Every
+/// hook reads the live config, so no reload is needed here —
+/// and a reload would only boot the embedded config again.
 pub fn reassert_script(eff: &EffectiveIsolation) -> String {
-    let config = config_json(eff);
+    let envelope = signed_config_json(eff);
+    let literal = serde_json::to_string(&envelope).unwrap_or_else(|_| "\"{}\"".to_string());
     format!(
-        r#"try{{
-  var want = {config};
-  var have = window.__museDeckIsolation || {{}};
-  if (have.timezone !== want.timezone || have.language !== want.language ||
-      have.geolocation !== want.geolocation || have.blockWebrtc !== want.blockWebrtc) {{
-    localStorage.setItem('__museDeckIsolation', JSON.stringify(want));
-    window.__museDeckIsolation = want;
-    var guard = '__museDeckIsolationReloaded';
-    if (sessionStorage.getItem(guard) !== String(want.gen)) {{
-      sessionStorage.setItem(guard, String(want.gen));
-      location.reload();
-    }}
-  }} else {{
-    localStorage.setItem('__museDeckIsolation', JSON.stringify(want));
-    window.__museDeckIsolation = want;
-  }}
-}}catch(e){{}}"#
+        "try{{if(window.__museDeckApplyIsolation)\
+         window.__museDeckApplyIsolation({literal});}}catch(e){{}}"
     )
 }
 
@@ -658,29 +727,66 @@ pub fn init_script(eff: &EffectiveIsolation) -> String {
     format!(
         r#"(function(){{
   var embedded = {config};
-  var cfg = embedded;
+  var configKey = '{key}';
+{sha_js}
+{voice_js}
+  // The live config lives only in this closure. Page script gets a
+  // frozen copy through a locked getter and cannot replace it;
+  // native updates arrive as signed envelopes (see sign_config in
+  // isolation.rs) and are verified here before they apply. Boot
+  // ALWAYS uses the embedded config: a stored localStorage
+  // envelope is never read, because page script can capture and
+  // replay a signed pre-block envelope with a generation newer
+  // than the embedded one. Native reasserts the current config
+  // live after every load, which is the authoritative channel.
+  function verifiedConfig(envelopeText) {{
+    try {{
+      var envelope = JSON.parse(envelopeText);
+      if (!envelope || typeof envelope.cfg !== 'string' ||
+          typeof envelope.sig !== 'string') return null;
+      if (museDeckHmacSha256Hex(configKey, envelope.cfg) !== envelope.sig) {{
+        return null;
+      }}
+      var parsed = JSON.parse(envelope.cfg);
+      return parsed && typeof parsed.gen === 'number' ? parsed : null;
+    }} catch (e) {{ return null; }}
+  }}
+  var cfg = Object.freeze(embedded);
+  function conf() {{ return cfg; }}
   try {{
-    var storedRaw = localStorage.getItem('__museDeckIsolation');
-    if (storedRaw) {{
-      var stored = JSON.parse(storedRaw);
-      // Newer generation wins. A stored config only overrides the
-      // embedded one when it was pushed after this webview was
-      // created; a leftover from a previous profile (account slept
-      // through the switch, app restarted) loses to the embedded
-      // current config instead of sticking forever.
-      if (stored && typeof stored.gen === 'number' &&
-          stored.gen > (embedded.gen || 0)) cfg = stored;
-    }}
+    Object.defineProperty(window, '__museDeckIsolation', {{
+      configurable: false,
+      enumerable: false,
+      get: function () {{ return Object.freeze(Object.assign({{}}, cfg)); }}
+    }});
+    Object.defineProperty(window, '__museDeckApplyIsolation', {{
+      configurable: false,
+      enumerable: false,
+      writable: false,
+      value: function (envelopeText) {{
+        var next = verifiedConfig(envelopeText);
+        if (!next || next.gen < cfg.gen) return false;
+        var wasBlocked = !!cfg.blockVoiceCall;
+        cfg = Object.freeze(next);
+        if (!wasBlocked && cfg.blockVoiceCall &&
+            window.__museDeckCloseVoiceCalls) {{
+          window.__museDeckCloseVoiceCalls();
+        }}
+        return true;
+      }}
+    }});
   }} catch (e) {{}}
-  window.__museDeckIsolation = cfg;
-  function conf() {{ return window.__museDeckIsolation || embedded; }}
 
   // --- Keyboard navigation that must work inside the account page.
   // WebView2 accelerator keys are not guaranteed for child webviews,
   // and the shell never sees keys typed into the account page, so
   // reload/back/forward are handled here as well as in the toolbar.
   try {{
+    if (window.top === window.self)
     window.addEventListener('keydown', function (event) {{
+      // Synthetic keydowns from page script must not reload,
+      // navigate, or switch accounts.
+      if (!event.isTrusted) return;
       var mod = event.ctrlKey || event.metaKey;
       if ((mod && (event.key === 'r' || event.key === 'R')) || event.key === 'F5') {{
         event.preventDefault();
@@ -720,7 +826,7 @@ pub fn init_script(eff: &EffectiveIsolation) -> String {
       explicit.set(instance, hadTz);
       return instance;
     }}
-    DTF.prototype = OrigDTF.prototype;
+    DTF.prototype = Object.create(OrigDTF.prototype, {{ constructor: {{ value: DTF }} }});
     DTF.supportedLocalesOf = OrigDTF.supportedLocalesOf.bind(OrigDTF);
     var origResolved = OrigDTF.prototype.resolvedOptions;
     OrigDTF.prototype.resolvedOptions = function () {{
@@ -838,14 +944,14 @@ pub fn init_script(eff: &EffectiveIsolation) -> String {
   try {{
     var origLanguage = Object.getOwnPropertyDescriptor(Navigator.prototype, 'language');
     Object.defineProperty(Navigator.prototype, 'language', {{
-      configurable: true,
+      configurable: false,
       get: function () {{
         var c = conf();
         return c.language || (origLanguage && origLanguage.get ? origLanguage.get.call(this) : 'en-US');
       }}
     }});
     Object.defineProperty(Navigator.prototype, 'languages', {{
-      configurable: true,
+      configurable: false,
       get: function () {{
         var c = conf();
         if (!c.language) return [navigator.language];
@@ -896,7 +1002,7 @@ pub fn init_script(eff: &EffectiveIsolation) -> String {
       clearWatch: function (id) {{ if (origGeo) origGeo.clearWatch(id); }}
     }};
     Object.defineProperty(Navigator.prototype, 'geolocation', {{
-      configurable: true, get: function () {{ return geo; }}
+      configurable: false, get: function () {{ return geo; }}
     }});
   }} catch (e) {{}}
 
@@ -904,8 +1010,8 @@ pub fn init_script(eff: &EffectiveIsolation) -> String {
   // per-account decision the user made in the app prompt ("granted" /
   // "denied" / "prompt" in the config); the native permission handler
   // is the enforcement point and denies unknown requests while the
-  // shell asks. Granting the mic never unblocks RTCPeerConnection
-  // below, so voice input cannot become a WebRTC IP leak.
+  // shell asks. The getUserMedia gate itself lives in the voice
+  // lane below (stored Block rejects; AEC constraints merge).
   try {{
     function permissionStatus(state) {{
       return Promise.resolve({{
@@ -929,44 +1035,74 @@ pub fn init_script(eff: &EffectiveIsolation) -> String {
         return origQuery(descriptor);
       }};
     }}
-    if (navigator.mediaDevices && navigator.mediaDevices.getUserMedia) {{
-      var origGUM = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
-      navigator.mediaDevices.getUserMedia = function (constraints) {{
+  }} catch (e) {{}}
+
+  // --- Voice call: ICE-TCP only (voice_tcp.js). UDP candidates,
+  // STUN, and UDP TURN are stripped so media cannot leak around
+  // the route over UDP; direct ICE-TCP active->passive carries
+  // the call, TURN-TCP stays available when the page offers it,
+  // and no relay policy is forced. blockVoiceCall (the user's
+  // full-block opt-out, or a route that is not proven / locked)
+  // makes the constructor throw. Windows also disables
+  // non-proxied UDP at the browser-args level; this covers
+  // macOS/Linux and is defense in depth everywhere. The GUM gate
+  // keeps the stored mic/camera Block decision: granted or
+  // not-yet-decided requests let the native handler decide
+  // (unknown requests are denied there while the app prompts, so
+  // the first click may fail and succeed after the user allows).
+  try {{
+    installVoiceTcp(
+      function () {{ return !!conf().blockVoiceCall; }},
+      function (constraints) {{
         var c = conf();
         var wantsAudio = !!(constraints && constraints.audio);
         var wantsVideo = !!(constraints && constraints.video);
-        if ((wantsAudio && c.microphone === 'denied') ||
-            (wantsVideo && c.camera === 'denied')) {{
-          return Promise.reject(new DOMException('Permission denied', 'NotAllowedError'));
-        }}
-        // Granted or not-yet-decided: let the native handler decide.
-        // Unknown requests are denied there while the app prompts, so
-        // the first click may fail and succeed after the user allows.
-        return origGUM(constraints);
-      }};
-    }}
+        return (wantsAudio && c.microphone === 'denied') ||
+          (wantsVideo && c.camera === 'denied');
+      }}
+    );
   }} catch (e) {{}}
 
-  // --- WebRTC: blocked by default so no local/public IP can leak
-  // around the route. Windows also disables non-proxied UDP at the
-  // browser-args level; this covers macOS/Linux and is defense in
-  // depth everywhere.
+  // --- Proxy-bypass transports: WebTransport opens a direct
+  // QUIC/UDP connection that WKWebView does not send through the
+  // data store's proxyConfigurations (and WebKitGTK's proxy is
+  // TCP-only), so the destination would see the real IP even with
+  // the VPN connected. muse.ai does not need it; block it
+  // unconditionally, unlike WebRTC there is no user opt-in that
+  // could make it routed. DNS-prefetch hints likewise resolve
+  // through the system resolver around the proxy on macOS, so
+  // strip those link hints as they appear (preconnect is kept:
+  // it connects through the proxy like any other request).
   try {{
-    var OrigRTC = window.RTCPeerConnection;
-    function BlockedRTC() {{
-      if (conf().blockWebrtc) {{
-        throw new DOMException('WebRTC is blocked by Muse Deck privacy isolation', 'NotAllowedError');
+    function BlockedWebTransport() {{
+      throw new DOMException('WebTransport is blocked by Muse Deck privacy isolation', 'NotAllowedError');
+    }}
+    if (window.WebTransport) window.WebTransport = BlockedWebTransport;
+  }} catch (e) {{}}
+  try {{
+    var stripDnsPrefetch = function (root) {{
+      if (!root || !root.querySelectorAll) return;
+      var links = root.querySelectorAll('link[rel~="dns-prefetch"]');
+      for (var i = 0; i < links.length; i++) links[i].remove();
+    }};
+    stripDnsPrefetch(document);
+    new MutationObserver(function (mutations) {{
+      for (var i = 0; i < mutations.length; i++) {{
+        var added = mutations[i].addedNodes;
+        for (var j = 0; j < added.length; j++) {{
+          var node = added[j];
+          if (node.tagName === 'LINK' && node.relList &&
+              node.relList.contains('dns-prefetch')) node.remove();
+          else stripDnsPrefetch(node);
+        }}
       }}
-      return new (Function.prototype.bind.apply(OrigRTC, [null].concat([].slice.call(arguments))))();
-    }}
-    if (OrigRTC) {{
-      BlockedRTC.prototype = OrigRTC.prototype;
-      window.RTCPeerConnection = BlockedRTC;
-      window.webkitRTCPeerConnection = BlockedRTC;
-    }}
+    }}).observe(document.documentElement, {{ childList: true, subtree: true }});
   }} catch (e) {{}}
 }})();"#,
-        config = config_json(eff)
+        config = config_json(eff),
+        key = config_key_hex(),
+        sha_js = include_str!("sha256_hmac.js"),
+        voice_js = include_str!("voice_tcp.js"),
     )
 }
 
@@ -1104,7 +1240,7 @@ mod tests {
         assert_eq!(eff.language.as_deref(), Some("en-US"));
         assert!(eff.source.contains("no VPN profile"));
         assert_eq!(eff.geolocation, "block");
-        assert!(eff.block_webrtc);
+        assert!(!eff.block_voice_call);
 
         // A selected profile with an unknown location never leaks the
         // system pair, even on Direct.
@@ -1164,17 +1300,70 @@ mod tests {
         assert!(script.contains("toDateString"));
         assert!(script.contains("toTimeString"));
         assert!(script.contains("RTCPeerConnection"));
+        // Proxy-bypass transports stay blocked/stripped on
+        // macOS/Linux, where no browser arg can disable them.
+        assert!(script.contains("BlockedWebTransport"));
+        assert!(script.contains("dns-prefetch"));
         assert!(script.contains("geolocation"));
         assert!(script.contains("location.reload()"));
         // No system timezone name is embedded when spoofing.
         assert!(!script.contains("Asia/Jakarta"));
         let update = update_script(&eff);
-        assert!(update.contains("__museDeckIsolation"));
+        assert!(update.contains("__museDeckApplyIsolation"));
+        assert!(!update.contains("localStorage"));
         assert!(update.contains("Asia/Singapore"));
+        // Voice lane: TCP-only wrapper + AEC + signed-config
+        // verification are embedded, conf is closure-locked.
+        assert!(script.contains("installVoiceTcp"));
+        assert!(script.contains("echoCancellation"));
+        assert!(script.contains("museDeckHmacSha256Hex"));
+        assert!(script.contains("__museDeckApplyIsolation"));
+        assert!(script.contains("\"blockVoiceCall\":false"));
+        assert!(!script.contains("blockWebrtc"));
     }
 
     #[test]
-    fn newer_generation_wins_over_stale_stored_config() {
+    fn legacy_block_webrtc_never_blocks_voice_call() {
+        // Stored by an older version where WebRTC was blocked by
+        // default: upgrading must not keep the call blocked.
+        let settings: IsolationSettings = serde_json::from_str(r#"{"blockWebrtc":true}"#).unwrap();
+        assert!(!settings.block_voice_call);
+        let clean = settings.sanitized();
+        assert!(!clean.block_voice_call);
+        assert_eq!(clean.legacy_block_webrtc, None);
+        // Reserialising drops the legacy field entirely.
+        let saved = serde_json::to_string(&clean).unwrap();
+        assert!(!saved.contains("blockWebrtc"), "{saved}");
+        assert!(saved.contains("\"blockVoiceCall\":false"), "{saved}");
+        // The explicit opt-out round-trips.
+        let settings: IsolationSettings =
+            serde_json::from_str(r#"{"blockVoiceCall":true}"#).unwrap();
+        assert!(settings.sanitized().block_voice_call);
+        // Default is voice on (TCP-only).
+        assert!(!IsolationSettings::default().block_voice_call);
+    }
+
+    #[test]
+    fn signed_config_verifies_and_tampering_fails() {
+        let settings = IsolationSettings {
+            block_voice_call: true,
+            ..IsolationSettings::default()
+        };
+        let eff = effective(&settings, &RoutePref::Vpn, None);
+        let envelope: serde_json::Value = serde_json::from_str(&signed_config_json(&eff)).unwrap();
+        let cfg = envelope["cfg"].as_str().unwrap();
+        let sig = envelope["sig"].as_str().unwrap();
+        assert!(cfg.contains("\"blockVoiceCall\":true"));
+        assert_eq!(sign_config(cfg), sig);
+        // A generation-plant weakening the block cannot re-sign.
+        let planted = cfg.replace("\"blockVoiceCall\":true", "\"blockVoiceCall\":false");
+        assert_ne!(sign_config(&planted), sig);
+        let planted_geo = cfg.replace("\"geolocation\":\"block\"", "\"geolocation\":\"system\"");
+        assert_ne!(sign_config(&planted_geo), sig);
+    }
+
+    #[test]
+    fn embedded_config_wins_at_boot_stored_envelope_ignored() {
         // v0.3.6 field bug: Tokyo profile active but the page kept
         // reporting Asia/Singapore from a stored config that
         // unconditionally overrode the embedded one.
@@ -1184,8 +1373,11 @@ mod tests {
         let sg_eff = effective(&settings, &RoutePref::Vpn, Some(&sg));
         let tokyo_eff = effective(&settings, &RoutePref::Vpn, Some(&tokyo));
         let gen_of = |script: &str| -> u64 {
-            let start = script.find("\"gen\":").unwrap() + 6;
-            script[start..]
+            // Update scripts carry the config inside a signed
+            // envelope string, so its quotes arrive escaped.
+            let unescaped = script.replace('\\', "");
+            let start = unescaped.find("\"gen\":").unwrap() + 6;
+            unescaped[start..]
                 .chars()
                 .take_while(|c| c.is_ascii_digit())
                 .collect::<String>()
@@ -1194,19 +1386,29 @@ mod tests {
         };
         let stored_sg = update_script(&sg_eff);
         let embedded_tokyo = init_script(&tokyo_eff);
-        // Stored SG config pushed before this webview existed has a
-        // lower generation than the embedded Tokyo config, so the
-        // init script's newer-wins rule keeps Tokyo.
         assert!(gen_of(&embedded_tokyo) > gen_of(&stored_sg));
-        assert!(embedded_tokyo.contains("stored.gen > (embedded.gen || 0)"));
-        // An update pushed after creation wins over the embedded one.
+        // Boot never reads a stored envelope (embedded wins
+        // always), so a captured signed pre-block envelope
+        // replayed through localStorage cannot win the boot
+        // window; updates are live applies only and are not
+        // written to page-readable storage.
+        assert!(!embedded_tokyo.contains("localStorage.getItem('__museDeckIsolation')"));
+        assert!(!embedded_tokyo.contains("stored.gen"));
+        assert!(!stored_sg.contains("localStorage.setItem"));
+        assert!(stored_sg.contains("__museDeckApplyIsolation"));
+        // An update pushed after creation has a newer generation
+        // and applies live over the embedded one.
         assert!(gen_of(&update_script(&tokyo_eff)) > gen_of(&embedded_tokyo));
-        // Reload rides in the same eval as the config write (no race).
+        // Reload rides in the same eval as the live apply.
         let atomic = update_and_reload_script(&tokyo_eff);
         assert!(atomic.find("Asia/Tokyo").unwrap() < atomic.find("location.reload()").unwrap());
-        // Reassert reloads once when the booted config is stale.
+        // Reassert is the authoritative live push after load:
+        // signed apply, no stored envelope, no reload (a reload
+        // would only boot the embedded config again).
         let reassert = reassert_script(&tokyo_eff);
-        assert!(reassert.contains("have.timezone !== want.timezone"));
-        assert!(reassert.contains("location.reload()"));
+        assert!(reassert.contains("__museDeckApplyIsolation"));
+        assert!(reassert.contains("Asia/Tokyo"));
+        assert!(!reassert.contains("localStorage"));
+        assert!(!reassert.contains("location.reload()"));
     }
 }

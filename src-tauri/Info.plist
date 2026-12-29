@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>NSMicrophoneUsageDescription</key>
+  <string>Muse Deck uses the microphone only when you start a voice call or dictation in your Muse account.</string>
+  <key>NSCameraUsageDescription</key>
+  <string>Muse Deck uses the camera only when you start a video call in your Muse account.</string>
+</dict>
+</plist>

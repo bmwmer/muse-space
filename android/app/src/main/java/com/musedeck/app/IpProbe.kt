@@ -61,8 +61,29 @@ object IpProbe {
     fun fetchPublicIp(
         timeoutMs: Int = 8_000,
         shouldContinue: () -> Boolean = { true }
+    ): String? = fetchFrom(ENDPOINTS, timeoutMs, shouldContinue)
+
+    /**
+     * IPv6-only counterpart, for the direct baseline: without a
+     * known real IPv6 address, an IPv6 address seen inside the
+     * WebView while connected cannot be told apart from a leak.
+     * Null when the connection has no IPv6 exit (the common
+     * case) — then any IPv6 seen while connected must come from
+     * the tunnel, and none at all means IPv6 is contained.
+     */
+    fun fetchPublicIpv6(
+        timeoutMs: Int = 5_000,
+        shouldContinue: () -> Boolean = { true }
+    ): String? = fetchFrom(
+        listOf("https://api6.ipify.org"), timeoutMs, shouldContinue
+    )?.takeIf { it.contains(':') }
+
+    private fun fetchFrom(
+        endpoints: List<String>,
+        timeoutMs: Int,
+        shouldContinue: () -> Boolean
     ): String? {
-        for (endpoint in ENDPOINTS) {
+        for (endpoint in endpoints) {
             if (!shouldContinue()) return null
             try {
                 val conn = URL(endpoint).openConnection() as HttpURLConnection

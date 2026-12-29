@@ -20,3 +20,10 @@ android/captures/
 *.keystore
 keystore.properties
 __pycache__/
+
+# Release artifacts downloaded into the repo root
+*.apk
+*.aab
+*.dmg
+*.AppImage
+SHA256SUMS.txt

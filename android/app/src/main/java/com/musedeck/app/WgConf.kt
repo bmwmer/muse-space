@@ -330,12 +330,62 @@ object WgConfParser {
     }
 
     /**
+     * DNS servers the runtime config may use: IP literals only.
+     *
+     * A hostname in the file's DNS line is a search domain to the
+     * WireGuard config parser, not a resolver, and loopback /
+     * unspecified addresses make VpnService.Builder.addDnsServer
+     * throw. Either shape would leave the tunnel with no DNS
+     * server at all, and Android then falls back to the default
+     * network's DNS servers — lookups for muse.ai would leave
+     * over the real connection while the IP probe still proves
+     * "connected". So non-resolver entries are dropped here and,
+     * when nothing usable remains, a public resolver is injected
+     * (its queries ride the full tunnel below, so it never sees
+     * the real IP). The family follows the interface address: an
+     * IPv6-only interface cannot source queries to an IPv4
+     * resolver.
+     */
+    private fun runtimeDnsServers(conf: WgConf): List<String> {
+        val usable = conf.iface.dns.filter { entry ->
+            isIp(entry) && !isLoopbackOrUnspecified(entry)
+        }
+        if (usable.isNotEmpty()) return usable
+        val hasIpv4Address = conf.iface.address.any { !it.contains(':') }
+        return listOf(
+            if (hasIpv4Address) "1.1.1.1" else "2606:4700:4700::1111"
+        )
+    }
+
+    private fun isLoopbackOrUnspecified(ip: String): Boolean {
+        val v = ip.trim().lowercase()
+        return v == "0.0.0.0" || v == "::" || v == "::1" ||
+            v.startsWith("127.")
+    }
+
+    /**
      * Bangun config runtime untuk GoBackend dari config terparse.
      *
      * Kunci per-app: `IncludedApplications` SELALU disuntikkan di sini dengan
      * package aplikasi ini saja, apa pun isi file asal (file yang membawa
-     * kunci itu sudah ditolak parser). Hasilnya: hanya trafik Muse Deck
+     * kunci itu sudah dibuang parser). Hasilnya: hanya trafik Muse Deck
      * yang masuk tunnel; IP aplikasi lain di HP tidak berubah.
+     *
+     * Routing scope is forced the same way, for the same reason:
+     * `AllowedIPs` is always the full tunnel in both families,
+     * whatever the file says. On Android (unlike the desktop
+     * SOCKS forwarder, where an unrouted destination simply
+     * fails) GoBackend turns AllowedIPs into VpnService routes
+     * and everything outside them leaves over the real
+     * connection. A split-tunnel file, a v4-only file whose
+     * interface also carries an IPv6 address/DNS, or the
+     * 0.0.0.0/1+128.0.0.0/1 spelling would let muse.ai bypass
+     * the tunnel — IPv6 first — while the IPv4 probe still
+     * proves an IP change and the overlay lifts. With both /0
+     * routes GoBackend also never calls allowFamily(), so no
+     * family can fall through to the underlying network; a
+     * provider without IPv6 exit simply blackholes IPv6 inside
+     * the tunnel, which is the fail-closed outcome.
      *
      * Return mengandung PrivateKey — hanya untuk Config.parse, jangan
      * ditampilkan/di-log/disimpan plain.
@@ -348,9 +398,7 @@ object WgConfParser {
         sb.appendLine("[Interface]")
         sb.appendLine("PrivateKey = ${conf.iface.privateKey}")
         sb.appendLine("Address = ${conf.iface.address.joinToString(", ")}")
-        if (conf.iface.dns.isNotEmpty()) {
-            sb.appendLine("DNS = ${conf.iface.dns.joinToString(", ")}")
-        }
+        sb.appendLine("DNS = ${runtimeDnsServers(conf).joinToString(", ")}")
         conf.iface.mtu?.let { sb.appendLine("MTU = $it") }
         conf.iface.listenPort?.let { sb.appendLine("ListenPort = $it") }
         sb.appendLine("IncludedApplications = $ownPackage")
@@ -358,7 +406,7 @@ object WgConfParser {
         sb.appendLine("[Peer]")
         sb.appendLine("PublicKey = ${conf.peer.publicKey}")
         conf.peer.presharedKey?.let { sb.appendLine("PresharedKey = $it") }
-        sb.appendLine("AllowedIPs = ${conf.peer.allowedIps.joinToString(", ")}")
+        sb.appendLine("AllowedIPs = 0.0.0.0/0, ::/0")
         sb.appendLine("Endpoint = ${conf.peer.endpoint.raw}")
         sb.appendLine("PersistentKeepalive = ${conf.peer.persistentKeepalive}")
         return sb.toString()

@@ -119,9 +119,11 @@ class UiLanguageTest {
                 UiLanguage.ENGLISH
             )
         )
-        // Pola tidak dikenal: detail jujur apa adanya, bukan generik.
+        // Pola tidak dikenal: TIDAK mentah — plain generik
+        // bahasa UI (detail teknis milik log, bukan dialog).
         assertEquals(
-            "sesuatu yang baru",
+            "Something went wrong. Try again; if it keeps " +
+                "happening, close and reopen the app.",
             localizeErrorMessage("sesuatu yang baru", UiLanguage.ENGLISH)
         )
         assertEquals(
@@ -132,6 +134,186 @@ class UiLanguageTest {
             "Alasan tidak dikenal.",
             localizeErrorMessage("", UiLanguage.INDONESIAN)
         )
+    }
+
+    @Test
+    fun `error tak dikenal jadi plain generik, tak pernah mentah`() {
+        val raw = "java.io.IOException: Unable to resolve host " +
+            "\"example.invalid\": No address associated with hostname"
+        val idGeneric = "Ada yang gagal. Coba lagi; kalau terus " +
+            "berulang, tutup lalu buka lagi aplikasinya."
+        val enGeneric = "Something went wrong. Try again; if it " +
+            "keeps happening, close and reopen the app."
+        assertEquals(
+            idGeneric,
+            localizeErrorMessage(raw, UiLanguage.INDONESIAN)
+        )
+        assertEquals(
+            enGeneric,
+            localizeErrorMessage(raw, UiLanguage.ENGLISH)
+        )
+        assertEquals(
+            enGeneric,
+            localizeErrorMessage("HTTP 500", UiLanguage.ENGLISH)
+        )
+        // Pesan plain VPN yang sudah dalam bahasa UI utuh saat
+        // render ulang, dan diterjemahkan bila bahasa berganti.
+        val droppedId = "Tunnel VPN putus. Trafik diblokir " +
+            "supaya IP asli tidak bocor. Klik Coba lagi, atau " +
+            "matikan VPN."
+        val droppedEn = "The VPN tunnel dropped. Traffic is " +
+            "blocked so your real IP does not leak. Tap Try " +
+            "again, or turn the VPN off."
+        assertEquals(
+            droppedId,
+            localizeErrorMessage(droppedId, UiLanguage.INDONESIAN)
+        )
+        assertEquals(
+            droppedEn,
+            localizeErrorMessage(droppedId, UiLanguage.ENGLISH)
+        )
+        assertEquals(
+            droppedId,
+            localizeErrorMessage(droppedEn, UiLanguage.INDONESIAN)
+        )
+        // Sisipan IP dipertahankan persis di kedua arah.
+        val ipId = "IP tidak berubah setelah tunnel naik " +
+            "(203.0.113.7). Trafik tetap diblokir. Periksa " +
+            "lokasi/port .conf, lalu Coba lagi atau matikan VPN."
+        assertEquals(
+            "The IP did not change after the tunnel came up " +
+                "(203.0.113.7). Traffic stays blocked. Check " +
+                "the .conf location/port, then Try again or " +
+                "turn the VPN off.",
+            localizeErrorMessage(ipId, UiLanguage.ENGLISH)
+        )
+        // Frame gagal-sambung + sebab generik: utuh se-bahasa,
+        // sebab ikut diterjemahkan saat bahasa berganti.
+        val failId = "Gagal menyambung. $idGeneric " +
+            "Trafik tetap diblokir."
+        assertEquals(
+            failId,
+            localizeErrorMessage(failId, UiLanguage.INDONESIAN)
+        )
+        assertEquals(
+            "Failed to connect. $enGeneric Traffic stays blocked.",
+            localizeErrorMessage(failId, UiLanguage.ENGLISH)
+        )
+        // Detail mentah di tengah pesan tunnel dibuang.
+        val tunnelRaw = "Tunnel gagal dinyalakan: " +
+            "java.lang.IllegalStateException: backend busy. " +
+            "Coba lagi, atau periksa apakah VPN aplikasi " +
+            "lain sedang aktif."
+        assertEquals(
+            "Tunnel gagal dinyalakan. Coba lagi, atau periksa " +
+                "apakah VPN aplikasi lain sedang aktif.",
+            localizeErrorMessage(tunnelRaw, UiLanguage.INDONESIAN)
+        )
+        assertEquals(
+            "The tunnel failed to start. Try again, or check " +
+                "whether another VPN app is currently active.",
+            localizeErrorMessage(tunnelRaw, UiLanguage.ENGLISH)
+        )
+    }
+
+    @Test
+    fun `tour memuat project room-supabase dan sisa token`() {
+        // 11 langkah first-run, 11 langkah yang-baru; sorotan
+        // tiap langkah menunjuk layar yang disebut teksnya.
+        assertEquals(11, TOUR_STEP_COUNT)
+        assertEquals(11, WHATS_NEW_STEP_COUNT)
+        assertEquals(
+            listOf(
+                TourTarget.CHAT_ROUTE,
+                TourTarget.ACCOUNTS_LIST,
+                TourTarget.ADD_ACCOUNT,
+                TourTarget.DECISION_CHIPS,
+                TourTarget.PROJECTS,
+                TourTarget.ROOM,
+                TourTarget.ACCOUNTS_LIST,
+                TourTarget.PRIVACY_VPN,
+                TourTarget.PRIVACY_ROUTE,
+                // Keep-alive: switch-nya sendiri di Setelan.
+                TourTarget.SETTINGS_KEEPALIVE,
+                TourTarget.SETTINGS
+            ),
+            (0 until TOUR_STEP_COUNT).map { firstRunTourTarget(it) }
+        )
+        assertEquals(
+            listOf(
+                TourTarget.CHAT_ROUTE,
+                // Mode tanpa VPN/proxy: baris ringkas di Chat.
+                TourTarget.CHAT_NO_VPN,
+                TourTarget.PROJECTS,
+                TourTarget.DECISION_CHIPS,
+                TourTarget.ACCOUNTS_LIST,
+                TourTarget.ROOM,
+                TourTarget.ACCOUNTS_LIST,
+                TourTarget.PRIVACY_ROUTE,
+                TourTarget.PRIVACY_ROUTE,
+                TourTarget.ACCOUNTS_LIST,
+                // Keep-alive: switch-nya sendiri di Setelan.
+                TourTarget.SETTINGS_KEEPALIVE
+            ),
+            (0 until WHATS_NEW_STEP_COUNT).map {
+                whatsNewTourTarget(it)
+            }
+        )
+        // Di luar rentang dijepit, tidak pernah crash.
+        assertEquals(TourTarget.CHAT_ROUTE, firstRunTourTarget(-3))
+        assertEquals(TourTarget.SETTINGS, firstRunTourTarget(99))
+        assertEquals(TourTarget.CHAT_ROUTE, whatsNewTourTarget(-1))
+        assertEquals(
+            TourTarget.SETTINGS_KEEPALIVE, whatsNewTourTarget(99)
+        )
+        // Pengguna yang sudah melihat tour 0.4.0/0.4.1
+        // melihat langkah baru (mode tanpa VPN/proxy)
+        // sekali lagi.
+        assertTrue(shouldShowWhatsNew(true, false, "0.4.0"))
+        assertTrue(shouldShowWhatsNew(true, false, "0.4.1"))
+    }
+
+    @Test
+    fun `replay per topik mengiris langkah existing`() {
+        // Setelan -> Ulangi tour per topik: irisan langkah
+        // tour pertama yang sama, indeks asli dipertahankan
+        // supaya sorotan menunjuk layar yang benar.
+        assertEquals(
+            listOf(5), tourTopicStepIndices(TourTopic.ROOM)
+        )
+        assertEquals(
+            listOf(4), tourTopicStepIndices(TourTopic.PROJECT)
+        )
+        assertEquals(
+            listOf(6), tourTopicStepIndices(TourTopic.TOKEN)
+        )
+        // Sorotan tiap irisan = layar yang disebut teksnya:
+        // Room tab Room, Project tab Project,
+        // sisa token di daftar Akun.
+        assertEquals(
+            TourTarget.ROOM,
+            firstRunTourTarget(
+                tourTopicStepIndices(TourTopic.ROOM).single()
+            )
+        )
+        assertEquals(
+            TourTarget.PROJECTS,
+            firstRunTourTarget(
+                tourTopicStepIndices(TourTopic.PROJECT).single()
+            )
+        )
+        assertEquals(
+            TourTarget.ACCOUNTS_LIST,
+            firstRunTourTarget(
+                tourTopicStepIndices(TourTopic.TOKEN).single()
+            )
+        )
+        // Semua indeks irisan valid di tour utuh, tanpa duplikat.
+        val all = TourTopic.entries.flatMap {
+            tourTopicStepIndices(it)
+        }
+        assertEquals(all.size, all.toSet().size)
+        assertTrue(all.all { it in 0 until TOUR_STEP_COUNT })
     }
 
     @Test

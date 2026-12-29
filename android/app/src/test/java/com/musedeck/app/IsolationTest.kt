@@ -96,19 +96,74 @@ class IsolationTest {
 
     @Test
     fun `script memuat zona bahasa dan blokir geo webrtc`() {
-        val script = isolationScript(EffectiveIsolation("Asia/Singapore", "en-SG"))
+        val script = isolationScript(
+            EffectiveIsolation("Asia/Singapore", "en-SG"),
+            voiceAllowed = true
+        )
         assertTrue(script.contains("'Asia/Singapore'"))
         assertTrue(script.contains("'en-SG'"))
         assertTrue(script.contains("getCurrentPosition"))
         assertTrue(script.contains("RTCPeerConnection"))
         assertTrue(script.contains("getTimezoneOffset"))
         // Mic/kamera: prompt (dialog native memutuskan), bukan denied
-        // palsu; geolocation tetap denied; RTC tetap diblokir walau
-        // mikrofon diizinkan (tidak ada IP leak lewat WebRTC).
+        // palsu; geolocation tetap denied.
         assertTrue(script.contains("'camera', 'microphone'"))
         assertTrue(script.contains("state: 'prompt'"))
         assertTrue(script.contains("'geolocation', 'notifications'"))
-        assertTrue(script.contains("window.RTCPeerConnection = BlockedRTC"))
+        // Voice lane: TCP-only wrapper + AEC, konstruktor terkunci
+        // defineProperty (non-writable, non-configurable) supaya
+        // halaman tidak bisa mengembalikan konstruktor asli.
+        assertTrue(script.contains("installVoiceTcp"))
+        assertTrue(script.contains("var VOICE_ALLOWED = true"))
+        assertTrue(script.contains("echoCancellation"))
+        assertTrue(script.contains("writable: false, configurable: false"))
+        assertTrue(script.contains("'webkitRTCPeerConnection'"))
+        // Default tanpa izin rute = fail-closed.
+        val blocked = isolationScript(
+            EffectiveIsolation("Asia/Singapore", "en-SG")
+        )
+        assertTrue(blocked.contains("var VOICE_ALLOWED = false"))
+    }
+
+    @Test
+    fun `panggilan hanya saat rute terbukti atau direct eksplisit`() {
+        // Tunnel terbukti: boleh. Belum terbukti: blokir.
+        assertTrue(
+            voiceCallAllowed(VpnStatus.CONNECTED, true, true, false)
+        )
+        assertEquals(
+            false,
+            voiceCallAllowed(VpnStatus.CONNECTED, true, false, false)
+        )
+        // Direct eksplisit (VPN tidak diinginkan): boleh.
+        assertTrue(
+            voiceCallAllowed(VpnStatus.DIRECT, false, false, false)
+        )
+        // Direct semu saat VPN diinginkan (startup): blokir.
+        assertEquals(
+            false,
+            voiceCallAllowed(VpnStatus.DIRECT, true, false, false)
+        )
+        // Connecting/failed selalu blokir.
+        assertEquals(
+            false,
+            voiceCallAllowed(VpnStatus.CONNECTING, true, true, false)
+        )
+        assertEquals(
+            false,
+            voiceCallAllowed(VpnStatus.FAILED, true, true, false)
+        )
+        // Blokir penuh user menang di semua keadaan.
+        assertEquals(
+            false,
+            voiceCallAllowed(VpnStatus.CONNECTED, true, true, true)
+        )
+        assertEquals(
+            false,
+            voiceCallAllowed(VpnStatus.DIRECT, false, false, true)
+        )
+        // Default setting: panggilan nyala (TCP-only).
+        assertEquals(false, IsolationSettings().blockVoiceCall)
     }
 
     @Test
@@ -126,6 +181,22 @@ class IsolationTest {
         assertTrue(script.contains("Date.prototype.toTimeString"))
         assertTrue(script.contains("Date.prototype.toDateString"))
         assertTrue(script.contains("Date.prototype.toLocaleString"))
+    }
+
+    @Test
+    fun `script getter lokal Date ikut zona target bukan sistem`() {
+        val script = isolationScript(
+            EffectiveIsolation("America/New_York", "en-US")
+        )
+        // getHours dkk bawaan membaca zona sistem: halaman bisa
+        // membandingkannya dengan getUTCHours dan zona asli bocor.
+        for (name in listOf(
+            "getFullYear", "getMonth", "getDate", "getDay",
+            "getHours", "getMinutes", "getSeconds", "getYear"
+        )) {
+            assertTrue(name, script.contains(name))
+        }
+        assertTrue(script.contains("numericParts(this)"))
     }
 
     @Test

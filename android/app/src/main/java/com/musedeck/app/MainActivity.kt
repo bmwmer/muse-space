@@ -3,10 +3,16 @@ package com.musedeck.app
 import android.Manifest
 import android.annotation.SuppressLint
 import android.app.AlertDialog
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.ContentValues
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.content.pm.ShortcutInfo
+import android.content.pm.ShortcutManager
+import android.graphics.drawable.Icon
 import android.content.res.Configuration
+import android.graphics.BitmapFactory
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.ColorDrawable
@@ -22,6 +28,7 @@ import android.os.Handler
 import android.os.Looper
 import android.provider.DocumentsContract
 import android.provider.MediaStore
+import android.provider.OpenableColumns
 import android.util.Base64
 import android.provider.Settings
 import android.view.Gravity
@@ -44,16 +51,20 @@ import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.BaseAdapter
 import android.widget.Button
+import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ListView
+import android.widget.MediaController
 import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.SectionIndexer
 import android.widget.TextView
 import android.widget.Toast
+import android.widget.VideoView
 import androidx.core.net.toUri
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
@@ -64,6 +75,8 @@ import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.webkit.ProfileStore
 import androidx.webkit.ScriptHandler
+import androidx.webkit.ServiceWorkerClientCompat
+import androidx.webkit.ServiceWorkerControllerCompat
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
 import java.io.ByteArrayInputStream
@@ -82,6 +95,8 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
+import org.json.JSONArray
+import org.json.JSONObject
 import kotlin.coroutines.resume
 
 /**
@@ -102,6 +117,14 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
     // mengubah yang dilihat website.
     private var uiLang: UiLanguage = UiLanguage.ENGLISH
     private var mainUiStarted = false
+    // Home-screen shortcut target tapped before the main UI was
+    // ready (cold start / onboarding): applied in startMainUi.
+    private var pendingShortcutAccountId: String? = null
+    private var pendingInviteLink: String? = null
+    // Room notification tapped before the main UI was ready
+    // (cold start / onboarding): applied in startMainUi.
+    private var pendingRoomSlug: String? = null
+    private var pendingRoomDmPeer: String? = null
 
     /** Teks UI dalam bahasa terpilih: s(Bahasa Indonesia, English). */
     private fun s(id: String, en: String): String =
@@ -142,9 +165,213 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
         }
         store.saveAccounts(snapshot)
     }
+    // Simpan-tunda khusus pindah akun: saveAccounts +
+    // activeAccountId adalah commit() sinkron ke disk, dan
+    // rotasi antar-akun membayarnya tiap pindah di main
+    // thread. Tulisnya digabung ~800ms sesudah rotasi tenang;
+    // onPause flush sinkron. Mati mendadak di jendela itu
+    // hanya mengembalikan akun aktif terakhir, bukan data akun.
+    private var switchSavePending = false
+    private val switchSaveRunnable = Runnable {
+        switchSavePending = false
+        saveAccounts()
+        store.activeAccountId = activeAccountId
+    }
+
+    private fun scheduleSwitchSave() {
+        switchSavePending = true
+        mainHandler.removeCallbacks(switchSaveRunnable)
+        mainHandler.postDelayed(switchSaveRunnable, 800)
+    }
+
+    private fun flushSwitchSave() {
+        if (!switchSavePending) return
+        mainHandler.removeCallbacks(switchSaveRunnable)
+        switchSaveRunnable.run()
+    }
+
+    /** Simpan folder/project + keanggotaan folder akun. */
+    private fun saveOrganize() {
+        store.saveFolders(folders)
+        store.saveProjects(projects)
+        saveAccounts()
+    }
+
+    /** Salinan dalam keadaan organize untuk Urungkan. */
+    private data class OrganizeCapture(
+        val folders: List<AccountFolder>,
+        val projects: List<Project>,
+        val membership: Map<String, String?>
+    )
+
+    private fun captureOrganize(): OrganizeCapture =
+        OrganizeCapture(
+            folders.map { it.copy() },
+            projects.map { project ->
+                Project(
+                    project.id, project.name, project.collapsed,
+                    // Salinan dalam: label/catatan tidak boleh
+                    // berbagi list dengan keadaan hidup, atau
+                    // Urungkan mengembalikan yang sudah berubah.
+                    project.chats.map {
+                        it.copy(tags = it.tags.toMutableList())
+                    }.toMutableList(),
+                    project.decisions.map { it.copy() }
+                        .toMutableList()
+                )
+            },
+            accounts.associate { it.id to it.folderId }
+        )
+
+    private fun restoreOrganize(capture: OrganizeCapture) {
+        folders = capture.folders.map { it.copy() }.toMutableList()
+        projects = capture.projects.map { project ->
+            Project(
+                project.id, project.name, project.collapsed,
+                project.chats.map {
+                    it.copy(tags = it.tags.toMutableList())
+                }.toMutableList(),
+                project.decisions.map { it.copy() }.toMutableList()
+            )
+        }.toMutableList()
+        accounts.forEach {
+            it.folderId = capture.membership[it.id]
+        }
+        saveOrganize()
+        renderAccounts()
+        toast(s("Sudah diurungkan.", "Undone."))
+    }
+
+    /** Bar Urungkan (toast Android tidak bisa diklik): teks +
+     *  tombol Urungkan + tutup, hilang sendiri. Tampil di layar
+     *  Akun DAN Project — menghapus project dari layar Project
+     *  tidak boleh menyembunyikan Urungkannya di layar Akun. */
+    private fun showUndoBar(
+        text: String,
+        capture: OrganizeCapture
+    ) {
+        hubUndoText?.text = text
+        projectsUndoText?.text = text
+        hubUndoAction = { restoreOrganize(capture) }
+        hubUndoBar?.visibility = View.VISIBLE
+        projectsUndoBar?.visibility = View.VISIBLE
+        hubUndoBar?.announceForAccessibility(text)
+        // Generation guard: a second delete within the window
+        // replaces the undo; the first timer must not hide the
+        // second bar early.
+        val generation = ++hubUndoGeneration
+        mainHandler.postDelayed({
+            if (generation == hubUndoGeneration &&
+                hubUndoAction != null
+            ) {
+                hideUndoBars()
+                hubUndoAction = null
+            }
+        }, 9000)
+    }
+
+    private fun hideUndoBars() {
+        hubUndoBar?.visibility = View.GONE
+        projectsUndoBar?.visibility = View.GONE
+    }
+
+    /** Bangun satu bar Urungkan; dipakai layar Akun + Project. */
+    private fun buildUndoBar(
+        onText: (TextView) -> Unit
+    ): LinearLayout {
+        val text = label("", 14f).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f
+            )
+            isSingleLine = false
+            ellipsize = null
+        }
+        onText(text)
+        return LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = roundedBg(fillControl, 10)
+            setPadding(dp(12), dp(6), dp(6), dp(6))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(8) }
+            visibility = View.GONE
+            addView(text)
+            addView(smallButton(s("Urungkan", "Undo")) {
+                val action = hubUndoAction
+                hubUndoAction = null
+                hideUndoBars()
+                action?.invoke()
+            }.apply {
+                minHeight = dp(44)
+                contentDescription = s(
+                    "Urungkan perubahan terakhir",
+                    "Undo the last change"
+                )
+            })
+            addView(smallButton("×") {
+                hubUndoAction = null
+                hideUndoBars()
+            }.apply {
+                minHeight = dp(44)
+                minWidth = dp(44)
+                contentDescription = s("Tutup", "Dismiss")
+            })
+        }
+    }
+
     private var profiles = mutableListOf<VpnProfile>()
+    // Folder akun + project side chat (Organize.kt). Urutan
+    // daftar = urutan tampil; lipat tersimpan per folder/project.
+    private var folders = mutableListOf<AccountFolder>()
+    private var projects = mutableListOf<Project>()
+    // Chat tersimpan yang menunggu rute tidak terblokir
+    // (fail-closed: tidak dimuat sebelum rute terbukti aman).
+    private var pendingChatUrl: Pair<String, String>? = null
+
+    /**
+     * Satu pelacakan "side chat baru" yang sedang jalan (hanya
+     * di memori, seperti desktop): akun dibuka ke halaman chat
+     * baru muse.ai, URL WebView-nya di-poll, dan chat yang
+     * tercipta didaftarkan ke project sendiri. Restart app =
+     * tidak ada yang dilacak; banner tidak boleh mengklaim
+     * pelacakan mati.
+     */
+    private class NewChatTracking(
+        val id: String,
+        val projectId: String,
+        val projectName: String,
+        val accountId: String,
+        val accountName: String,
+        val title: String,
+        val expiresAtMs: Long,
+        val baseline: MutableList<String>,
+        var settleUntilMs: Long,
+        var newChatLoadPending: Boolean
+    ) {
+        var candidateUrl: String? = null
+        var candidateCount: Int = 0
+        var signInSeen: Boolean = false
+    }
+
+    private var newChatTracking: NewChatTracking? = null
+    // Banner pelacakan tampil di Chat (tempat pesan pertama
+    // dikirim) dan di Project; sesudah tertangkap/timeout ia
+    // berubah jadi tawaran Urungkan / Tempel link sebentar.
+    private var trackingBanners = mutableListOf<LinearLayout>()
+    private var trackingBannerTexts = mutableListOf<TextView>()
+    private var trackingBannerButtons = mutableListOf<Button>()
+    private var trackingBannerAction: (() -> Unit)? = null
+    private var trackingBannerToken: Int = 0
     private var activeAccountId: String? = null
     private val webViews = mutableMapOf<String, WebView>()
+    // WebView yang sedang onPause() (lepas container / aplikasi
+    // di latar). Set ini menjaga pasangan pause/resume tetap
+    // seimbang: pause dua kali atau resume yang tidak pernah
+    // pause tidak terjadi, dan yang terlepas tidak ikut resume
+    // saat aplikasi kembali ke depan.
+    private val pausedWebViews = mutableSetOf<WebView>()
     private var multiProfileSupported = false
 
     @Volatile
@@ -157,6 +384,17 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
     @Volatile
     private var intentionalStopAtMs = 0L
     private var lastDirectIp: String? = null
+
+    // Direct IPv6 baseline captured beside lastDirectIp before
+    // the tunnel comes up, so the in-WebView leak probe can tell
+    // a tunnel IPv6 from the real one. known=false until a
+    // baseline probe has actually run (a null address with
+    // known=true means the direct connection has no IPv6 exit).
+    @Volatile
+    private var lastDirectIpv6: String? = null
+
+    @Volatile
+    private var directIpv6BaselineKnown = false
     private var vpnWasFailed = false
     private var pendingConnectProfile: VpnProfile? = null
     private var filePathCallback: ValueCallback<Array<Uri>>? = null
@@ -178,6 +416,7 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
     // sendiri (parameter share), bukan bendera global: download lain
     // yang selesai duluan tidak boleh ikut ter-share.
     @Volatile private var lastProgressNotifyMs = 0L
+    @Volatile private var lastDownloadMenuMs = 0L
     private val downloadNameHandlers =
         mutableMapOf<WebView, ScriptHandler>()
     private var testNoHome = false
@@ -193,17 +432,60 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
     private var testArtifact = false
     private val isolationHandlers = mutableMapOf<WebView, ScriptHandler>()
     private val appliedIsolationScript = mutableMapOf<WebView, String>()
+    // Keadaan jalur panggilan suara terakhir yang dipasang ke
+    // halaman: transisi boleh->diblokir atau ganti rute menutup
+    // panggilan yang sedang jalan (refreshIsolation).
+    private var lastVoiceAllowed: Boolean? = null
+    private var lastVoiceRouteKey: String? = null
+    private val autoApproveHandlers =
+        mutableMapOf<WebView, ScriptHandler>()
+    // Auto-approve: kartu menunggu pilihan percaya, kartu yang
+    // sudah di-auto-klik sesi ini (sekali per kartu), klik yang
+    // disetujui Kotlin dan menunggu konfirmasi halaman, log klik.
+    private val pendingAutoApprove = mutableListOf<PendingApprovalCard>()
+    private val clickedAutoApprove =
+        mutableSetOf<Pair<String, String>>()
+    private class ApprovedAutoApproveClick(
+        val card: PendingApprovalCard,
+        val matchedBy: AutoApproveMatchedBy,
+        val expiresMs: Long
+    )
+    private val approvedAutoApprove =
+        mutableMapOf<Pair<String, String>, ApprovedAutoApproveClick>()
+    private var autoApproveLog: MutableList<AutoApproveLogEntry> =
+        mutableListOf()
+    private var hubPendingContainer: LinearLayout? = null
+    private var hubPendingScroll: ScrollView? = null
+    private var lastHubPendingSig: String = ""
 
-    // Views + navigasi bawah 5 tab (Chat/Akun/File/Privasi/
-    // Setelan). Tidak ada drawer lagi: tiap tab layar penuh,
-    // chat tetap hidup di belakang tab lain.
-    private enum class DeckTab { CHAT, ACCOUNTS, FILES, PRIVACY, SETTINGS }
+    // Views + navigasi bawah 6 tab (Chat/Akun/Project/Room/
+    // Privasi/Setelan; File di Setelan > Unduhan & folder).
+    // Tidak ada drawer lagi: tiap tab layar
+    // penuh, chat tetap hidup di belakang tab lain. Project
+    // menu sendiri, keluar dari daftar Akun (folder tetap di
+    // Akun) — sama seperti halaman Project desktop.
+    private enum class DeckTab {
+        CHAT, ACCOUNTS, PROJECTS, ROOM, FILES, PRIVACY, SETTINGS
+    }
     private var currentTab: DeckTab = DeckTab.CHAT
     private var chatPage: LinearLayout? = null
     private var accountsPage: LinearLayout? = null
+    private var projectsPage: LinearLayout? = null
     private var filesPage: ScrollView? = null
+    private var roomPageHost: FrameLayout? = null
     private var privacyPage: ScrollView? = null
     private var settingsPage: ScrollView? = null
+    // Keep-alive switch on the Settings page (synced on resume:
+    // the notification Stop action can turn it off externally).
+    private var keepAliveSwitch: SwitchCompat? = null
+    private var suppressKeepAliveSwitch = false
+    // Confirmed-start tracking: a toggle-on / launch retry is
+    // only settled when the foreground service reports that
+    // startForeground actually succeeded (or failed / timed
+    // out). The attempt id invalidates stale timeouts after a
+    // toggle-off/on cycle.
+    private var keepAliveStartPending = false
+    private var keepAliveStartAttempt = 0
     private val navItems = mutableMapOf<DeckTab, FrameLayout>()
     private val navIcons = mutableMapOf<DeckTab, TextView>()
     private var navRail: LinearLayout? = null
@@ -213,6 +495,7 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
     private val navRailHideRunnable = Runnable { setNavRailOpen(false) }
     private val navLabels = mutableMapOf<DeckTab, TextView>()
     private var accountsBadge: TextView? = null
+    private var projectsBadge: TextView? = null
     private var activeAvatar: TextView? = null
     private lateinit var activeAccountLabel: TextView
     private var routeChip: TextView? = null
@@ -225,9 +508,23 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
     // butuh list recycle + cari/filter + grup PIN/A-Z.
     private var hubAdapter: HubAdapter? = null
     private var hubListView: ListView? = null
+    // "No VPN/proxy mode" toggles: a card pinned at the top of
+    // the Accounts screen plus a compact row under the route
+    // chip on the main Chat tab. Both positions are derived
+    // from vpnState (see DirectMode.kt), never stored
+    // separately, and both run the same confirm/restore flow.
+    private var noVpnSwitch: SwitchCompat? = null
+    private var noVpnDesc: TextView? = null
+    private var chatNoVpnRow: LinearLayout? = null
+    private var chatNoVpnSwitch: SwitchCompat? = null
+    // One confirm dialog at a time: rapid taps must not stack
+    // dialogs or go direct twice.
+    private var noVpnConfirmShowing: Boolean = false
     private var hubChipsRow: LinearLayout? = null
     private var hubTitleText: TextView? = null
     private var hubEmptyText: TextView? = null
+    private var hubSearchInput: EditText? = null
+    private var hubClearButton: Button? = null
     private var hubInboxNote: TextView? = null
     private var hubBulkSleepButton: Button? = null
     private var hubBulkWakeButton: Button? = null
@@ -237,36 +534,50 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
     private var hubRefreshRunning = false
     private var hubRefreshSeq = 0L
     private var hubActivityFooter: LinearLayout? = null
+    private var hubUndoBar: LinearLayout? = null
+    private var hubUndoText: TextView? = null
+    private var hubUndoAction: (() -> Unit)? = null
+    private var hubUndoGeneration: Int = 0
     private var hubQuery: String = ""
+    // Layar Project full-screen: daftar recycle project + chat
+    // tersimpan + cari sendiri (terpisah dari cari Akun).
+    private var projectsAdapter: HubAdapter? = null
+    private var projectsTitleText: TextView? = null
+    private var projectsEmptyText: TextView? = null
+    private var projectsClearSearchButton: Button? = null
+    private var projectsSearchInput: EditText? = null
+    private var projectsUndoBar: LinearLayout? = null
+    private var projectsUndoText: TextView? = null
+    private var projectsQuery: String = ""
+    // Filter label/status layar Project; "" = semua.
+    private var projectsTagFilter: String = ""
+    private var projectsStatusFilter: String = ""
+    private var projectsFiltersRow: LinearLayout? = null
+    private val expandedDecisions = mutableSetOf<String>()
     private var hubFilter: HubFilter = HubFilter.ALL
     private var hubSort: HubSort = HubSort.NAME_ASC
     private val agentTracker = AgentTracker()
     private var activityLog: List<ActivityEntry> = emptyList()
     private var activityResumed: Boolean = false
     private var agentProbeCursor: Int = 0
-    /**
-     * Auto-approve (opt-in, bawaan mati): klik tombol setujui di halaman
-     * akun yang bangun. Cursor round-robin supaya 50 akun tidak
-     * ditembak JS serentak.
-     */
-    private var autoApproveEnabled: Boolean = false
-    private var autoApproveCursor: Int = 0
-    /** Jendela bergulir approval otomatis per akun (memori saja). */
-    private val autoApproveWindows =
-        mutableMapOf<String, AutoApprove.ApprovalWindow>()
-    /** Waktu scan terakhir per akun (throttle akun non-prioritas). */
-    private val lastAutoApproveScanMs = mutableMapOf<String, Long>()
-    /** Id akun yang auto-approve-nya dimatikan khusus profil itu (Chat ⋮). */
-    private val autoApproveOffAccounts = mutableSetOf<String>()
-    /** Jumlah scan ulang otomatis sesudah kartu approval terlipat dibuka. */
-    private val autoApproveOpenedRetries = mutableMapOf<String, Int>()
     private var tourMode: TourMode = TourMode.FIRST_RUN
     private var pendingWhatsNew: Boolean = false
+    // Papan pengumuman v0.5.3: paksa tampil tiap aplikasi dibuka,
+    // tanpa penanda "sudah dilihat" — tutup hanya untuk sesi ini,
+    // tombol ✨ di header Chat membukanya lagi (AnnouncementBoard.kt).
+    private var announcementDialog: AlertDialog? = null
+    private var pendingAnnouncementAfterTour: Boolean = false
+    private var announcementRebuildDismiss: Boolean = false
 
     private enum class TourMode { FIRST_RUN, REPLAY, WHATS_NEW }
     private var rootFrame: FrameLayout? = null
     private var tourOverlay: FrameLayout? = null
     private var tourStepIndex = 0
+    // Replay per topik dari Setelan: indeks ASLI langkah tour
+    // pertama yang diiris (Room/Project/Token). Null = tour
+    // utuh. Indeks asli dipertahankan supaya sorotan tetap
+    // menunjuk layar langkah itu, bukan langkah 0.
+    private var tourStepIndices: List<Int>? = null
     private var tourOnDone: (() -> Unit)? = null
     private var tourHighlighted: Pair<View, Drawable?>? = null
     private lateinit var statusText: TextView
@@ -321,9 +632,16 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
     private val hairline
         get() = if (night) Color.argb(36, 255, 255, 255) else Color.argb(20, 0, 0, 0)
     private val fillControl get() = Color.argb(31, 120, 120, 128)
-    private val success get() = Color.parseColor("#34c759")
-    private val danger get() = Color.parseColor("#ff3b30")
-    private val warning get() = Color.parseColor("#ff9500")
+    // Text-safe variants: the bright Apple hues fail contrast
+    // as small text on the light canvas (warning 2.0:1, danger
+    // 3.3:1), so light mode uses darker shades; night keeps the
+    // bright ones (contrast > 5:1 on black).
+    private val success
+        get() = Color.parseColor(if (night) "#34c759" else "#1d7a4f")
+    private val danger
+        get() = Color.parseColor(if (night) "#ff3b30" else "#d70015")
+    private val warning
+        get() = Color.parseColor(if (night) "#ff9500" else "#b25000")
 
     private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
 
@@ -341,49 +659,73 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
         registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
             val profile = pendingConnectProfile
             pendingConnectProfile = null
-            if (result.resultCode == RESULT_OK && profile != null) {
-                connectVpn(profile)
-            } else if (result.resultCode == RESULT_OK &&
-                store.vpnDesiredOn
-            ) {
-                // Proses mati selagi dialog izin tampil: profil yang
-                // menunggu hilang dari memori, tapi izin DIBERIKAN dan
-                // keinginan VPN tercatat. Jangan jatuh ke direct
-                // (fail-open) — sambungkan profil terpilih lagi.
-                val selected = profiles.firstOrNull {
-                    it.id == store.selectedProfileId
-                } ?: profiles.firstOrNull()
-                if (selected != null) {
-                    store.selectedProfileId = selected.id
-                    connectVpn(selected)
-                } else {
-                    dispatch(VpnEvent.ConnectStart("", "", lastDirectIp))
-                    dispatch(
-                        VpnEvent.ConnectFail(
-                            s(
-                                "Profil VPN terpilih tidak ditemukan. " +
-                                    "Trafik diblokir supaya IP asli " +
-                                    "tidak bocor. Impor profil .conf, " +
-                                    "atau matikan VPN.",
-                                "The selected VPN profile was not " +
-                                    "found. Traffic is blocked so your " +
-                                    "real IP does not leak. Import a " +
-                                    ".conf profile, or turn the VPN off."
+            // The result is judged against the CURRENT desire
+            // and status, not the moment the dialog launched:
+            // an explicit Direct choice made while consent was
+            // pending (toggle/Privacy switch/overlay, which
+            // clear the pending profile) wins over a late
+            // grant, and a late denial changes nothing either.
+            when (vpnConsentOutcome(
+                consentGranted = result.resultCode == RESULT_OK,
+                hasPendingProfile = profile != null,
+                vpnDesiredOn = store.vpnDesiredOn,
+                status = vpnState.status
+            )) {
+                VpnConsentOutcome.IGNORE_STALE -> Unit
+                VpnConsentOutcome.CONNECT_PENDING ->
+                    connectVpn(profile!!)
+                VpnConsentOutcome.RECOVER_SELECTED -> {
+                    // Proses mati selagi dialog izin tampil:
+                    // profil yang menunggu hilang dari memori,
+                    // tapi izin DIBERIKAN dan keinginan VPN
+                    // tercatat. Jangan jatuh ke direct
+                    // (fail-open) — sambungkan profil terpilih
+                    // lagi.
+                    val selected = profiles.firstOrNull {
+                        it.id == store.selectedProfileId
+                    } ?: profiles.firstOrNull()
+                    if (selected != null) {
+                        store.selectedProfileId = selected.id
+                        connectVpn(selected)
+                    } else {
+                        dispatch(
+                            VpnEvent.ConnectStart("", "", lastDirectIp)
+                        )
+                        dispatch(
+                            VpnEvent.ConnectFail(
+                                s(
+                                    "Profil VPN terpilih tidak " +
+                                        "ditemukan. Trafik diblokir " +
+                                        "supaya IP asli tidak " +
+                                        "bocor. Impor profil .conf, " +
+                                        "atau matikan VPN.",
+                                    "The selected VPN profile was " +
+                                        "not found. Traffic is " +
+                                        "blocked so your real IP " +
+                                        "does not leak. Import a " +
+                                        ".conf profile, or turn " +
+                                        "the VPN off."
+                                )
                             )
                         )
+                        renderState()
+                    }
+                }
+                VpnConsentOutcome.GO_DIRECT -> {
+                    // Consent denied goes through the same
+                    // GoDirect path as every other direct
+                    // transition, so the previous profile is
+                    // remembered for restore and the no-VPN
+                    // toggles derive ON.
+                    onToggleOff()
+                    toast(
+                        s(
+                            "Izin VPN tidak diberikan. VPN tetap mati.",
+                            "VPN permission was not granted. " +
+                                "The VPN stays off."
+                        )
                     )
-                    renderState()
                 }
-            } else {
-                store.vpnDesiredOn = false
-                dispatch(VpnEvent.GoDirect(lastDirectIp))
-                vpnIo.execute {
-                    intentionalStopAtMs = System.currentTimeMillis()
-                    tunnelManager.stop()
-                }
-                toast(s("Izin VPN tidak diberikan. VPN tetap mati.",
-                    "VPN permission was not granted. The VPN stays off."))
-                renderState()
             }
         }
 
@@ -391,6 +733,378 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
         registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
             if (uri != null) importConf(uri)
         }
+
+    // Room media picker (SAF): the open RoomPage handles the result.
+    // Process death while the picker is open recreates the activity
+    // with no RoomPage: say so instead of silently dropping the pick.
+    private var activeRoomPage: RoomPage? = null
+    private val roomMediaLauncher =
+        registerForActivityResult(
+            ActivityResultContracts.OpenMultipleDocuments()
+        ) { uris ->
+            if (uris.isNotEmpty()) {
+                val page = activeRoomPage
+                if (page != null) {
+                    page.onMediaPicked(uris)
+                } else {
+                    toastRoomPickLost()
+                }
+            }
+        }
+
+    // Room invite .txt/.env save (SAF): the token lives only in
+    // the chosen file, never in a visible field. The pending
+    // content is persisted ENCRYPTED (see persistPendingRoomFileSave)
+    // so process death in the picker cannot lose it: the result
+    // below still writes the file even with no RoomPage alive.
+    private val roomInviteSaveLauncher =
+        registerForActivityResult(
+            ActivityResultContracts.CreateDocument("text/plain")
+        ) { uri -> onRoomFileSaveResult(uri) }
+
+    // Room chat export .json save (SAF).
+    private val roomExportSaveLauncher =
+        registerForActivityResult(
+            ActivityResultContracts.CreateDocument("application/json")
+        ) { uri -> onRoomFileSaveResult(uri) }
+
+    // Room chat export .md save (SAF).
+    private val roomExportMdSaveLauncher =
+        registerForActivityResult(
+            ActivityResultContracts.CreateDocument("text/markdown")
+        ) { uri -> onRoomFileSaveResult(uri) }
+
+    // Room chat import picker (SAF): a previous export .json.
+    private val roomImportLauncher =
+        registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+            if (uri != null) {
+                val page = activeRoomPage
+                if (page != null) {
+                    page.onChatImportPicked(uri)
+                } else {
+                    toastRoomPickLost()
+                }
+            }
+        }
+
+    // Room attachment download (SAF CreateDocument): tapping
+    // Unduh/Simpan on a live attachment card opens the system
+    // location picker (desktop save-dialog parity) instead of
+    // silently writing to the download folder. The bytes are
+    // already fetched+verified into the preview cache before
+    // the picker opens, so cancelling saves nothing anywhere
+    // user-visible and a failed fetch never leaves an empty
+    // chosen file behind. Mime is */* because one launcher
+    // serves every attachment kind; the suggested name (with
+    // its real extension) is passed at launch.
+    private var pendingAttachmentName: String = ""
+    private var pendingAttachmentPath: String = ""
+    private var pendingAttachmentMime: String = ""
+    private val roomAttachmentSaveLauncher =
+        registerForActivityResult(
+            ActivityResultContracts.CreateDocument("*/*")
+        ) { uri -> onAttachmentSaveResult(uri) }
+
+    private fun persistPendingAttachmentSave() {
+        getSharedPreferences("roomchat", MODE_PRIVATE).edit()
+            .putString("pending_attach_name", pendingAttachmentName)
+            .putString("pending_attach_path", pendingAttachmentPath)
+            .putString("pending_attach_mime", pendingAttachmentMime)
+            .commit()
+    }
+
+    private fun clearPendingAttachmentSave() {
+        pendingAttachmentName = ""
+        pendingAttachmentPath = ""
+        pendingAttachmentMime = ""
+        getSharedPreferences("roomchat", MODE_PRIVATE).edit()
+            .remove("pending_attach_name")
+            .remove("pending_attach_path")
+            .remove("pending_attach_mime")
+            .commit()
+    }
+
+    /** Pending attachment save, memory first, prefs after death. */
+    private fun takePendingAttachmentSave():
+        Triple<String, String, String>? {
+        if (pendingAttachmentPath.isNotEmpty()) {
+            val pending = Triple(
+                pendingAttachmentName,
+                pendingAttachmentPath,
+                pendingAttachmentMime
+            )
+            clearPendingAttachmentSave()
+            return pending
+        }
+        val prefs = getSharedPreferences("roomchat", MODE_PRIVATE)
+        val path = prefs.getString("pending_attach_path", null)
+            ?: return null
+        val pending = Triple(
+            prefs.getString("pending_attach_name", "").orEmpty(),
+            path,
+            prefs.getString("pending_attach_mime", "").orEmpty()
+        )
+        clearPendingAttachmentSave()
+        return pending
+    }
+
+    private fun onAttachmentSaveResult(uri: Uri?) {
+        val pending = takePendingAttachmentSave()
+        val name = pending?.first.orEmpty()
+            .ifEmpty { s("lampiran", "the attachment") }
+        if (uri == null) {
+            // Honest cancel: nothing was written to any folder.
+            toast(
+                s(
+                    "Unduh dibatalkan — $name tidak disimpan.",
+                    "Download cancelled — $name was not saved."
+                )
+            )
+            return
+        }
+        val cacheFile = pending?.second?.let { File(it) }
+        val mime = pending?.third.orEmpty()
+            .ifEmpty { "application/octet-stream" }
+        val actualName = safDisplayName(uri)
+            ?.takeIf { it.isNotBlank() } ?: name
+        val location = s(
+            "folder yang kamu pilih",
+            "the folder you chose"
+        )
+        io.execute {
+            var failure: String? = null
+            try {
+                if (cacheFile == null || !cacheFile.exists() ||
+                    cacheFile.length() <= 0
+                ) {
+                    throw IllegalStateException(
+                        s(
+                            "isi lampiran sudah tidak ada di cache",
+                            "the attachment bytes are gone from cache"
+                        )
+                    )
+                }
+                contentResolver.openOutputStream(uri)?.use { out ->
+                    cacheFile.inputStream().use { input ->
+                        input.copyTo(out)
+                    }
+                } ?: throw IllegalStateException(
+                    "openOutputStream null"
+                )
+            } catch (e: Exception) {
+                failure = e.message
+                // Never leave the empty/partial document the
+                // picker created at the chosen location.
+                try {
+                    DocumentsContract.deleteDocument(
+                        contentResolver, uri
+                    )
+                } catch (_: Exception) {
+                }
+            }
+            val failText = failure
+            runOnUiThread {
+                if (failText == null) {
+                    try {
+                        contentResolver
+                            .takePersistableUriPermission(
+                                uri,
+                                Intent.FLAG_GRANT_READ_URI_PERMISSION
+                            )
+                    } catch (_: Exception) {
+                        // Grant may be session-only; the file
+                        // itself is saved either way.
+                    }
+                    if (::store.isInitialized) {
+                        store.recordRecentDownload(
+                            actualName, location,
+                            uri.toString(), mime
+                        )
+                        EventNotifications.notifyDownloadDone(
+                            this, store, actualName, location,
+                            uri.toString(), mime
+                        )
+                    }
+                    refreshFiles()
+                    toast(
+                        downloadOutcomeMessage(
+                            true, actualName, location, null,
+                            uiLang == UiLanguage.INDONESIAN
+                        )
+                    )
+                } else {
+                    if (::store.isInitialized) {
+                        EventNotifications.notifyDownloadFailed(
+                            this, store, actualName, location,
+                            failText
+                        )
+                    }
+                    toast(
+                        downloadOutcomeMessage(
+                            false, actualName, location, failText,
+                            uiLang == UiLanguage.INDONESIAN
+                        )
+                    )
+                }
+            }
+        }
+    }
+
+    private fun toastRoomPickLost() {
+        toast(
+            s(
+                "File terpilih tidak bisa dipakai karena halaman room sudah tertutup (aplikasi dimuat ulang). Buka room lagi, lalu pilih file-nya ulang.",
+                "The picked file cannot be used because the room page is closed (the app was reloaded). Open the room again and pick the file again."
+            )
+        )
+    }
+
+    /**
+     * SAF save result, with or without a live RoomPage. Cancel
+     * drops the pending content; a chosen URI writes it (the
+     * RoomPage announces in-page when it is still open).
+     */
+    private fun onRoomFileSaveResult(uri: Uri?) {
+        val page = activeRoomPage
+        if (uri == null) {
+            // Honest cancel (export/invite alike): name the
+            // file that was NOT saved instead of silent nothing.
+            val persistedName = getSharedPreferences(
+                "roomchat", MODE_PRIVATE
+            ).getString("pending_save_name", "").orEmpty()
+            clearPendingRoomFileSave()
+            val pageName = page?.clearPendingFileSave().orEmpty()
+            val name = pageName.ifEmpty { persistedName }
+                .ifEmpty { s("file itu", "that file") }
+            toast(
+                s(
+                    "Simpan dibatalkan — $name tidak disimpan.",
+                    "Save cancelled — $name was not saved."
+                )
+            )
+            page?.announceSaveCancelled(name)
+            return
+        }
+        if (page != null) {
+            page.onRoomFileSaveChosen(uri)
+            return
+        }
+        val pending = takePendingRoomFileSave()
+        if (pending == null) {
+            toast(
+                s(
+                    "✗ Isi file yang mau disimpan sudah tidak ada (aplikasi dimuat ulang). Buka room lagi dan ulangi simpan file-nya.",
+                    "✗ The file content to save is gone (the app was reloaded). Open the room again and repeat the save."
+                )
+            )
+            return
+        }
+        writeRoomFileSave(uri, pending.first, pending.second) { msg, _ ->
+            toast(msg)
+        }
+    }
+
+    /**
+     * Persist the SAF-save pending content encrypted (it can carry
+     * a member token) BEFORE launching the picker, with commit():
+     * apply() may not reach disk before the process dies in the
+     * picker, which used to leave an empty chosen file. Returns
+     * false when encryption/storage failed; the caller then keeps
+     * the old in-memory-only behaviour, never plaintext prefs.
+     */
+    private fun persistPendingRoomFileSave(
+        name: String,
+        content: String
+    ): Boolean = try {
+        getSharedPreferences("roomchat", MODE_PRIVATE).edit()
+            .putString("pending_save_name", name)
+            .putString("pending_save_enc", store.encryptSecret(content))
+            .commit()
+    } catch (_: Exception) {
+        false
+    }
+
+    /** Read + clear the persisted pending save (one-shot). */
+    private fun takePendingRoomFileSave(): Pair<String, String>? {
+        if (!::store.isInitialized) return null
+        val prefs = getSharedPreferences("roomchat", MODE_PRIVATE)
+        val enc = prefs.getString("pending_save_enc", null)
+            ?: return null
+        val name = prefs.getString("pending_save_name", "")
+            .orEmpty()
+        clearPendingRoomFileSave()
+        val content = try {
+            store.decryptSecret(enc)
+        } catch (_: Exception) {
+            return null
+        }
+        return name to content
+    }
+
+    private fun clearPendingRoomFileSave() {
+        getSharedPreferences("roomchat", MODE_PRIVATE).edit()
+            .remove("pending_save_name")
+            .remove("pending_save_enc")
+            .commit()
+    }
+
+    /** Display name the picker actually used (user may rename). */
+    private fun safDisplayName(uri: Uri): String? = try {
+        contentResolver.query(
+            uri, arrayOf(OpenableColumns.DISPLAY_NAME),
+            null, null, null
+        )?.use { cursor ->
+            if (cursor.moveToFirst()) cursor.getString(0) else null
+        }
+    } catch (_: Exception) {
+        null
+    }
+
+    /** Write a chosen SAF save file; [done] gets (message, isError). */
+    private fun writeRoomFileSave(
+        uri: Uri,
+        name: String,
+        content: String,
+        done: (String, Boolean) -> Unit
+    ) {
+        // The picker lets the user rename: announce the name the
+        // file actually got, in the folder they chose — never the
+        // requested name if it changed.
+        val actualName = safDisplayName(uri)
+            ?.takeIf { it.isNotBlank() } ?: name
+        Thread {
+            var failure: String? = null
+            try {
+                contentResolver.openOutputStream(uri)?.use { out ->
+                    out.write(content.toByteArray(Charsets.UTF_8))
+                } ?: throw IllegalStateException(
+                    "openOutputStream null"
+                )
+            } catch (e: Exception) {
+                failure = e.message
+            }
+            val failText = failure
+            runOnUiThread {
+                if (failText == null) {
+                    done(
+                        s(
+                            "✓ File $actualName tersimpan di folder yang kamu pilih.",
+                            "✓ File $actualName saved in the folder you chose."
+                        ),
+                        false
+                    )
+                } else {
+                    done(
+                        s(
+                            "✗ File $actualName gagal disimpan di folder yang kamu pilih ($failText). Coba lagi atau pakai Bagikan file.",
+                            "✗ File $actualName could not be saved in the folder you chose ($failText). Try again or use Share file."
+                        ),
+                        true
+                    )
+                }
+            }
+        }.start()
+    }
 
     private val fileChooserLauncher =
         registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
@@ -402,6 +1116,19 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
                 WebChromeClient.FileChooserParams.parseResult(result.resultCode, result.data)
             } else {
                 null
+            }
+            if (callback == null && uris != null && uris.isNotEmpty()) {
+                // Process died while the picker was foreground:
+                // the page callback is gone, say so instead of
+                // silently dropping the picked file.
+                toast(
+                    s(
+                        "Aplikasi dimuat ulang saat memilih file; " +
+                            "pilih file-nya lagi ya.",
+                        "The app reloaded while picking; " +
+                            "please pick the file again."
+                    )
+                )
             }
             callback?.onReceiveValue(uris)
         }
@@ -447,11 +1174,13 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
                     contentResolver.openOutputStream(uri)?.use { out ->
                         out.write(diagnosticsReport().toByteArray(Charsets.UTF_8))
                     } ?: throw IllegalStateException("openOutputStream null")
+                    val actual = safDisplayName(uri)
+                        ?: "musedeck-diagnostics.txt"
                     runOnUiThread {
                         toast(
                             s(
-                                "Laporan diagnostik tersimpan.",
-                                "Diagnostics report saved."
+                                "✓ $actual tersimpan di folder yang kamu pilih.",
+                                "✓ $actual saved in the folder you chose."
                             )
                         )
                     }
@@ -459,8 +1188,8 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
                     runOnUiThread {
                         toast(
                             s(
-                                "Gagal menyimpan laporan diagnostik.",
-                                "Could not save the diagnostics report."
+                                "✗ Laporan diagnostik gagal disimpan di folder yang kamu pilih. Coba folder lain.",
+                                "✗ The diagnostics report could not be saved in the folder you chose. Try another folder."
                             )
                         )
                     }
@@ -498,6 +1227,24 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
             refreshFiles()
         }
 
+    // Permission asked from the notifications dialog returns to
+    // that dialog; asked from a room (per-room mode) it must not.
+    private var notificationPermissionReturnToDialog = true
+
+    /** Ask for POST_NOTIFICATIONS when alerts were just enabled. */
+    private fun requestNotificationPermissionIfNeeded() {
+        if (Build.VERSION.SDK_INT >= 33 &&
+            ContextCompat.checkSelfPermission(
+                this, Manifest.permission.POST_NOTIFICATIONS
+            ) != PackageManager.PERMISSION_GRANTED
+        ) {
+            notificationPermissionReturnToDialog = false
+            eventNotificationPermissionLauncher.launch(
+                Manifest.permission.POST_NOTIFICATIONS
+            )
+        }
+    }
+
     // Izin notifikasi peristiwa (VPN/download/suara).
     private val eventNotificationPermissionLauncher =
         registerForActivityResult(
@@ -531,7 +1278,50 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
                     )
                 }
             )
-            notificationsDialog()
+            if (notificationPermissionReturnToDialog) {
+                notificationsDialog()
+            }
+        }
+
+    // Izin notifikasi khusus keep-alive: ditolak pun service
+    // tetap jalan, tapi notifikasi permanen (dan tombol Stop-nya)
+    // bisa tersembunyi di Android 13+ — katakan apa adanya.
+    private val keepAlivePermissionLauncher =
+        registerForActivityResult(
+            ActivityResultContracts.RequestPermission()
+        ) { granted ->
+            toast(
+                if (granted) {
+                    s(
+                        "Izin notifikasi diberikan; notifikasi " +
+                            "permanen keep-alive akan tampil.",
+                        "Notification permission granted; the " +
+                            "permanent keep-alive notification " +
+                            "will show."
+                    )
+                } else {
+                    s(
+                        "Izin notifikasi tidak diberikan. " +
+                            "Keep-alive tetap berjalan, tapi " +
+                            "notifikasi permanen dan tombol " +
+                            "Stop-nya bisa tersembunyi (di " +
+                            "Android 13+ hanya tampil di " +
+                            "pengelola tugas foreground service). " +
+                            "Matikan lewat Setelan, atau izinkan " +
+                            "di Settings HP → Aplikasi → Muse " +
+                            "Deck → Notifikasi.",
+                        "Notification permission was not " +
+                            "granted. Keep-alive still runs, but " +
+                            "its permanent notification and Stop " +
+                            "button may be hidden (on Android " +
+                            "13+ it only shows in the foreground " +
+                            "service task manager). Turn it off " +
+                            "in Settings, or allow it in phone " +
+                            "Settings → Apps → Muse Deck → " +
+                            "Notifications."
+                    )
+                }
+            )
         }
 
     // Runtime permission Android (RECORD_AUDIO/CAMERA), diminta HANYA
@@ -567,19 +1357,22 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
         } else {
             null
         }
+        pendingShortcutAccountId =
+            intent?.getStringExtra(EXTRA_SHORTCUT_ACCOUNT_ID)
+        pendingInviteLink = inviteLinkFromIntent(intent)
+        pendingRoomSlug = intent?.getStringExtra(
+            EventNotifications.EXTRA_OPEN_ROOM_SLUG
+        )
+        pendingRoomDmPeer = intent?.getStringExtra(
+            EventNotifications.EXTRA_OPEN_DM_PEER
+        )
         store = Store(this)
+        installServiceWorkerGate()
         tunnelManager = TunnelManager(this)
         hubSort = parseHubSort(store.hubSortRaw)
         hubFilter = parseHubFilter(store.hubFilterRaw)
         activityLog = store.activityLog()
-        autoApproveEnabled = store.autoApprove
-        // Kuota batas per jam bertahan setelah restart.
-        autoApproveWindows.putAll(
-            AutoApprove.decodeWindows(
-                store.autoApproveEventsRaw, System.currentTimeMillis()
-            )
-        )
-        autoApproveOffAccounts.addAll(parseAutoApproveOff(store.autoApproveOffRaw))
+        autoApproveLog = store.autoApproveLog()
         // Cek data lama SEBELUM akun bawaan dibuat: pengguna baru harus
         // ketemu layar pilih bahasa + tour, pengguna lama hasil update
         // tidak boleh dipaksa onboarding.
@@ -615,6 +1408,20 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
             accounts.firstOrNull()?.id
         }
         profiles = store.loadProfiles()
+        // Folder/project: sanitasi saat muat (id rusak, link
+        // bukan muse.ai, referensi akun hilang) — aturan sama
+        // dengan desktop. Folder akun yang tidak dikenal
+        // dikosongkan, akunnya tetap ada.
+        val (cleanFolders, cleanProjects) = sanitizeOrganize(
+            store.loadFolders(), store.loadProjects(),
+            accounts.map { it.id }.toSet()
+        )
+        folders = cleanFolders.toMutableList()
+        projects = cleanProjects.toMutableList()
+        val folderIds = folders.map { it.id }.toSet()
+        accounts.forEach {
+            if (it.folderId !in folderIds) it.folderId = null
+        }
 
         when (
             onboardingStage(
@@ -662,8 +1469,27 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
             activeAccountId = accounts.first().id
         }
         saveAccounts()
+        // Keep-alive: a retained session (activity destroyed by
+        // swipe-away while the foreground service kept the
+        // process) hands its live account WebViews to this
+        // instance, rebound to this instance's clients/bridges.
+        // Adoption inherits the retained owner's route state
+        // FIRST (see adoptRetainedSession), so a blocked route
+        // never unfreezes behind the overlay and a healthy
+        // verified tunnel is kept instead of torn down.
+        KeepAliveRuntime.currentOwner = this
+        val adoptedRoute = adoptRetainedSession()
+        KeepAliveRuntime.onStopRequested = {
+            runOnUiThread { handleKeepAliveStopRequested() }
+        }
         buildUi()
         renderAccounts()
+        if (store.keepAliveEnabled && !KeepAliveService.running) {
+            startKeepAliveConfirmed(fromToggle = false)
+        }
+        mainHandler.postDelayed(
+            keepAliveScanRunnable, KEEPALIVE_SCAN_MS
+        )
 
         tunnelManager.onTunnelStateChanged = { state ->
             if (state == com.wireguard.android.backend.Tunnel.State.DOWN &&
@@ -697,6 +1523,10 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
                     else finishTour()
                     return
                 }
+                if (currentTab == DeckTab.FILES) {
+                    showTab(DeckTab.SETTINGS)
+                    return
+                }
                 if (currentTab != DeckTab.CHAT) {
                     showTab(DeckTab.CHAT)
                     return
@@ -717,15 +1547,69 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
         })
 
         // Startup menghormati keadaan terakhir (fail-closed).
+        // No-VPN mode ON persists as "VPN not desired", so
+        // startup loads direct and never auto-connects; mode OFF
+        // reconnects the selected profile or stays blocked.
         val selected = profiles.firstOrNull { it.id == store.selectedProfileId }
         val activeSleeping =
             accounts.firstOrNull { it.id == activeAccountId }?.sleeping == true
-        when {
-            store.vpnDesiredOn && selected != null -> {
-                showAccount(activeAccountId!!, loadHome = false)
-                requestConnect(selected)
+        // Adopted retained session: the route state is already
+        // inherited. A healthy verified tunnel (or explicit
+        // direct) is kept as-is — no reconnect, no reload, the
+        // pages never noticed the activity swap. Anything else
+        // was dispatched blocked during adoption and now goes
+        // through the normal reconnect / go-direct path.
+        when (adoptedRoute) {
+            RetainedRouteAction.KEEP_CONNECTED -> {
+                showAccount(
+                    activeAccountId!!,
+                    loadHome = !activeSleeping
+                )
+                startMonitor(vpnState.generation)
             }
-            store.vpnDesiredOn -> {
+            RetainedRouteAction.KEEP_DIRECT -> {
+                showAccount(
+                    activeAccountId!!,
+                    loadHome = !activeSleeping
+                )
+                refreshDirectIp()
+            }
+            RetainedRouteAction.GO_DIRECT -> {
+                showAccount(activeAccountId!!, loadHome = false)
+                onToggleOff()
+            }
+            RetainedRouteAction.RECONNECT_BLOCKED -> {
+                showAccount(activeAccountId!!, loadHome = false)
+                val profile = profiles.firstOrNull {
+                    it.id == vpnState.profileId
+                } ?: selected
+                if (profile != null) {
+                    requestConnect(profile)
+                } else {
+                    dispatch(
+                        VpnEvent.ConnectFail(
+                            s(
+                                "Profil VPN terpilih tidak ditemukan. Trafik " +
+                                    "diblokir supaya IP asli tidak " +
+                                    "bocor. Impor profil .conf, atau " +
+                                    "matikan VPN.",
+                                "The selected VPN profile was not found. " +
+                                    "Traffic is blocked so your real IP " +
+                                    "does not leak. Import a .conf " +
+                                    "profile, or turn the VPN off."
+                            )
+                        )
+                    )
+                }
+            }
+            null -> when (
+                startupRoute(store.vpnDesiredOn, selected != null)
+            ) {
+                StartupRoute.CONNECT_SELECTED -> {
+                    showAccount(activeAccountId!!, loadHome = false)
+                    requestConnect(selected!!)
+                }
+                StartupRoute.FAIL_CLOSED_NO_PROFILE -> {
                 // VPN diinginkan tapi profil terpilih hilang/terhapus:
                 // tetap fail-closed, jangan diam-diam direct.
                 showAccount(activeAccountId!!, loadHome = false)
@@ -744,13 +1628,13 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
                     )
                 )
             }
-            activeSleeping -> {
-                showAccount(activeAccountId!!, loadHome = false)
-                refreshDirectIp()
-            }
-            else -> {
-                showAccount(activeAccountId!!, loadHome = true)
-                refreshDirectIp()
+                StartupRoute.DIRECT -> {
+                    showAccount(
+                        activeAccountId!!,
+                        loadHome = !activeSleeping
+                    )
+                    refreshDirectIp()
+                }
             }
         }
         renderState()
@@ -787,8 +1671,13 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
         if (tourOnDone == null) maybeAutoUpdateCheck()
         // Radar status agent: probe berkala halaman akun bangun.
         mainHandler.postDelayed(agentProbeRunnable, AGENT_PROBE_MS)
-        // Auto-approve (bila dinyalakan): scan berkala tombol persetujuan.
-        mainHandler.postDelayed(autoApproveRunnable, AUTO_APPROVE_MS)
+        // Notifikasi pesan room: cek berkala selagi proses hidup
+        // (60 detik, semua room) + worker 15 menit saat proses
+        // mati. Keduanya lewat engine yang sama, fail-closed.
+        RoomNotifyWorker.syncSchedule(this)
+        mainHandler.postDelayed(
+            roomNotifyRunnable, ROOM_NOTIFY_FIRST_MS
+        )
         // Ketuk notifikasi radar: lompat ke akun itu (keputusan
         // tetap diklik di halamannya sendiri, bukan dari sini).
         intent?.getStringExtra(
@@ -798,16 +1687,288 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
                 switchAccount(accountId)
             }
         }
-        if (pendingWhatsNew && tourOnDone == null) {
-            pendingWhatsNew = false
-            mainHandler.postDelayed({ showWhatsNew() }, 1_200)
+        pendingShortcutAccountId?.let { accountId ->
+            pendingShortcutAccountId = null
+            openAccountFromShortcut(accountId)
         }
+        pendingInviteLink?.let { link ->
+            pendingInviteLink = null
+            openInviteLink(link)
+        }
+        pendingRoomSlug?.let { slug ->
+            pendingRoomSlug = null
+            val dmPeer = pendingRoomDmPeer
+            pendingRoomDmPeer = null
+            openRoomFromNotification(slug, dmPeer)
+        }
+        // Papan pengumuman v0.5.3 dipaksa tampil tiap launch.
+        // Tour pertama (pengguna baru) jalan dulu supaya papan
+        // dibaca dalam bahasa pilihan dan tidak menumpuk tour;
+        // tour "Yang baru" sekali-tampil menunggu di belakang
+        // papan (dipicu saat papan ditutup), bukan di bawahnya.
+        if (tourOnDone == null) {
+            mainHandler.postDelayed({ showAnnouncementBoard() }, 600)
+        } else {
+            pendingAnnouncementAfterTour = true
+        }
+    }
+
+    /** A musedeck://room invite link from another app, or null. */
+    private fun inviteLinkFromIntent(intent: Intent?): String? {
+        val data = intent?.data ?: return null
+        if (data.scheme != "musedeck" || data.host != "room") {
+            return null
+        }
+        val link = data.toString()
+        return if (parseInviteLink(link) != null) link else null
+    }
+
+    /**
+     * Open the Room page with the join form prefilled from a
+     * tapped invite link. Never auto-join: the link carries a
+     * token, so the user reviews and taps Join themselves.
+     */
+    private fun openInviteLink(link: String) {
+        roomBroadcastDialog()
+        activeRoomPage?.prefillJoin(link)
+    }
+
+    /**
+     * Room message notification tapped: land directly in that
+     * room. A room deleted since the alert explains itself on
+     * the room list instead of opening nothing silently.
+     */
+    private fun openRoomFromNotification(
+        slug: String,
+        dmPeer: String? = null
+    ) {
+        roomBroadcastDialog()
+        val page = activeRoomPage ?: return
+        if (!page.openRoomBySlug(slug, dmPeer)) {
+            toast(
+                s(
+                    "Room itu sudah tidak tersimpan di HP ini, jadi tidak bisa dibuka. Ini daftar room kamu.",
+                    "That room is no longer saved on this phone, so it cannot be opened. Here is your room list."
+                )
+            )
+        }
+    }
+
+    /** Copy [url] and say [message] (side-chat fallbacks). */
+    private fun copySideChatLink(url: String, message: String) {
+        val clipboard = getSystemService(CLIPBOARD_SERVICE)
+            as? ClipboardManager
+        if (clipboard == null) {
+            toast(
+                message + s(
+                    " Clipboard tidak tersedia, jadi link " +
+                        "tidak tersalin: $url",
+                    " The clipboard is unavailable, so the " +
+                        "link was not copied: $url"
+                )
+            )
+            return
+        }
+        clipboard.setPrimaryClip(
+            ClipData.newPlainText("sidechat", url)
+        )
+        toast(message)
+    }
+
+    /**
+     * Open a room side-chat marker: resolve its account name
+     * against local accounts (exact, case-insensitive, unique
+     * only), leave the room for the Chat tab, switch to that
+     * account, and navigate its WebView to the thread.
+     * Fail-closed rides the existing pendingChatUrl path: a
+     * blocked route waits, never loads direct and never falls
+     * back to the system browser. Missing/ambiguous account:
+     * honest toast + link copied, no wrong account opened.
+     */
+    private fun openSideChatLink(link: SideChatLink) {
+        val resolution = resolveSideChatAccount(
+            accounts.map { it.name }, link.account
+        )
+        when (resolution.match) {
+            SideChatAccountMatch.MISSING -> {
+                copySideChatLink(
+                    link.url,
+                    s(
+                        "Akun \"${link.account}\" tidak ada di " +
+                            "HP ini, jadi side chat tidak " +
+                            "dibuka (tidak dibuka di browser " +
+                            "sistem). Link-nya tersalin.",
+                        "Account \"${link.account}\" is not " +
+                            "on this phone, so the side chat " +
+                            "was not opened (not opened in " +
+                            "the system browser either). " +
+                            "Its link is copied."
+                    )
+                )
+                return
+            }
+            SideChatAccountMatch.AMBIGUOUS -> {
+                copySideChatLink(
+                    link.url,
+                    s(
+                        "Ada lebih dari satu akun bernama " +
+                            "\"${link.account}\" di HP ini, " +
+                            "jadi side chat tidak dibuka " +
+                            "supaya tidak salah akun. " +
+                            "Link-nya tersalin.",
+                        "More than one account named " +
+                            "\"${link.account}\" is on this " +
+                            "phone, so the side chat was not " +
+                            "opened, to avoid the wrong " +
+                            "account. Its link is copied."
+                    )
+                )
+                return
+            }
+            SideChatAccountMatch.FOUND -> Unit
+        }
+        val account = accounts[resolution.index]
+        if (!multiProfileSupported &&
+            accounts.firstOrNull()?.id != account.id
+        ) {
+            copySideChatLink(
+                link.url,
+                s(
+                    "WebView HP ini tidak mendukung profil " +
+                        "terpisah, jadi akun ${account.name} " +
+                        "tidak bisa dibuka aman di sini. " +
+                        "Link side chat tersalin.",
+                    "This phone's WebView does not support " +
+                        "separate profiles, so account " +
+                        "${account.name} cannot be opened " +
+                        "safely here. The side chat link " +
+                        "is copied."
+                )
+            )
+            return
+        }
+        // Leave the room, land on Chat, switch account (wakes
+        // a sleeping account), then navigate its WebView.
+        activeRoomPage?.closePage()
+        showTab(DeckTab.CHAT)
+        switchAccount(account.id)
+        if (activeAccountId != account.id) {
+            copySideChatLink(
+                link.url,
+                s(
+                    "Akun ${account.name} belum bisa dibuka, " +
+                        "jadi side chat tidak dibuka. " +
+                        "Link-nya tersalin.",
+                    "Account ${account.name} could not be " +
+                        "opened yet, so the side chat was " +
+                        "not opened. Its link is copied."
+                )
+            )
+            return
+        }
+        if (vpnState.blocked) {
+            pendingChatUrl = account.id to link.url
+            toast(
+                s(
+                    "Rute sedang terblokir (fail-closed). " +
+                        "Side chat dibuka di akun " +
+                        "${account.name} begitu rute aman.",
+                    "The route is blocked (fail-closed). " +
+                        "The side chat opens in account " +
+                        "${account.name} once the route " +
+                        "is safe."
+                )
+            )
+            return
+        }
+        val web = webViews[account.id]
+        if (web == null) {
+            copySideChatLink(
+                link.url,
+                s(
+                    "Halaman akun ${account.name} belum " +
+                        "siap, jadi side chat tidak dibuka. " +
+                        "Link-nya tersalin.",
+                    "Account ${account.name}'s page is not " +
+                        "ready yet, so the side chat was " +
+                        "not opened. Its link is copied."
+                )
+            )
+            return
+        }
+        pendingChatUrl = null
+        web.loadUrl(link.url)
+        toast(
+            s(
+                "Membuka side chat di akun ${account.name}…",
+                "Opening the side chat in account " +
+                    "${account.name}…"
+            )
+        )
+    }
+
+    /**
+     * Periodic room-message check while the process lives.
+     * Runs even when the activity is backgrounded (process
+     * alive = alerts within about a minute); the 15-minute
+     * worker covers process death. Fail-closed: the engine
+     * gate is the live VPN state, checked before every RPC.
+     */
+    private val roomNotifyRunnable = object : Runnable {
+        override fun run() {
+            if (!mainUiStarted) return
+            triggerRoomNotifyCheck()
+            mainHandler.postDelayed(this, ROOM_NOTIFY_INTERVAL_MS)
+        }
+    }
+
+    /** One room check on a background thread; skips if busy. */
+    private fun triggerRoomNotifyCheck() {
+        Thread {
+            val alerted = RoomNotifyEngine.checkNow(this) {
+                vpnState.blocked
+            }
+            if (alerted >= 0) {
+                runOnUiThread {
+                    activeRoomPage?.refreshNotifyBadges()
+                }
+            }
+        }.start()
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        if (!mainUiStarted) return
+        if (!mainUiStarted) {
+            pendingShortcutAccountId =
+                intent.getStringExtra(EXTRA_SHORTCUT_ACCOUNT_ID)
+            pendingInviteLink = inviteLinkFromIntent(intent)
+            pendingRoomSlug = intent.getStringExtra(
+                EventNotifications.EXTRA_OPEN_ROOM_SLUG
+            )
+            pendingRoomDmPeer = intent.getStringExtra(
+                EventNotifications.EXTRA_OPEN_DM_PEER
+            )
+            return
+        }
+        intent.getStringExtra(
+            EventNotifications.EXTRA_OPEN_ROOM_SLUG
+        )?.let { slug ->
+            openRoomFromNotification(
+                slug,
+                intent.getStringExtra(
+                    EventNotifications.EXTRA_OPEN_DM_PEER
+                )
+            )
+            return
+        }
+        inviteLinkFromIntent(intent)?.let { link ->
+            openInviteLink(link)
+            return
+        }
+        intent.getStringExtra(EXTRA_SHORTCUT_ACCOUNT_ID)?.let {
+            openAccountFromShortcut(it)
+        }
         intent.getStringExtra(
             EventNotifications.EXTRA_OPEN_ACCOUNT_ID
         )?.let { accountId ->
@@ -820,11 +1981,72 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
     override fun onResume() {
         super.onResume()
         activityResumed = true
+        RoomNotifyRuntime.activityResumed = true
+        // Hanya WebView yang sedang terpasang (akun tampil) +
+        // popup yang resume; akun latar yang terlepas tetap
+        // pause sampai giliran tampil. (Selagi keep-alive di
+        // latar semua akun di-resume; kembali ke depan, yang
+        // terlepas di-pause lagi di sini.)
+        for (web in webViews.values) {
+            if (web.parent != null) resumeWebView(web)
+            else pauseWebView(web)
+        }
+        popupWebView?.let { resumeWebView(it) }
+        // Tombol Stop di notifikasi bisa mematikan keep-alive
+        // selagi aplikasi di latar: samakan switch + hidupkan
+        // lagi service yang dibunuh OEM selagi toggle masih on
+        // (start foreground service hanya boleh dari depan).
+        if (mainUiStarted) {
+            syncKeepAliveSwitch()
+            if (store.keepAliveEnabled &&
+                !KeepAliveService.running
+            ) {
+                startKeepAliveConfirmed(fromToggle = false)
+            }
+        }
+        // Kembali ke aplikasi: cek pesan room sekarang juga,
+        // tidak menunggu tick berkala berikutnya.
+        if (mainUiStarted) triggerRoomNotifyCheck()
     }
 
     override fun onPause() {
+        flushSwitchSave()
         activityResumed = false
+        RoomNotifyRuntime.activityResumed = false
+        // Aplikasi ke latar: semua WebView pause (animasi/
+        // geolokasi/media latar berhenti). Catatan jujur:
+        // WebView.onPause tidak menghentikan timer JS halaman —
+        // pauseTimers() itu global dan akan membekukan akun
+        // aktif juga, jadi tidak dipakai.
+        // Keep-alive ON adalah pengecualian yang disengaja:
+        // semua akun bangun di-resume supaya halaman + scan
+        // auto-approve benar-benar jalan di latar (biaya
+        // baterai/RAM dinyatakan di Setelan + tour). Popup
+        // login tidak pernah ikut.
+        if (::store.isInitialized && store.keepAliveEnabled &&
+            KeepAliveService.running && !KeepAliveRuntime.stopped
+        ) {
+            for (web in webViews.values) resumeWebView(web)
+        } else {
+            for (web in webViews.values) pauseWebView(web)
+        }
+        popupWebView?.let { pauseWebView(it) }
         super.onPause()
+    }
+
+    private fun pauseWebView(web: WebView) {
+        if (pausedWebViews.add(web)) web.onPause()
+    }
+
+    private fun resumeWebView(web: WebView) {
+        if (pausedWebViews.remove(web)) web.onResume()
+    }
+
+    /** Lepas dari container + pause: akun latar tidak tampil,
+     *  jadi tidak boleh terus beranimasi/bermedia di belakang. */
+    private fun detachWebView(web: WebView) {
+        (web.parent as? ViewGroup)?.removeView(web)
+        pauseWebView(web)
     }
 
     /**
@@ -880,15 +2102,428 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
             pending.tempFile.delete()
         }
         pendingBlobDownloads.clear()
-        for (web in webViews.values) {
-            (web.parent as? ViewGroup)?.removeView(web)
-            web.destroy()
+        val retain = ::store.isInitialized &&
+            retainSessionOnDestroy(
+                store.keepAliveEnabled,
+                KeepAliveService.running &&
+                    !KeepAliveRuntime.stopped,
+                mainUiStarted,
+                webViews.isNotEmpty()
+            )
+        if (retain) {
+            // Keep-alive: activity mati (mis. di-swipe dari
+            // Recents) tapi foreground service menjaga proses.
+            // WebView akun TIDAK di-destroy; sesi dititipkan ke
+            // retainedSession dan instance ini tetap menjadi
+            // pemiliknya di latar (bridge auto-approve, monitor
+            // VPN fail-closed, watchdog scan, notifikasi room
+            // semua tetap jalan) sampai instance baru
+            // mengadopsinya atau pengguna menekan Stop.
+            for (web in webViews.values) {
+                (web.parent as? ViewGroup)?.removeView(web)
+            }
+            // Owner only, NO snapshot: the retained owner keeps
+            // running in the background (bridge reports, clicks,
+            // monitor), so adoption must read its LIVE
+            // collections at adoption time — a destroy-time
+            // snapshot would drop everything that happened
+            // while retained.
+            retainedSession = RetainedSession(owner = this)
+            KeepAliveRuntime.currentOwner = this
+            AppLog.log("keepalive_session_retained")
+        } else {
+            for (web in webViews.values) {
+                (web.parent as? ViewGroup)?.removeView(web)
+                pausedWebViews.remove(web)
+                web.destroy()
+            }
+            webViews.clear()
+            pausedWebViews.clear()
+            if (KeepAliveRuntime.currentOwner === this) {
+                KeepAliveRuntime.currentOwner = null
+            }
+            mainHandler.removeCallbacksAndMessages(null)
+            io.shutdownNow()
+            vpnIo.shutdownNow()
         }
-        webViews.clear()
+        super.onDestroy()
+    }
+
+    // ---------------- Keep-alive (latar) ----------------
+    // Opt-in, default OFF (Setelan). Foreground service menjaga
+    // proses; WebView akun yang bangun tidak di-pause di latar
+    // dan watchdog native memaksa scan auto-approve berkala
+    // karena timer JS halaman tersembunyi bisa di-throttle
+    // Chromium sampai ~1x/menit. Semua gerbang lama tetap
+    // berlaku: akun tidur, auto-approve mati per akun, dan rute
+    // fail-closed terblokir tidak pernah di-scan/diklik.
+
+    private val keepAliveScanRunnable = object : Runnable {
+        override fun run() {
+            if (!mainUiStarted) return
+            if (store.keepAliveEnabled &&
+                KeepAliveService.running &&
+                !KeepAliveRuntime.stopped && !activityResumed
+            ) {
+                for (account in accounts) {
+                    if (shouldWatchdogScan(
+                            keepAliveEnabled = true,
+                            serviceRunning = true,
+                            keepAliveStopped = false,
+                            activityResumed = false,
+                            routeBlocked = vpnState.blocked,
+                            accountSleeping = account.sleeping,
+                            autoApproveEnabled =
+                                account.autoApprove.enabled,
+                            hasWebView =
+                                webViews[account.id] != null
+                        )
+                    ) {
+                        webViews[account.id]?.evaluateJavascript(
+                            KEEPALIVE_SCAN_SCRIPT, null
+                        )
+                    }
+                }
+            }
+            mainHandler.postDelayed(this, KEEPALIVE_SCAN_MS)
+        }
+    }
+
+    /**
+     * Sesi WebView yang dititipkan activity yang sudah mati.
+     * Owner saja — TANPA snapshot: owner retained tetap jalan
+     * di latar (laporan bridge, klik, monitor VPN), jadi
+     * adopsi membaca koleksi HIDUP owner pada saat adopsi.
+     * Snapshot saat destroy akan membuang semua yang terjadi
+     * selagi retained (klik yang sudah terjadi bisa diklik
+     * lagi, kartu pending hilang).
+     */
+    private class RetainedSession(val owner: MainActivity)
+
+    /**
+     * Adopsi WebView sesi retained ke instance ini.
+     *
+     * Urutan adalah intinya:
+     * 1. Warisi keadaan rute owner (vpnState, baseline IP,
+     *    monitor, TunnelManager yang sama — objek tunnel-nya
+     *    yang dikenal backend WireGuard) SEBELUM
+     *    configureWebView/pushAutoApproveConfig menyentuh
+     *    halaman mana pun. Instance baru lahir DIRECT/tidak
+     *    terblokir; tanpa warisan ini adopsi akan
+     *    resumeTimers() halaman di belakang rute fail-closed
+     *    yang terblokir, memasang isolasi direct, dan startup
+     *    akan membongkar tunnel sehat untuk reconnect.
+     * 2. Rute yang tidak terbukti sehat (terblokir / connecting
+     *    / belum terverifikasi / tunnel mati padahal VPN
+     *    diinginkan / tunnel naik padahal direct dipilih)
+     *    di-dispatch terblokir DULU, timer halaman dibekukan,
+     *    baru halaman diadopsi; startup sesudahnya reconnect /
+     *    go-direct lewat jalur normal. Tunnel naik +
+     *    terverifikasi (atau direct eksplisit) dipertahankan
+     *    apa adanya: tanpa reconnect, tanpa reload.
+     * 3. Koleksi auto-approve + handler dibaca dari owner
+     *    HIDUP saat adopsi, bukan snapshot destroy.
+     * Klien, bridge, dan script document-start lama (terikat
+     * instance mati) dicabut dan dipasang ulang terikat
+     * instance ini sebelum halaman bisa melapor apa pun ke
+     * sini; akun yang sudah dihapus/ditidurkan WebView-nya
+     * di-destroy, tidak dihidupkan lagi.
+     */
+    private fun adoptRetainedSession(): RetainedRouteAction? {
+        val retained = retainedSession ?: return null
+        retainedSession = null
+        val owner = retained.owner
+        if (owner === this) return null
+        // 1. Warisi keadaan rute + monitor owner.
+        vpnState = owner.vpnState
+        lastDirectIp = owner.lastDirectIp
+        lastDirectIpv6 = owner.lastDirectIpv6
+        directIpv6BaselineKnown = owner.directIpv6BaselineKnown
+        intentionalStopAtMs = owner.intentionalStopAtMs
+        vpnWasFailed = owner.vpnWasFailed
+        monitorGeneration = owner.monitorGeneration
+        // Probe owner yang masih terbang hasilnya dibuang
+        // (generation owner dinaikkan saat retire); flag-nya
+        // tidak boleh ikut terbawa atau monitor instance ini
+        // tidak akan pernah probe lagi.
+        monitorProbeInFlight = false
+        lastVoiceAllowed = owner.lastVoiceAllowed
+        lastVoiceRouteKey = owner.lastVoiceRouteKey
+        tunnelManager = owner.tunnelManager
+        autoApproveLog = owner.autoApproveLog.toMutableList()
+        activityLog = owner.activityLog
+        // 3. Koleksi hidup owner saat adopsi.
+        clickedAutoApprove.addAll(owner.clickedAutoApprove)
+        pendingAutoApprove.addAll(owner.pendingAutoApprove)
+        approvedAutoApprove.putAll(owner.approvedAutoApprove)
+        pendingBlobDownloads.putAll(owner.pendingBlobDownloads)
+        pendingDownloadNames.putAll(owner.pendingDownloadNames)
+        val liveWebViews = owner.webViews.toMap()
+        // 2. Putuskan rute + dispatch terblokir sebelum adopsi
+        // halaman bila rute tidak terbukti sehat.
+        val action = retainedRouteAction(
+            status = vpnState.status,
+            vpnDesiredOn = store.vpnDesiredOn,
+            ipVerified = ipVerifiedOk(vpnState, lastDirectIp),
+            tunnelUp = tunnelManager.isUp()
+        )
+        if (action == RetainedRouteAction.RECONNECT_BLOCKED ||
+            action == RetainedRouteAction.GO_DIRECT
+        ) {
+            dispatch(
+                VpnEvent.ConnectStart(
+                    vpnState.profileId ?: "",
+                    vpnState.profileName ?: "",
+                    lastDirectIp
+                )
+            )
+            // Bekukan timer halaman sekarang juga (pauseTimers
+            // global-proses): configureWebView di bawah tidak
+            // akan resumeTimers selagi terblokir, tapi halaman
+            // retained yang timer-nya sedang jalan tidak boleh
+            // sempat jalan di celah adopsi.
+            liveWebViews.values.firstOrNull()?.pauseTimers()
+        }
+        for ((accountId, web) in liveWebViews) {
+            val account = accounts.firstOrNull { it.id == accountId }
+            (web.parent as? ViewGroup)?.removeView(web)
+            if (WebViewFeature.isFeatureSupported(
+                    WebViewFeature.DOCUMENT_START_SCRIPT
+                )
+            ) {
+                owner.isolationHandlers[web]?.remove()
+                owner.downloadNameHandlers[web]?.remove()
+                owner.autoApproveHandlers[web]?.remove()
+            }
+            if (account == null || account.sleeping) {
+                web.destroy()
+                continue
+            }
+            web.removeJavascriptInterface("MuseDeckApprove")
+            web.removeJavascriptInterface("MuseDeckDownload")
+            webViews[accountId] = web
+            if (web in owner.pausedWebViews) {
+                pausedWebViews.add(web)
+            }
+            owner.appliedIsolationScript[web]?.let {
+                appliedIsolationScript[web] = it
+            }
+            configureWebView(web, accountId)
+            pushAutoApproveConfig(account)
+        }
+        if (vpnState.blocked) stopAllLoading()
+        owner.retireAfterAdoption(keepTunnelCallback = true)
+        AppLog.log("keepalive_session_adopted route=$action")
+        return action
+    }
+
+    /** Instance mati yang sesinya sudah diadopsi: berhenti total. */
+    private fun retireAfterAdoption(
+        keepTunnelCallback: Boolean = false
+    ) {
+        stopMonitor()
+        // Naikkan generation: hasil async owner (connect/monitor
+        // yang masih terbang) harus gagal cek isCurrent, bukan
+        // dispatch/reload halaman yang sudah diadopsi instance
+        // lain dengan keadaan basi.
+        vpnState = vpnState.copy(
+            generation = vpnState.generation + 1
+        )
+        if (!keepTunnelCallback &&
+            ::tunnelManager.isInitialized
+        ) {
+            tunnelManager.onTunnelStateChanged = null
+        }
+        // Laporan bridge yang sudah antre TIDAK ikut terbuang:
+        // bridge memposting ke KeepAliveRuntime.bridgeHandler
+        // (handler bersama) dan dirutekan ke currentOwner saat
+        // jalan, bukan handler instance ini.
         mainHandler.removeCallbacksAndMessages(null)
         io.shutdownNow()
         vpnIo.shutdownNow()
-        super.onDestroy()
+    }
+
+    /**
+     * Stop ditekan di notifikasi permanen. Service sudah
+     * menaikkan flag stopped + menyimpan toggle OFF sebelum
+     * memanggil ini, jadi klik/laporan yang antre sesudah
+     * Stop tergerbang di eval (keepAliveClickBlocked); di
+     * sini keadaan latar dibongkar: sesi retained di-destroy
+     * (tidak boleh ada approve sesudah Stop), activity hidup
+     * yang di latar kembali mem-pause WebView-nya.
+     */
+    private fun handleKeepAliveStopRequested() {
+        syncKeepAliveSwitch()
+        if (isDestroyed) {
+            if (retainedSession?.owner === this) {
+                retainedSession = null
+            }
+            if (KeepAliveRuntime.currentOwner === this) {
+                KeepAliveRuntime.currentOwner = null
+            }
+            for (web in webViews.values) {
+                (web.parent as? ViewGroup)?.removeView(web)
+                web.destroy()
+            }
+            webViews.clear()
+            pausedWebViews.clear()
+            retireAfterAdoption()
+            AppLog.log("keepalive_retained_session_destroyed")
+        } else if (!activityResumed) {
+            for (web in webViews.values) pauseWebView(web)
+        }
+    }
+
+    private fun syncKeepAliveSwitch() {
+        val switch = keepAliveSwitch ?: return
+        val enabled = ::store.isInitialized && store.keepAliveEnabled
+        if (switch.isChecked != enabled) {
+            suppressKeepAliveSwitch = true
+            switch.isChecked = enabled
+            suppressKeepAliveSwitch = false
+        }
+    }
+
+    /**
+     * Start keep-alive and settle ONLY on confirmed
+     * startForeground success/failure (service callback), with
+     * a timeout so a start that never confirms cannot claim
+     * success either. Failure stores the toggle OFF and says
+     * so honestly; success from the toggle toasts + asks the
+     * notification permission, launch/resume retries settle
+     * silently on success.
+     */
+    private fun startKeepAliveConfirmed(fromToggle: Boolean) {
+        if (keepAliveStartPending) return
+        keepAliveStartPending = true
+        val attempt = ++keepAliveStartAttempt
+        var settled = false
+        fun settle(started: Boolean) {
+            if (settled || attempt != keepAliveStartAttempt) return
+            settled = true
+            keepAliveStartPending = false
+            // Instance lain sudah mengambil alih (adopsi): start
+            // ini bukan lagi urusan instance ini.
+            if (KeepAliveRuntime.currentOwner !== this) return
+            if (isDestroyed) {
+                // Activity mati sebelum start terkonfirmasi:
+                // sesi tidak di-retain (service belum running
+                // saat destroy), jadi halaman sudah hancur —
+                // service yang baru naik tidak boleh mengklaim
+                // keep-alive jalan tanpa halaman.
+                if (started) {
+                    store.keepAliveEnabled = false
+                    KeepAliveService.stop(this)
+                }
+                return
+            }
+            if (started && KeepAliveService.running) {
+                syncKeepAliveSwitch()
+                if (!activityResumed) {
+                    for (web in webViews.values) resumeWebView(web)
+                }
+                if (fromToggle) {
+                    toast(
+                        s(
+                            "Keep-alive nyala: akun bangun + " +
+                                "auto-approve tetap jalan sesudah " +
+                                "aplikasi ditutup/di-swipe. " +
+                                "Notifikasi permanen tampil; " +
+                                "matikan di sini atau tombol Stop " +
+                                "di notifikasi itu.",
+                            "Keep-alive on: awake accounts + " +
+                                "auto-approve keep running after " +
+                                "you close/swipe the app away. A " +
+                                "permanent notification shows; " +
+                                "turn it off here or with its " +
+                                "Stop button."
+                        )
+                    )
+                    if (Build.VERSION.SDK_INT >= 33 &&
+                        ContextCompat.checkSelfPermission(
+                            this,
+                            Manifest.permission.POST_NOTIFICATIONS
+                        ) != PackageManager.PERMISSION_GRANTED
+                    ) {
+                        keepAlivePermissionLauncher.launch(
+                            Manifest.permission.POST_NOTIFICATIONS
+                        )
+                    }
+                }
+            } else {
+                store.keepAliveEnabled = false
+                syncKeepAliveSwitch()
+                if (!activityResumed) {
+                    for (web in webViews.values) pauseWebView(web)
+                }
+                toast(
+                    s(
+                        "✗ Android menolak memulai layanan latar. " +
+                            "Keep-alive tetap mati; coba lagi.",
+                        "✗ Android refused to start the " +
+                            "background service. Keep-alive stays " +
+                            "off; try again."
+                    )
+                )
+            }
+        }
+        KeepAliveService.start(this) { started ->
+            runOnUiThread { settle(started) }
+        }
+        mainHandler.postDelayed({
+            if (settled || attempt != keepAliveStartAttempt) {
+                return@postDelayed
+            }
+            when {
+                KeepAliveService.running -> settle(true)
+                store.keepAliveEnabled -> {
+                    // Tidak pernah terkonfirmasi: jangan klaim
+                    // nyala. Matikan service yang mungkin baru
+                    // naik belakangan (toggle OFF membuatnya
+                    // stopSelf di onStartCommand).
+                    KeepAliveService.stop(this)
+                    settle(false)
+                }
+                else -> {
+                    // Toggle sudah dimatikan pengguna selagi
+                    // menunggu: diam, bukan toast gagal.
+                    settled = true
+                    keepAliveStartPending = false
+                }
+            }
+        }, KEEPALIVE_START_TIMEOUT_MS)
+    }
+
+    private fun onKeepAliveToggleChanged(checked: Boolean) {
+        if (suppressKeepAliveSwitch) return
+        if (checked) {
+            store.keepAliveEnabled = true
+            // Sukses hanya sesudah startForeground terkonfirmasi
+            // (startKeepAliveConfirmed): toast nyala + izin
+            // notifikasi menunggu konfirmasi itu.
+            startKeepAliveConfirmed(fromToggle = true)
+        } else {
+            store.keepAliveEnabled = false
+            // Batalkan konfirmasi start yang masih menunggu:
+            // callback/timeout basi tidak boleh menghidupkan
+            // lagi toggle atau toast gagal sesudah pengguna
+            // mematikan sendiri. Flag stopped menggerbang klik
+            // latar yang antre, sama seperti Stop notifikasi.
+            keepAliveStartAttempt++
+            keepAliveStartPending = false
+            KeepAliveRuntime.clearPendingStartCallbacks()
+            KeepAliveService.stop(this)
+            toast(
+                s(
+                    "Keep-alive mati. Menutup aplikasi sekarang " +
+                        "menghentikan akun + auto-approve di latar " +
+                        "seperti biasa.",
+                    "Keep-alive off. Closing the app now stops " +
+                        "background accounts + auto-approve as " +
+                        "usual."
+                )
+            )
+        }
     }
 
     // ---------------- UI ----------------
@@ -926,8 +2561,9 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
         }
 
     /**
-     * Navigasi bawah 5 tab: Chat / Akun / File / Privasi /
-     * Setelan (ikon+label, badge jumlah akun di Akun). Chat
+     * Navigasi bawah 6 tab: Chat / Akun / Project / Room /
+     * Privasi / Setelan (ikon+label, badge jumlah di Akun dan
+     * Project). Chat
      * layar penuh: header akun aktif + chip rute yang SELALU
      * kelihatan di atas halaman, WebView memenuhi sisa layar.
      * Tab lain layar penuh sendiri; WebView/sesi/VPN tidak
@@ -937,6 +2573,12 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
         navItems.clear()
         navIcons.clear()
         navLabels.clear()
+        // Banner pelacakan dibangun ulang bersama shell (ganti
+        // bahasa/tema/font): instance lama lepas dari pohon
+        // view, jangan ditumpuk/diperbarui lagi.
+        trackingBanners.clear()
+        trackingBannerTexts.clear()
+        trackingBannerButtons.clear()
         val shell = FrameLayout(this).apply {
             setBackgroundColor(canvas)
         }
@@ -948,12 +2590,16 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
         }
         chatPage = buildChatPage()
         accountsPage = buildHubSheet()
+        projectsPage = buildProjectsPage()
         filesPage = buildFilesPage()
+        roomPageHost = FrameLayout(this).apply {
+            setBackgroundColor(canvas)
+        }
         privacyPage = buildPrivacyPage()
         settingsPage = buildSettingsPage()
         for (page in listOf(
-            chatPage, accountsPage, filesPage, privacyPage,
-            settingsPage
+            chatPage, accountsPage, projectsPage, roomPageHost,
+            filesPage, privacyPage, settingsPage
         )) {
             pages.addView(
                 page,
@@ -990,6 +2636,9 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
         setContentView(frame)
         updateActiveAccountLabel()
         showTab(currentTab)
+        // Pelacakan yang sedang jalan harus tetap kelihatan
+        // sesudah shell dibangun ulang.
+        if (newChatTracking != null) refreshTrackingBanner()
     }
 
     /**
@@ -1022,16 +2671,30 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
         val items = listOf(
             Triple(DeckTab.CHAT, "💬", s("Chat", "Chat")),
             Triple(DeckTab.ACCOUNTS, "👥", s("Akun", "Accounts")),
-            Triple(DeckTab.FILES, "📁", s("File", "Files")),
+            Triple(DeckTab.PROJECTS, "🗂", s("Project", "Projects")),
+            Triple(DeckTab.ROOM, "📣", s("Room", "Room")),
             Triple(DeckTab.PRIVACY, "🛡", s("Privasi", "Privacy")),
             Triple(DeckTab.SETTINGS, "⚙", s("Setelan", "Settings"))
         )
         for ((tab, icon, text) in items) {
-            val iconView = label(icon, 20f).apply { gravity = Gravity.CENTER }
-            val labelView = label(text, 9f, bold = true).apply {
+            val iconView = label(icon, 20f).apply {
+                gravity = Gravity.CENTER
+            }
+            // 6 tab: label sedikit lebih kecil supaya
+            // "Setelan"/"Settings" tetap utuh di HP sempit.
+            val labelView = label(text, 10.5f, bold = true).apply {
                 gravity = Gravity.CENTER
                 isSingleLine = true
                 ellipsize = null
+                // 6 tabs on a narrow phone at large font scale:
+                // shrink the label to fit instead of clipping
+                // "Settings"/"Setelan" mid-word.
+                androidx.core.widget.TextViewCompat
+                    .setAutoSizeTextTypeUniformWithConfiguration(
+                        this, 8, 11, 1,
+                        android.util.TypedValue
+                            .COMPLEX_UNIT_SP
+                    )
             }
             val inner = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
@@ -1059,10 +2722,12 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
                     showTab(tab)
                 }
             }
-            if (tab == DeckTab.ACCOUNTS) {
-                // Badge jumlah akun di tab Akun.
-                accountsBadge = label(
-                    "", 10f, bold = true, color = Color.WHITE
+            if (tab == DeckTab.ACCOUNTS ||
+                tab == DeckTab.PROJECTS
+            ) {
+                // Badge jumlah di tab Akun dan Project.
+                val badge = label(
+                    "", 11f, bold = true, color = Color.WHITE
                 ).apply {
                     gravity = Gravity.CENTER
                     background = roundedBg(accent, 10)
@@ -1074,7 +2739,12 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
                         Gravity.TOP or Gravity.END
                     )
                 }
-                item.addView(accountsBadge)
+                if (tab == DeckTab.ACCOUNTS) {
+                    accountsBadge = badge
+                } else {
+                    projectsBadge = badge
+                }
+                item.addView(badge)
             }
             navItems[tab] = item
             navIcons[tab] = iconView
@@ -1176,32 +2846,50 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
             .show()
     }
 
-    /** Menu halaman Muse (⋮): beranda, kotak keputusan, muat ulang. */
+    /** Menu halaman Muse (⋮): beranda, kotak keputusan, unduhan, papan pengumuman, muat ulang. */
     private fun chatMenuDialog() {
-        val account = accounts.firstOrNull { it.id == activeAccountId }
-        val profileOn = account != null && account.id !in autoApproveOffAccounts
-        val aaState = when {
-            !autoApproveEnabled -> s("master MATI", "master OFF")
-            profileOn -> s("NYALA", "ON")
-            else -> s("MATI", "OFF")
-        }
         val items = arrayOf(
-            s("Auto-approve akun ini: $aaState", "Auto-approve this account: $aaState"),
             s("⌂  Ke beranda Muse", "⌂  Muse home"),
             s("🔔  Kotak keputusan", "🔔  Decision inbox"),
+            s("⬇  Unduhan & file", "⬇  Downloads & files"),
+            s("✨  Yang baru", "✨  What's new"),
             s("⟳  Muat ulang halaman", "⟳  Reload page")
         )
         AlertDialog.Builder(this)
             .setTitle(s("Menu halaman", "Page menu"))
             .setItems(items) { _, which ->
                 when (which) {
-                    0 -> toggleAutoApproveForActiveAccount()
-                    1 -> if (!vpnState.blocked) {
-                        activeWebView()?.loadUrl(HOME_URL)
+                    0 -> {
+                        val web = activeWebView()
+                        when {
+                            vpnState.blocked -> toast(
+                                s(
+                                    "Halaman ditahan (fail-closed): VPN belum terbukti tersambung.",
+                                    "Page held (fail-closed): the VPN is not proven connected yet."
+                                )
+                            )
+                            web != null -> web.loadUrl(HOME_URL)
+                            else -> toast(
+                                s(
+                                    "Belum ada halaman akun yang terbuka.",
+                                    "No account page is open yet."
+                                )
+                            )
+                        }
                     }
-                    2 -> openHub(HubFilter.NEEDS_DECISION)
-                    else -> if (!vpnState.blocked) {
-                        activeWebView()?.reload()
+                    1 -> openHub(HubFilter.NEEDS_DECISION)
+                    2 -> showTab(DeckTab.FILES)
+                    3 -> showAnnouncementBoard()
+                    else -> {
+                        val web = activeWebView()
+                        if (vpnState.blocked) {
+                            toast(
+                                s(
+                                    "Halaman ditahan (fail-closed): VPN belum terbukti tersambung.",
+                                    "Page held (fail-closed): the VPN is not proven connected yet."
+                                )
+                            )
+                        } else web?.reload()
                     }
                 }
             }
@@ -1241,6 +2929,10 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
             if (tab == DeckTab.CHAT) View.VISIBLE else View.GONE
         accountsPage?.visibility =
             if (tab == DeckTab.ACCOUNTS) View.VISIBLE else View.GONE
+        projectsPage?.visibility =
+            if (tab == DeckTab.PROJECTS) View.VISIBLE else View.GONE
+        roomPageHost?.visibility =
+            if (tab == DeckTab.ROOM) View.VISIBLE else View.GONE
         filesPage?.visibility =
             if (tab == DeckTab.FILES) View.VISIBLE else View.GONE
         privacyPage?.visibility =
@@ -1248,8 +2940,20 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
         settingsPage?.visibility =
             if (tab == DeckTab.SETTINGS) View.VISIBLE else View.GONE
         for ((itemTab, item) in navItems) {
-            val selected = itemTab == tab
+            // Files lives under Settings: keep that tab lit.
+            val selected = itemTab == tab ||
+                (tab == DeckTab.FILES &&
+                    itemTab == DeckTab.SETTINGS)
             item.isSelected = selected
+            val tabName = navLabels[itemTab]?.text ?: ""
+            item.contentDescription = if (selected) {
+                s(
+                    "$tabName, tab terpilih",
+                    "$tabName, selected tab"
+                )
+            } else {
+                tabName
+            }
             item.background = roundedBg(
                 if (selected) {
                     Color.argb(31, 0, 113, 227)
@@ -1264,13 +2968,33 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
             navIcons[itemTab]?.alpha = if (selected) 1f else 0.65f
         }
         when (tab) {
-            DeckTab.CHAT -> updateRouteChip()
+            DeckTab.CHAT -> {
+                updateRouteChip()
+                syncNoVpnToggle()
+            }
             DeckTab.ACCOUNTS -> refreshHub()
+            DeckTab.PROJECTS -> refreshProjects()
+            DeckTab.ROOM -> ensureRoomPage()
             DeckTab.FILES -> refreshFiles()
             DeckTab.PRIVACY -> refreshPrivacy()
             DeckTab.SETTINGS -> Unit
         }
+        // Room poll/back only while its tab is on screen:
+        // leaving must not keep RPCs (or Back) alive behind
+        // another tab, returning resumes without a rebuild.
+        activeRoomPage?.setTabVisible(tab == DeckTab.ROOM)
         tourOverlay?.bringToFront()
+    }
+
+    /** Room tab: build the page once into its host, reuse it. */
+    private fun ensureRoomPage() {
+        val host = roomPageHost ?: return
+        val page = activeRoomPage
+        if (page == null || !page.hasOverlay()) {
+            RoomPage(host).show()
+        } else {
+            page.reattachTo(host)
+        }
     }
 
     /** Warna avatar akun: palet tetap, dipilih dari id akun. */
@@ -1355,6 +3079,158 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
         )
     }
 
+
+    /**
+     * Banner pelacakan side chat baru: teks + satu tombol aksi
+     * (Batalkan pelacakan / Urungkan / Tempel link…) + tutup.
+     * Satu instance di Chat, satu di Project, selalu sinkron —
+     * pengguna mengirim pesan pertama di Chat, tapi mungkin
+     * kembali menengok Project selagi menunggu.
+     */
+    private fun buildTrackingBanner(): LinearLayout {
+        val text = label("", 14f).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f
+            )
+            isSingleLine = false
+            ellipsize = null
+        }
+        val action = smallButton("") {
+            trackingBannerAction?.invoke()
+        }.apply {
+            minHeight = dp(44)
+            textSize = 14f
+        }
+        val banner = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = roundedBg(
+                Color.argb(38, 0, 113, 227), 12
+            )
+            setPadding(dp(12), dp(6), dp(6), dp(6))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { setMargins(dp(12), dp(2), dp(12), dp(6)) }
+            visibility = View.GONE
+            addView(label("●", 12f, color = accent).apply {
+                setPadding(0, 0, dp(8), 0)
+            })
+            addView(text)
+            addView(action)
+            addView(smallButton("×") {
+                // Menutup banner saat melacak = batalkan juga;
+                // banner hilang tapi pelacakan jalan terus akan
+                // mengarsipkan chat tanpa sepengetahuan pengguna.
+                if (newChatTracking != null) {
+                    cancelNewSideChatTracking()
+                } else {
+                    hideTrackingBanner()
+                }
+            }.apply {
+                minHeight = dp(44)
+                minWidth = dp(44)
+                background = roundedBg(Color.TRANSPARENT, 10)
+                contentDescription = s("Tutup", "Dismiss")
+            })
+        }
+        trackingBanners.add(banner)
+        trackingBannerTexts.add(text)
+        trackingBannerButtons.add(action)
+        return banner
+    }
+
+    private fun showTrackingBanner(
+        text: String,
+        actionLabel: String,
+        announce: Boolean = true,
+        action: () -> Unit
+    ) {
+        trackingBannerToken++
+        trackingBannerAction = action
+        trackingBannerTexts.forEach { it.text = text }
+        trackingBannerButtons.forEach {
+            it.text = actionLabel
+            it.contentDescription = actionLabel
+        }
+        trackingBanners.forEach {
+            it.visibility = View.VISIBLE
+            // Poll menyegarkan sisa waktu tiap 800ms; mengumumkan
+            // tiap kali akan membanjiri pembaca layar.
+            if (announce) it.announceForAccessibility(text)
+        }
+    }
+
+    private fun hideTrackingBanner() {
+        trackingBannerToken++
+        trackingBannerAction = null
+        trackingBanners.forEach { it.visibility = View.GONE }
+    }
+
+    /** Banner sesudah pelacakan selesai (tertangkap/timeout):
+     *  tawaran aksi sebentar, lalu hilang sendiri. */
+    private fun showTrackingResultBanner(
+        text: String,
+        actionLabel: String,
+        action: () -> Unit
+    ) {
+        showTrackingBanner(text, actionLabel) {
+            hideTrackingBanner()
+            action()
+        }
+        val token = trackingBannerToken
+        mainHandler.postDelayed({
+            if (trackingBannerToken == token &&
+                newChatTracking == null
+            ) {
+                hideTrackingBanner()
+            }
+        }, 12_000)
+    }
+
+    /** Segarkan teks banner pelacakan + sisa waktu (dipanggil
+     *  tiap poll). Banner hasil tidak ditimpa. */
+    private fun refreshTrackingBanner() {
+        val tracking = newChatTracking ?: return
+        val leftMs = (tracking.expiresAtMs -
+            System.currentTimeMillis()).coerceAtLeast(0)
+        val left = String.format(
+            Locale.US, "%d:%02d",
+            leftMs / 60_000, (leftMs % 60_000) / 1000
+        )
+        val text = if (tracking.newChatLoadPending) {
+            s(
+                "Rute sedang terblokir (fail-closed), halaman " +
+                    "chat baru ${tracking.accountName} belum " +
+                    "dimuat. Pelacakan ke project " +
+                    "“${tracking.projectName}” menunggu rute " +
+                    "aman. Sisa $left.",
+                "The route is blocked (fail-closed), so " +
+                    "${tracking.accountName}'s new-chat page " +
+                    "has not loaded yet. Tracking into project " +
+                    "“${tracking.projectName}” waits for a safe " +
+                    "route. $left left."
+            )
+        } else {
+            s(
+                "Menunggu side chat barumu di " +
+                    "${tracking.accountName} → project " +
+                    "“${tracking.projectName}”. Kirim pesan " +
+                    "pertama; chat-nya tersimpan sendiri. " +
+                    "Sisa $left.",
+                "Waiting for your new side chat in " +
+                    "${tracking.accountName} → project " +
+                    "“${tracking.projectName}”. Send the first " +
+                    "message; it saves itself. $left left."
+            )
+        }
+        showTrackingBanner(
+            text,
+            s("Batalkan pelacakan", "Cancel tracking"),
+            announce = false
+        ) { cancelNewSideChatTracking() }
+    }
+
     /** Layar Chat: header akun + chip rute + halaman Muse. */
     private fun buildChatPage(): LinearLayout {
         val content = LinearLayout(this).apply {
@@ -1430,14 +3306,40 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
             setPadding(dp(2), dp(2), dp(2), dp(2))
             contentDescription = desc
         }
+        fun blockedToast() = toast(
+            s(
+                "Halaman ditahan (fail-closed): VPN belum terbukti tersambung, jadi navigasi halaman belum bisa dipakai.",
+                "Page held (fail-closed): the VPN is not proven connected yet, so page navigation cannot be used yet."
+            )
+        )
+        fun noPageToast() = toast(
+            s(
+                "Belum ada halaman akun yang terbuka. Bangunkan/pilih akun di tab Akun dulu.",
+                "No account page is open yet. Wake or pick an account in the Accounts tab first."
+            )
+        )
         // Header ringkas: hanya ⟳ (reload halaman) dan ⋮ (menu halaman:
         // beranda, kotak keputusan, reload). Kembali/maju lewat gesture
         // sistem; lonceng pindah ke ⋮ + badge angka.
         header.addView(navButton(
             "⟳", s("Muat ulang halaman", "Reload the page")
         ) {
-            if (!vpnState.blocked) activeWebView()?.reload()
+            when {
+                vpnState.blocked -> blockedToast()
+                activeWebView() != null -> activeWebView()?.reload()
+                else -> noPageToast()
+            }
         })
+        // Tombol kecil papan pengumuman v0.5.3: papan dipaksa
+        // tampil tiap launch, tombol ini membukanya lagi sesudah
+        // ditutup (tutup hanya untuk sesi ini).
+        header.addView(navButton(
+            "✨",
+            s(
+                "Yang baru di v0.5.3 — buka papan pengumuman",
+                "What's new in v0.5.3 — open the announcement board"
+            )
+        ) { showAnnouncementBoard() })
         val menuFrame = FrameLayout(this).apply {
             layoutParams = LinearLayout.LayoutParams(dp(48), dp(48))
         }
@@ -1456,7 +3358,9 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
         bellBadge = label("", 11f, bold = true, color = Color.WHITE)
             .apply {
                 gravity = Gravity.CENTER
-                background = roundedBg(danger, 10)
+                background = roundedBg(
+                    Color.parseColor("#d70015"), 10
+                )
                 setPadding(dp(5), dp(1), dp(5), dp(1))
                 minWidth = dp(20)
                 visibility = View.GONE
@@ -1470,6 +3374,73 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
         header.addView(menuFrame)
         content.addView(header)
 
+        // Chip rute selalu kelihatan di atas halaman chat.
+        routeChip = label("", 13f, bold = true).apply {
+            isSingleLine = false
+            ellipsize = null
+            gravity = Gravity.CENTER
+            minHeight = dp(44)
+            setPadding(dp(12), dp(6), dp(12), dp(6))
+            isClickable = true
+            isFocusable = true
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { setMargins(dp(12), dp(2), dp(12), dp(6)) }
+            setOnClickListener { showTab(DeckTab.PRIVACY) }
+        }
+        content.addView(routeChip)
+        // Compact no-VPN/proxy toggle on the main Chat tab,
+        // right under the route chip: the same derived switch
+        // and confirm/restore flow as the Accounts card, so
+        // going direct (or back) never needs a tab hunt. The
+        // label takes the remaining width and wraps fully at
+        // large font scales; the switch keeps its own size
+        // and a >=48dp touch target, so nothing clips or
+        // squeezes the switch off-screen.
+        chatNoVpnRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = roundedBg(card, 14, hairline)
+            setPadding(dp(12), dp(2), dp(8), dp(2))
+            minimumHeight = dp(48)
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { setMargins(dp(12), 0, dp(12), dp(6)) }
+        }
+        chatNoVpnRow?.addView(
+            label(
+                s(
+                    "Mode tanpa VPN/proxy",
+                    "No VPN/proxy mode"
+                ),
+                14f, bold = true
+            ).apply {
+                isSingleLine = false
+                ellipsize = null
+                layoutParams = LinearLayout.LayoutParams(
+                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f
+                )
+            }
+        )
+        chatNoVpnSwitch = SwitchCompat(this).apply {
+            minHeight = dp(48)
+            minWidth = dp(56)
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+            setOnCheckedChangeListener { _, checked ->
+                onNoVpnToggleChanged(checked)
+            }
+        }
+        chatNoVpnRow?.addView(chatNoVpnSwitch)
+        content.addView(chatNoVpnRow)
+        syncNoVpnToggle()
+        // Banner pelacakan side chat baru, di atas halaman:
+        // kelihatan selagi pengguna mengetik pesan pertama.
+        content.addView(buildTrackingBanner())
         // Coba lagi hanya tampil saat VPN gagal: satu baris penuh.
         retryButton = smallButton(
             s("Coba lagi sambungkan VPN", "Try connecting the VPN again")
@@ -1636,19 +3607,40 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
     private fun refreshFiles() {
         val content = filesContent ?: return
         content.removeAllViews()
-        content.addView(pageTitle(s("File", "Files")))
+        content.addView(menuRow(s("← Kembali", "← Back")) {
+            showTab(DeckTab.SETTINGS)
+        })
+        content.addView(pageTitle(s("Unduhan & folder", "Downloads & folder")))
         content.addView(
             label(
-                downloadFolderLabel() + "\n" + s(
-                    "Foto/video ada di Galeri, file lain di " +
-                        "Downloads. Tekan lama foto/video di " +
-                        "halaman Muse untuk Simpan/Bagikan. Ketuk " +
-                        "file di bawah untuk Buka/Bagikan.",
-                    "Photos/videos are in the Gallery, other " +
-                        "files in Downloads. Long-press a " +
-                        "photo/video on the Muse page to " +
-                        "Save/Share. Tap a file below to Open/Share."
-                ),
+                downloadFolderLabel() + "\n" + if (
+                    store.downloadTreeUri != null
+                ) {
+                    s(
+                        "Semua unduhan masuk folder custom itu " +
+                            "(foto/video juga, bukan Galeri). " +
+                            "Tekan lama foto/video/file di halaman " +
+                            "Muse untuk Simpan/Bagikan. Ketuk " +
+                            "file di bawah untuk Buka/Bagikan.",
+                        "Every download goes to that custom " +
+                            "folder (photos/videos too, not the " +
+                            "Gallery). Long-press a photo/video/file " +
+                            "on the Muse page to Save/Share. " +
+                            "Tap a file below to Open/Share."
+                    )
+                } else {
+                    s(
+                        "Foto/video ada di Galeri, file lain di " +
+                            "Downloads. Tekan lama foto/video di " +
+                            "halaman Muse untuk Simpan/Bagikan. " +
+                            "Ketuk file di bawah untuk Buka/Bagikan.",
+                        "Photos/videos are in the Gallery, other " +
+                            "files in Downloads. Long-press a " +
+                            "photo/video/file on the Muse page to " +
+                            "Save/Share. Tap a file below to " +
+                            "Open/Share."
+                    )
+                },
                 14f, color = inkSecondary
             ).apply {
                 isSingleLine = false
@@ -1689,6 +3681,45 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
                         shareDownload(item.uri, item.mime, item.fileName)
                     }
                 }
+            })
+        }
+        if (recent.isNotEmpty()) {
+            content.addView(menuRow(
+                s(
+                    "Hapus daftar unduhan (file tetap ada)",
+                    "Clear download list (files stay)"
+                )
+            ) {
+                AlertDialog.Builder(this)
+                    .setTitle(
+                        s(
+                            "Hapus daftar unduhan?",
+                            "Clear the download list?"
+                        )
+                    )
+                    .setMessage(
+                        s(
+                            "Hanya daftarnya di aplikasi ini yang dihapus. File yang sudah terunduh tetap ada di Galeri/Downloads/folder custom.",
+                            "Only this app's list is cleared. Downloaded files stay in the Gallery/Downloads/your custom folder."
+                        )
+                    )
+                    .setPositiveButton(
+                        s("Hapus daftar", "Clear list")
+                    ) { _, _ ->
+                        store.clearRecentDownloads()
+                        toast(
+                            s(
+                                "Daftar unduhan dihapus. File tetap ada.",
+                                "Download list cleared. Files stay."
+                            )
+                        )
+                        refreshFiles()
+                        if (currentTab == DeckTab.PRIVACY) {
+                            refreshPrivacy()
+                        }
+                    }
+                    .setNegativeButton(s("Batal", "Cancel"), null)
+                    .show()
             })
         }
         content.addView(sectionTitle(s("Folder", "Folder")))
@@ -1756,7 +3787,6 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
             s("VPN mati", "VPN off"), 16f, bold = true
         ).apply {
             isSingleLine = false
-            maxLines = 3
             ellipsize = null
             setPadding(0, dp(4), 0, 0)
         }
@@ -1770,7 +3800,6 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
         ipText = label("IP: —", 12f, color = inkSecondary).apply {
             typeface = Typeface.MONOSPACE
             isSingleLine = false
-            maxLines = 3
             ellipsize = null
             setPadding(0, dp(6), 0, 0)
         }
@@ -1822,13 +3851,16 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
             ).apply { setPadding(dp(4), dp(10), dp(4), 0) }
         )
 
-        // Fail-closed: selalu nyala dan TIDAK bisa dimatikan.
-        // Toggle-nya dikunci supaya tidak ada jalan diam-diam
-        // membocorkan IP asli saat VPN diinginkan tapi belum
-        // terbukti tersambung.
-        content.addView(sectionTitle(
-            s("Gagal-tertutup (fail-closed)", "Fail-closed")
-        ))
+        // Fail-closed: selalu nyala dan TIDAK bisa dimatikan
+        // selama VPN diinginkan. Toggle-nya dikunci supaya tidak
+        // ada jalan diam-diam membocorkan IP asli; direct hanya
+        // sesudah pilihan eksplisit pengguna — mode tanpa
+        // VPN/proxy di Chat/Akun (sesudah peringatan), switch
+        // VPN di Privasi ini, tombol Matikan VPN di overlay
+        // terblokir, atau izin VPN yang tidak diberikan.
+        // Copy di bawah menyebut semua jalur itu apa adanya;
+        // jangan klaim direct hanya lewat satu toggle.
+        content.addView(sectionTitle("Fail-closed"))
         val failClosedSwitch = SwitchCompat(this).apply {
             setText(s(
                 "Fail-closed (selalu nyala)",
@@ -1842,14 +3874,28 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
             isChecked = true
             isEnabled = false
             contentDescription = s(
-                "Fail-closed selalu nyala dan tidak bisa " +
-                    "dimatikan: selama VPN diinginkan tapi IP " +
-                    "belum terbukti berganti, halaman akun " +
-                    "diblokir supaya IP asli tidak bocor.",
-                "Fail-closed is always on and cannot be turned " +
-                    "off: while the VPN is wanted but the IP " +
-                    "change is not proven, account pages stay " +
-                    "blocked so your real IP cannot leak."
+                "Fail-closed selalu nyala selama VPN diinginkan " +
+                    "dan tidak bisa dimatikan: selama IP belum " +
+                    "terbukti berganti, halaman akun diblokir " +
+                    "supaya IP asli tidak bocor. Koneksi " +
+                    "langsung hanya sesudah pilihan " +
+                    "eksplisitmu sendiri: mode tanpa " +
+                    "VPN/proxy di tab Chat/Akun (sesudah " +
+                    "peringatan), mematikan switch VPN di " +
+                    "Privasi ini, tombol Matikan VPN di " +
+                    "layar terblokir, atau tidak memberi " +
+                    "izin VPN.",
+                "Fail-closed is always on while the VPN is " +
+                    "wanted and cannot be turned off: until " +
+                    "the IP change is proven, account pages " +
+                    "stay blocked so your real IP cannot " +
+                    "leak. A direct connection happens only " +
+                    "after your own explicit choice: no " +
+                    "VPN/proxy mode in the Chat/Accounts tab " +
+                    "(after a warning), turning off the VPN " +
+                    "switch here in Privacy, the Turn VPN " +
+                    "off button on the blocked screen, or " +
+                    "not granting VPN permission."
             )
         }
         content.addView(failClosedSwitch)
@@ -1858,11 +3904,25 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
                 s(
                     "Selama VPN menyambung/gagal, halaman akun " +
                         "diblokir — tidak pernah diam-diam jatuh " +
-                        "ke IP asli. Ini tidak bisa dimatikan.",
+                        "ke IP asli. Ini tidak bisa dimatikan. " +
+                        "Koneksi langsung hanya sesudah " +
+                        "pilihan eksplisitmu sendiri: mode " +
+                        "tanpa VPN/proxy di tab Chat/Akun " +
+                        "(sesudah peringatan), mematikan " +
+                        "switch VPN di Privasi ini, tombol " +
+                        "Matikan VPN di layar terblokir, atau " +
+                        "tidak memberi izin VPN.",
                     "While the VPN is connecting or has failed, " +
                         "account pages stay blocked — never a " +
                         "silent fallback to your real IP. This " +
-                        "cannot be turned off."
+                        "cannot be turned off. A direct " +
+                        "connection happens only after your " +
+                        "own explicit choice: no VPN/proxy " +
+                        "mode in the Chat/Accounts tab (after " +
+                        "a warning), turning off the VPN " +
+                        "switch here in Privacy, the Turn VPN " +
+                        "off button on the blocked screen, or " +
+                        "not granting VPN permission."
                 ),
                 13f, color = inkSecondary
             ).apply { setPadding(dp(4), dp(4), dp(4), 0) }
@@ -1995,14 +4055,20 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
         val last = store.recentDownloads().firstOrNull()
         lastDownloadText?.text = if (last == null) {
             s(
-                "Belum ada unduhan. Ketuk untuk membuka File.",
-                "No downloads yet. Tap to open Files."
+                "Belum ada unduhan. Ketuk untuk membuka Unduhan & folder.",
+                "No downloads yet. Tap to open Downloads & folder."
             )
         } else {
-            "⬇ ${last.fileName} · " + relativeTimeShort(
-                last.atMs, System.currentTimeMillis(), uiLang
-            )
+            "⬇ ${last.fileName}\n${last.location} · " +
+                relativeTimeShort(
+                    last.atMs, System.currentTimeMillis(), uiLang
+                ) + s(
+                    "\nKetuk untuk membuka Unduhan & folder.",
+                    "\nTap to open Downloads & folder."
+                )
         }
+        lastDownloadText?.contentDescription =
+            lastDownloadText?.text
         updateManageProfilesLabel()
     }
 
@@ -2013,25 +4079,126 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
             setPadding(dp(16), dp(10), dp(16), dp(24))
         }
         content.addView(pageTitle(s("Setelan", "Settings")))
-        // Toggle langsung di depan Setelan: tanpa dialog konfirmasi.
-        content.addView(
-            SwitchCompat(this).apply {
-                isChecked = store.autoApprove
-                text = s("Auto-approve", "Auto-approve")
-                textSize = 16f
-                setTextColor(ink)
-                minHeight = dp(48)
-                setPadding(dp(16), dp(6), dp(16), dp(6))
-                setOnCheckedChangeListener { _, checked ->
-                    store.autoApprove = checked
-                    autoApproveEnabled = checked
-                }
+        // Keep-alive card: the one background switch, with its
+        // cost and exits stated where the user flips it.
+        val keepAliveCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = roundedBg(card, 14, hairline)
+            setPadding(dp(12), dp(6), dp(12), dp(10))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(8) }
+        }
+        keepAliveSwitch = SwitchCompat(this).apply {
+            text = s(
+                "Tetap berjalan di latar (keep-alive)",
+                "Keep running in background (keep-alive)"
+            )
+            textSize = 16f
+            setTextColor(ink)
+            setTypeface(typeface, Typeface.BOLD)
+            minHeight = dp(52)
+            isSingleLine = false
+            ellipsize = null
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+            isChecked = store.keepAliveEnabled
+            setOnCheckedChangeListener { _, checked ->
+                onKeepAliveToggleChanged(checked)
             }
+        }
+        keepAliveCard.addView(keepAliveSwitch)
+        keepAliveCard.addView(
+            label(
+                s(
+                    "Mati secara bawaan. Kalau nyala: akun yang " +
+                        "bangun dan auto-approve-nya tetap jalan " +
+                        "sesudah kamu menutup aplikasi atau " +
+                        "menggesernya dari Recents, dengan " +
+                        "notifikasi permanen (ketuk = buka " +
+                        "aplikasi). Biayanya baterai + RAM: tiap " +
+                        "akun bangun adalah satu halaman Muse " +
+                        "hidup, jadi tidurkan akun yang tidak " +
+                        "perlu jalan. Berhenti kapan saja: matikan " +
+                        "switch ini atau tombol Stop di " +
+                        "notifikasi. Force-stop dari Settings HP " +
+                        "selalu membunuhnya, dan penghemat baterai " +
+                        "sebagian HP bisa tetap membunuhnya saat " +
+                        "di-swipe. Tanpa izin notifikasi, " +
+                        "keep-alive tetap jalan tapi notifikasi " +
+                        "permanennya bisa tersembunyi.",
+                    "Off by default. When on: awake accounts and " +
+                        "their auto-approve keep running after " +
+                        "you close the app or swipe it away from " +
+                        "Recents, with a permanent notification " +
+                        "(tap = open the app). It costs battery " +
+                        "+ RAM: each awake account is one live " +
+                        "Muse page, so sleep accounts that do " +
+                        "not need to run. Stop any time: turn " +
+                        "this switch off or use the " +
+                        "notification's Stop button. Force-stop " +
+                        "from phone Settings always kills it, " +
+                        "and some phones' battery savers may " +
+                        "still kill it on swipe-away. Without " +
+                        "notification permission, keep-alive " +
+                        "still runs but its permanent " +
+                        "notification may be hidden."
+                ),
+                13f, color = inkSecondary
+            ).apply { isSingleLine = false; ellipsize = null }
         )
-        content.addView(
-            menuRow(s("Detail auto-approve", "Auto-approve details")) {
-                autoApproveDialog()
-            }
+        content.addView(keepAliveCard)
+        val rows: List<Pair<String, () -> Unit>> = listOf(
+            s(
+                "VPN & jalur internet", "VPN & internet route"
+            ) to { showTab(DeckTab.PRIVACY) },
+            s(
+                "Privasi halaman: timezone, bahasa, lokasi, mic/kamera",
+                "Page privacy: timezone, language, location, mic/camera"
+            ) to { privacyDialog() },
+            s(
+                "Tes kebocoran IP/timezone",
+                "IP/timezone leak test"
+            ) to { leakTestDialog() },
+            s(
+                "Bahasa tampilan (Indonesia/English)",
+                "Display language (Indonesian/English)"
+            ) to { languageDialog() },
+            s("Pembaruan aplikasi", "App updates") to {
+                updatesDialog()
+            },
+            s(
+                "Diagnostik (laporan untuk dibagikan)",
+                "Diagnostics (report to share)"
+            ) to { diagnosticsDialog() },
+            s(
+                "Unduhan & folder", "Downloads & folder"
+            ) to { showTab(DeckTab.FILES) },
+            s(
+                "Notifikasi VPN, download, agent, pesan room",
+                "VPN, download, agent, and room notifications"
+            ) to { notificationsDialog() },
+            s(
+                "Room & broadcast", "Room & broadcast"
+            ) to { showTab(DeckTab.ROOM) },
+            s("Ulangi tour", "Replay the tour") to {
+                showTourReplay()
+            },
+            s(
+                "Ulangi tour: Room & broadcast saja",
+                "Replay the tour: Room & broadcast only"
+            ) to { showTourReplay(TourTopic.ROOM) },
+            s(
+                "Ulangi tour: Project saja",
+                "Replay the tour: Projects only"
+            ) to { showTourReplay(TourTopic.PROJECT) },
+            s(
+                "Ulangi tour: sisa token saja",
+                "Replay the tour: remaining token only"
+            ) to { showTourReplay(TourTopic.TOKEN) }
         )
         // Dikelompokkan per domain (Configure surface): grup dulu,
         // baru baris; nilai aktif terlihat tanpa membuka dialog.
@@ -2086,40 +4253,482 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
 
 
     /**
-     * Room & broadcast: halaman FULL-SCREEN (overlay ScrollView
-     * di rootFrame), bukan dialog sempit — field Supabase, link
-     * undangan, kotak pesan, dan hasil per akun harus muat utuh
-     * walau font HP besar. Semua target sentuh >= 48dp, teks wrap
-     * (tidak pernah ellipsize). Pengaturan tersimpan di prefs
-     * "roomchat" (url/anon/invite/draft). Kunci rahasia
-     * (sb_secret_/service_role) ditolak: aplikasi hanya boleh
-     * memegang anon/publishable key, akses room lewat RPC
-     * ber-token.
+     * Room & broadcast: halaman FULL-SCREEN (overlay ScrollView di
+     * rootFrame), bukan dialog sempit. Daftar room tersimpan di
+     * prefs "roomchat" terenkripsi Keystore ("rooms_json_enc",
+     * token di dalamnya); plaintext lama ("rooms_json"/"invite")
+     * dimigrasi lalu dihapus pada kunjungan pertama. Semua target sentuh
+     * >= 48dp, teks wrap (tidak pernah ellipsize), font besar.
+     * Kunci rahasia (sb_secret_/service_role) ditolak: aplikasi
+     * hanya boleh memegang anon/publishable key, akses room lewat
+     * RPC ber-token. Tidak ada nama orang yang di-hardcode: nama
+     * pemilik/member selalu dari isian pengguna atau link undangan.
      */
     private fun roomBroadcastDialog() {
-        val frame = rootFrame ?: run {
-            toast(s("Halaman belum siap, coba lagi.", "Page not ready, try again."))
-            return
+        // Deep link / notification entry: land on the Room tab.
+        showTab(DeckTab.ROOM)
+    }
+
+    /**
+     * One open Room & broadcast page. A class (not a pile of local
+     * functions) so renderers and actions can call each other in
+     * any order; it lives only while the overlay is on screen and
+     * its poll loop is stopped on close.
+     */
+    /** One picked roomchat attachment waiting to send. */
+    private class PendingMedia(
+        val uri: Uri,
+        val name: String,
+        val kind: String,
+        val mime: String,
+        val bytes: ByteArray,
+        val clientId: String = UUID.randomUUID().toString()
+    )
+
+    private inner class RoomPage(private var frame: FrameLayout) {
+        private val prefs = getSharedPreferences("roomchat", MODE_PRIVATE)
+        // Rooms carry member tokens: at rest they live only in the
+        // Keystore-encrypted "rooms_json_enc" blob. Plaintext
+        // "rooms_json"/"invite" from older builds are read once
+        // here / in migrateLegacyInvite, then scrubbed by
+        // persistAll. A blob that no longer decrypts (keystore key
+        // gone) is preserved untouched instead of overwritten with
+        // an empty list: the rooms are unrecoverable either way,
+        // but destroying the blob helps nobody.
+        private var roomsDecryptFailed: Boolean = false
+        private var rooms: MutableList<SavedRoom> = loadSavedRooms()
+        private var sharedUrl: String = prefs.getString("url", "").orEmpty()
+        private var sharedAnon: String = prefs.getString("anon", "").orEmpty()
+
+        private var overlay: ScrollView? = null
+        private var backCallback: OnBackPressedCallback? = null
+        private lateinit var content: LinearLayout
+
+        private var openSlug: String? = null
+        private var statusMsg: String = ""
+        private var statusError: Boolean = false
+        private var busy: Boolean = false
+        private var loading: Boolean = false
+        // Refresh generation: bumped on every refresh start and on
+        // navigation (open/back/close). A slow refresh for room A
+        // finishing after room B opened must not paint or persist
+        // over B, and must not clear B's loading flag.
+        @Volatile
+        private var refreshSeq: Int = 0
+        private var oldSchemaWarned: Boolean = false
+        // Retained (not just warned once): new-schema-only buttons
+        // check this at click time. Reset when another room opens;
+        // refreshDetail re-derives it from room_info vs the join
+        // fallback on every load.
+        private var oldSchema: Boolean = false
+        private var lastHeartbeatMs: Long = 0L
+
+        // Detail-screen data (for the currently open room only).
+        private var info: JSONObject? = null
+        private var members: JSONArray = JSONArray()
+        private var tasks: JSONArray = JSONArray()
+        private var messages: MutableList<JSONObject> = mutableListOf()
+        private var lastMessageId: Long = 0L
+        // Quoted reply being composed (real server reply_to).
+        private var replyToId: Long = 0L
+        private var replyToFrom: String = ""
+        private var replyToExcerpt: String = ""
+        // Channel the quote belongs to (null = room). A quote
+        // is only shown/sent in its own channel, so a DM excerpt
+        // can never leak into the room or another DM.
+        private var replyChannelPeer: String? = null
+        // Open DM channels for the open room (null peer = room
+        // channel). Reset on every room switch: a peer name from
+        // room A must never filter room B.
+        private val openDmPeers = mutableListOf<String>()
+        private var activeDmPeer: String? = null
+        private var detailLoaded: Boolean = false
+
+        // Form drafts survive re-renders (mode chips, polling, ...).
+        private var setupExpanded: Boolean =
+            sharedUrl.isEmpty() || sharedAnon.isEmpty()
+        private var createTitle: String = ""
+        private var createName: String = ""
+        private var createMode: String = "parallel"
+        private var joinLink: String = ""
+        private var joinName: String = ""
+        private var broadcastDraft: String =
+            prefs.getString("draft", "").orEmpty()
+        private var broadcastResult: String = ""
+        private var addMemberName: String = ""
+        private var addMemberRole: String = "agent"
+        private var taskTitle: String = ""
+        private var taskAssignee: String = ""
+        private var modeChoice: String = "parallel"
+        private var designatedName: String = ""
+        private var setupUrlDraft: String = sharedUrl
+        private var setupKeyDraft: String = sharedAnon
+        private var myNameDraft: String = ""
+        private var lastInviteName: String = ""
+        // Held in memory only; never rendered (token inside).
+        private var lastInviteLink: String = ""
+        // File content waiting for the SAF save picker result.
+        private var pendingFileSaveContent: String = ""
+        private var pendingFileSaveName: String = ""
+        // Invite-by-link is advanced-only (one main flow first):
+        // collapsed until the user opens it or a link is made.
+        private var advancedOpen: Boolean = false
+        // Detail panel drawer (members/tasks/manage): hidden =
+        // chat box gets the full height. Persisted choice.
+        private var panelHidden: Boolean =
+            prefs.getBoolean("room_panel_hidden", true)
+        private var joinAdvancedOpen: Boolean = false
+        // Accounts ticked in the create-room dialog: after the
+        // room exists each becomes a member and its setup text
+        // is auto-invited into that account's chat (draft-empty
+        // only, honest per-account result). Snapshot at tap time.
+        private var createAccountIds: List<String> = emptyList()
+        // Accounts ticked in an existing room's Who-joins list.
+        // Ticking only selects; the Auto-send button sends.
+        private var joinSelectedIds: Set<String> = emptySet()
+        // Mention picker re-entrancy: applying a mention rewrites
+        // the composer, which must not re-open the picker.
+        private var applyingMention: Boolean = false
+
+        // Live field/box refs for the current render.
+        private var urlField: EditText? = null
+        private var keyField: EditText? = null
+        private var createTitleField: EditText? = null
+        private var createNameField: EditText? = null
+        private var joinLinkField: EditText? = null
+        private var joinNameField: EditText? = null
+        private var broadcastField: EditText? = null
+        private var broadcastResultView: TextView? = null
+        private var messageField: EditText? = null
+        private var addMemberField: EditText? = null
+        private var taskTitleField: EditText? = null
+        private var taskAssigneeField: EditText? = null
+        private var designatedField: EditText? = null
+        private var myNameField: EditText? = null
+        private var statusView: TextView? = null
+        private var headerBox: LinearLayout? = null
+        private var mentionBox: LinearLayout? = null
+        private var messagesBox: LinearLayout? = null
+        private var membersBox: LinearLayout? = null
+        private var tasksBox: LinearLayout? = null
+
+        private val pollHandler = Handler(Looper.getMainLooper())
+        private val pollRunnable = object : Runnable {
+            override fun run() {
+                if (overlay == null ||
+                    currentTab != DeckTab.ROOM
+                ) return
+                val room = currentRoom()
+                if (room != null && !busy && !loading) {
+                    refreshDetail(room, silent = true, initial = false)
+                }
+                pollHandler.postDelayed(this, 6000L)
+            }
         }
-        if (frame.findViewWithTag<View>("roomBroadcastPage") != null) return
-        val prefs = getSharedPreferences("roomchat", MODE_PRIVATE)
 
-        lateinit var urlField: EditText
-        lateinit var keyField: EditText
-        lateinit var inviteField: EditText
-        lateinit var messageField: EditText
-        lateinit var saveStatus: TextView
-        lateinit var testResult: TextView
-        lateinit var roomResult: TextView
-        lateinit var broadcastResult: TextView
-        lateinit var testButton: Button
-        lateinit var sendRoomButton: Button
-        var overlay: ScrollView? = null
-        var backCallback: OnBackPressedCallback? = null
+        fun show() {
+            migrateLegacyInvite()
+            content = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(dp(12), dp(8), dp(12), dp(24))
+            }
+            overlay = ScrollView(this@MainActivity).apply {
+                tag = "roomBroadcastPage"
+                setBackgroundColor(canvas)
+                isFillViewport = true
+                addView(
+                    content,
+                    ViewGroup.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT
+                    )
+                )
+            }
+            frame.addView(
+                overlay,
+                FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT
+                )
+            )
+            activeRoomPage = this
+            // Tombol Back HP: dari detail kembali ke daftar room
+            // dulu, dari daftar menutup halaman — bukan pindah tab.
+            backCallback = object : OnBackPressedCallback(
+                currentTab == DeckTab.ROOM
+            ) {
+                override fun handleOnBackPressed() {
+                    if (openSlug != null) {
+                        backToList()
+                    } else {
+                        showTab(DeckTab.CHAT)
+                    }
+                }
+            }
+            onBackPressedDispatcher.addCallback(
+                this@MainActivity, backCallback!!
+            )
+            render(scrollTop = true)
+        }
 
-        fun wrapLabel(
+        /**
+         * Invite link tapped in another app: land on the room
+         * list with the join form open and prefilled. Joining
+         * still needs the user's own tap on Gabung room.
+         */
+        /**
+         * Open a room by slug (notification tap). False when the
+         * room is no longer saved here; the caller explains.
+         */
+        /** Tab shown/hidden: poll + Back follow visibility. */
+        fun hasOverlay(): Boolean = overlay != null
+
+        fun setTabVisible(visible: Boolean) {
+            backCallback?.isEnabled = visible
+            pollHandler.removeCallbacks(pollRunnable)
+            if (visible) {
+                // Back on screen: this room counts as seen
+                // again, and stale data refreshes now, not
+                // at the next 6s poll.
+                RoomNotifyRuntime.openRoomSlug = openSlug
+                RoomNotifyRuntime.openDmPeer = activeDmPeer
+                val room = currentRoom()
+                if (overlay != null && room != null &&
+                    !busy && !loading
+                ) {
+                    refreshDetail(room, silent = true, initial = false)
+                    pollHandler.postDelayed(pollRunnable, 6000L)
+                }
+            } else {
+                // Off screen: new messages must notify again,
+                // never be swallowed as "being viewed".
+                RoomNotifyRuntime.openRoomSlug = null
+                RoomNotifyRuntime.openDmPeer = null
+            }
+        }
+
+        fun openRoomBySlug(
+            slug: String,
+            dmPeer: String? = null
+        ): Boolean {
+            val room = rooms.firstOrNull { it.slug == slug }
+                ?: return false
+            if (openSlug == slug) {
+                if (dmPeer != null &&
+                    dmPeer != room.myName
+                ) {
+                    // DM alert tap: land in that DM channel
+                    // (opening it clears its unread).
+                    openDm(dmPeer)
+                } else {
+                    // Already looking at it: mark the channel
+                    // on screen read (DM unread stays).
+                    RoomNotifyEngine.markRoomRead(
+                        this@MainActivity, slug, lastMessageId,
+                        activeDmPeer
+                    )
+                }
+                return true
+            }
+            openRoom(room)
+            if (dmPeer != null && dmPeer != room.myName) {
+                openDm(dmPeer)
+            }
+            return true
+        }
+
+        /**
+         * Unread badges changed under us (background check):
+         * refresh the room list, but never steal focus from a
+         * field the user is typing in, and never rebuild the
+         * open room (its poll already shows new messages).
+         */
+        fun refreshNotifyBadges() {
+            if (overlay == null || openSlug != null) return
+            if (currentFocus is EditText) return
+            render()
+        }
+
+        fun prefillJoin(link: String) {
+            captureDrafts()
+            invalidateRefresh()
+            pollHandler.removeCallbacks(pollRunnable)
+            openSlug = null
+            RoomNotifyRuntime.openRoomSlug = null
+            RoomNotifyRuntime.openDmPeer = null
+            joinLink = link
+            joinAdvancedOpen = true
+            render(scrollTop = true)
+            announce(
+                s(
+                    "Link undangan terisi di bawah. Periksa, lalu ketuk Gabung room — kamu belum bergabung.",
+                    "The invite link is filled in below. Review it, then tap Join room — you have not joined yet."
+                )
+            )
+        }
+
+        /**
+         * Shell rebuilt (language/theme/font): the overlay was
+         * attached to the OLD root frame, which buildUi discarded.
+         * Without this the page is orphaned — invisible, yet its
+         * poll loop and Back callback stay live and a second page
+         * can open on the new frame. Move the overlay over and
+         * re-render so colours/language match the new shell
+         * (drafts are captured by render; message cards are
+         * force-rebuilt via messagesSig).
+         */
+        fun reattachTo(newFrame: FrameLayout, force: Boolean = false) {
+            val ov = overlay ?: return
+            if (!force && ov.parent === newFrame) return
+            (ov.parent as? ViewGroup)?.removeView(ov)
+            frame = newFrame
+            ov.setBackgroundColor(canvas)
+            newFrame.addView(
+                ov,
+                FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT
+                )
+            )
+            messagesSig = ""
+            render()
+        }
+
+        private fun loadSavedRooms(): MutableList<SavedRoom> {
+            val enc = prefs.getString("rooms_json_enc", null)
+            if (enc != null) {
+                try {
+                    return savedRoomsFromJson(
+                        store.decryptSecret(enc)
+                    )
+                } catch (_: Exception) {
+                    // A readable pre-encryption copy next to a dead
+                    // blob (crash mid-migration) still wins; only
+                    // with no plaintext at all is the blob preserved
+                    // untouched and the list honestly empty.
+                    val plain = prefs.getString("rooms_json", null)
+                    if (plain == null) {
+                        roomsDecryptFailed = true
+                        return mutableListOf()
+                    }
+                    return savedRoomsFromJson(plain)
+                }
+            }
+            // Pre-encryption build: plaintext rooms (tokens inside).
+            // persistAll migrates + scrubs on first show.
+            return savedRoomsFromJson(
+                prefs.getString("rooms_json", null)
+            )
+        }
+
+        /**
+         * Versi lama hanya menyimpan satu link undangan + url/anon.
+         * Ubah jadi satu room tersimpan supaya tidak ada yang
+         * hilang; nama diambil dari link (bisa kosong — halaman
+         * detail akan meminta nama, tidak mengarang nama).
+         */
+        private fun migrateLegacyInvite() {
+            // Once only: a room the user deliberately removed must
+            // not resurrect from the legacy invite key. The key
+            // itself (token inside) is scrubbed by persistAll on
+            // every path below — it is no longer kept in sync for
+            // older builds, that was plaintext token storage.
+            if (prefs.getBoolean("rooms_migrated", false)) {
+                setupExpanded =
+                    sharedUrl.isEmpty() || sharedAnon.isEmpty()
+                setupUrlDraft = sharedUrl
+                setupKeyDraft = sharedAnon
+                persistAll()
+                if (roomsDecryptFailed) {
+                    setStatus(
+                        s(
+                            "✗ Room tersimpan tidak bisa dibuka (kunci enkripsi perangkat berubah). Gabung lagi pakai link undangan; room lama tidak ditimpa.",
+                            "✗ Saved rooms cannot be opened (the device encryption key changed). Join again with an invite link; the old rooms were not overwritten."
+                        ),
+                        error = true
+                    )
+                }
+                return
+            }
+            val legacy = prefs.getString("invite", "").orEmpty()
+            val invite = parseInviteLink(legacy)
+            if (invite != null) {
+                if (sharedUrl.isEmpty()) {
+                    sharedUrl = normalizeSupabaseUrl(invite.url).orEmpty()
+                }
+                if (sharedAnon.isEmpty()) sharedAnon = invite.anon
+                if (rooms.none { it.slug == invite.room }) {
+                    rooms.add(
+                        SavedRoom(
+                            slug = invite.room,
+                            title = invite.title,
+                            myName = invite.name,
+                            myToken = invite.token,
+                            url = normalizeSupabaseUrl(invite.url)
+                                .orEmpty(),
+                            anon = invite.anon
+                        )
+                    )
+                }
+            }
+            setupExpanded = sharedUrl.isEmpty() || sharedAnon.isEmpty()
+            setupUrlDraft = sharedUrl
+            setupKeyDraft = sharedAnon
+            prefs.edit().putBoolean("rooms_migrated", true).apply()
+            persistAll()
+        }
+
+        private fun persistAll() {
+            val editor = prefs.edit()
+                .putString("url", sharedUrl)
+                .putString("anon", sharedAnon)
+                .putString("draft", broadcastDraft)
+            if (roomsDecryptFailed && rooms.isEmpty()) {
+                // Undecryptable blob: preserve it. The legacy
+                // plaintext invite (token inside) is still scrubbed;
+                // rooms_json cannot exist in this state (a readable
+                // copy would have been loaded instead).
+                editor.remove("invite").apply()
+                return
+            }
+            try {
+                editor.putString(
+                    "rooms_json_enc",
+                    store.encryptSecret(savedRoomsToJson(rooms))
+                )
+                // Scrub pre-encryption plaintext (tokens inside)
+                // only once the encrypted copy exists.
+                editor.remove("rooms_json").remove("invite")
+                roomsDecryptFailed = false
+            } catch (_: Exception) {
+                // Never fall back to plaintext tokens. Rooms stay
+                // usable this session; say honestly they may not
+                // survive a restart.
+                setStatus(
+                    s(
+                        "✗ Room tidak bisa disimpan terenkripsi di HP ini; room tetap bisa dipakai sekarang, tapi mungkin hilang saat aplikasi dimuat ulang.",
+                        "✗ Rooms cannot be saved encrypted on this phone; they still work now, but may be gone when the app reloads."
+                    ),
+                    error = true
+                )
+            }
+            editor.apply()
+        }
+
+        private fun currentRoom(): SavedRoom? =
+            rooms.firstOrNull { it.slug == openSlug }
+
+        private fun effectiveUrl(room: SavedRoom): String =
+            room.url.ifEmpty { sharedUrl }
+
+        private fun effectiveAnon(room: SavedRoom): String =
+            room.anon.ifEmpty { sharedAnon }
+
+        // ---------------- small view helpers ----------------
+
+        private fun wrapLabel(
             text: String,
-            size: Float = 15f,
+            size: Float = 16f,
             color: Int = inkSecondary,
             bold: Boolean = false
         ): TextView = label(text, size, bold = bold, color = color).apply {
@@ -2132,9 +4741,10 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
             )
         }
 
-        fun fullButton(
+        private fun fullButton(
             text: String,
             primary: Boolean = false,
+            dangerButton: Boolean = false,
             onClick: () -> Unit
         ): Button = smallButton(text, onClick).apply {
             maxLines = 6
@@ -2144,19 +4754,20 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
                 background = roundedBg(accent, 12)
                 setTextColor(Color.WHITE)
             }
+            if (dangerButton) setTextColor(danger)
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
             ).apply { topMargin = dp(8) }
         }
 
-        fun field(
+        private fun field(
             hintText: String,
             value: String,
             type: Int,
             minL: Int = 1,
             maxL: Int = 1
-        ): EditText = EditText(this).apply {
+        ): EditText = EditText(this@MainActivity).apply {
             hint = hintText
             setText(value)
             inputType = type
@@ -2176,63 +4787,861 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
             ).apply { topMargin = dp(6) }
         }
 
-        // Kunci rahasia tidak boleh masuk aplikasi: sb_secret_*
-        // maupun JWT lama ber-role service_role (payload-nya
-        // di-decode dan dicek, bukan cuma teks mentahnya).
-        fun isSecretKey(key: String): Boolean {
-            val lower = key.lowercase(Locale.US)
-            if (lower.contains("sb_secret_") ||
-                lower.contains("service_role")
-            ) return true
-            val parts = key.split(".")
-            if (parts.size == 3) {
-                try {
-                    var payload = parts[1]
-                    while (payload.length % 4 != 0) payload += "="
-                    val decoded = String(
-                        Base64.decode(payload, Base64.URL_SAFE),
-                        Charsets.UTF_8
+        private fun cardBox(): LinearLayout =
+            LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.VERTICAL
+                background = roundedBg(card, 14)
+                setPadding(dp(14), dp(10), dp(14), dp(14))
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { topMargin = dp(8) }
+            }
+
+        /** Stable per-agent accent colour (bubble + avatar). */
+        private fun agentAccentColor(name: String): Int =
+            Color.parseColor(agentAccentHex(name))
+
+        /**
+         * Roomy message bubble: accent stripe in the sender's
+         * colour, generous padding, body column returned so
+         * media/side-chat cards ride inside the same bubble.
+         */
+        private fun roomBubble(
+            from: String,
+            mine: Boolean
+        ): Pair<FrameLayout, LinearLayout> {
+            val column = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.VERTICAL
+                layoutParams = FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { marginStart = dp(14) }
+            }
+            val bubble = FrameLayout(this@MainActivity).apply {
+                background = roundedBg(
+                    if (mine) {
+                        Color.argb(
+                            36, Color.red(agentAccentColor(from)),
+                            Color.green(agentAccentColor(from)),
+                            Color.blue(agentAccentColor(from))
+                        )
+                    } else {
+                        card
+                    },
+                    16
+                )
+                setPadding(dp(12), dp(10), dp(14), dp(12))
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { topMargin = dp(10) }
+                addView(View(this@MainActivity).apply {
+                    background = roundedBg(agentAccentColor(from), 3)
+                    layoutParams = FrameLayout.LayoutParams(
+                        dp(4), ViewGroup.LayoutParams.MATCH_PARENT,
+                        Gravity.START
                     )
-                    if (decoded.contains("service_role")) return true
-                } catch (_: Exception) {
-                    // Bukan JWT yang bisa di-decode: bukan bukti rahasia.
+                })
+                addView(column)
+            }
+            return bubble to column
+        }
+
+        /**
+         * Overlapping avatar stack for the slim header: initial
+         * discs in each member's accent colour, capped with a
+         * "+n" disc. Presence stays in the status strip text
+         * and each disc's content description — never colour
+         * alone.
+         */
+        private fun avatarStack(
+            names: List<Pair<String, MemberPresence>>
+        ): LinearLayout {
+            val row = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+            }
+            val shown = names.take(6)
+            shown.forEachIndexed { index, (name, presence) ->
+                row.addView(TextView(this@MainActivity).apply {
+                    text = name.take(1).uppercase()
+                    textSize = 13f
+                    setTextColor(Color.WHITE)
+                    setTypeface(typeface, Typeface.BOLD)
+                    gravity = Gravity.CENTER
+                    background = roundedBg(agentAccentColor(name), 16)
+                    contentDescription =
+                        "$name ${memberPresenceMark(presence)}"
+                    layoutParams = LinearLayout.LayoutParams(
+                        dp(32), dp(32)
+                    ).apply {
+                        if (index > 0) marginStart = -dp(10)
+                    }
+                })
+            }
+            if (names.size > shown.size) {
+                row.addView(TextView(this@MainActivity).apply {
+                    text = String.format(
+                        Locale.US, "+%d",
+                        names.size - shown.size
+                    )
+                    textSize = 12f
+                    setTextColor(ink)
+                    gravity = Gravity.CENTER
+                    background = roundedBg(fillControl, 16)
+                    layoutParams = LinearLayout.LayoutParams(
+                        dp(32), dp(32)
+                    ).apply { marginStart = -dp(10) }
+                })
+            }
+            return row
+        }
+
+        /** One small status line; never wraps into a paragraph. */
+        private fun statusStrip(text: String): TextView =
+            wrapLabel(text, size = 12f).apply {
+                setPadding(dp(4), dp(2), dp(4), dp(2))
+            }
+
+        private fun modeLabel(mode: String): String = when (mode) {
+            "chain" -> s("Estafet bergiliran", "Relay, taking turns")
+            "single" -> s("Satu pengirim saja", "Only one sender")
+            else -> s("Semua bebas kirim", "Everyone can send")
+        }
+
+        private fun modeDesc(mode: String): String = when (mode) {
+            "chain" -> s(
+                "Anggota kirim bergiliran sesuai urutan masuk. Belum giliran = belum bisa kirim.",
+                "Members send in turn, in join order. Not your turn = you cannot send yet."
+            )
+            "single" -> s(
+                "Hanya satu anggota pilihan yang boleh kirim; yang lain membaca.",
+                "Only one chosen member may send; everyone else reads."
+            )
+            else -> s(
+                "Siapa saja boleh kirim kapan saja.",
+                "Anyone may send at any time."
+            )
+        }
+
+        private fun roleLabel(role: String): String = when (role) {
+            "owner" -> s("pemilik room", "room owner")
+            "observer" -> s(
+                "pengamat (hanya membaca)",
+                "observer (read only)"
+            )
+            "agent" -> s("anggota (bisa kirim)", "member (can send)")
+            else -> role
+        }
+
+        private fun taskStatusLabel(status: String): String = when (status) {
+            "doing" -> s("Sedang dikerjakan", "In progress")
+            "blocked" -> s("Terhambat", "Blocked")
+            "done" -> s("Selesai", "Done")
+            else -> s("Belum mulai", "Not started")
+        }
+
+        /** Member row by name from the loaded member list. */
+        private fun memberRow(name: String): JSONObject? {
+            for (i in 0 until members.length()) {
+                val member = members.optJSONObject(i) ?: continue
+                if (member.optString("name") == name) return member
+            }
+            return null
+        }
+
+        /**
+         * My permission switches. No row (old schema, or the
+         * list has not loaded yet) means the old defaults:
+         * everything allowed, exactly like before permissions
+         * existed. The server still has the final say.
+         */
+        private fun myPermissions(room: SavedRoom): MemberPermissions =
+            parseMemberPermissions(memberRow(room.myName))
+
+        private fun gate(
+            room: SavedRoom,
+            action: RoomPermissionAction
+        ): PermissionBlock {
+            // Stored role can be stale/blank while the member
+            // list knows the truth (owner exempt included).
+            val role = room.myRole.ifBlank {
+                memberRow(room.myName)?.optString("role").orEmpty()
+            }
+            return permissionBlock(
+                role, room.closed, myPermissions(room), action
+            )
+        }
+
+        /** Peer-side DM block for [peer], or NONE. */
+        private fun dmPeerBlockFor(peer: String): DmPeerBlock {
+            if (!detailLoaded) return DmPeerBlock.NONE
+            val row = memberRow(peer)
+                ?: return DmPeerBlock.GONE
+            return dmPeerBlock(
+                peerKnown = true,
+                peerRole = row.optString("role"),
+                peerRevoked = row.optBoolean("revoked", false),
+                peerPerms = parseMemberPermissions(row)
+            )
+        }
+
+        /** Plain reason a DM to [peer] is blocked (EN/ID). */
+        private fun dmPeerBlockReason(
+            peer: String,
+            block: DmPeerBlock
+        ): String = when (block) {
+            DmPeerBlock.NONE -> ""
+            DmPeerBlock.GONE -> s(
+                "$peer sudah bukan anggota aktif room ini, jadi DM baru tidak bisa dikirim. Riwayat DM tetap bisa dibaca; tutup channel ini dengan ✕ di atas.",
+                "$peer is no longer an active member of this room, so new DMs cannot be sent. The DM history stays readable; close this channel with the ✕ above."
+            )
+            DmPeerBlock.OBSERVER -> s(
+                "$peer adalah pengamat (hanya membaca) di room ini, jadi DM ke dia dimatikan: dia tidak bisa membalas. Minta pemilik menjadikannya anggota biasa dulu, atau tulis di channel Room.",
+                "$peer is an observer (read only) in this room, so DMs to them are off: they cannot reply. Ask the owner to make them a regular member first, or write in the Room channel."
+            )
+            DmPeerBlock.NO_DM -> s(
+                "Izin DM $peer dimatikan pemilik (can_dm), jadi DM ke dia tidak bisa dikirim sekarang. Riwayat DM tetap bisa dibaca; minta pemilik menyalakan can_dm $peer di Izin & peran kerja.",
+                "$peer's DM permission is switched off by the owner (can_dm), so DMs to them cannot be sent right now. The DM history stays readable; ask the owner to switch $peer's can_dm back on under Permissions & work role."
+            )
+        }
+
+        /** Plain reason a permission gate is closed. */
+        private fun permissionReason(block: PermissionBlock): String =
+            when (block) {
+                PermissionBlock.NONE -> ""
+                PermissionBlock.CLOSED -> s(
+                    "Room sedang ditutup: tidak bisa kirim/ubah sampai pemilik membuka lagi. Riwayat tetap bisa dibaca, draftmu tetap tersimpan.",
+                    "The room is closed: nothing can be sent or changed until the owner reopens it. History stays readable and your draft is kept."
+                )
+                PermissionBlock.OBSERVER -> s(
+                    "Kamu pengamat di room ini (hanya membaca): tidak bisa kirim pesan/DM/lampiran atau mengubah tugas, apa pun izin di daftar anggota. Minta pemilik mengubah peranmu jadi anggota biasa.",
+                    "You are an observer in this room (read only): you cannot send messages/DMs/attachments or change tasks, whatever the member-list permissions say. Ask the owner to make you a regular member."
+                )
+                PermissionBlock.NO_POST -> s(
+                    "Izin kirim pesan ke room kamu dimatikan pemilik (can_post). Kamu tetap bisa membaca; minta pemilik menyalakannya di Izin & peran kerja.",
+                    "Your permission to post to the room is switched off by the owner (can_post). You can still read; ask the owner to switch it back on under Permissions & work role."
+                )
+                PermissionBlock.NO_DM -> s(
+                    "Izin DM kamu dimatikan pemilik (can_dm). Kamu tetap bisa membaca DM lama; minta pemilik menyalakannya di Izin & peran kerja.",
+                    "Your DM permission is switched off by the owner (can_dm). You can still read old DMs; ask the owner to switch it back on under Permissions & work role."
+                )
+                PermissionBlock.NO_TASKS -> s(
+                    "Izin mengubah tugas kamu dimatikan pemilik (can_tasks). Tugas tetap bisa dibaca.",
+                    "Your permission to change tasks is switched off by the owner (can_tasks). Tasks stay readable."
+                )
+                PermissionBlock.NO_MEDIA -> s(
+                    "Izin kirim lampiran kamu dimatikan pemilik (can_media). Pesan teks tetap bisa dikirim bila izin pesannya menyala.",
+                    "Your attachment permission is switched off by the owner (can_media). Text messages still work if that permission is on."
+                )
+            }
+
+        private fun permissionKeyLabel(key: String): String =
+            when (key) {
+                "post" -> s("kirim ke room", "post to room")
+                "dm" -> s("DM", "DM")
+                "tasks" -> s("ubah tugas", "change tasks")
+                "media" -> s("kirim lampiran", "send attachments")
+                else -> key
+            }
+
+        /** Draft of the channel on screen (room or one DM). */
+        private fun currentDraft(room: SavedRoom): String =
+            activeDmPeer?.let { room.dmDrafts[it].orEmpty() }
+                ?: room.draft
+
+        private fun setCurrentDraft(room: SavedRoom, text: String) {
+            val peer = activeDmPeer
+            if (peer == null) {
+                room.draft = text
+            } else if (text.isEmpty()) {
+                room.dmDrafts.remove(peer)
+            } else {
+                room.dmDrafts[peer] = text
+            }
+        }
+
+        /**
+         * Switch Room <-> DM channel. Drafts are captured and
+         * persisted per channel first, so nothing half-written
+         * is lost; the quote only reappears in its own channel.
+         */
+        private fun switchChannel(peer: String?) {
+            captureDrafts()
+            activeDmPeer = peer
+            RoomNotifyRuntime.openDmPeer = peer
+            // Opening a channel reads it: that channel's
+            // unread clears, the other channel's stays.
+            openSlug?.let { slug ->
+                RoomNotifyEngine.markRoomRead(
+                    this@MainActivity, slug, lastMessageId, peer
+                )
+            }
+            messagesSig = ""
+            persistAll()
+            render()
+        }
+
+        private fun openDm(peer: String) {
+            if (peer !in openDmPeers) openDmPeers.add(peer)
+            switchChannel(peer)
+        }
+
+        private fun closeDm(peer: String) {
+            captureDrafts()
+            openDmPeers.remove(peer)
+            if (activeDmPeer == peer) {
+                activeDmPeer = null
+                RoomNotifyRuntime.openDmPeer = null
+            }
+            messagesSig = ""
+            // The DM draft stays saved for that peer; closing
+            // the chip only leaves the channel.
+            persistAll()
+            render()
+        }
+
+        /** Plain words for a room alert mode, no jargon. */
+        private fun roomNotifyModeLabel(
+            mode: RoomNotifyMode
+        ): String = when (mode) {
+            RoomNotifyMode.ALL -> s(
+                "Semua pesan", "All messages"
+            )
+            RoomNotifyMode.MENTIONS -> s(
+                "@mention saja", "@mentions only"
+            )
+            RoomNotifyMode.MUTED -> s(
+                "Mati (mute)", "Off (muted)"
+            )
+        }
+
+        private fun roomNotifyModeButtonText(
+            room: SavedRoom
+        ): String {
+            val global = parseRoomNotifyMode(
+                store.roomNotifyModeRaw
+            )
+            val override = RoomNotifyEngine.roomOverride(
+                this@MainActivity, room.slug
+            )
+            val effective = effectiveRoomNotifyMode(
+                global, override
+            )
+            val bell = if (effective == RoomNotifyMode.MUTED) {
+                "🔕"
+            } else {
+                "🔔"
+            }
+            return bell + " " + s(
+                "Notifikasi room ini: ",
+                "Notifications for this room: "
+            ) + roomNotifyModeLabel(effective) +
+                if (override == RoomNotifyOverride.INHERIT) {
+                    s(" (ikut global)", " (follows global)")
+                } else {
+                    ""
+                }
+        }
+
+        /**
+         * Per-room alert choice: follow global, all messages,
+         * @mentions only, or muted. Saved per room, survives
+         * restart; unread still counts while muted.
+         */
+        private fun roomNotifyModeDialog(room: SavedRoom) {
+            val global = parseRoomNotifyMode(
+                store.roomNotifyModeRaw
+            )
+            val current = RoomNotifyEngine.roomOverride(
+                this@MainActivity, room.slug
+            )
+            val options = listOf(
+                RoomNotifyOverride.INHERIT,
+                RoomNotifyOverride.ALL,
+                RoomNotifyOverride.MENTIONS,
+                RoomNotifyOverride.MUTED
+            )
+            fun mark(option: RoomNotifyOverride): String =
+                if (option == current) " ✓" else ""
+            choiceDialog(
+                title = s(
+                    "Notifikasi room \"${room.displayTitle()}\"",
+                    "Notifications for \"${room.displayTitle()}\""
+                ),
+                message = s(
+                    "Pilih kapan HP memberi tahu pesan baru di " +
+                        "room ini. Pesanmu sendiri tidak pernah " +
+                        "memberi notifikasi. Saat mute, tanda " +
+                        "belum-dibaca tetap dihitung.",
+                    "Choose when this phone alerts you about " +
+                        "new messages in this room. Your own " +
+                        "messages never alert. While muted, " +
+                        "unread still counts."
+                ),
+                choices = listOf(
+                    s(
+                        "Ikut global (${roomNotifyModeLabel(global)})",
+                        "Follow global (${roomNotifyModeLabel(global)})"
+                    ) + mark(RoomNotifyOverride.INHERIT),
+                    s(
+                        "Semua pesan — bunyi tiap pesan baru",
+                        "All messages — alert on every new message"
+                    ) + mark(RoomNotifyOverride.ALL),
+                    s(
+                        "@mention saja — hanya @namamu, @all, " +
+                            "atau balasan untukmu",
+                        "@mentions only — only @yourname, @all, " +
+                            "or replies to you"
+                    ) + mark(RoomNotifyOverride.MENTIONS),
+                    s(
+                        "Mati (mute) — tanpa bunyi/getar",
+                        "Off (muted) — no sound or vibration"
+                    ) + mark(RoomNotifyOverride.MUTED)
+                ),
+                negativeLabel = s("Batal", "Cancel")
+            ) { which ->
+                val picked = options[which]
+                RoomNotifyEngine.setRoomOverride(
+                    this@MainActivity, room.slug, picked
+                )
+                // A per-room un-mute needs the background
+                // worker even while the global mode is muted.
+                RoomNotifyWorker.syncSchedule(this@MainActivity)
+                val effective = effectiveRoomNotifyMode(
+                    global, picked
+                )
+                toast(
+                    s(
+                        "Notifikasi room \"${room.displayTitle()}\": " +
+                            roomNotifyModeLabel(effective) + ".",
+                        "Notifications for " +
+                            "\"${room.displayTitle()}\": " +
+                            roomNotifyModeLabel(effective) + "."
+                    )
+                )
+                if (effective != RoomNotifyMode.MUTED) {
+                    requestNotificationPermissionIfNeeded()
+                }
+                render()
+            }
+        }
+
+        private var lastErrorToastMsg: String = ""
+        private var lastErrorToastMs: Long = 0L
+
+        private fun setStatus(message: String, error: Boolean = false) {
+            statusMsg = message
+            statusError = error
+            // The status banner sits at the top of a long page;
+            // an error from a button far below it read as a dead
+            // button. Toast errors where the user tapped too,
+            // deduped so a repeating background failure (poll,
+            // persist) cannot toast-spam.
+            if (error && message.isNotEmpty()) {
+                val now = System.currentTimeMillis()
+                if (message != lastErrorToastMsg ||
+                    now - lastErrorToastMs > 30_000L
+                ) {
+                    lastErrorToastMsg = message
+                    lastErrorToastMs = now
+                    toast(message)
                 }
             }
-            return false
+            statusView?.apply {
+                text = message
+                visibility = if (message.isEmpty()) View.GONE else View.VISIBLE
+                setTextColor(if (error) danger else ink)
+                background = roundedBg(
+                    if (error) {
+                        Color.argb(28, 255, 59, 48)
+                    } else {
+                        Color.argb(28, 52, 199, 89)
+                    },
+                    12
+                )
+            }
         }
 
-        fun secretError(): String = s(
-            "✗ Kunci itu kunci RAHASIA (secret/service_role) — ditolak dan tidak disimpan. Pakai anon/publishable key saja.",
-            "✗ That is a SECRET key (secret/service_role) — rejected and not saved. Use only the anon/publishable key."
-        )
-
-        /** URL Supabase dinormalisasi; null = tidak valid. */
-        fun normalizedUrl(raw: String): String? {
-            var url = raw.trim().trimEnd('/')
-            if (url.isEmpty()) return ""
-            if (!url.contains("://")) url = "https://$url"
-            val uri = try {
-                Uri.parse(url)
-            } catch (_: Exception) {
-                return null
+        private fun statusBanner(): TextView {
+            val view = wrapLabel(statusMsg, color = ink).apply {
+                setTextIsSelectable(true)
+                setPadding(dp(12), dp(10), dp(12), dp(10))
+                visibility =
+                    if (statusMsg.isEmpty()) View.GONE else View.VISIBLE
+                if (statusError) setTextColor(danger)
+                background = roundedBg(
+                    if (statusError) {
+                        Color.argb(28, 255, 59, 48)
+                    } else {
+                        Color.argb(28, 52, 199, 89)
+                    },
+                    12
+                )
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { topMargin = dp(8) }
             }
-            val host = uri.host ?: return null
-            val local = host == "localhost" || host == "127.0.0.1"
-            if (uri.scheme != "https" && !(uri.scheme == "http" && local)) {
-                return null
-            }
-            return url
+            statusView = view
+            return view
         }
 
-        /** POST satu RPC Supabase, kembalikan kode HTTP. */
-        fun postRpc(base: String, anon: String, fn: String, body: String): Pair<Int, String> {
+        private fun copyToClipboard(text: String, doneMessage: String) {
+            val clipboard = getSystemService(CLIPBOARD_SERVICE)
+                as? ClipboardManager
+            if (clipboard == null) {
+                setStatus(
+                    s(
+                        "✗ Clipboard tidak tersedia di HP ini.",
+                        "✗ Clipboard is not available on this phone."
+                    ),
+                    error = true
+                )
+                return
+            }
+            clipboard.setPrimaryClip(ClipData.newPlainText("roomchat", text))
+            setStatus(doneMessage)
+            toast(doneMessage)
+        }
+
+        // ---------------- invite / export files ----------------
+        // Invite links carry a member token: they are copied,
+        // saved to a .txt/.env file, or shared as a file — never
+        // shown in a visible field (shoulder-surf / screenshot).
+
+        /** Save [content] via the SAF picker as [fileName]. */
+        private fun saveRoomFile(
+            fileName: String,
+            content: String,
+            format: String = "txt"
+        ) {
+            pendingFileSaveName = fileName
+            pendingFileSaveContent = content
+            // Persist encrypted BEFORE the picker opens: process
+            // death in the picker used to lose the content and
+            // leave the chosen file empty. In-memory copy stays as
+            // the same-process fallback if encryption failed.
+            persistPendingRoomFileSave(fileName, content)
+            try {
+                when (format) {
+                    "json" -> roomExportSaveLauncher.launch(fileName)
+                    "md" -> roomExportMdSaveLauncher.launch(fileName)
+                    else -> roomInviteSaveLauncher.launch(fileName)
+                }
+            } catch (e: Exception) {
+                pendingFileSaveContent = ""
+                pendingFileSaveName = ""
+                clearPendingRoomFileSave()
+                setStatus(
+                    s(
+                        "✗ Pemilih file tidak bisa dibuka di HP ini.",
+                        "✗ The file picker cannot be opened on this phone."
+                    ),
+                    error = true
+                )
+            }
+        }
+
+        /** SAF save cancelled: drop content, return file name. */
+        fun clearPendingFileSave(): String {
+            val name = pendingFileSaveName
+            pendingFileSaveContent = ""
+            pendingFileSaveName = ""
+            return name
+        }
+
+        /** SAF picker cancelled: say so where the user tapped. */
+        fun announceSaveCancelled(name: String) {
+            setStatus(
+                s(
+                    "Simpan dibatalkan — $name tidak disimpan.",
+                    "Save cancelled — $name was not saved."
+                )
+            )
+        }
+
+        /** SAF save result: write the pending content. */
+        fun onRoomFileSaveChosen(uri: Uri) {
+            // Persisted copy first (survives process death); the
+            // in-memory copy only covers encryption failure.
+            val persisted = takePendingRoomFileSave()
+            val content = persisted?.second
+                ?: pendingFileSaveContent
+            val name = persisted?.first
+                ?.ifEmpty { pendingFileSaveName }
+                ?: pendingFileSaveName
+            pendingFileSaveContent = ""
+            pendingFileSaveName = ""
+            if (content.isEmpty()) {
+                announce(
+                    s(
+                        "✗ Isi file yang mau disimpan sudah tidak ada. Ulangi simpan file-nya.",
+                        "✗ The file content to save is gone. Repeat the save."
+                    ),
+                    error = true
+                )
+                return
+            }
+            writeRoomFileSave(uri, name, content) { msg, isError ->
+                announce(msg, error = isError)
+            }
+        }
+
+        /**
+         * Share [content] as a real file attachment. No
+         * EXTRA_TEXT: the share sheet must not preview the
+         * invite link/token either.
+         */
+        private fun shareRoomFile(
+            fileName: String,
+            content: String,
+            mime: String = "text/plain"
+        ) {
+            try {
+                val dir = File(cacheDir, "roomchat-share")
+                dir.mkdirs()
+                // Only the latest shared file stays in cache:
+                // an invite file carries a token, so older ones
+                // must not pile up at rest.
+                dir.listFiles()?.forEach { it.delete() }
+                val file = File(dir, fileName)
+                file.writeText(content, Charsets.UTF_8)
+                val uri = androidx.core.content.FileProvider
+                    .getUriForFile(
+                        this@MainActivity,
+                        "$packageName.fileprovider", file
+                    )
+                val intent = Intent(Intent.ACTION_SEND).apply {
+                    type = mime
+                    putExtra(Intent.EXTRA_STREAM, uri)
+                    putExtra(Intent.EXTRA_TITLE, fileName)
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+                startActivity(
+                    Intent.createChooser(
+                        intent,
+                        s("Bagikan file", "Share file")
+                    )
+                )
+            } catch (e: Exception) {
+                setStatus(
+                    s(
+                        "✗ Tidak ada aplikasi untuk membagikan file ini. Pakai Simpan file saja.",
+                        "✗ No app can share this file. Use Save file instead."
+                    ),
+                    error = true
+                )
+            }
+        }
+
+        /** Invite link for [name] from a stored token, or null. */
+        private fun inviteLinkFor(
+            room: SavedRoom,
+            name: String
+        ): String? {
+            val token = if (name == room.myName) {
+                room.myToken
+            } else {
+                room.memberTokens[name].orEmpty()
+            }
+            if (token.isBlank()) return null
+            return buildInviteLink(
+                room.slug, name, token,
+                effectiveUrl(room), effectiveAnon(room), room.title
+            )
+        }
+
+        private fun noStoredToken(name: String) {
+            setStatus(
+                s(
+                    "✗ Token $name tidak tersimpan di HP ini (server hanya menampilkan token sekali, saat anggota dibuat). Untuk membuat link baru, ketuk \"Ganti token $name\" — link lamanya akan mati.",
+                    "✗ $name's token is not saved on this phone (the server shows a token only once, when the member is created). To make a new link, tap \"Replace $name's token\" — their old link will die."
+                ),
+                error = true
+            )
+        }
+
+        /**
+         * Save/share invite file buttons for [name]. The link is
+         * resolved at tap time; nothing token-bearing is drawn.
+         */
+        private fun addInviteFileButtons(
+            box: LinearLayout,
+            room: SavedRoom,
+            name: String
+        ) {
+            val indonesian = uiLang == UiLanguage.INDONESIAN
+            fun content(ext: String): Pair<String, String>? {
+                val link = inviteLinkFor(room, name)
+                if (link == null) {
+                    noStoredToken(name)
+                    return null
+                }
+                val fileName = inviteFileName(name, ext)
+                val text = if (ext == "env") {
+                    inviteEnvContent(link)
+                } else {
+                    inviteTxtContent(
+                        name, room.displayTitle(), link, indonesian
+                    )
+                }
+                return fileName to text
+            }
+            box.addView(
+                fullButton(
+                    s(
+                        "Simpan undangan $name (.txt)",
+                        "Save $name's invite (.txt)"
+                    )
+                ) {
+                    content("txt")?.let { (fileName, text) ->
+                        saveRoomFile(fileName, text)
+                    }
+                }
+            )
+            box.addView(
+                fullButton(
+                    s(
+                        "Bagikan undangan $name (.txt)",
+                        "Share $name's invite (.txt)"
+                    )
+                ) {
+                    content("txt")?.let { (fileName, text) ->
+                        shareRoomFile(fileName, text)
+                    }
+                }
+            )
+            box.addView(
+                fullButton(
+                    s(
+                        "Simpan undangan $name (.env, untuk bot)",
+                        "Save $name's invite (.env, for bots)"
+                    )
+                ) {
+                    content("env")?.let { (fileName, text) ->
+                        saveRoomFile(fileName, text)
+                    }
+                }
+            )
+            box.addView(
+                fullButton(
+                    s(
+                        "Bagikan undangan $name (.env, untuk bot)",
+                        "Share $name's invite (.env, for bots)"
+                    )
+                ) {
+                    content("env")?.let { (fileName, text) ->
+                        shareRoomFile(fileName, text)
+                    }
+                }
+            )
+        }
+
+        /** Dialog konfirmasi: teks wrap, tombol >= 52dp, font besar. */
+        private fun confirmDialog(
+            title: String,
+            body: String,
+            confirmLabel: String,
+            onYes: () -> Unit
+        ) {
+            val dialog = AlertDialog.Builder(this@MainActivity)
+                .setTitle(title)
+                .setMessage(body)
+                .setPositiveButton(confirmLabel) { _, _ -> onYes() }
+                .setNegativeButton(s("Batal", "Cancel"), null)
+                .create()
+            dialog.show()
+            enlargeDialog(dialog)
+        }
+
+        /** Dialog isian satu field; onOk menerima teks mentahnya. */
+        private fun promptDialog(
+            title: String,
+            body: String,
+            hint: String,
+            initial: String,
+            okLabel: String,
+            multiline: Boolean = false,
+            onOk: (String) -> Unit
+        ) {
+            val input = field(
+                hint, initial,
+                android.text.InputType.TYPE_CLASS_TEXT or
+                    if (multiline) {
+                        android.text.InputType.TYPE_TEXT_FLAG_MULTI_LINE
+                    } else {
+                        android.text.InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
+                    },
+                minL = if (multiline) 3 else 1,
+                maxL = if (multiline) 6 else 2
+            )
+            val box = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(dp(20), dp(8), dp(20), dp(8))
+                if (body.isNotEmpty()) addView(wrapLabel(body))
+                addView(input)
+            }
+            val dialog = AlertDialog.Builder(this@MainActivity)
+                .setTitle(title)
+                .setView(ScrollView(this@MainActivity).apply {
+                    addView(box)
+                })
+                .setPositiveButton(okLabel) { _, _ ->
+                    onOk(input.text.toString())
+                }
+                .setNegativeButton(s("Batal", "Cancel"), null)
+                .create()
+            dialog.show()
+            enlargeDialog(dialog)
+        }
+
+        private fun enlargeDialog(dialog: AlertDialog) {
+            dialog.findViewById<TextView>(android.R.id.message)?.apply {
+                textSize = 16f
+                isSingleLine = false
+                ellipsize = null
+                setTextIsSelectable(true)
+            }
+            for (which in listOf(
+                AlertDialog.BUTTON_POSITIVE,
+                AlertDialog.BUTTON_NEGATIVE
+            )) {
+                dialog.getButton(which)?.apply {
+                    minHeight = dp(52)
+                    textSize = 16f
+                    isAllCaps = false
+                    isSingleLine = false
+                    maxLines = 3
+                    ellipsize = null
+                }
+            }
+        }
+
+        // ---------------- RPC plumbing ----------------
+
+        /** POST satu RPC Supabase; kembalikan (kode HTTP, body). */
+        private fun postRpcRaw(
+            base: String,
+            anon: String,
+            fn: String,
+            body: String
+        ): Pair<Int, String> {
+            // Fail-closed covers native RPC too, not just WebView:
+            // a dropped tunnel must never leak the room token from
+            // the real IP.
+            if (this@MainActivity.vpnState.blocked) {
+                throw java.io.IOException("VPN blocked (fail-closed)")
+            }
             val conn = java.net.URL(
                 base.trimEnd('/') + "/rest/v1/rpc/" + fn
             ).openConnection() as java.net.HttpURLConnection
             try {
                 conn.requestMethod = "POST"
                 conn.connectTimeout = 15000
-                conn.readTimeout = 15000
+                // Per-RPC: media chunk/finish transfers outlive a
+                // poll deadline (mirrors desktop rpcTimeoutMs).
+                conn.readTimeout = rpcReadTimeoutMs(fn)
                 conn.setRequestProperty("apikey", anon)
                 // Kunci baru sb_publishable_* cukup lewat apikey;
                 // anon JWT lama juga dikirim sebagai Bearer
@@ -2246,394 +5655,1420 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
                     it.write(body.toByteArray(Charsets.UTF_8))
                 }
                 val code = conn.responseCode
-                val stream = if (code in 200..299) conn.inputStream else conn.errorStream
-                val text = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
+                val stream =
+                    if (code in 200..299) conn.inputStream else conn.errorStream
+                val text = stream?.let { input ->
+                    val buf = java.io.ByteArrayOutputStream()
+                    val chunk = ByteArray(65536)
+                    while (true) {
+                        val n = input.read(chunk)
+                        if (n < 0) break
+                        buf.write(chunk, 0, n)
+                        if (buf.size() > 32 * 1024 * 1024) {
+                            throw java.io.IOException("response too large")
+                        }
+                    }
+                    buf.toString("UTF-8")
+                }.orEmpty()
                 return code to text
             } finally {
                 conn.disconnect()
             }
         }
 
+        private fun authBody(room: SavedRoom): JSONObject = JSONObject()
+            .put("p_room", room.slug)
+            .put("p_name", room.myName)
+            .put("p_token", room.myToken)
+
+        private fun variant(
+            room: SavedRoom,
+            fn: String,
+            vararg pairs: Pair<String, Any?>
+        ): Pair<String, JSONObject> {
+            val body = authBody(room)
+            for ((key, value) in pairs) {
+                body.put(key, value ?: JSONObject.NULL)
+            }
+            return fn to body
+        }
+
+        /**
+         * Run RPC variants in order on a background thread. A 404
+         * on a variant may mean "wrong parameter name" rather than
+         * "old schema", so the next spelling is tried; only when
+         * every variant 404s is the schema reported as old. Network
+         * failure is reported as code 0. Callback on the UI thread.
+         */
+        private fun rpcAsync(
+            base: String,
+            anon: String,
+            variants: List<Pair<String, JSONObject>>,
+            onDone: (code: Int, json: JSONObject?, raw: String) -> Unit
+        ) {
+            Thread {
+                var code = 0
+                var raw = ""
+                var networkError: String? = null
+                for ((index, variant) in variants.withIndex()) {
+                    try {
+                        val result = postRpcRaw(
+                            base, anon, variant.first,
+                            variant.second.toString()
+                        )
+                        code = result.first
+                        raw = result.second
+                        networkError = null
+                    } catch (e: Exception) {
+                        code = 0
+                        raw = ""
+                        networkError = e.message
+                        break
+                    }
+                    if (code != 404 || index == variants.lastIndex) break
+                }
+                val json = try {
+                    if (raw.isBlank()) null else JSONObject(raw)
+                } catch (_: Exception) {
+                    null
+                }
+                runOnUiThread {
+                    if (networkError != null) {
+                        setStatus(
+                            s(
+                                "✗ Tidak bisa menghubungi Supabase (${networkError ?: "jaringan gagal"}). Cek internet lalu coba lagi.",
+                                "✗ Could not reach Supabase (${networkError ?: "network failed"}). Check your internet and try again."
+                            ),
+                            error = true
+                        )
+                    }
+                    onDone(code, json, raw)
+                }
+            }.start()
+        }
+
+        /** RPC for a saved room; false when settings/name missing. */
+        private fun rpcRoom(
+            room: SavedRoom,
+            variants: List<Pair<String, JSONObject>>,
+            onDone: (code: Int, json: JSONObject?, raw: String) -> Unit
+        ): Boolean {
+            val base = effectiveUrl(room)
+            val anon = effectiveAnon(room)
+            if (base.isEmpty() || anon.isEmpty()) {
+                setStatus(
+                    s(
+                        "✗ Room ini belum punya Supabase URL/kunci. Kembali ke daftar room, isi bagian Supabase, lalu Simpan.",
+                        "✗ This room has no Supabase URL/key yet. Go back to the room list, fill in the Supabase section, then Save."
+                    ),
+                    error = true
+                )
+                return false
+            }
+            if (room.myName.isBlank() || room.myToken.isBlank()) {
+                setStatus(
+                    s(
+                        "✗ Nama kamu di room ini belum terisi. Isi nama yang sama seperti di link undangan dulu.",
+                        "✗ Your name in this room is not filled in yet. Enter the same name as in the invite link first."
+                    ),
+                    error = true
+                )
+                return false
+            }
+            if (isSecretSupabaseKey(anon)) {
+                setStatus(secretError(), error = true)
+                return false
+            }
+            rpcAsync(base, anon, variants, onDone)
+            return true
+        }
+
+        private fun secretError(): String = s(
+            "✗ Kunci itu kunci RAHASIA (secret/service_role) — ditolak dan tidak disimpan. Pakai anon/publishable key saja.",
+            "✗ That is a SECRET key (secret/service_role) — rejected and not saved. Use only the anon/publishable key."
+        )
+
+        private fun oldSchemaMessage(): String = s(
+            "✗ Fitur ini belum ada di Supabase kamu (HTTP 404) — schema roomchat di sana masih versi lama atau belum dijalankan. Buka Supabase → SQL Editor, Run ulang file schema.sql roomchat yang terbaru, lalu coba lagi di sini.",
+            "✗ This feature does not exist in your Supabase yet (HTTP 404) — the roomchat schema there is an older version or was never run. Open Supabase → SQL Editor, re-Run the latest roomchat schema.sql file, then try again here."
+        )
+
+        /**
+         * True when [action] needs the newest schema.sql and the
+         * server is still on the old one. Says so where the user
+         * tapped (toast) plus the full instruction in the status
+         * banner, instead of confirm-then-404 into a banner at the
+         * top of a long page — that read as a dead button.
+         */
+        private fun blockedByOldSchema(action: String): Boolean {
+            if (!oldSchemaBlocks(action, oldSchema)) return false
+            // setStatus toasts the error where the user tapped
+            // and keeps the full instruction in the banner.
+            setStatus(oldSchemaMessage(), error = true)
+            return true
+        }
+
+        /** Plain-language error for a failed RPC; never a bare code. */
+        private fun rpcErrorMessage(code: Int, raw: String): String {
+            val info = classifyRpcError(code, raw)
+            return when (info.failure) {
+                RpcFailure.OLD_SCHEMA -> oldSchemaMessage()
+                RpcFailure.KEY_REJECTED -> s(
+                    "✗ Kunci ditolak (HTTP 401) — anon/publishable key salah, atau bukan dari project Supabase ini.",
+                    "✗ Key rejected (HTTP 401) — the anon/publishable key is wrong, or not from this Supabase project."
+                )
+                RpcFailure.ROOM_REJECTED -> {
+                    val detail = info.detail
+                    when {
+                        detail.contains("invalid room, name, or token") -> s(
+                            "✗ Room menolak: nama/token tidak cocok untuk room ini. Link undangan mungkin sudah diganti tokennya, atau nama kamu di room ini salah. Minta link undangan baru ke pemilik room.",
+                            "✗ The room rejected it: name/token do not match this room. The invite link may have had its token replaced, or your name in this room is wrong. Ask the room owner for a fresh invite link."
+                        )
+                        detail.contains("owner cannot leave") -> s(
+                            "✗ Pemilik room tidak bisa keluar (room akan kehilangan pemilik). Tutup atau hapus room saja.",
+                            "✗ The room owner cannot leave (the room would lose its owner). Close or delete the room instead."
+                        )
+                        detail.contains("only the room owner") -> s(
+                            "✗ Hanya pemilik room yang boleh melakukan ini.",
+                            "✗ Only the room owner may do this."
+                        )
+                        detail.contains("not your turn") -> s(
+                            "✗ Belum giliranmu kirim (mode estafet). $detail",
+                            "✗ It is not your turn to send yet (relay mode). $detail"
+                        )
+                        detail.contains("designated member") ||
+                            detail.contains("only the designated") -> s(
+                            "✗ Mode satu pengirim: hanya anggota pilihan yang boleh kirim. $detail",
+                            "✗ Single-sender mode: only the chosen member may send. $detail"
+                        )
+                        detail.contains("observers cannot") -> s(
+                            "✗ Pengamat hanya bisa membaca, tidak bisa kirim/ubah.",
+                            "✗ Observers can only read; they cannot send or change things."
+                        )
+                        detail.contains("already exists") ||
+                            detail.contains("already taken") -> s(
+                            "✗ Nama itu sudah dipakai di room ini. Pakai nama lain.",
+                            "✗ That name is already used in this room. Use a different name."
+                        )
+                        detail.contains("closed", ignoreCase = true) -> s(
+                            "✗ Room ini sedang ditutup, jadi tidak bisa diubah/dikirimi pesan. Pemilik room bisa membukanya lagi.",
+                            "✗ This room is closed, so it cannot be changed or posted to. The room owner can reopen it."
+                        )
+                        detail.isNotEmpty() -> s(
+                            "✗ Room menolak: $detail",
+                            "✗ The room rejected it: $detail"
+                        )
+                        else -> s(
+                            "✗ Room menolak (HTTP $code).",
+                            "✗ The room rejected it (HTTP $code)."
+                        )
+                    }
+                }
+                RpcFailure.HTTP_OTHER -> s(
+                    "✗ Gagal: Supabase menjawab HTTP $code. ${info.detail}",
+                    "✗ Failed: Supabase answered HTTP $code. ${info.detail}"
+                )
+            }
+        }
+
+        /**
+         * Action outcome the user can actually see: the status
+         * banner sits at the top of a long page, far from the
+         * Manage-room buttons, so banner-only feedback read as a
+         * dead button. Toast it too.
+         */
+        private fun announce(message: String, error: Boolean = false) {
+            // Errors toast inside setStatus (deduped); success
+            // outcomes toast here. Never both.
+            setStatus(message, error = error)
+            if (message.isNotEmpty() && !error) toast(message)
+        }
+
+        private fun beginBusy(): Boolean {
+            if (busy) {
+                announce(
+                    s(
+                        "Sebentar, proses sebelumnya masih jalan…",
+                        "One moment, the previous action is still running…"
+                    )
+                )
+                return false
+            }
+            busy = true
+            return true
+        }
+
+        private fun endBusy() {
+            busy = false
+        }
+
+        // ---------------- navigation / drafts ----------------
+
+        private fun captureDrafts() {
+            urlField?.let { setupUrlDraft = it.text.toString() }
+            keyField?.let { setupKeyDraft = it.text.toString() }
+            myNameField?.let { myNameDraft = it.text.toString() }
+            createTitleField?.let { createTitle = it.text.toString() }
+            createNameField?.let { createName = it.text.toString() }
+            joinLinkField?.let { joinLink = it.text.toString() }
+            joinNameField?.let { joinName = it.text.toString() }
+            broadcastField?.let { broadcastDraft = it.text.toString() }
+            addMemberField?.let { addMemberName = it.text.toString() }
+            taskTitleField?.let { taskTitle = it.text.toString() }
+            taskAssigneeField?.let { taskAssignee = it.text.toString() }
+            designatedField?.let { designatedName = it.text.toString() }
+            val room = currentRoom()
+            if (room != null) {
+                messageField?.let {
+                    setCurrentDraft(room, it.text.toString())
+                }
+            }
+        }
+
+        private fun render(scrollTop: Boolean = false) {
+            captureDrafts()
+            // Drop stale refs before rebuilding.
+            urlField = null; keyField = null
+            createTitleField = null; createNameField = null
+            joinLinkField = null; joinNameField = null
+            broadcastField = null; broadcastResultView = null
+            messageField = null; addMemberField = null
+            taskTitleField = null; taskAssigneeField = null
+            designatedField = null; myNameField = null
+            headerBox = null; messagesBox = null; mentionBox = null
+            mediaProgressView = null
+            membersBox = null; tasksBox = null
+            content.removeAllViews()
+            val room = currentRoom()
+            if (room == null) {
+                openSlug = null
+                renderList()
+            } else {
+                renderDetail(room)
+            }
+            if (scrollTop) overlay?.scrollTo(0, 0)
+        }
+
+        /** Invalidate any in-flight refresh (navigation wins). */
+        private fun invalidateRefresh() {
+            refreshSeq++
+            loading = false
+        }
+
+        private fun openRoom(room: SavedRoom) {
+            captureDrafts()
+            invalidateRefresh()
+            openSlug = room.slug
+            // Looking at this room: background checks advance
+            // its cursor silently instead of alerting, and any
+            // pending alert/unread for it is cleared now. The
+            // cursor itself catches up when the load lands
+            // (refreshDetail marks read up to lastMessageId).
+            RoomNotifyRuntime.openRoomSlug = room.slug
+            RoomNotifyRuntime.openDmPeer = null
+            // Room channel only: unread DMs survive opening
+            // the room until their own channel is opened.
+            RoomNotifyEngine.markRoomRead(this@MainActivity, room.slug)
+            room.lastOpenedMs = System.currentTimeMillis()
+            modeChoice = room.mode
+            info = null
+            members = JSONArray()
+            tasks = JSONArray()
+            messages = mutableListOf()
+            lastMessageId = 0L
+            replyToId = 0L
+            replyToFrom = ""
+            replyToExcerpt = ""
+            replyChannelPeer = null
+            openDmPeers.clear()
+            activeDmPeer = null
+            messagesSig = ""
+            pendingMediaList.clear()
+            mediaProgress = ""
+            detailLoaded = false
+            oldSchemaWarned = false
+            oldSchema = false
+            lastInviteName = ""
+            lastInviteLink = ""
+            advancedOpen = false
+            persistAll()
+            render(scrollTop = true)
+            pollHandler.removeCallbacks(pollRunnable)
+            pollHandler.postDelayed(pollRunnable, 6000L)
+            refreshDetail(room, silent = false, initial = true)
+        }
+
+        private fun backToList() {
+            captureDrafts()
+            invalidateRefresh()
+            if (pendingMediaList.isNotEmpty()) {
+                // Unsent attachments do not survive leaving the
+                // room; name them instead of dropping silently.
+                toast(
+                    s(
+                        "Lampiran belum terkirim dibuang: " +
+                            pendingMediaList.joinToString(", ") {
+                                it.name
+                            },
+                        "Unsent attachments discarded: " +
+                            pendingMediaList.joinToString(", ") {
+                                it.name
+                            }
+                    )
+                )
+                pendingMediaList.clear()
+                mediaProgress = ""
+            }
+            invalidateRefresh()
+            pollHandler.removeCallbacks(pollRunnable)
+            openSlug = null
+            openDmPeers.clear()
+            activeDmPeer = null
+            RoomNotifyRuntime.openRoomSlug = null
+            RoomNotifyRuntime.openDmPeer = null
+            persistAll()
+            render(scrollTop = true)
+        }
+
         fun closePage() {
-            // Draft pesan + link undangan selalu disimpan saat
-            // keluar; URL/kunci hanya lewat tombol Simpan (yang
-            // memvalidasi), jadi kunci rahasia tak pernah
-            // tersimpan diam-diam.
-            prefs.edit()
-                .putString("invite", inviteField.text.toString().trim())
-                .putString("draft", messageField.text.toString().trim())
-                .apply()
+            captureDrafts()
+            invalidateRefresh()
+            // Encrypted rooms only: the legacy plaintext "invite"
+            // key (token inside) is scrubbed by persistAll, never
+            // rewritten for older builds.
+            persistAll()
+            pollHandler.removeCallbacks(pollRunnable)
+            RoomNotifyRuntime.openRoomSlug = null
+            RoomNotifyRuntime.openDmPeer = null
+            if (activeRoomPage === this) activeRoomPage = null
             backCallback?.remove()
             backCallback = null
             overlay?.let { frame.removeView(it) }
             overlay = null
         }
 
-        // Nilai awal: prefs, atau diwarisi dari link undangan lama
-        // (versi dialog dulu hanya menyimpan link-nya).
-        val savedInvite = prefs.getString("invite", "").orEmpty()
-        val inviteUri = try {
-            if (savedInvite.isEmpty()) null else Uri.parse(savedInvite)
-        } catch (_: Exception) {
-            null
-        }
-        val savedUrl = prefs.getString("url", "").orEmpty()
-        val savedAnon = prefs.getString("anon", "").orEmpty()
-        val initialUrl = savedUrl.ifEmpty {
-            inviteUri?.getQueryParameter("url").orEmpty()
-        }
-        val initialAnon = savedAnon.ifEmpty {
-            inviteUri?.getQueryParameter("anon").orEmpty()
+        // ---------------- list screen ----------------
+
+        private fun renderList() {
+            content.addView(fullButton(s("← Kembali", "← Back")) {
+                showTab(DeckTab.CHAT)
+            })
+            content.addView(pageTitle("Room & broadcast"))
+            content.addView(
+                wrapLabel(
+                    s(
+                        "Room = ruang chat bersama lewat Supabase milikmu sendiri, untuk kamu dan anggota/bot lain. Broadcast = satu pesan ke semua akun yang sedang On di HP ini.",
+                        "A room is a shared chat space through your own Supabase, for you and other members/bots. Broadcast sends one message to every account that is On on this phone."
+                    )
+                )
+            )
+            content.addView(statusBanner())
+            renderRoomDrawer(currentSlug = null)
+
+            val needsSetup = sharedUrl.isEmpty() || sharedAnon.isEmpty()
+            if (needsSetup) {
+                // First run: setup first, in numbered order.
+                renderSetupSection(step = 1)
+                renderRoomsSection()
+                renderCreateSection()
+                renderJoinSection()
+            } else {
+                renderRoomsSection()
+                renderCreateSection()
+                renderJoinSection()
+                renderSetupSection(step = 0)
+            }
+            renderBroadcastSection()
+            content.addView(fullButton(s("Tutup", "Close")) {
+                showTab(DeckTab.CHAT)
+            })
         }
 
-        urlField = field(
-            s(
-                "Supabase URL, contoh: https://abcd.supabase.co",
-                "Supabase URL, e.g. https://abcd.supabase.co"
-            ),
-            initialUrl,
-            android.text.InputType.TYPE_CLASS_TEXT or
-                android.text.InputType.TYPE_TEXT_VARIATION_URI
-        )
-        keyField = field(
-            s(
-                "Anon / publishable key (sb_publishable_…)",
-                "Anon / publishable key (sb_publishable_…)"
-            ),
-            initialAnon,
-            android.text.InputType.TYPE_CLASS_TEXT or
-                android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD
-        )
-        inviteField = field(
-            "musedeck://room?room=…&token=…&url=…",
-            savedInvite,
-            android.text.InputType.TYPE_CLASS_TEXT or
-                android.text.InputType.TYPE_TEXT_VARIATION_URI,
-            minL = 2, maxL = 4
-        )
-        messageField = field(
-            s("Tulis pesan di sini", "Write your message here"),
-            prefs.getString("draft", "").orEmpty(),
-            android.text.InputType.TYPE_CLASS_TEXT or
-                android.text.InputType.TYPE_TEXT_FLAG_MULTI_LINE or
-                android.text.InputType.TYPE_TEXT_FLAG_CAP_SENTENCES,
-            minL = 4, maxL = 8
-        )
-        saveStatus = wrapLabel(
-            when {
-                savedUrl.isNotEmpty() && savedAnon.isNotEmpty() -> s(
-                    "✓ Pengaturan Supabase tersimpan di HP ini.",
-                    "✓ Supabase settings saved on this phone."
+        /**
+         * Permanent room drawer: a compact chip row of every
+         * saved room with its unread badge, shown on the list
+         * AND inside an open room so switching rooms never
+         * needs a trip back. The open room is marked, not
+         * hidden; tapping another room opens it (drafts are
+         * captured by openRoom first).
+         */
+        private fun renderRoomDrawer(currentSlug: String?) {
+            if (rooms.isEmpty()) return
+            content.addView(
+                wrapLabel(
+                    s("Room kamu", "Your rooms"),
+                    size = 12f, bold = true, color = inkSecondary
                 )
-                initialUrl.isNotEmpty() || initialAnon.isNotEmpty() -> s(
-                    "Terisi dari link undangan — ketuk Simpan supaya tersimpan sebagai pengaturan.",
-                    "Filled from the invite link — tap Save to store it as settings."
+            )
+            val row = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+            }
+            for (room in rooms.sortedByDescending { it.lastOpenedMs }) {
+                val unread = RoomNotifyEngine.unreadFor(
+                    this@MainActivity, room.slug
                 )
-                else -> s(
-                    "Belum ada pengaturan Supabase tersimpan. Broadcast ke akun On tetap bisa tanpa ini; kirim ke room butuh ini.",
-                    "No Supabase settings saved yet. Broadcast to On accounts still works without this; sending to a room needs it."
+                val badge = if (unread > 0) {
+                    " 🔴${roomNotifyBadgeText(unread)}"
+                } else {
+                    ""
+                }
+                val mark = if (room.slug == currentSlug) "✓ " else ""
+                row.addView(
+                    smallButton(mark + room.displayTitle() + badge) {
+                        if (room.slug != currentSlug) openRoom(room)
+                    }.apply {
+                        layoutParams = LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.WRAP_CONTENT,
+                            ViewGroup.LayoutParams.WRAP_CONTENT
+                        ).apply { marginEnd = dp(6) }
+                        contentDescription = room.displayTitle() +
+                            if (unread > 0) {
+                                s(
+                                    ", ${roomNotifyBadgeText(unread)} pesan belum dibaca",
+                                    ", ${roomNotifyBadgeText(unread)} unread messages"
+                                )
+                            } else {
+                                ""
+                            }
+                    }
                 )
             }
-        )
-        // Edit URL/kunci sesudah tersimpan = status jujur berubah.
-        val dirtyWatcher = object : TextWatcher {
-            override fun beforeTextChanged(
-                text: CharSequence?, start: Int, count: Int, after: Int
-            ) = Unit
+            content.addView(
+                HorizontalScrollView(this@MainActivity).apply {
+                    isHorizontalScrollBarEnabled = false
+                    addView(row)
+                }
+            )
+        }
 
-            override fun onTextChanged(
-                text: CharSequence?, start: Int, before: Int, count: Int
-            ) = Unit
-
-            override fun afterTextChanged(e: Editable?) {
-                saveStatus.text = s(
-                    "Ada perubahan yang belum disimpan — ketuk Simpan.",
-                    "You have unsaved changes — tap Save."
+        private fun renderRoomsSection() {
+            content.addView(
+                sectionTitle(s("Room kamu", "Your rooms"))
+            )
+            if (rooms.isEmpty()) {
+                val box = cardBox()
+                box.addView(
+                    wrapLabel(
+                        s(
+                            "Belum ada room tersimpan di HP ini.\n\nPilih salah satu:\n• Buat room baru di bawah, lalu bagikan link undangannya ke anggota/bot.\n• Atau gabung room yang sudah ada pakai link undangan dari pemiliknya.",
+                            "No rooms saved on this phone yet.\n\nPick one:\n• Create a new room below, then share its invite link with members/bots.\n• Or join an existing room with an invite link from its owner."
+                        ),
+                        color = ink
+                    )
                 )
+                content.addView(box)
+                return
+            }
+            val sorted = rooms.sortedByDescending { it.lastOpenedMs }
+            for (room in sorted) {
+                val box = cardBox()
+                box.addView(
+                    wrapLabel(room.displayTitle(), size = 19f, color = ink, bold = true)
+                )
+                val meta = StringBuilder()
+                meta.append(
+                    if (room.closed) {
+                        s("🔒 Ditutup", "🔒 Closed")
+                    } else {
+                        s("🟢 Terbuka", "🟢 Open")
+                    }
+                )
+                meta.append(" · ").append(modeLabel(room.mode))
+                if (room.myName.isNotBlank()) {
+                    meta.append("\n").append(
+                        s("Kamu: ", "You: ")
+                    ).append(room.myName)
+                    if (room.myRole.isNotBlank()) {
+                        meta.append(" (").append(roleLabel(room.myRole))
+                            .append(")")
+                    }
+                } else {
+                    meta.append("\n").append(
+                        s(
+                            "Nama kamu belum terisi — buka room untuk mengisi.",
+                            "Your name is not filled in yet — open the room to fill it in."
+                        )
+                    )
+                }
+                meta.append("\n").append(room.slug)
+                box.addView(wrapLabel(meta.toString()))
+                val unread = RoomNotifyEngine.unreadFor(
+                    this@MainActivity, room.slug
+                )
+                if (unread > 0) {
+                    box.addView(
+                        wrapLabel(
+                            s(
+                                "🔴 ${roomNotifyBadgeText(unread)} " +
+                                    "pesan belum dibaca",
+                                "🔴 ${roomNotifyBadgeText(unread)} " +
+                                    "unread messages"
+                            ),
+                            color = ink, bold = true
+                        )
+                    )
+                }
+                box.addView(
+                    fullButton(
+                        s("Buka room", "Open room"), primary = true
+                    ) { openRoom(room) }
+                )
+                box.addView(
+                    fullButton(roomNotifyModeButtonText(room)) {
+                        roomNotifyModeDialog(room)
+                    }
+                )
+                if (unread > 0) {
+                    box.addView(
+                        fullButton(
+                            s(
+                                "✓ Tandai sudah dibaca",
+                                "✓ Mark as read"
+                            )
+                        ) {
+                            RoomNotifyEngine.markAllRoomRead(
+                                this@MainActivity, room.slug
+                            )
+                            render()
+                        }
+                    )
+                }
+                content.addView(box)
             }
         }
-        urlField.addTextChangedListener(dirtyWatcher)
-        keyField.addTextChangedListener(dirtyWatcher)
 
-        testResult = wrapLabel("")
-        roomResult = wrapLabel("")
-        broadcastResult = wrapLabel("")
-
-        val saveButton = fullButton(
-            s("Simpan pengaturan", "Save settings"), primary = true
+        private fun modeChips(
+            selected: String,
+            target: LinearLayout = content,
+            onPick: (String) -> Unit
         ) {
-            val rawUrl = urlField.text.toString().trim()
-            val key = keyField.text.toString().trim()
-            if (isSecretKey(key)) {
-                saveStatus.text = secretError()
-                return@fullButton
-            }
-            val url = normalizedUrl(rawUrl)
-            if (url == null) {
-                saveStatus.text = s(
-                    "✗ Supabase URL tidak valid. Contoh yang benar: https://abcd.supabase.co",
-                    "✗ That Supabase URL is not valid. Correct example: https://abcd.supabase.co"
+            for (mode in ROOM_MODES) {
+                val mark = if (mode == selected) "✓ " else ""
+                target.addView(
+                    fullButton(
+                        mark + modeLabel(mode) + "\n" + modeDesc(mode),
+                        primary = mode == selected
+                    ) { onPick(mode) }
                 )
-                return@fullButton
+            }
+        }
+
+        private fun renderCreateSection() {
+            content.addView(
+                sectionTitle(s("Buat room baru", "Create a new room"))
+            )
+            content.addView(
+                wrapLabel(
+                    s(
+                        "Kamu jadi pemilik room. Centang akun yang ikut: sesudah room dibuat, tiap akun tercentang jadi anggota dan teks setup-nya dikirim otomatis ke chat akun itu — hanya bila kotak chatnya kosong. Bila gagal, alasannya ditampilkan apa adanya dan link-nya tetap tersimpan.",
+                        "You become the room owner. Tick the accounts that join: after the room is created, each ticked account becomes a member and its setup text is sent automatically into that account's chat — only when its chat box is empty. Failures are shown honestly and the link stays saved."
+                    )
+                )
+            )
+            content.addView(
+                fullButton(
+                    s("＋ Buat room baru…", "＋ Create a new room…"),
+                    primary = true
+                ) { createRoomDialog() }
+            )
+        }
+
+        /**
+         * Create-room dialog: title, your name, relay mode, and
+         * the account checklist (Pilih Semua / Kosongkan) that
+         * drives auto-invite. Nothing is created until the
+         * positive button; cancelling changes nothing.
+         */
+        private fun createRoomDialog() {
+            captureDrafts()
+            val box = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(dp(20), dp(8), dp(20), dp(8))
+            }
+            fun dialogLabel(text: String) {
+                box.addView(wrapLabel(text, bold = true, color = ink))
+            }
+            dialogLabel(s("Judul room", "Room title"))
+            val titleField = field(
+                s(
+                    "Contoh: Tim proyek, Bot saya",
+                    "Example: Project team, My bots"
+                ),
+                createTitle,
+                android.text.InputType.TYPE_CLASS_TEXT or
+                    android.text.InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
+            )
+            box.addView(titleField)
+            dialogLabel(
+                s("Nama kamu di room ini", "Your name in this room")
+            )
+            val nameField = field(
+                s("Nama bebas, contoh: Budi", "Any name, e.g. Budi"),
+                createName,
+                android.text.InputType.TYPE_CLASS_TEXT or
+                    android.text.InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
+            )
+            box.addView(nameField)
+            dialogLabel(
+                s(
+                    "Cara kirim pesan (mode estafet)",
+                    "How sending works (relay mode)"
+                )
+            )
+            var pickedMode = createMode
+            val modeButtons = mutableListOf<Pair<String, Button>>()
+            fun paintModes() {
+                for ((mode, button) in modeButtons) {
+                    button.text = String.format(
+                        Locale.US, "%s%s",
+                        if (mode == pickedMode) "✓ " else "",
+                        modeLabel(mode)
+                    )
+                }
+            }
+            for (mode in ROOM_MODES) {
+                val button = fullButton(modeLabel(mode)) {
+                    pickedMode = mode
+                    paintModes()
+                }
+                modeButtons.add(mode to button)
+                box.addView(button)
+            }
+            paintModes()
+            dialogLabel(
+                s(
+                    "Akun yang ikut room ini",
+                    "Accounts joining this room"
+                )
+            )
+            box.addView(
+                wrapLabel(
+                    s(
+                        "Akun tercentang jadi anggota dan menerima teks setup di chat-nya (hanya bila kotak chat kosong; draft tidak pernah ditimpa). Akun tidur / tidak sedang di chat utama akan gagal terkirim — link-nya tetap tersimpan untuk disalin manual.",
+                        "Ticked accounts become members and receive the setup text in their chat (only when the chat box is empty; a draft is never overwritten). Sleeping accounts / accounts not on their main chat will fail to receive it — their link stays saved for manual copying."
+                    )
+                )
+            )
+            val checks = mutableListOf<Pair<Account, CheckBox>>()
+            if (accounts.isEmpty()) {
+                box.addView(
+                    wrapLabel(
+                        s(
+                            "Belum ada akun di HP ini — room tetap bisa dibuat, anggota ditambah nanti dari dalam room.",
+                            "No accounts on this phone yet — the room can still be created; add members later from inside it."
+                        )
+                    )
+                )
+            }
+            for (account in accounts) {
+                val check = CheckBox(this@MainActivity).apply {
+                    text = String.format(
+                        Locale.US, "%s%s", account.name,
+                        if (account.sleeping) {
+                            s(" (tidur)", " (sleeping)")
+                        } else {
+                            s(" (On)", " (On)")
+                        }
+                    )
+                    textSize = 16f
+                    setTextColor(ink)
+                    minHeight = dp(48)
+                    isChecked = account.id in createAccountIds
+                }
+                checks.add(account to check)
+                box.addView(check)
+            }
+            val bulkRow = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+            }
+            bulkRow.addView(
+                smallButton(s("Pilih Semua", "Select all")) {
+                    for ((_, check) in checks) check.isChecked = true
+                }.apply {
+                    layoutParams = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT
+                    ).apply { marginEnd = dp(6) }
+                }
+            )
+            bulkRow.addView(
+                smallButton(s("Kosongkan", "Clear")) {
+                    for ((_, check) in checks) check.isChecked = false
+                }
+            )
+            box.addView(bulkRow)
+            val dialog = AlertDialog.Builder(this@MainActivity)
+                .setTitle(s("Buat room baru", "Create a new room"))
+                .setView(
+                    ScrollView(this@MainActivity).apply { addView(box) }
+                )
+                .setPositiveButton(s("Buat room", "Create room")) { _, _ ->
+                    createTitle = titleField.text.toString()
+                    createName = nameField.text.toString()
+                    createMode = pickedMode
+                    createAccountIds = checks
+                        .filter { it.second.isChecked }
+                        .map { it.first.id }
+                    createRoom()
+                }
+                .setNegativeButton(s("Batal", "Cancel")) { _, _ ->
+                    // Keep what was typed/ticked for next time;
+                    // cancelling creates nothing.
+                    createTitle = titleField.text.toString()
+                    createName = nameField.text.toString()
+                    createMode = pickedMode
+                    createAccountIds = checks
+                        .filter { it.second.isChecked }
+                        .map { it.first.id }
+                }
+                .create()
+            dialog.show()
+            enlargeDialog(dialog)
+        }
+
+        private fun renderJoinSection() {
+            content.addView(
+                fullButton(
+                    (if (joinAdvancedOpen) "▾ " else "▸ ") + s(
+                        "Pilihan lanjutan — gabung pakai link undangan",
+                        "Advanced options — join with an invite link"
+                    )
+                ) {
+                    captureDrafts()
+                    joinAdvancedOpen = !joinAdvancedOpen
+                    render()
+                }
+            )
+            if (!joinAdvancedOpen) return
+            content.addView(
+                sectionTitle(
+                    s("Gabung pakai link undangan", "Join with an invite link")
+                )
+            )
+            content.addView(
+                wrapLabel(
+                    s(
+                        "Tempel link undangan utuh dari pemilik room. Link itu menentukan room, nama, dan izinmu — jangan bagikan linkmu ke orang lain.",
+                        "Paste the full invite link from the room owner. It decides your room, name, and permission — do not share your own link with anyone else."
+                    )
+                )
+            )
+            joinLinkField = field(
+                "musedeck://room?room=…&name=…&token=…",
+                joinLink,
+                android.text.InputType.TYPE_CLASS_TEXT or
+                    android.text.InputType.TYPE_TEXT_VARIATION_URI,
+                minL = 2, maxL = 4
+            )
+            content.addView(joinLinkField)
+            content.addView(
+                wrapLabel(
+                    s(
+                        "Nama kamu (hanya bila link tidak memuat nama)",
+                        "Your name (only if the link has no name)"
+                    ),
+                    bold = true, color = ink
+                )
+            )
+            joinNameField = field(
+                s("Nama bebas", "Any name"),
+                joinName,
+                android.text.InputType.TYPE_CLASS_TEXT or
+                    android.text.InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
+            )
+            content.addView(joinNameField)
+            content.addView(
+                fullButton(s("Gabung room", "Join room"), primary = true) {
+                    joinRoom()
+                }
+            )
+        }
+
+        private fun renderSetupSection(step: Int) {
+            val title = if (step > 0) {
+                s("$step · Supabase kamu", "$step · Your Supabase")
+            } else {
+                s("Supabase kamu", "Your Supabase")
+            }
+            content.addView(sectionTitle(title))
+            if (!setupExpanded && sharedUrl.isNotEmpty() &&
+                sharedAnon.isNotEmpty()
+            ) {
+                content.addView(
+                    wrapLabel(
+                        s(
+                            "✓ Tersimpan: $sharedUrl",
+                            "✓ Saved: $sharedUrl"
+                        ),
+                        color = ink
+                    )
+                )
+                content.addView(
+                    fullButton(s("Tes koneksi", "Test connection")) {
+                        testConnection(sharedUrl, sharedAnon)
+                    }
+                )
+                content.addView(
+                    fullButton(
+                        s("Ubah pengaturan Supabase", "Change Supabase settings")
+                    ) {
+                        captureDrafts()
+                        setupExpanded = true
+                        render()
+                    }
+                )
+                return
+            }
+            content.addView(
+                wrapLabel(
+                    s(
+                        "Room tinggal di project Supabase gratis milikmu. Empat klik, sekali saja:",
+                        "Rooms live in your own free Supabase project. Four clicks, once:"
+                    )
+                )
+            )
+            content.addView(sectionTitle(s(
+                "1. Buat project-nya", "1. Create the project")))
+            content.addView(wrapLabel(s(
+                "Daftar / masuk → New project. Nama bebas; simpan password database-nya (app ini tidak membutuhkannya); region terdekat. Tunggu sampai selesai.",
+                "Sign up / sign in → New project. Any name; save the database password (this app never needs it); nearest region. Wait until it finishes.")))
+            content.addView(fullButton(s(
+                "Buka supabase.com ↗", "Open supabase.com ↗")) {
+                openExternal(Uri.parse(
+                    "https://supabase.com/dashboard"))
+            })
+            content.addView(sectionTitle(s(
+                "2. Tempel Project URL", "2. Paste the Project URL")))
+            content.addView(wrapLabel(s(
+                "Di project-mu: tombol Connect, atau Settings → API Keys. Bentuknya https://xxxx.supabase.co",
+                "In your project: Connect button, or Settings → API Keys. It looks like https://xxxx.supabase.co")))
+            content.addView(
+                wrapLabel(s("Project URL", "Project URL"), bold = true, color = ink)
+            )
+            urlField = field(
+                s(
+                    "Contoh: https://abcd.supabase.co",
+                    "Example: https://abcd.supabase.co"
+                ),
+                setupUrlDraft,
+                android.text.InputType.TYPE_CLASS_TEXT or
+                    android.text.InputType.TYPE_TEXT_VARIATION_URI
+            )
+            content.addView(urlField)
+            content.addView(sectionTitle(s(
+                "3. Pasang tabel room (schema)",
+                "3. Install the room tables (schema)")))
+            content.addView(wrapLabel(s(
+                "Salin schema-nya, buka SQL Editor, lalu New query → tempel → Run. Berhasil bila muncul \"Success. No rows returned\". Aman dijalankan ulang. Di HP tempelnya panjang — lebih enak dari komputer, tapi tetap bisa dari sini.",
+                "Copy the schema, open the SQL Editor, then New query → paste → Run. Success: \"Success. No rows returned\". Safe to re-run.")))
+            content.addView(fullButton(s(
+                "Salin schema.sql", "Copy schema.sql")) {
+                val schema = try {
+                    assets.open("roomchat-schema.sql")
+                        .bufferedReader(Charsets.UTF_8)
+                        .use { it.readText() }
+                } catch (_: Exception) {
+                    null
+                }
+                if (schema.isNullOrEmpty()) {
+                    setStatus(s(
+                        "✗ Schema tidak bisa dibaca di app ini.",
+                        "✗ The schema could not be read in this app."),
+                        error = true)
+                } else {
+                    copyToClipboard(schema, s(
+                        "✓ Schema tersalin — tempel di SQL Editor lalu Run.",
+                        "✓ Schema copied — paste it in the SQL Editor and Run."))
+                }
+            })
+            content.addView(fullButton(s(
+                "Buka SQL Editor ↗", "Open SQL Editor ↗")) {
+                val typed = urlField?.text?.toString()
+                    ?.trim().orEmpty()
+                val url = if (typed.isEmpty()) sharedUrl
+                    else normalizeSupabaseUrl(typed) ?: ""
+                val ref = Regex(
+                    "^https://([a-z0-9-]+)\\.supabase\\.co$",
+                    RegexOption.IGNORE_CASE
+                ).find(url)?.groupValues?.get(1)
+                if (ref.isNullOrEmpty()) {
+                    setStatus(s(
+                        "Tempel Project URL di langkah 2 dulu, nanti tombol ini membuka SQL Editor project-mu.",
+                        "Paste the Project URL in step 2 first, then this opens your project's SQL Editor."),
+                        error = true)
+                } else {
+                    openExternal(Uri.parse(
+                        "https://supabase.com/dashboard/project/" +
+                            "$ref/sql/new"))
+                }
+            })
+            content.addView(sectionTitle(s(
+                "4. Tempel key-nya, simpan & tes",
+                "4. Paste the key, save & test")))
+            content.addView(wrapLabel(s(
+                "Settings → API Keys → salin key publishable (sb_publishable_…) atau anon. Jangan yang secret / service_role — ditolak di sini.",
+                "Settings → API Keys → copy the publishable (sb_publishable_…) or anon key. Never the secret / service_role key — it is rejected here.")))
+            content.addView(
+                wrapLabel(
+                    s("Anon / publishable key", "Anon / publishable key"),
+                    bold = true, color = ink
+                )
+            )
+            keyField = field(
+                "sb_publishable_…",
+                setupKeyDraft,
+                android.text.InputType.TYPE_CLASS_TEXT or
+                    android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD
+            )
+            content.addView(keyField)
+            content.addView(
+                fullButton(
+                    s("Simpan & tes koneksi", "Save & test connection"),
+                    primary = true
+                ) {
+                    if (saveSupabase() && sharedUrl.isNotEmpty() &&
+                        sharedAnon.isNotEmpty()) {
+                        testConnection(sharedUrl, sharedAnon)
+                    }
+                }
+            )
+            content.addView(
+                fullButton(s("Tes koneksi", "Test connection")) {
+                    val url = normalizeSupabaseUrl(
+                        urlField?.text?.toString().orEmpty()
+                    )
+                    val key = keyField?.text?.toString()?.trim().orEmpty()
+                    if (url.isNullOrEmpty() || key.isEmpty()) {
+                        setStatus(
+                            s(
+                                "Isi Supabase URL dan kuncinya dulu, lalu tes lagi.",
+                                "Fill in the Supabase URL and key first, then test again."
+                            ),
+                            error = true
+                        )
+                    } else {
+                        testConnection(url, key)
+                    }
+                }
+            )
+            if (sharedUrl.isNotEmpty() && sharedAnon.isNotEmpty()) {
+                content.addView(
+                    fullButton(s("Sembunyikan", "Hide")) {
+                        captureDrafts()
+                        setupExpanded = false
+                        render()
+                    }
+                )
+            }
+        }
+
+        private fun renderBroadcastSection() {
+            content.addView(
+                sectionTitle(
+                    s("Broadcast ke akun On", "Broadcast to On accounts")
+                )
+            )
+            content.addView(
+                wrapLabel(
+                    s(
+                        "Satu pesan dikirim ke semua akun yang sedang On di HP ini. Ini tidak butuh Supabase/room.",
+                        "One message is sent to every account that is On on this phone. This needs no Supabase/room."
+                    )
+                )
+            )
+            broadcastField = field(
+                s("Tulis pesan broadcast di sini", "Write the broadcast message here"),
+                broadcastDraft,
+                android.text.InputType.TYPE_CLASS_TEXT or
+                    android.text.InputType.TYPE_TEXT_FLAG_MULTI_LINE or
+                    android.text.InputType.TYPE_TEXT_FLAG_CAP_SENTENCES,
+                minL = 3, maxL = 8
+            )
+            content.addView(broadcastField)
+            content.addView(
+                fullButton(
+                    s("Broadcast ke akun On", "Broadcast to On accounts"),
+                    primary = true
+                ) { broadcast() }
+            )
+            broadcastResultView = wrapLabel(broadcastResult).apply {
+                setTextIsSelectable(true)
+            }
+            content.addView(broadcastResultView)
+            content.addView(
+                wrapLabel(
+                    s(
+                        "✓ pada broadcast artinya pesan masuk kotak chat akun itu dan kirim otomatis dijadwalkan; bila ragu, cek tab Chat akun tersebut.",
+                        "✓ on broadcast means the message was put into that account's chat box and auto-send was scheduled; if in doubt, check that account's Chat tab."
+                    )
+                )
+            )
+        }
+
+        // ---------------- list actions ----------------
+
+        private fun saveSupabase(): Boolean {
+            val rawUrl = urlField?.text?.toString().orEmpty()
+            val key = keyField?.text?.toString()?.trim().orEmpty()
+            if (isSecretSupabaseKey(key)) {
+                setStatus(secretError(), error = true)
+                return false
+            }
+            val url = normalizeSupabaseUrl(rawUrl)
+            if (url == null) {
+                setStatus(
+                    s(
+                        "✗ Supabase URL tidak valid. Contoh yang benar: https://abcd.supabase.co",
+                        "✗ That Supabase URL is not valid. Correct example: https://abcd.supabase.co"
+                    ),
+                    error = true
+                )
+                return false
             }
             if (url.isEmpty() != key.isEmpty()) {
-                saveStatus.text = s(
-                    "✗ Isi URL dan kuncinya dua-duanya, atau kosongkan dua-duanya.",
-                    "✗ Fill in both the URL and the key, or leave both empty."
+                setStatus(
+                    s(
+                        "✗ Isi URL dan kuncinya dua-duanya, atau kosongkan dua-duanya.",
+                        "✗ Fill in both the URL and the key, or leave both empty."
+                    ),
+                    error = true
                 )
-                return@fullButton
+                return false
             }
-            prefs.edit()
-                .putString("url", url)
-                .putString("anon", key)
-                .putString("invite", inviteField.text.toString().trim())
-                .putString("draft", messageField.text.toString().trim())
-                .apply()
-            if (urlField.text.toString() != url) urlField.setText(url)
-            saveStatus.text = if (url.isNotEmpty()) {
-                s(
-                    "✓ Tersimpan. Lanjut ketuk Tes koneksi untuk membuktikan.",
-                    "✓ Saved. Next tap Test connection to prove it works."
-                )
-            } else {
-                s(
-                    "✓ Tersimpan (tanpa Supabase). Broadcast tetap bisa; room belum.",
-                    "✓ Saved (without Supabase). Broadcast still works; room does not yet."
-                )
-            }
+            captureDrafts()
+            sharedUrl = url
+            sharedAnon = key
+            setupUrlDraft = url
+            setupKeyDraft = key
+            setupExpanded = url.isEmpty()
+            persistAll()
+            setStatus(
+                if (url.isNotEmpty()) {
+                    s(
+                        "✓ Tersimpan. Mengetes koneksi…",
+                        "✓ Saved. Testing the connection…"
+                    )
+                } else {
+                    s(
+                        "✓ Tersimpan (tanpa Supabase). Broadcast tetap bisa; room belum.",
+                        "✓ Saved (without Supabase). Broadcast still works; rooms do not yet."
+                    )
+                }
+            )
+            render()
+            return true
         }
 
-        testButton = fullButton(s("Tes koneksi", "Test connection")) {
-            val rawUrl = urlField.text.toString().trim()
-            val key = keyField.text.toString().trim()
-            if (rawUrl.isEmpty() || key.isEmpty()) {
-                testResult.text = s(
-                    "Isi Supabase URL dan kuncinya dulu, lalu tes lagi.",
-                    "Fill in the Supabase URL and key first, then test again."
-                )
-                return@fullButton
+        private fun testConnection(url: String, key: String) {
+            if (isSecretSupabaseKey(key)) {
+                setStatus(secretError(), error = true)
+                return
             }
-            if (isSecretKey(key)) {
-                testResult.text = secretError()
-                return@fullButton
-            }
-            val url = normalizedUrl(rawUrl)
-            if (url.isNullOrEmpty()) {
-                testResult.text = s(
-                    "✗ Supabase URL tidak valid. Contoh yang benar: https://abcd.supabase.co",
-                    "✗ That Supabase URL is not valid. Correct example: https://abcd.supabase.co"
-                )
-                return@fullButton
-            }
-            testButton.isEnabled = false
-            testResult.text = s(
-                "Menghubungi Supabase…",
-                "Contacting Supabase…"
-            )
+            if (!beginBusy()) return
+            setStatus(s("Menghubungi Supabase…", "Contacting Supabase…"))
             // Token dummy memang HARUS ditolak room: penolakan itu
             // justru membuktikan koneksi + schema room ada.
-            val body = org.json.JSONObject()
+            val body = JSONObject()
                 .put("p_room", "__connection_test__")
                 .put("p_token", "invalid-connection-test")
-                .put("p_name", "Android")
-                .toString()
-            Thread {
-                val message = try {
-                    val (code, respBody) = postRpc(url, key, "roomchat_presence", body)
-                    when {
-                        // PostgREST maps schema errcode 42501 to HTTP
-                        // 401 for anon; the domain message proves the
-                        // key + schema are live (new schema: P0001/400).
-                        respBody.contains("invalid room, name, or token") -> s(
-                            "✓ Terhubung ke Supabase dan schema room ada (token tes ditolak, itu memang diharapkan).",
-                            "✓ Connected to Supabase and the room schema exists (the test token was rejected, as expected)."
+                .put("p_name", "connection-test")
+            rpcAsync(
+                url, key,
+                listOf("roomchat_presence" to body)
+            ) { code, _, raw ->
+                endBusy()
+                when {
+                    code == 0 -> Unit // network message already shown
+                    raw.contains("invalid room, name, or token") ||
+                        code == 400 || code == 403 ||
+                        code in 200..299 -> setStatus(
+                        s(
+                            "✓ Terhubung. Lanjut: buat room di bawah.",
+                            "✓ Connected. Next: create a room below."
                         )
-                        code == 400 || code == 403 -> s(
-                            "✓ Terhubung ke Supabase dan schema room ada (token tes ditolak, itu memang diharapkan).",
-                            "✓ Connected to Supabase and the room schema exists (the test token was rejected, as expected)."
-                        )
-                        code == 404 -> s(
-                            "✗ Terhubung, tapi fungsi room belum ada (HTTP 404) — schema SQL roomchat belum dijalankan di Supabase.",
-                            "✗ Connected, but the room functions do not exist yet (HTTP 404) — the roomchat SQL schema has not been run in Supabase."
-                        )
-                        code == 401 -> s(
-                            "✗ Kunci ditolak (HTTP 401) — anon/publishable key salah, atau bukan dari project ini.",
-                            "✗ Key rejected (HTTP 401) — the anon/publishable key is wrong, or not from this project."
-                        )
-                        code in 200..299 -> s(
-                            "✓ Terhubung ke Supabase dan fungsi room menjawab.",
-                            "✓ Connected to Supabase and the room function answered."
-                        )
-                        else -> s(
-                            "✗ Supabase menjawab HTTP $code — belum terbukti beres. Cek URL dan kunci, lalu tes lagi.",
-                            "✗ Supabase answered HTTP $code — not proven working yet. Check the URL and key, then test again."
-                        )
-                    }
-                } catch (e: Exception) {
-                    s(
-                        "✗ Tidak bisa menghubungi Supabase (${e.message ?: "jaringan gagal"}). Cek internet dan URL-nya.",
-                        "✗ Could not reach Supabase (${e.message ?: "network failed"}). Check your internet and the URL."
+                    )
+                    else -> setStatus(
+                        rpcErrorMessage(code, raw), error = true
                     )
                 }
-                runOnUiThread {
-                    testResult.text = message
-                    testButton.isEnabled = true
-                }
-            }.start()
+            }
         }
 
-        sendRoomButton = fullButton(s("Kirim ke room", "Send to room")) {
-            val text = messageField.text.toString().trim()
-            if (text.isEmpty()) {
-                roomResult.text = s(
-                    "Tulis pesannya dulu di kotak pesan.",
-                    "Write the message in the message box first."
+        private fun requireSharedSupabase(): Boolean {
+            if (sharedUrl.isNotEmpty() && sharedAnon.isNotEmpty()) {
+                return true
+            }
+            setupExpanded = true
+            setStatus(
+                s(
+                    "✗ Isi Supabase URL + anon key dulu di bagian Supabase, ketuk Simpan, lalu coba lagi.",
+                    "✗ Fill in the Supabase URL + anon key in the Supabase section first, tap Save, then try again."
+                ),
+                error = true
+            )
+            render()
+            return false
+        }
+
+        private fun createRoom() {
+            captureDrafts()
+            val title = createTitle.trim()
+            if (title.isEmpty()) {
+                setStatus(
+                    s(
+                        "✗ Judul room belum diisi. Contoh: Tim proyek.",
+                        "✗ The room title is empty. Example: Project team."
+                    ),
+                    error = true
                 )
-                return@fullButton
+                return
             }
-            val link = inviteField.text.toString().trim()
-            val uri = try {
-                if (link.isEmpty()) null else Uri.parse(link)
-            } catch (_: Exception) {
-                null
-            }
-            val room = uri?.getQueryParameter("room").orEmpty()
-            val token = uri?.getQueryParameter("token").orEmpty()
-            if (room.isEmpty() || token.isEmpty()) {
-                roomResult.text = s(
-                    "✗ Link undangan belum lengkap (butuh room dan token). Tempel link undangan utuh dari pemilik room.",
-                    "✗ The invite link is incomplete (it needs room and token). Paste the full invite link from the room owner."
+            val name = normalizeMemberName(createName)
+            if (name.isEmpty()) {
+                setStatus(
+                    s(
+                        "✗ Nama kamu belum bisa dipakai. Pakai huruf/angka, contoh: Budi.",
+                        "✗ Your name cannot be used yet. Use letters/numbers, e.g. Budi."
+                    ),
+                    error = true
                 )
-                return@fullButton
+                return
             }
-            // URL/kunci: dari link undangan kalau ada, kalau tidak
-            // dari pengaturan tersimpan di atas.
-            val rawBase = uri?.getQueryParameter("url").orEmpty()
-                .ifEmpty { urlField.text.toString().trim() }
-            val anon = uri?.getQueryParameter("anon").orEmpty()
-                .ifEmpty { keyField.text.toString().trim() }
-            if (rawBase.isEmpty() || anon.isEmpty()) {
-                roomResult.text = s(
-                    "✗ Belum ada Supabase URL/kunci — isi dan Simpan di atas, atau pakai link undangan yang memuat url dan anon.",
-                    "✗ No Supabase URL/key yet — fill in and Save above, or use an invite link that contains url and anon."
+            if (!requireSharedSupabase()) return
+            if (!beginBusy()) return
+            setStatus(s("Membuat room…", "Creating the room…"))
+            val mode = createMode
+            // Snapshot the ticked accounts now: the checklist
+            // must not change meaning while the RPC is in flight.
+            val ticked = accounts.filter { it.id in createAccountIds }
+            val renamedNote = if (name != createName.trim()) {
+                s(
+                    " Nama kamu disimpan sebagai \"$name\".",
+                    " Your name was saved as \"$name\"."
                 )
-                return@fullButton
+            } else {
+                ""
             }
-            if (isSecretKey(anon)) {
-                roomResult.text = secretError()
-                return@fullButton
-            }
-            val base = normalizedUrl(rawBase)
-            if (base.isNullOrEmpty()) {
-                roomResult.text = s(
-                    "✗ Supabase URL tidak valid. Contoh yang benar: https://abcd.supabase.co",
-                    "✗ That Supabase URL is not valid. Correct example: https://abcd.supabase.co"
+            // Slug bentrok (jarang): coba suffix acak lain, maks 3x.
+            fun attempt(left: Int) {
+                val slug = slugFromTitle(
+                    title,
+                    UUID.randomUUID().toString()
+                        .replace("-", "").take(8)
                 )
-                return@fullButton
-            }
-            // Link undangan yang memuat url/anon sekalian menjadi
-            // pengaturan tersimpan, supaya kunjungan berikutnya
-            // tidak perlu menempel ulang.
-            if (uri?.getQueryParameter("url").orEmpty().isNotEmpty() ||
-                uri?.getQueryParameter("anon").orEmpty().isNotEmpty()
-            ) {
-                urlField.setText(base)
-                keyField.setText(anon)
-                saveStatus.text = s(
-                    "✓ Pengaturan Supabase tersimpan di HP ini.",
-                    "✓ Supabase settings saved on this phone."
-                )
-            }
-            prefs.edit()
-                .putString("url", base)
-                .putString("anon", anon)
-                .putString("invite", link)
-                .putString("draft", text)
-                .apply()
-            sendRoomButton.isEnabled = false
-            roomResult.text = s("Mengirim ke room…", "Sending to the room…")
-            val body = org.json.JSONObject()
-                .put("p_room", room)
-                .put("p_token", token)
-                .put("p_name", uri?.getQueryParameter("name") ?: "Android")
-                .put("p_reply_to", org.json.JSONObject.NULL)
-                .put("p_client_id", UUID.randomUUID().toString())
-                .put("p_body", text)
-                .toString()
-            Thread {
-                val message = try {
-                    val (code, respBody) = postRpc(base, anon, "roomchat_post", body)
+                val body = JSONObject()
+                    .put("p_slug", slug)
+                    .put("p_title", title)
+                    .put("p_mode", mode)
+                    .put("p_owner_name", name)
+                rpcAsync(
+                    sharedUrl, sharedAnon,
+                    listOf("roomchat_create_room" to body)
+                ) { code, json, raw ->
+                    val token = json?.optString("token").orEmpty()
                     when {
-                        respBody.contains("roomchat:") -> s(
-                            "✗ Room menolak — link undangan/token tidak berlaku untuk room ini.",
-                            "✗ The room rejected it — the invite link/token is not valid for this room."
-                        )
-                        code in 200..299 -> s(
-                            "✓ Terkirim ke room.",
-                            "✓ Sent to the room."
-                        )
-                        code == 401 -> s(
-                            "✗ Kunci ditolak (HTTP 401) — anon/publishable key salah.",
-                            "✗ Key rejected (HTTP 401) — the anon/publishable key is wrong."
-                        )
-                        code == 404 -> s(
-                            "✗ Fungsi room belum ada (HTTP 404) — schema SQL roomchat belum dijalankan di Supabase.",
-                            "✗ The room functions do not exist yet (HTTP 404) — the roomchat SQL schema has not been run in Supabase."
-                        )
-                        code == 400 || code == 403 -> s(
-                            "✗ Room menolak (HTTP $code) — link undangan/token tidak berlaku untuk room ini.",
-                            "✗ The room rejected it (HTTP $code) — the invite link/token is not valid for this room."
-                        )
-                        else -> s(
-                            "✗ Room gagal: HTTP $code.",
-                            "✗ Room failed: HTTP $code."
+                        code in 200..299 && token.isNotEmpty() -> {
+                            // Busy stays held while auto-invites
+                            // run; autoInviteAccounts releases it.
+                            if (ticked.isEmpty()) endBusy()
+                            val room = SavedRoom(
+                                slug = slug,
+                                title = title,
+                                myName = name,
+                                myToken = token,
+                                myRole = "owner",
+                                mode = mode
+                            )
+                            rooms.add(room)
+                            createTitle = ""
+                            // New room: baseline at 0 so the
+                            // first agent message alerts.
+                            RoomNotifyEngine.baselineRoomIfNew(
+                                this@MainActivity, slug, 0L
+                            )
+                            persistAll()
+                            setStatus(
+                                s(
+                                    "✓ Room \"$title\" dibuat. Kamu pemiliknya.$renamedNote Tambahkan anggota/bot di bawah ini.",
+                                    "✓ Room \"$title\" created. You are its owner.$renamedNote Add members/bots below."
+                                )
+                            )
+                            openRoom(room)
+                            lastInviteName = name
+                            advancedOpen = true
+                    lastInviteLink = buildInviteLink(
+                                slug, name, token,
+                                sharedUrl, sharedAnon, title
+                            )
+                            render()
+                            if (ticked.isNotEmpty()) {
+                                autoInviteAccounts(room, ticked)
+                            }
+                        }
+                        raw.contains("already taken") && left > 1 ->
+                            attempt(left - 1)
+                        code == 0 -> endBusy()
+                        else -> {
+                            endBusy()
+                            setStatus(
+                                rpcErrorMessage(code, raw), error = true
+                            )
+                        }
+                    }
+                }
+            }
+            attempt(3)
+        }
+
+        private fun joinRoom() {
+            captureDrafts()
+            val invite = parseInviteLink(joinLink)
+            if (invite == null) {
+                setStatus(
+                    s(
+                        "✗ Link undangan belum lengkap (butuh room dan token). Tempel link undangan utuh dari pemilik room, contoh diawali musedeck://room?…",
+                        "✗ The invite link is incomplete (it needs room and token). Paste the full invite link from the room owner; it starts with musedeck://room?…"
+                    ),
+                    error = true
+                )
+                return
+            }
+            val name = normalizeMemberName(
+                invite.name.ifBlank { joinName }
+            )
+            if (name.isEmpty()) {
+                setStatus(
+                    s(
+                        "✗ Link ini tidak memuat nama. Isi nama kamu di kolom nama di atas link, lalu gabung lagi.",
+                        "✗ This link has no name in it. Fill in your name in the name field above, then join again."
+                    ),
+                    error = true
+                )
+                return
+            }
+            val url = normalizeSupabaseUrl(invite.url)
+                ?.ifEmpty { sharedUrl } ?: sharedUrl
+            val anon = invite.anon.ifEmpty { sharedAnon }
+            if (url.isEmpty() || anon.isEmpty()) {
+                setupExpanded = true
+                setStatus(
+                    s(
+                        "✗ Link ini tidak memuat Supabase URL/kunci, dan belum ada pengaturan tersimpan. Isi bagian Supabase, Simpan, lalu gabung lagi.",
+                        "✗ This link has no Supabase URL/key, and no settings are saved yet. Fill in the Supabase section, Save, then join again."
+                    ),
+                    error = true
+                )
+                render()
+                return
+            }
+            if (isSecretSupabaseKey(anon)) {
+                setStatus(secretError(), error = true)
+                return
+            }
+            if (!beginBusy()) return
+            setStatus(s("Menggabungkan ke room…", "Joining the room…"))
+            val body = JSONObject()
+                .put("p_room", invite.room)
+                .put("p_name", name)
+                .put("p_token", invite.token)
+            rpcAsync(
+                url, anon,
+                listOf(
+                    "roomchat_room_info" to body,
+                    "roomchat_join" to body
+                )
+            ) { code, json, raw ->
+                endBusy()
+                if (code in 200..299) {
+                    // Link yang memuat url/anon menjadi pengaturan
+                    // tersimpan supaya kunjungan berikut tidak
+                    // perlu menempel ulang.
+                    if (invite.url.isNotEmpty()) sharedUrl = url
+                    if (invite.anon.isNotEmpty()) sharedAnon = anon
+                    val existing = rooms.firstOrNull {
+                        it.slug == invite.room
+                    }
+                    val room = existing ?: SavedRoom(slug = invite.room)
+                        .also { rooms.add(it) }
+                    room.title = optStringAny(json, "title")
+                        .ifBlank { invite.title }
+                        .ifBlank { room.title }
+                    room.myName = name
+                    room.myToken = invite.token
+                    room.myRole = optStringAny(json, "role")
+                        .ifBlank { room.myRole }
+                    room.mode = optStringAny(json, "mode")
+                        .ifBlank { room.mode }
+                    room.closed = roomClosedFromInfo(json)
+                    room.url = normalizeSupabaseUrl(invite.url).orEmpty()
+                    room.anon = invite.anon
+                    joinLink = ""
+                    joinName = ""
+                    // Join baseline: history before joining
+                    // never alerts; without last_message_id the
+                    // engine baselines on its first check.
+                    val joinedLastId =
+                        json?.optLong("last_message_id", -1L) ?: -1L
+                    if (joinedLastId >= 0L) {
+                        RoomNotifyEngine.baselineRoomIfNew(
+                            this@MainActivity, room.slug,
+                            joinedLastId
                         )
                     }
-                } catch (e: Exception) {
-                    s(
-                        "✗ Tidak bisa menghubungi Supabase (${e.message ?: "jaringan gagal"}).",
-                        "✗ Could not reach Supabase (${e.message ?: "network failed"})."
+                    persistAll()
+                    setStatus(
+                        s(
+                            "✓ Berhasil gabung room \"${room.displayTitle()}\" sebagai $name.",
+                            "✓ Joined room \"${room.displayTitle()}\" as $name."
+                        )
                     )
+                    openRoom(room)
+                } else if (code != 0) {
+                    setStatus(rpcErrorMessage(code, raw), error = true)
                 }
-                runOnUiThread {
-                    roomResult.text = message
-                    sendRoomButton.isEnabled = true
-                }
-            }.start()
+            }
         }
 
-        val broadcastButton = fullButton(
-            s("Broadcast ke akun On", "Broadcast to On accounts")
-        ) {
-            val text = messageField.text.toString().trim()
+        private fun broadcast() {
+            captureDrafts()
+            val text = broadcastDraft.trim()
             if (text.isEmpty()) {
-                broadcastResult.text = s(
-                    "Tulis pesannya dulu di kotak pesan.",
-                    "Write the message in the message box first."
+                broadcastResult = s(
+                    "Tulis pesannya dulu di kotak pesan broadcast.",
+                    "Write the message in the broadcast box first."
                 )
-                return@fullButton
+                broadcastResultView?.text = broadcastResult
+                return
             }
-            prefs.edit().putString("draft", text).apply()
+            persistAll()
             val targets = accounts.filter { !it.sleeping }
             val sleeping = accounts.size - targets.size
             if (targets.isEmpty()) {
-                broadcastResult.text = s(
+                broadcastResult = s(
                     "Tidak ada akun On — bangunkan dulu minimal satu akun di tab Akun." +
-                        if (sleeping > 0) " ($sleeping akun sedang tidur.)" else "",
+                        if (sleeping > 0) {
+                            " ($sleeping akun sedang tidur.)"
+                        } else {
+                            ""
+                        },
                     "No On accounts — wake at least one account in the Accounts tab first." +
-                        if (sleeping > 0) " ($sleeping accounts are sleeping.)" else ""
+                        if (sleeping > 0) {
+                            " ($sleeping accounts are sleeping.)"
+                        } else {
+                            ""
+                        }
                 )
-                return@fullButton
+                broadcastResultView?.text = broadcastResult
+                return
             }
             // Hasil JUJUR per akun: ✓ hanya bila kotak chat akun
             // itu ketemu dan pesan benar-benar dimasukkan (kirim
             // otomatis dijadwalkan sesudahnya); akun tanpa
-            // WebView / tanpa kotak chat dilaporkan ✗, tidak
-            // ikut terhitung terkirim.
+            // WebView / tanpa kotak chat dilaporkan ✗.
             val lines = mutableListOf<String>()
             var done = 0
             var filled = 0
-            fun render() {
+            fun renderResult() {
                 val head = if (done < targets.size) {
                     s(
                         "Mengirim ke ${targets.size} akun On… ($done/${targets.size})",
@@ -2652,12 +7087,26 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
                         ""
                     }
                 }
-                val rendered = (listOf(head) + lines).joinToString("\n")
-                broadcastResult.text = rendered
+                broadcastResult =
+                    (listOf(head) + lines).joinToString("\n")
+                broadcastResultView?.text = broadcastResult
             }
-            render()
-            val json = org.json.JSONObject.quote(text)
+            renderResult()
             for (account in targets) {
+                // Fail-closed covers injection too: while the
+                // route is blocked nothing is typed into any
+                // account page, and the result says so.
+                if (this@MainActivity.vpnState.blocked) {
+                    lines.add(
+                        "✗ ${account.name} — " + s(
+                            "rute VPN terblokir (fail-closed), tidak dikirim",
+                            "VPN route blocked (fail-closed), not sent"
+                        )
+                    )
+                    done++
+                    renderResult()
+                    continue
+                }
                 val web = webViews[account.id]
                 if (web == null) {
                     lines.add(
@@ -2667,20 +7116,20 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
                         )
                     )
                     done++
-                    render()
+                    renderResult()
                     continue
                 }
-                web.evaluateJavascript(
-                    "(function(){var b=document.querySelector(" +
-                        "'textarea,[contenteditable=\"true\"]');" +
-                        "if(!b)return 'no-composer';" +
-                        "b.focus();document.execCommand('selectAll',false,null);" +
-                        "document.execCommand('insertText',false,$json);" +
-                        "setTimeout(function(){var bs=[...document.querySelectorAll('button')];" +
-                        "var s=bs.find(x=>/send|kirim/i.test(x.getAttribute('aria-label')||''));" +
-                        "if(s)s.click();},350);return 'ok';})()"
-                ) { value ->
-                    if (value != null && value.contains("ok")) {
+                // One guarded inject pattern (draft-empty only),
+                // shared with auto-invite: see RoomHubUi.kt.
+                web.evaluateJavascript(composerInjectScript(text)) { value ->
+                    if (value != null && value.contains("has-draft")) {
+                        lines.add(
+                            "✗ ${account.name} — " + s(
+                                "kotak chat ada draft belum terkirim, dilewati supaya draft tidak tertimpa",
+                                "chat box holds an unsent draft, skipped so the draft is not overwritten"
+                            )
+                        )
+                    } else if (value != null && value.contains("ok")) {
                         filled++
                         lines.add("✓ ${account.name}")
                     } else {
@@ -2692,100 +7141,6469 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
                         )
                     }
                     done++
-                    render()
+                    renderResult()
                 }
             }
         }
 
-        val content = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(16), dp(10), dp(16), dp(32))
-        }
-        content.addView(fullButton(s("← Kembali", "← Back")) { closePage() })
-        content.addView(pageTitle("Room & broadcast"))
-        content.addView(
-            wrapLabel(
-                s(
-                    "Room = ruang chat bersama lewat Supabase milikmu sendiri. Broadcast = satu pesan ke semua akun yang sedang On di HP ini. Ikuti urutannya: 1) isi + Simpan, 2) Tes koneksi, 3) tempel link undangan, 4) tulis pesan, lalu Kirim ke room atau Broadcast.",
-                    "A room is a shared chat space through your own Supabase. Broadcast sends one message to every account that is On on this phone. Follow the order: 1) fill in + Save, 2) Test connection, 3) paste the invite link, 4) write the message, then Send to room or Broadcast."
+        /**
+         * Inject one setup text into an account's main chat.
+         * Honest single result line via [onLine]: ✓ only when
+         * the post-click probe proves the composer no longer
+         * holds the text. Sleeping, unopened, VPN-blocked
+         * (fail-closed: no JS runs at all), not-on-main-chat,
+         * draft-holding and composer-less accounts each get
+         * their real reason; an unproven send is reported as
+         * not-verified and never retried automatically.
+         */
+        private fun injectInviteIntoAccount(
+            account: Account,
+            setupText: String,
+            onLine: (String, Boolean) -> Unit
+        ) {
+            if (account.sleeping) {
+                onLine(
+                    "✗ ${account.name} — " + s(
+                        "akun tidur, invite tidak terkirim (link tersimpan; bangunkan akun lalu salin teks setup dari daftar anggota)",
+                        "account sleeping, invite not sent (link saved; wake the account, then copy the setup text from the member list)"
+                    ),
+                    false
                 )
-            )
-        )
-        content.addView(sectionTitle(s("1 · Supabase kamu", "1 · Your Supabase")))
-        content.addView(wrapLabel(s("Supabase URL", "Supabase URL"), bold = true, color = ink))
-        content.addView(urlField)
-        content.addView(
-            wrapLabel(
-                s("Anon / publishable key", "Anon / publishable key"),
-                bold = true, color = ink
-            )
-        )
-        content.addView(keyField)
-        content.addView(
-            wrapLabel(
-                s(
-                    "Ambil dari dashboard Supabase → Settings → API. JANGAN pakai secret/service_role key — kunci itu ditolak di sini demi keamanan.",
-                    "Get it from the Supabase dashboard → Settings → API. NEVER use the secret/service_role key — it is rejected here for safety."
+                return
+            }
+            if (this@MainActivity.vpnState.blocked) {
+                onLine(
+                    "✗ ${account.name} — " + s(
+                        "rute VPN terblokir (fail-closed), invite tidak dikirim (link tersimpan)",
+                        "VPN route blocked (fail-closed), invite not sent (link saved)"
+                    ),
+                    false
                 )
-            )
-        )
-        content.addView(saveButton)
-        content.addView(saveStatus)
-        content.addView(testButton)
-        content.addView(testResult)
-        content.addView(sectionTitle(s("2 · Link undangan room", "2 · Room invite link")))
-        content.addView(inviteField)
-        content.addView(
-            wrapLabel(
-                s(
-                    "Tempel link undangan utuh dari pemilik room. Link ini yang menentukan room tujuan dan izinmu.",
-                    "Paste the full invite link from the room owner. This link decides which room you post to and your permission."
+                return
+            }
+            val web = webViews[account.id]
+            if (web == null) {
+                onLine(
+                    "✗ ${account.name} — " + s(
+                        "halaman akun belum terbuka, invite tidak terkirim (link tersimpan; buka chat akun ini lalu salin teks setup dari daftar anggota)",
+                        "account page is not open yet, invite not sent (link saved; open this account's chat, then copy the setup text from the member list)"
+                    ),
+                    false
                 )
-            )
-        )
-        content.addView(sectionTitle(s("3 · Pesan", "3 · Message")))
-        content.addView(messageField)
-        content.addView(sendRoomButton)
-        content.addView(roomResult)
-        content.addView(broadcastButton)
-        content.addView(broadcastResult)
-        content.addView(
-            wrapLabel(
-                s(
-                    "✓ pada broadcast artinya pesan masuk kotak chat akun itu dan kirim otomatis dijadwalkan; bila ragu, cek tab Chat akun tersebut.",
-                    "✓ on broadcast means the message was put into that account's chat box and auto-send was scheduled; if in doubt, check that account's Chat tab."
+                return
+            }
+            if (!isMainChatUrl(web.url)) {
+                onLine(
+                    "✗ ${account.name} — " + s(
+                        "akun tidak sedang di chat utama, invite tidak dikirim (link tersimpan; buka chat utama akun ini lalu salin teks setup dari daftar anggota)",
+                        "account is not on its main chat, invite not sent (link saved; open this account's main chat, then copy the setup text from the member list)"
+                    ),
+                    false
                 )
-            )
-        )
-        content.addView(fullButton(s("Tutup", "Close")) { closePage() })
-
-        overlay = ScrollView(this).apply {
-            tag = "roomBroadcastPage"
-            setBackgroundColor(canvas)
-            isFillViewport = true
-            addView(
-                content,
-                ViewGroup.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                    ViewGroup.LayoutParams.WRAP_CONTENT
+                return
+            }
+            // A destroyed WebView may never call back; without
+            // a timeout the invite chain (and busy) would hang.
+            var settled = false
+            fun settle(line: String, ok: Boolean) {
+                if (settled) return
+                settled = true
+                onLine(line, ok)
+            }
+            Handler(Looper.getMainLooper()).postDelayed({
+                settle(
+                    "✗ ${account.name} — " + s(
+                        "halaman akun tidak menjawab, invite belum tentu terkirim (link tersimpan; cek tab Chat akun tersebut)",
+                        "account page did not answer, the invite may not have been sent (link saved; check that account's Chat tab)"
+                    ),
+                    false
                 )
-            )
-        }
-        frame.addView(
-            overlay,
-            FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.MATCH_PARENT
-            )
-        )
-        // Tombol Back HP menutup halaman ini dulu (callback
-        // terakhir terdaftar jalan duluan), bukan pindah tab.
-        backCallback = object : OnBackPressedCallback(true) {
-            override fun handleOnBackPressed() {
-                closePage()
+            }, 9000L)
+            web.evaluateJavascript(
+                composerInjectScript(setupText)
+            ) { value ->
+                when {
+                    value != null && value.contains("has-draft") ->
+                        settle(
+                            "✗ ${account.name} — " + s(
+                                "kotak chat ada draft belum terkirim, invite dilewati supaya draft tidak tertimpa (link tersimpan)",
+                                "chat box holds an unsent draft, invite skipped so the draft is not overwritten (link saved)"
+                            ),
+                            false
+                        )
+                    value != null && value.contains("ok") -> {
+                        // Filled + click scheduled is not proof
+                        // of sending: probe the composer after
+                        // the click has had time to land, and
+                        // only then claim ✓. A route drop in
+                        // between downgrades to not-verified.
+                        Handler(Looper.getMainLooper()).postDelayed({
+                            if (this@MainActivity.vpnState.blocked) {
+                                settle(
+                                    "✗ ${account.name} — " + s(
+                                        "invite mungkin sudah terkirim tapi rute terputus, tidak bisa diverifikasi (cek chat utama akun tersebut sebelum menempel apa pun lagi)",
+                                        "the invite may already have sent but the route dropped, so it could not be verified (check that account's main chat before pasting anything again)"
+                                    ),
+                                    false
+                                )
+                            } else {
+                                web.evaluateJavascript(
+                                    composerSentProbeScript(setupText)
+                                ) { probe ->
+                                    when {
+                                        probe != null &&
+                                            probe.contains("not-sent") ->
+                                            settle(
+                                                "✗ ${account.name} — " + s(
+                                                    "teks setup masih di kotak chat, belum terkirim (link tersimpan; kirim manual dari chat utama akun tersebut atau salin dari daftar anggota)",
+                                                    "setup text is still in the chat box, not sent (link saved; send it manually from that account's main chat or copy it from the member list)"
+                                                ),
+                                                false
+                                            )
+                                        probe != null &&
+                                            probe.contains("sent") &&
+                                            !probe.contains("not-") ->
+                                            settle(
+                                                "✓ ${account.name} — " + s(
+                                                    "teks setup terkirim ke chat utama",
+                                                    "setup text sent to the main chat"
+                                                ),
+                                                true
+                                            )
+                                        else -> settle(
+                                            "✗ ${account.name} — " + s(
+                                                "invite mungkin sudah terkirim tapi tidak bisa diverifikasi (cek chat utama akun tersebut sebelum menempel apa pun lagi)",
+                                                "the invite may already have sent but could not be verified (check that account's main chat before pasting anything again)"
+                                            ),
+                                            false
+                                        )
+                                    }
+                                }
+                            }
+                        }, 2000L)
+                    }
+                    else -> settle(
+                        "✗ ${account.name} — " + s(
+                            "kotak chat tidak ketemu, invite tidak terkirim (link tersimpan; buka chat akun ini dulu)",
+                            "chat box not found, invite not sent (link saved; open this account's chat first)"
+                        ),
+                        false
+                    )
+                }
             }
         }
-        onBackPressedDispatcher.addCallback(this, backCallback!!)
+
+        /**
+         * Auto-invite for the accounts ticked at create time,
+         * one at a time: create the member (agent role), store
+         * its token, then inject the both-active setup text.
+         * A failure for one account never stops the rest, and
+         * the summary names every outcome. Caller holds busy.
+         */
+        private fun autoInviteAccounts(
+            room: SavedRoom,
+            ticked: List<Account>
+        ) {
+            val names = uniqueMemberNames(
+                ticked.map { it.name }, room.myName
+            )
+            val lines = mutableListOf<String>()
+            var sent = 0
+            fun finish() {
+                endBusy()
+                persistAll()
+                val summary = s(
+                    "Invite otomatis: $sent dari ${ticked.size} akun terkirim.",
+                    "Auto-invite: $sent of ${ticked.size} accounts sent."
+                ) + "\n" + lines.joinToString("\n")
+                // Only paint over the room the user is looking
+                // at; tokens are already persisted either way.
+                if (openSlug == room.slug) {
+                    setStatus(summary, error = sent < ticked.size)
+                    render()
+                    refreshDetail(room, silent = true, initial = false)
+                } else {
+                    toast(summary)
+                }
+            }
+            fun step(index: Int) {
+                if (index >= ticked.size) {
+                    finish()
+                    return
+                }
+                val account = ticked[index]
+                val memberName = names[index]
+                if (memberName.isEmpty()) {
+                    lines.add(
+                        "✗ ${account.name} — " + s(
+                            "nama akun tidak bisa jadi nama anggota (pakai huruf/angka); tambahkan manual dari daftar anggota",
+                            "account name cannot become a member name (use letters/numbers); add it manually from the member list"
+                        )
+                    )
+                    step(index + 1)
+                    return
+                }
+                val started = rpcRoom(
+                    room,
+                    listOf(
+                        variant(
+                            room, "roomchat_add_member",
+                            "p_member_name" to memberName,
+                            "p_role" to "agent"
+                        )
+                    )
+                ) { code, json, raw ->
+                    val token = json?.optString("token").orEmpty()
+                    val finalName = optStringAny(json, "name")
+                        .ifBlank { memberName }
+                    if (code in 200..299 && token.isNotEmpty()) {
+                        room.memberTokens[finalName] = token
+                        persistAll()
+                        val link = buildInviteLink(
+                            room.slug, finalName, token,
+                            effectiveUrl(room), effectiveAnon(room),
+                            room.title
+                        )
+                        injectInviteIntoAccount(
+                            account, setupTextBoth(finalName, link)
+                        ) { line, ok ->
+                            if (ok) sent++
+                            lines.add(line)
+                            step(index + 1)
+                        }
+                    } else if (code in 200..299) {
+                        lines.add(
+                            "✗ ${account.name} — " + s(
+                                "server tidak memberi token, jadi invite tidak bisa dibuat; pakai Ganti token di daftar anggota",
+                                "the server returned no token, so no invite can be made; use Replace token in the member list"
+                            )
+                        )
+                        step(index + 1)
+                    } else {
+                        lines.add(
+                            "✗ ${account.name} — " +
+                                rpcErrorMessage(code, raw)
+                        )
+                        step(index + 1)
+                    }
+                }
+                if (!started) {
+                    lines.add(
+                        "✗ ${account.name} — " + s(
+                            "pengaturan room belum lengkap, invite tidak dibuat",
+                            "room settings incomplete, invite not created"
+                        )
+                    )
+                    step(index + 1)
+                }
+            }
+            setStatus(
+                s(
+                    "Mengirim invite otomatis ke ${ticked.size} akun tercentang…",
+                    "Sending auto-invites to ${ticked.size} ticked accounts…"
+                )
+            )
+            step(0)
+        }
+
+        // ---------------- detail screen ----------------
+
+        private fun renderDetail(room: SavedRoom) {
+            // Permanent room drawer + slim header: drawer chips,
+            // one title row (back / title / the ONE panel
+            // button), avatar stack + status strip, small chips.
+            // Members/tasks/manage live behind the panel button.
+            renderRoomDrawer(room.slug)
+            val titleRow = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            titleRow.addView(
+                smallButton(s("← Daftar", "← Rooms")) { backToList() }
+                    .apply {
+                        contentDescription =
+                            s("← Daftar room", "← Room list")
+                        layoutParams = LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.WRAP_CONTENT,
+                            ViewGroup.LayoutParams.WRAP_CONTENT
+                        ).apply { marginEnd = dp(8) }
+                    }
+            )
+            titleRow.addView(
+                wrapLabel(
+                    room.displayTitle(), size = 20f,
+                    bold = true, color = ink
+                ).apply {
+                    layoutParams = LinearLayout.LayoutParams(
+                        0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f
+                    )
+                }
+            )
+            titleRow.addView(
+                smallButton(
+                    if (panelHidden) {
+                        s("Panel ▸", "Panel ▸")
+                    } else {
+                        s("Panel ▾", "Panel ▾")
+                    }
+                ) {
+                    captureDrafts()
+                    panelHidden = !panelHidden
+                    prefs.edit()
+                        .putBoolean("room_panel_hidden", panelHidden)
+                        .apply()
+                    render()
+                }.apply {
+                    contentDescription = if (panelHidden) {
+                        s(
+                            "▸ Tampilkan panel (anggota, tugas, kelola)",
+                            "▸ Show panel (members, tasks, manage)"
+                        )
+                    } else {
+                        s(
+                            "▾ Sembunyikan panel — chat layar penuh",
+                            "▾ Hide panel — full-screen chat"
+                        )
+                    }
+                }
+            )
+            content.addView(titleRow)
+            headerBox = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.VERTICAL
+            }
+            content.addView(headerBox)
+            renderHeader(room)
+            content.addView(statusBanner())
+
+            if (room.myName.isBlank()) {
+                val box = cardBox()
+                box.addView(
+                    wrapLabel(
+                        s(
+                            "Nama kamu di room ini belum terisi (link undangan lama tidak memuat nama). Isi nama yang sama persis seperti yang dibuat pemilik room untukmu, lalu Simpan nama.",
+                            "Your name in this room is not filled in yet (the old invite link had no name). Enter exactly the name the room owner created for you, then Save name."
+                        ),
+                        color = ink
+                    )
+                )
+                myNameField = field(
+                    s("Nama kamu di room ini", "Your name in this room"),
+                    myNameDraft,
+                    android.text.InputType.TYPE_CLASS_TEXT or
+                        android.text.InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
+                )
+                box.addView(myNameField)
+                box.addView(
+                    fullButton(
+                        s("Simpan nama", "Save name"), primary = true
+                    ) {
+                        val name = normalizeMemberName(
+                            myNameField?.text?.toString().orEmpty()
+                        )
+                        if (name.isEmpty()) {
+                            setStatus(
+                                s(
+                                    "✗ Nama belum bisa dipakai. Pakai huruf/angka, contoh: Budi.",
+                                    "✗ That name cannot be used yet. Use letters/numbers, e.g. Budi."
+                                ),
+                                error = true
+                            )
+                        } else {
+                            room.myName = name
+                            persistAll()
+                            setStatus(
+                                s(
+                                    "✓ Nama disimpan sebagai \"$name\". Memuat room…",
+                                    "✓ Name saved as \"$name\". Loading the room…"
+                                )
+                            )
+                            render()
+                            refreshDetail(
+                                room, silent = false, initial = true
+                            )
+                        }
+                    }
+                )
+                content.addView(box)
+            }
+
+            // --- messages ---
+            val dmPeer = activeDmPeer
+            // Channel chips: Room | DM <name> (+ close). Only
+            // channels the user opened; DM history for a peer
+            // opens from that member's DM button.
+            val channelChipRow = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+            }
+            fun chipParams() = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { marginEnd = dp(6) }
+            channelChipRow.addView(
+                smallButton(
+                    (if (dmPeer == null) "✓ " else "") +
+                        s("Room", "Room")
+                ) { switchChannel(null) }
+                    .apply { layoutParams = chipParams() }
+            )
+            for (peer in openDmPeers.toList()) {
+                channelChipRow.addView(
+                    smallButton(
+                        (if (peer == dmPeer) "✓ " else "") +
+                            "DM $peer"
+                    ) { switchChannel(peer) }
+                        .apply { layoutParams = chipParams() }
+                )
+                channelChipRow.addView(
+                    smallButton("✕") { closeDm(peer) }.apply {
+                        layoutParams = chipParams()
+                        contentDescription = s(
+                            "Tutup DM $peer (draft tetap tersimpan)",
+                            "Close DM $peer (draft stays saved)"
+                        )
+                    }
+                )
+            }
+            if (openDmPeers.isNotEmpty()) content.addView(
+                HorizontalScrollView(this@MainActivity).apply {
+                    isHorizontalScrollBarEnabled = false
+                    addView(channelChipRow)
+                }
+            )
+            if (dmPeer != null) {
+                content.addView(
+                    wrapLabel(
+                        s(
+                            "🔒 DM pribadi: hanya kamu dan $dmPeer yang bisa membaca pesan di sini. Lampiran tidak bisa dikirim lewat DM — kirim file di channel Room, atau kirim link-nya di sini.",
+                            "🔒 Private DM: only you and $dmPeer can read messages here. Attachments cannot be sent by DM — send files in the Room channel, or send their link here."
+                        )
+                    )
+                )
+                val peerBlock = dmPeerBlockFor(dmPeer)
+                if (peerBlock != DmPeerBlock.NONE) {
+                    content.addView(
+                        wrapLabel(
+                            "⚠ " + dmPeerBlockReason(
+                                dmPeer, peerBlock
+                            ),
+                            color = danger
+                        )
+                    )
+                }
+            }
+            messagesBox = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.VERTICAL
+            }
+            content.addView(messagesBox)
+            renderMessages(room)
+            if (replyToId > 0L && replyChannelPeer == dmPeer) {
+                val chip = cardBox()
+                chip.addView(
+                    wrapLabel(
+                        s(
+                            "Membalas $replyToFrom: $replyToExcerpt",
+                            "Replying to $replyToFrom: $replyToExcerpt"
+                        ),
+                        color = ink
+                    )
+                )
+                chip.addView(
+                    fullButton(
+                        s("Batalkan balasan", "Cancel reply")
+                    ) {
+                        replyToId = 0L
+                        replyToFrom = ""
+                        replyToExcerpt = ""
+                        replyChannelPeer = null
+                        render()
+                    }
+                )
+                content.addView(chip)
+            }
+            messageField = field(
+                if (dmPeer == null) {
+                    s(
+                        "Tulis pesan di sini",
+                        "Write your message here"
+                    )
+                } else {
+                    s(
+                        "Tulis DM ke $dmPeer di sini",
+                        "Write your DM to $dmPeer here"
+                    )
+                },
+                currentDraft(room),
+                android.text.InputType.TYPE_CLASS_TEXT or
+                    android.text.InputType.TYPE_TEXT_FLAG_MULTI_LINE or
+                    android.text.InputType.TYPE_TEXT_FLAG_CAP_SENTENCES,
+                minL = 3, maxL = 8
+            )
+            messageField?.let { installRoomPaste(it) }
+            // @mention autocomplete chips sit above the composer;
+            // room channel only (a DM has exactly one reader).
+            mentionBox = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                visibility = View.GONE
+            }
+            content.addView(
+                HorizontalScrollView(this@MainActivity).apply {
+                    isHorizontalScrollBarEnabled = false
+                    addView(mentionBox)
+                }
+            )
+            if (dmPeer == null) {
+                messageField?.let { installMentionAutocomplete(it, room) }
+            }
+            content.addView(messageField)
+            val sendBlock = gate(
+                room,
+                if (dmPeer == null) {
+                    RoomPermissionAction.POST
+                } else {
+                    RoomPermissionAction.DM
+                }
+            )
+            val dmPeerBlock = dmPeer?.let { dmPeerBlockFor(it) }
+                ?: DmPeerBlock.NONE
+            content.addView(
+                fullButton(
+                    if (dmPeer == null) {
+                        s("Kirim ke room", "Send to room")
+                    } else {
+                        s("Kirim DM ke $dmPeer", "Send DM to $dmPeer")
+                    },
+                    primary = true
+                ) { sendMessage(room) }.apply {
+                    isEnabled = sendBlock == PermissionBlock.NONE &&
+                        dmPeerBlock == DmPeerBlock.NONE
+                }
+            )
+            if (sendBlock != PermissionBlock.NONE) {
+                content.addView(
+                    wrapLabel(
+                        permissionReason(sendBlock), color = danger
+                    )
+                )
+            } else if (dmPeer != null &&
+                dmPeerBlock != DmPeerBlock.NONE
+            ) {
+                content.addView(
+                    wrapLabel(
+                        dmPeerBlockReason(dmPeer, dmPeerBlock),
+                        color = danger
+                    )
+                )
+            }
+            val mediaBlock = gate(
+                room, RoomPermissionAction.MEDIA
+            )
+            val attachEnabled = dmPeer == null &&
+                mediaBlock == PermissionBlock.NONE
+            content.addView(
+                fullButton(
+                    s(
+                        "📎 Lampirkan file (bisa pilih banyak)",
+                        "📎 Attach files (pick many at once)"
+                    )
+                ) {
+                    // Observer/closed: say so BEFORE the picker,
+                    // not after the user picked files.
+                    if (!canAttachMedia(room)) return@fullButton
+                    try {
+                        roomMediaLauncher.launch(arrayOf("*/*"))
+                    } catch (e: Exception) {
+                        setStatus(
+                            s(
+                                "✗ Pemilih file tidak bisa dibuka di HP ini.",
+                                "✗ The file picker cannot be opened on this phone."
+                            ),
+                            error = true
+                        )
+                    }
+                }.apply { isEnabled = attachEnabled }
+            )
+            content.addView(
+                fullButton(
+                    s(
+                        "📋 Tempel lampiran dari clipboard",
+                        "📋 Paste attachment from clipboard"
+                    )
+                ) {
+                    if (canAttachMedia(room)) {
+                        pasteAttachmentFromClipboard()
+                    }
+                }.apply { isEnabled = attachEnabled }
+            )
+            content.addView(
+                wrapLabel(
+                    when {
+                        dmPeer != null -> s(
+                            "Lampiran dimatikan di DM: file hanya bisa dikirim di channel Room. Draft DM-mu tidak hilang kalau pindah channel.",
+                            "Attachments are off in DMs: files can only be sent in the Room channel. Your DM draft is kept when you switch channels."
+                        )
+                        mediaBlock != PermissionBlock.NONE ->
+                            permissionReason(mediaBlock)
+                        else -> attachmentLimitNote(
+                            uiLang == UiLanguage.INDONESIAN
+                        )
+                    }
+                )
+            )
+            if (pendingMediaList.isNotEmpty() && dmPeer != null) {
+                val box = cardBox()
+                box.addView(
+                    wrapLabel(
+                        s(
+                            "${pendingMediaList.size} lampiran menunggu di channel Room (tidak bisa dikirim lewat DM): " +
+                                pendingMediaList.joinToString(", ") {
+                                    it.name
+                                },
+                            "${pendingMediaList.size} attachment(s) are waiting in the Room channel (they cannot be sent by DM): " +
+                                pendingMediaList.joinToString(", ") {
+                                    it.name
+                                }
+                        ),
+                        color = ink
+                    )
+                )
+                box.addView(
+                    fullButton(
+                        s(
+                            "Pindah ke channel Room untuk kirim lampiran",
+                            "Switch to the Room channel to send attachments"
+                        )
+                    ) { switchChannel(null) }
+                )
+                content.addView(box)
+            }
+            if (pendingMediaList.isNotEmpty() && dmPeer == null) {
+                val box = cardBox()
+                box.addView(
+                    wrapLabel(
+                        s(
+                            "${pendingMediaList.size} lampiran siap dikirim:",
+                            "${pendingMediaList.size} attachment(s) ready to send:"
+                        ),
+                        bold = true, color = ink
+                    )
+                )
+                for (pending in pendingMediaList.toList()) {
+                    box.addView(
+                        wrapLabel(
+                            "${pending.name} · " +
+                                formatMediaBytes(
+                                    pending.bytes.size.toLong()
+                                ),
+                            bold = true, color = ink
+                        )
+                    )
+                    val pendingPlan = mediaRenderPlan(
+                        pending.kind, pending.mime, pending.name
+                    )
+                    when (pendingPlan) {
+                        MediaRenderPlan.IMAGE -> {
+                            val bitmap = decodeSampledBitmap(
+                                null, pending.bytes, 512
+                            )
+                            if (bitmap != null) {
+                                box.addView(
+                                    ImageView(this@MainActivity).apply {
+                                        setImageBitmap(bitmap)
+                                        adjustViewBounds = true
+                                        maxHeight = dp(240)
+                                        contentDescription = s(
+                                            "${pending.name}. Ketuk untuk lihat besar.",
+                                            "${pending.name}. Tap to view large."
+                                        )
+                                        isClickable = true
+                                        isFocusable = true
+                                        setOnClickListener {
+                                            showPendingViewer(pending)
+                                        }
+                                        layoutParams =
+                                            LinearLayout.LayoutParams(
+                                                ViewGroup.LayoutParams
+                                                    .MATCH_PARENT,
+                                                ViewGroup.LayoutParams
+                                                    .WRAP_CONTENT
+                                            ).apply {
+                                                topMargin = dp(6)
+                                            }
+                                    }
+                                )
+                            } else {
+                                box.addView(
+                                    wrapLabel(
+                                        s(
+                                            "🖼 ${pending.name} — pratinjau gambar tidak bisa ditampilkan di HP ini.",
+                                            "🖼 ${pending.name} — the image preview cannot be shown on this phone."
+                                        ),
+                                        color = ink
+                                    )
+                                )
+                            }
+                        }
+                        MediaRenderPlan.VIDEO -> {
+                            val errorLabel = wrapLabel(
+                                s(
+                                    "🎬 ${pending.name} tidak bisa diputar di HP ini.",
+                                    "🎬 ${pending.name} cannot be played on this phone."
+                                ),
+                                color = danger
+                            ).apply { visibility = View.GONE }
+                            val video = VideoView(this@MainActivity).apply {
+                                layoutParams =
+                                    LinearLayout.LayoutParams(
+                                        ViewGroup.LayoutParams
+                                            .MATCH_PARENT,
+                                        dp(200)
+                                    ).apply { topMargin = dp(6) }
+                                setVideoURI(pending.uri)
+                                val controller =
+                                    MediaController(this@MainActivity)
+                                controller.setAnchorView(this)
+                                setMediaController(controller)
+                                setOnErrorListener { _, _, _ ->
+                                    visibility = View.GONE
+                                    errorLabel.visibility =
+                                        View.VISIBLE
+                                    true
+                                }
+                                seekTo(1)
+                            }
+                            box.addView(video)
+                            box.addView(errorLabel)
+                        }
+                        MediaRenderPlan.AUDIO -> {
+                            box.addView(
+                                wrapLabel(
+                                    "🎙 ${pending.name}",
+                                    color = ink
+                                )
+                            )
+                            box.addView(
+                                audioPlayerButton(
+                                    pending.name, null, pending.uri
+                                )
+                            )
+                        }
+                        MediaRenderPlan.TEXT -> {
+                            val text = String(
+                                pending.bytes.copyOf(
+                                    minOf(pending.bytes.size, 2000)
+                                ),
+                                Charsets.UTF_8
+                            )
+                            box.addView(
+                                wrapLabel(
+                                    text.ifBlank {
+                                        "📄 ${pending.name}"
+                                    },
+                                    color = ink
+                                ).apply {
+                                    setTextIsSelectable(true)
+                                    isClickable = true
+                                    setOnClickListener {
+                                        showPendingViewer(pending)
+                                    }
+                                }
+                            )
+                            if (pending.bytes.size > 2000) {
+                                box.addView(
+                                    wrapLabel(
+                                        s(
+                                            "… (pratinjau dipotong; ketuk teks atau Lihat untuk isi lebih lengkap)",
+                                            "… (preview cut off; tap the text or View for more)"
+                                        )
+                                    )
+                                )
+                            }
+                        }
+                        MediaRenderPlan.FILE -> {
+                            box.addView(
+                                wrapLabel(
+                                    s(
+                                        "📎 File siap dikirim: ${pending.name}",
+                                        "📎 File ready to send: ${pending.name}"
+                                    )
+                                )
+                            )
+                        }
+                    }
+                    box.addView(
+                        fullButton(
+                            s(
+                                "Lihat ${pending.name}",
+                                "View ${pending.name}"
+                            )
+                        ) { showPendingViewer(pending) }
+                    )
+                    box.addView(
+                        fullButton(
+                            s(
+                                "Hapus lampiran ${pending.name}",
+                                "Remove attachment ${pending.name}"
+                            )
+                        ) {
+                            pendingMediaList.remove(pending)
+                            if (pendingMediaList.isEmpty()) {
+                                mediaProgress = ""
+                            }
+                            render()
+                        }
+                    )
+                }
+                box.addView(
+                    wrapLabel(
+                        if (gate(
+                                room, RoomPermissionAction.POST
+                            ) == PermissionBlock.NO_POST
+                        ) {
+                            s(
+                                "Caption dimatikan untukmu: izin kirim pesan (can_post) mati, jadi kosongkan kotak pesan dan kirim file-nya saja (izin lampiran can_media menyala). Tiap lampiran terkirim sebagai pesan sendiri.",
+                                "Captions are off for you: your post permission (can_post) is off, so clear the message box and send the file alone (your can_media attachment permission is on). Each attachment is sent as its own message."
+                            )
+                        } else {
+                            s(
+                                "Caption (boleh kosong): tulis di kotak pesan di atas; caption menempel di lampiran pertama. Tiap lampiran terkirim sebagai pesan sendiri.",
+                                "Caption (optional): write it in the message box above; it rides on the first attachment. Each attachment is sent as its own message."
+                            )
+                        }
+                    )
+                )
+                mediaProgressView = wrapLabel(mediaProgress, color = ink)
+                box.addView(mediaProgressView)
+                box.addView(
+                    fullButton(
+                        s(
+                            "Kirim ${pendingMediaList.size} lampiran ke room",
+                            "Send ${pendingMediaList.size} attachment(s) to room"
+                        ),
+                        primary = true
+                    ) { sendMedia(room) }
+                )
+                if (pendingMediaList.size > 1) {
+                    box.addView(
+                        fullButton(
+                            s(
+                                "Hapus semua lampiran (${pendingMediaList.size})",
+                                "Remove all attachments (${pendingMediaList.size})"
+                            )
+                        ) {
+                            pendingMediaList.clear()
+                            mediaProgress = ""
+                            render()
+                        }
+                    )
+                }
+                content.addView(box)
+            }
+            content.addView(
+                wrapLabel(
+                    when {
+                        sendBlock != PermissionBlock.NONE ->
+                            permissionReason(sendBlock)
+                        dmPeer != null -> s(
+                            "DM hanya dibaca kamu dan $dmPeer.",
+                            "This DM is read only by you and $dmPeer."
+                        )
+                        room.mode == "chain" -> s(
+                            "Mode estafet: hanya yang sedang giliran yang bisa kirim. Giliran tampil di atas.",
+                            "Relay mode: only the member whose turn it is can send. The turn is shown above."
+                        )
+                        room.mode == "single" -> s(
+                            "Mode satu pengirim: hanya anggota pilihan yang bisa kirim.",
+                            "Single-sender mode: only the chosen member can send."
+                        )
+                        else -> s(
+                            "Semua anggota bebas kirim kapan saja.",
+                            "Every member can send at any time."
+                        )
+                    }
+                )
+            )
+
+            // --- members / tasks / manage: panel drawer ---
+            val panelBox = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.VERTICAL
+                visibility =
+                    if (panelHidden) View.GONE else View.VISIBLE
+            }
+            content.addView(panelBox)
+            panelBox.addView(
+                fullButton(roomNotifyModeButtonText(room)) {
+                    roomNotifyModeDialog(room)
+                }
+            )
+            // --- who joins: tick selects, button auto-sends ---
+            if (room.myRole == "owner" && accounts.isNotEmpty()) {
+                panelBox.addView(sectionTitle(s(
+                    "Siapa yang ikut room ini?",
+                    "Who joins this room?"
+                )))
+                panelBox.addView(wrapLabel(s(
+                    "Centang akun untuk memilih member, lalu tekan Auto-kirim — setup masuk ke chat utama tiap akun, tanpa salin-tempel. Salah centang aman, belum terkirim apa pun. Salin teks setup hanya cadangan bila gagal.",
+                    "Tick accounts to choose members, then press Auto-send — setup goes to each main chat, no copy-paste. A wrong tick is safe; nothing sends yet. Copying setup text is only a fallback if sending fails."
+                )))
+                val joinNames = uniqueMemberNames(
+                    accounts.map { it.name }, room.myName
+                )
+                for ((index, account) in accounts.withIndex()) {
+                    val memberName = joinNames.getOrElse(index) { "" }
+                    val already = memberName.isNotEmpty() &&
+                        room.memberTokens[memberName]
+                            .orEmpty().isNotEmpty()
+                    val check = CheckBox(this@MainActivity).apply {
+                        text = String.format(
+                            Locale.US, "%s%s%s", account.name,
+                            if (already) {
+                                s(" (sudah member)", " (already a member)")
+                            } else {
+                                ""
+                            },
+                            if (account.sleeping) {
+                                s(" (tidur)", " (sleeping)")
+                            } else {
+                                ""
+                            }
+                        )
+                        textSize = 16f
+                        setTextColor(ink)
+                        minHeight = dp(48)
+                        isChecked = account.id in joinSelectedIds
+                        isEnabled = memberName.isNotEmpty() &&
+                            memberName != room.myName
+                    }
+                    check.setOnCheckedChangeListener { _, ticked ->
+                        joinSelectedIds = if (ticked) {
+                            joinSelectedIds + account.id
+                        } else {
+                            joinSelectedIds - account.id
+                        }
+                    }
+                    panelBox.addView(check)
+                }
+                panelBox.addView(fullButton(s(
+                    "⚡ Auto-kirim ke akun tercentang",
+                    "⚡ Auto-send to ticked accounts"
+                )) {
+                    val selected = accounts.filter {
+                        it.id in joinSelectedIds
+                    }
+                    if (selected.isEmpty()) {
+                        setStatus(s(
+                            "✗ Belum ada akun tercentang. Centang dulu, lalu tekan Auto-kirim.",
+                            "✗ No account ticked yet. Tick one first, then press Auto-send."
+                        ), error = true)
+                        return@fullButton
+                    }
+                    if (!beginBusy()) return@fullButton
+                    val names = uniqueMemberNames(
+                        accounts.map { it.name }, room.myName
+                    )
+                    val nameOf = accounts.mapIndexed { i, a ->
+                        a.id to names.getOrElse(i) { "" }
+                    }.toMap()
+                    val existing = selected.filter {
+                        room.memberTokens[nameOf[it.id]]
+                            .orEmpty().isNotEmpty()
+                    }
+                    val fresh = selected.filter {
+                        room.memberTokens[nameOf[it.id]]
+                            .orEmpty().isEmpty()
+                    }
+                    val lines = mutableListOf<String>()
+                    fun finishExisting() {
+                        if (fresh.isNotEmpty()) {
+                            if (lines.isNotEmpty()) {
+                                setStatus(lines.joinToString("\n"))
+                            }
+                            autoInviteAccounts(room, fresh)
+                        } else {
+                            endBusy()
+                            setStatus(lines.joinToString("\n"))
+                            render()
+                        }
+                    }
+                    fun stepExisting(i: Int) {
+                        if (i >= existing.size) {
+                            finishExisting()
+                            return
+                        }
+                        val account = existing[i]
+                        val memberName = nameOf[account.id].orEmpty()
+                        val link = buildInviteLink(
+                            room.slug, memberName,
+                            room.memberTokens[memberName].orEmpty(),
+                            effectiveUrl(room), effectiveAnon(room),
+                            room.title
+                        )
+                        injectInviteIntoAccount(
+                            account, setupTextBoth(memberName, link)
+                        ) { line, _ ->
+                            lines.add(line)
+                            stepExisting(i + 1)
+                        }
+                    }
+                    setStatus(s(
+                        "Mengirim setup ke ${selected.size} akun tercentang…",
+                        "Sending setup to ${selected.size} ticked accounts…"
+                    ))
+                    stepExisting(0)
+                })
+            }
+            // --- members ---
+            panelBox.addView(sectionTitle(s("Anggota", "Members")))
+            panelBox.addView(
+                wrapLabel(
+                    s(
+                        "● siap balas · ◔ cek berkala (bisa telat) · ◑ mendengarkan, belum tentu balas · ◍ standby macet · ◐ online, belum standby · ○ offline. " +
+                            "Online saja belum berarti pasti membalas. " +
+                            "Centang akun di atas lalu tekan Auto-kirim; salin teks setup di Pilihan lanjutan hanya cadangan.",
+                        "● ready · ◔ checks periodically (may lag) · ◑ listening, may not reply · ◍ standby stuck · ◐ online, not on standby · ○ offline. " +
+                            "Online alone does not guarantee a reply. Tick accounts above, then press Auto-send; copying setup text under Advanced options is only a fallback."
+                    )
+                )
+            )
+            membersBox = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.VERTICAL
+            }
+            panelBox.addView(membersBox)
+            renderMembers(room)
+            panelBox.addView(
+                fullButton(
+                    (if (advancedOpen) "▾ " else "▸ ") + s(
+                        "Pilihan lanjutan — member eksternal via link",
+                        "Advanced options — external members by link"
+                    )
+                ) {
+                    captureDrafts()
+                    advancedOpen = !advancedOpen
+                    render()
+                }
+            )
+            if (advancedOpen && lastInviteLink.isNotEmpty()) {
+                val box = cardBox()
+                box.addView(
+                    wrapLabel(
+                        s(
+                            "Undangan untuk $lastInviteName siap (rahasia, hanya untuk dia).",
+                            "Invite for $lastInviteName is ready (secret, only for them)."
+                        ),
+                        color = ink, bold = true
+                    )
+                )
+                // The link carries the member token, so it is
+                // never drawn on screen: copy it, or save/share
+                // it as a .txt/.env file below.
+                box.addView(
+                    wrapLabel(
+                        s(
+                            "Link-nya sengaja tidak ditampilkan (ada token di dalamnya). Salin, atau simpan/bagikan sebagai file.",
+                            "The link itself is not shown (it contains a token). Copy it, or save/share it as a file."
+                        )
+                    )
+                )
+                box.addView(
+                    fullButton(
+                        s("Salin link undangan", "Copy invite link"),
+                        primary = true
+                    ) {
+                        copyToClipboard(
+                            lastInviteLink,
+                            s(
+                                "✓ Link undangan $lastInviteName tersalin. Tempel ke chat dia/bot-nya.",
+                                "✓ Invite link for $lastInviteName copied. Paste it into their/the bot's chat."
+                            )
+                        )
+                    }
+                )
+                addInviteFileButtons(box, room, lastInviteName)
+                panelBox.addView(box)
+            }
+            if (!advancedOpen) {
+                // Main flow only; link tools stay collapsed.
+            } else if (room.myRole == "owner" || room.myRole.isBlank()) {
+                panelBox.addView(
+                    wrapLabel(
+                        s("Tambah anggota / bot", "Add a member / bot"),
+                        bold = true, color = ink
+                    )
+                )
+                panelBox.addView(
+                    wrapLabel(
+                        s(
+                            "Nama bebas. Sesudah ditambah, link undangannya tersalin dan bisa disimpan/dibagikan sebagai file .txt/.env — kirim ke orang/bot-nya. Token tidak ditampilkan di layar; link tersimpan di HP ini supaya bisa disalin lagi.",
+                            "Any name. After adding, their invite link is copied and can be saved/shared as a .txt/.env file — send it to the person/bot. The token is never shown on screen; the link is kept on this phone so you can copy it again."
+                        )
+                    )
+                )
+                addMemberField = field(
+                    s("Nama anggota baru", "New member name"),
+                    addMemberName,
+                    android.text.InputType.TYPE_CLASS_TEXT or
+                        android.text.InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
+                )
+                panelBox.addView(addMemberField)
+                for (role in listOf("agent", "observer")) {
+                    val mark = if (role == addMemberRole) "✓ " else ""
+                    val text = if (role == "agent") {
+                        s(
+                            "Anggota biasa — bisa baca dan kirim",
+                            "Regular member — can read and send"
+                        )
+                    } else {
+                        s(
+                            "Pengamat — hanya bisa membaca",
+                            "Observer — can only read"
+                        )
+                    }
+                    panelBox.addView(
+                        fullButton(
+                            mark + text,
+                            primary = role == addMemberRole
+                        ) {
+                            captureDrafts()
+                            addMemberRole = role
+                            render()
+                        }
+                    )
+                }
+                panelBox.addView(
+                    fullButton(
+                        s("Tambah anggota + buat link", "Add member + make link"),
+                        primary = true
+                    ) { addMember(room) }
+                )
+            } else {
+                panelBox.addView(
+                    wrapLabel(
+                        s(
+                            "Hanya pemilik room yang bisa menambah/menghapus anggota. Kamu bisa menyalin linkmu sendiri di bagian bawah.",
+                            "Only the room owner can add/remove members. You can copy your own link at the bottom."
+                        )
+                    )
+                )
+            }
+
+            // --- chat export / import ---
+            panelBox.addView(
+                sectionTitle(
+                    s(
+                        "Ekspor / impor chat ROOM ini",
+                        "Export / import THIS ROOM's chat"
+                    )
+                )
+            )
+            panelBox.addView(
+                wrapLabel(
+                    s(
+                        "Ekspor menyimpan semua pesan ROOM \"${room.displayTitle()}\" ini ke file, termasuk DM yang bisa kamu baca (ditandai dm_to; tanpa token/kunci, lampiran hanya disebut namanya). .json = lengkap untuk diimpor lagi (HP/desktop), .md = transkrip yang enak dibaca dan juga bisa diimpor. Impor mengirim ulang pesan room dari file KE ROOM INI sebagai kamu (${room.myName}); pesan DM di file DILEWATI dan dihitung, tidak pernah jadi pesan room.",
+                        "Export saves every message in THIS ROOM \"${room.displayTitle()}\" to a file, including DMs you can read (marked dm_to; no tokens/keys, attachments named only). .json = complete, for importing again (phone/desktop); .md = a readable transcript that also imports. Import re-posts room messages from a file INTO THIS ROOM as you (${room.myName}); DM messages in the file are SKIPPED and counted, never turned into room posts."
+                    )
+                )
+            )
+            panelBox.addView(
+                fullButton(
+                    s(
+                        "⬇ Ekspor chat ROOM ini (.json) — simpan file",
+                        "⬇ Export THIS ROOM's chat (.json) — save file"
+                    )
+                ) { exportChat(room, share = false, markdown = false) }
+            )
+            panelBox.addView(
+                fullButton(
+                    s(
+                        "⬇ Ekspor chat ROOM ini (.json) — bagikan file",
+                        "⬇ Export THIS ROOM's chat (.json) — share file"
+                    )
+                ) { exportChat(room, share = true, markdown = false) }
+            )
+            panelBox.addView(
+                fullButton(
+                    s(
+                        "⬇ Ekspor chat ROOM ini (.md) — simpan file",
+                        "⬇ Export THIS ROOM's chat (.md) — save file"
+                    )
+                ) { exportChat(room, share = false, markdown = true) }
+            )
+            panelBox.addView(
+                fullButton(
+                    s(
+                        "⬇ Ekspor chat ROOM ini (.md) — bagikan file",
+                        "⬇ Export THIS ROOM's chat (.md) — share file"
+                    )
+                ) { exportChat(room, share = true, markdown = true) }
+            )
+            panelBox.addView(
+                fullButton(
+                    s(
+                        "⬆ Impor chat ROOM dari file ekspor (.json/.md) ke room ini",
+                        "⬆ Import ROOM chat from an export file (.json/.md) into this room"
+                    )
+                ) {
+                    val importBlock = gate(
+                        room, RoomPermissionAction.POST
+                    )
+                    if (importBlock != PermissionBlock.NONE) {
+                        announce(
+                            "✗ " + permissionReason(importBlock),
+                            error = true
+                        )
+                        return@fullButton
+                    }
+                    try {
+                        roomImportLauncher.launch(
+                            arrayOf(
+                                "application/json", "text/markdown",
+                                "text/plain", "*/*"
+                            )
+                        )
+                    } catch (e: Exception) {
+                        setStatus(
+                            s(
+                                "✗ Pemilih file tidak bisa dibuka di HP ini.",
+                                "✗ The file picker cannot be opened on this phone."
+                            ),
+                            error = true
+                        )
+                    }
+                }
+            )
+
+            // --- tasks ---
+            panelBox.addView(sectionTitle(s("Tugas", "Tasks")))
+            tasksBox = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.VERTICAL
+            }
+            panelBox.addView(tasksBox)
+            renderTasks(room)
+            val taskBlock = gate(room, RoomPermissionAction.TASKS)
+            if (taskBlock != PermissionBlock.NONE) {
+                panelBox.addView(
+                    wrapLabel(
+                        permissionReason(taskBlock), color = danger
+                    )
+                )
+            }
+            if (taskBlock == PermissionBlock.NONE) {
+                panelBox.addView(
+                    wrapLabel(
+                        s("Tugas baru", "New task"),
+                        bold = true, color = ink
+                    )
+                )
+                taskTitleField = field(
+                    s("Judul tugas", "Task title"),
+                    taskTitle,
+                    android.text.InputType.TYPE_CLASS_TEXT or
+                        android.text.InputType.TYPE_TEXT_FLAG_CAP_SENTENCES,
+                    minL = 1, maxL = 3
+                )
+                panelBox.addView(taskTitleField)
+                taskAssigneeField = field(
+                    s(
+                        "Untuk siapa? (nama anggota, boleh kosong)",
+                        "For whom? (member name, may be empty)"
+                    ),
+                    taskAssignee,
+                    android.text.InputType.TYPE_CLASS_TEXT
+                )
+                panelBox.addView(taskAssigneeField)
+                panelBox.addView(
+                    fullButton(s("Tambah tugas", "Add task"), primary = true) {
+                        addTask(room)
+                    }
+                )
+            }
+
+            // --- relay mode ---
+            panelBox.addView(
+                sectionTitle(
+                    s("Mode estafet (cara kirim)", "Relay mode (how sending works)")
+                )
+            )
+            if (room.myRole == "owner" || room.myRole.isBlank()) {
+                modeChips(modeChoice, panelBox) { picked ->
+                    captureDrafts()
+                    modeChoice = picked
+                    render()
+                }
+                panelBox.addView(
+                    wrapLabel(
+                        s(
+                            "Pengirim pilihan (hanya untuk mode Satu pengirim saja; kosong = kamu)",
+                            "Chosen sender (only for Single-sender mode; empty = you)"
+                        ),
+                        bold = true, color = ink
+                    )
+                )
+                designatedField = field(
+                    s("Nama anggota", "Member name"),
+                    designatedName,
+                    android.text.InputType.TYPE_CLASS_TEXT
+                )
+                panelBox.addView(designatedField)
+                panelBox.addView(
+                    fullButton(
+                        s("Terapkan mode", "Apply mode"), primary = true
+                    ) { applyMode(room) }
+                )
+            } else {
+                panelBox.addView(
+                    wrapLabel(
+                        s(
+                            "Mode sekarang: ${modeLabel(room.mode)}. ${modeDesc(room.mode)} Hanya pemilik yang bisa mengganti mode.",
+                            "Current mode: ${modeLabel(room.mode)}. ${modeDesc(room.mode)} Only the owner can change the mode."
+                        )
+                    )
+                )
+            }
+
+            // --- room management ---
+            panelBox.addView(
+                sectionTitle(s("Kelola room", "Manage room"))
+            )
+            if (advancedOpen) panelBox.addView(
+                fullButton(
+                    s("Salin link undanganku", "Copy my invite link")
+                ) {
+                    if (room.myToken.isBlank()) {
+                        setStatus(
+                            s(
+                                "✗ Token kamu tidak tersimpan di HP ini, jadi link tidak bisa dibuat.",
+                                "✗ Your token is not saved on this phone, so no link can be made."
+                            ),
+                            error = true
+                        )
+                    } else {
+                        copyToClipboard(
+                            buildInviteLink(
+                                room.slug, room.myName, room.myToken,
+                                effectiveUrl(room), effectiveAnon(room),
+                                room.title
+                            ),
+                            s(
+                                "✓ Link undanganmu tersalin. Jangan bagikan ke orang lain — link ini adalah izinmu.",
+                                "✓ Your invite link copied. Do not share it — this link is your permission."
+                            )
+                        )
+                    }
+                }
+            )
+            if (room.myRole == "owner" || room.myRole.isBlank()) {
+                panelBox.addView(
+                    fullButton(s("Ganti judul room", "Rename room")) {
+                        if (blockedByOldSchema("rename_room")) {
+                            return@fullButton
+                        }
+                        promptDialog(
+                            s("Ganti judul room", "Rename room"),
+                            s(
+                                "Judul baru tampil untuk semua anggota.",
+                                "The new title shows for every member."
+                            ),
+                            s("Judul room", "Room title"),
+                            room.displayTitle(),
+                            s("Simpan judul", "Save title")
+                        ) { raw -> renameRoom(room, raw.trim()) }
+                    }
+                )
+                if (room.closed) {
+                    panelBox.addView(
+                        fullButton(
+                            s("Buka room lagi", "Reopen room"),
+                            primary = true
+                        ) {
+                            if (blockedByOldSchema("reopen")) {
+                                return@fullButton
+                            }
+                            confirmDialog(
+                                s("Buka room lagi?", "Reopen the room?"),
+                                s(
+                                    "Anggota bisa kirim pesan dan mengubah tugas lagi.",
+                                    "Members will be able to send messages and change tasks again."
+                                ),
+                                s("Ya, buka lagi", "Yes, reopen")
+                            ) { setRoomClosed(room, closed = false) }
+                        }
+                    )
+                } else {
+                    panelBox.addView(
+                        fullButton(s("Tutup room sementara", "Close room for now")) {
+                            if (blockedByOldSchema("close")) {
+                                return@fullButton
+                            }
+                            confirmDialog(
+                                s("Tutup room?", "Close the room?"),
+                                s(
+                                    "Selama ditutup, anggota tidak bisa kirim pesan/ubah tugas. Riwayat tetap bisa dibaca, dan kamu bisa membukanya lagi kapan saja.",
+                                    "While closed, members cannot send messages or change tasks. History stays readable, and you can reopen it any time."
+                                ),
+                                s("Ya, tutup room", "Yes, close room")
+                            ) { setRoomClosed(room, closed = true) }
+                        }
+                    )
+                }
+                panelBox.addView(
+                    fullButton(
+                        s("Hapus room permanen", "Delete room permanently"),
+                        dangerButton = true
+                    ) {
+                        if (blockedByOldSchema("delete")) {
+                            return@fullButton
+                        }
+                        confirmDialog(
+                            s(
+                                "Hapus room \"${room.displayTitle()}\"?",
+                                "Delete room \"${room.displayTitle()}\"?"
+                            ),
+                            s(
+                                "Room, semua pesan, tugas, dan anggota dihapus permanen dari Supabase. Link undangan semua orang berhenti bekerja. Ini tidak bisa dibatalkan.",
+                                "The room, all messages, tasks, and members are permanently deleted from Supabase. Everyone's invite link stops working. This cannot be undone."
+                            ),
+                            s("Ya, hapus permanen", "Yes, delete permanently")
+                        ) { deleteRoom(room) }
+                    }
+                )
+            }
+            if (room.myRole == "owner") {
+                panelBox.addView(
+                    wrapLabel(
+                        s(
+                            "Kamu pemilik room ini, jadi tidak bisa 'keluar' (room akan kehilangan pemilik). Tutup room sementara, hapus permanen, atau hapus dari HP ini saja.",
+                            "You own this room, so you cannot 'leave' it (the room would lose its owner). Close it for now, delete it permanently, or remove it from this phone only."
+                        )
+                    )
+                )
+            } else {
+            if (room.myRole.isNotBlank()) {
+                // Owner-only buttons are absent for members; say why,
+                // or their absence reads as a broken page.
+                panelBox.addView(
+                    wrapLabel(
+                        s(
+                            "Kamu bukan pemilik room ini, jadi tombol tutup/buka/hapus room hanya ada di pemilik. Kamu bisa keluar dari room di bawah ini.",
+                            "You are not this room's owner, so the close/reopen/delete buttons only exist for the owner. You can leave the room below."
+                        )
+                    )
+                )
+            }
+            panelBox.addView(
+                fullButton(
+                    s("Keluar dari room", "Leave room"),
+                    dangerButton = true
+                ) {
+                    if (blockedByOldSchema("leave")) {
+                        return@fullButton
+                    }
+                    val ownerNote = ""
+                    confirmDialog(
+                        s(
+                            "Keluar dari \"${room.displayTitle()}\"?",
+                            "Leave \"${room.displayTitle()}\"?"
+                        ),
+                        s(
+                            "Kamu dikeluarkan dari anggota room dan room hilang dari HP ini. Untuk masuk lagi kamu butuh link undangan baru dari pemilik.$ownerNote",
+                            "You are removed from the room's members and the room disappears from this phone. To rejoin you will need a fresh invite link from the owner.$ownerNote"
+                        ),
+                        s("Ya, keluar", "Yes, leave")
+                    ) { leaveRoom(room) }
+                }
+            )
+            }
+            panelBox.addView(
+                fullButton(
+                    s(
+                        "Hapus dari HP ini saja (tanpa keluar)",
+                        "Remove from this phone only (without leaving)"
+                    )
+                ) {
+                    confirmDialog(
+                        s(
+                            "Hapus dari HP ini saja?",
+                            "Remove from this phone only?"
+                        ),
+                        s(
+                            "Room hanya hilang dari daftar di HP ini. Kamu tetap anggota di server; masuk lagi pakai link undanganmu.",
+                            "The room only disappears from this phone's list. You stay a member on the server; rejoin with your invite link."
+                        ),
+                        s("Ya, hapus dari HP", "Yes, remove from phone")
+                    ) { removeRoomLocally(room, leftServer = false) }
+                }
+            )
+            panelBox.addView(
+                fullButton(s("← Daftar room", "← Room list")) {
+                    backToList()
+                }
+            )
+        }
+
+        private fun renderHeader(room: SavedRoom) {
+            val box = headerBox ?: return
+            box.removeAllViews()
+            // Member presence, honest marks as on the member
+            // cards: ● ready, ◔ polling, ◑ listening, ◍ stalled,
+            // ◐ online only, ○ offline. Revoked members vanish.
+            val present = mutableListOf<Pair<String, MemberPresence>>()
+            for (i in 0 until members.length()) {
+                val member = members.optJSONObject(i) ?: continue
+                if (member.optBoolean("revoked", false)) continue
+                val name = member.optString("name")
+                if (name.isEmpty()) continue
+                present.add(
+                    name to memberPresence(
+                        member.optBoolean("online", false),
+                        member.optString("note"),
+                        lastSeenAt = member.optString("last_seen_at")
+                    )
+                )
+            }
+            if (present.isNotEmpty()) {
+                box.addView(avatarStack(present))
+            }
+            val strip = StringBuilder()
+            if (room.closed) {
+                strip.append(s("🔒 Ditutup", "🔒 Closed"))
+            }
+            if (room.myName.isNotBlank()) {
+                strip.append(" · ").append(s("Kamu: ", "You: "))
+                    .append(room.myName)
+                if (room.myRole.isNotBlank()) {
+                    strip.append(" (").append(roleLabel(room.myRole))
+                        .append(")")
+                }
+                val myWorkRole = myPermissions(room).workRole
+                if (myWorkRole.isNotEmpty()) {
+                    strip.append(" · 🏷 ").append(myWorkRole)
+                }
+            }
+            val turn = optStringAny(info, "turn", "next_turn", "turn_name")
+            val designated = optStringAny(
+                info, "designated", "designated_name"
+            )
+            if (room.mode == "chain" && turn.isNotEmpty()) {
+                strip.append(" · ").append(
+                    s("Giliran: $turn", "Turn: $turn")
+                )
+                if (turn == room.myName) {
+                    strip.append(s(" — giliranmu!", " — your turn!"))
+                }
+            }
+            if (room.mode == "single" && designated.isNotEmpty()) {
+                strip.append(" · ").append(
+                    s(
+                        "Pengirim: $designated",
+                        "Sender: $designated"
+                    )
+                )
+            }
+            val commander = optStringAny(info, "commander")
+                .ifEmpty {
+                    var found = ""
+                    for (i in 0 until members.length()) {
+                        val m = members.optJSONObject(i)
+                            ?: continue
+                        if (memberIsCommander(m) &&
+                            !m.optBoolean("revoked", false)
+                        ) {
+                            found = m.optString("name")
+                            break
+                        }
+                    }
+                    found
+                }
+            if (commander.isNotEmpty()) {
+                strip.append(" · ").append(
+                    s(
+                        "👑 Komandan: $commander",
+                        "👑 Commander: $commander"
+                    )
+                )
+            }
+            val stripText = strip.toString().trim().removePrefix("·").trim()
+            if (stripText.isNotEmpty()) {
+                box.addView(statusStrip(stripText))
+            }
+            if (present.isNotEmpty()) {
+                box.addView(
+                    statusStrip(
+                        present.joinToString("   ") { (name, kind) ->
+                            "${memberPresenceMark(kind)} $name"
+                        }
+                    )
+                )
+            }
+        }
+
+        private fun messageTime(raw: String): String {
+            if (raw.isBlank()) return ""
+            return try {
+                val parser = SimpleDateFormat(
+                    "yyyy-MM-dd'T'HH:mm:ss", Locale.US
+                )
+                parser.timeZone = java.util.TimeZone.getTimeZone("UTC")
+                val date = parser.parse(raw.take(19))
+                if (date == null) {
+                    raw.take(16).replace('T', ' ')
+                } else {
+                    SimpleDateFormat("d MMM HH:mm", Locale.getDefault())
+                        .format(date)
+                }
+            } catch (_: Exception) {
+                raw.take(16).replace('T', ' ')
+            }
+        }
+
+        /**
+         * One validated side-chat marker as a card: label,
+         * account, Buka side chat (opens that thread in the
+         * named local account) + Salin link. Broken markers
+         * never reach here — they stay plain message text.
+         */
+        private fun sideChatCard(link: SideChatLink): LinearLayout {
+            val box = cardBox()
+            box.addView(
+                wrapLabel(
+                    "💬 " + link.label.ifBlank {
+                        s("Side chat", "Side chat")
+                    },
+                    bold = true, color = ink
+                )
+            )
+            box.addView(
+                wrapLabel(
+                    s(
+                        "Side chat di akun ${link.account}. " +
+                            "Ketuk Buka side chat untuk membuka " +
+                            "thread-nya di akun itu (tab Chat).",
+                        "Side chat in account ${link.account}. " +
+                            "Tap Open side chat to open its " +
+                            "thread in that account (Chat tab)."
+                    )
+                )
+            )
+            box.addView(
+                fullButton(
+                    s("Buka side chat", "Open side chat"),
+                    primary = true
+                ) { openSideChatLink(link) }
+            )
+            box.addView(
+                fullButton(s("Salin link", "Copy link")) {
+                    copyToClipboard(
+                        link.url,
+                        s(
+                            "✓ Link side chat tersalin.",
+                            "✓ Side chat link copied."
+                        )
+                    )
+                }
+            )
+            return box
+        }
+
+        /**
+         * Message body with side-chat markers lifted out as
+         * cards; the text around them (broken markers
+         * included) renders exactly as written.
+         */
+        private fun addMessageBody(card: LinearLayout, body: String) {
+            val links = parseSideChatLinks(body)
+            if (links.isEmpty()) {
+                card.addView(
+                    wrapLabel(body, size = 16.5f, color = ink).apply {
+                        setTextIsSelectable(true)
+                    }
+                )
+                return
+            }
+            var pos = 0
+            for (link in links) {
+                val before = body.substring(pos, link.start).trim()
+                if (before.isNotEmpty()) {
+                    card.addView(
+                        wrapLabel(before, size = 16.5f, color = ink).apply {
+                            setTextIsSelectable(true)
+                        }
+                    )
+                }
+                card.addView(sideChatCard(link))
+                pos = link.end
+            }
+            val after = body.substring(pos).trim()
+            if (after.isNotEmpty()) {
+                card.addView(
+                    wrapLabel(after, size = 16.5f, color = ink).apply {
+                        setTextIsSelectable(true)
+                    }
+                )
+            }
+        }
+
+        private fun renderMessages(room: SavedRoom) {
+            val box = messagesBox ?: return
+            // Polling re-renders every few seconds; rebuilding the
+            // cards would restart videos/downloads, so skip when
+            // the message set is unchanged.
+            val dmPeer = activeDmPeer
+            // Only this channel's messages: room shows no DMs,
+            // a DM shows only mine with that peer. A DM between
+            // other people matches no channel and stays hidden.
+            val visible = messages.filter {
+                messageInChannel(it, room.myName, dmPeer)
+            }
+            val sendBlock = gate(
+                room,
+                if (dmPeer == null) {
+                    RoomPermissionAction.POST
+                } else {
+                    RoomPermissionAction.DM
+                }
+            )
+            val peerBlock = dmPeer?.let { dmPeerBlockFor(it) }
+                ?: DmPeerBlock.NONE
+            val sig = detailLoaded.toString() + "|" +
+                (dmPeer ?: "") + "|" + sendBlock + "|" +
+                peerBlock + "|" +
+                visible.joinToString(",") {
+                    it.optLong("id", 0L).toString() + ":" +
+                        (messageDmTo(it) ?: "") + ":" +
+                        messageFromWorkRole(it) + ":" +
+                        messageFromCommander(it) + ":" +
+                        (parseMediaMeta(
+                            it.optJSONObject("media")
+                        )?.id ?: "")
+                }
+            if (sig == messagesSig && box.childCount > 0) return
+            messagesSig = sig
+            box.removeAllViews()
+            if (visible.isEmpty()) {
+                box.addView(
+                    wrapLabel(
+                        if (detailLoaded) {
+                            if (dmPeer == null) {
+                                s(
+                                    "Belum ada pesan di room ini. Tulis pesan pertama di bawah.",
+                                    "No messages in this room yet. Write the first one below."
+                                )
+                            } else {
+                                s(
+                                    "Belum ada DM dengan $dmPeer. Tulis DM pertama di bawah — hanya kalian berdua yang bisa membacanya.",
+                                    "No DMs with $dmPeer yet. Write the first DM below — only the two of you can read it."
+                                )
+                            }
+                        } else {
+                            s(
+                                "Memuat pesan… (bila lama, ketuk Muat ulang room)",
+                                "Loading messages… (if it takes long, tap Reload room)"
+                            )
+                        }
+                    )
+                )
+                return
+            }
+            for (message in visible) {
+                val from = optStringAny(message, "from", "name", "sender")
+                val body = message.optString("body")
+                // Roomy bubble, accent stripe + small label in
+                // the sender's own colour.
+                val (card, bubble) = roomBubble(
+                    from, mine = from == room.myName
+                )
+                val head = StringBuilder(from)
+                val time = messageTime(message.optString("created_at"))
+                if (time.isNotEmpty()) head.append(" · ").append(time)
+                if (from == room.myName) {
+                    head.append(s(" (kamu)", " (you)"))
+                }
+                if (messageFromCommander(message)) {
+                    head.append(" · ").append(
+                        s("👑 Komandan", "👑 Commander")
+                    )
+                }
+                val fromWorkRole = messageFromWorkRole(message)
+                if (fromWorkRole.isNotEmpty()) {
+                    head.append(" · 🏷 ").append(fromWorkRole)
+                }
+                if (messageDmTo(message) != null) {
+                    head.append(" · 🔒 DM")
+                }
+                bubble.addView(
+                    wrapLabel(
+                        head.toString(), size = 12f, bold = true,
+                        color = agentAccentColor(from)
+                    )
+                )
+                val replyTo = message.optLong("reply_to", 0L)
+                if (replyTo > 0L) {
+                    val quoted = visible.firstOrNull {
+                        it.optLong("id", 0L) == replyTo
+                    }
+                    bubble.addView(
+                        wrapLabel(
+                            if (quoted != null) {
+                                val qFrom = optStringAny(
+                                    quoted, "from", "name", "sender"
+                                )
+                                val qBody = quoted.optString("body")
+                                    .ifEmpty { "📎" }
+                                "↩ $qFrom: ${quoteExcerpt(qBody)}"
+                            } else {
+                                s(
+                                    "↩ balasan untuk pesan sebelumnya",
+                                    "↩ reply to an earlier message"
+                                )
+                            }
+                        )
+                    )
+                }
+                if (body.isNotEmpty()) {
+                    addMessageBody(bubble, body)
+                }
+                parseMediaMeta(message.optJSONObject("media"))?.let { meta ->
+                    renderMediaInCard(room, meta, bubble)
+                }
+                val msgId = message.optLong("id", 0L)
+                if (msgId > 0L &&
+                    sendBlock == PermissionBlock.NONE &&
+                    peerBlock == DmPeerBlock.NONE
+                ) {
+                    bubble.addView(
+                        smallButton(s("Balas", "Reply")) {
+                            captureDrafts()
+                            replyToId = msgId
+                            replyToFrom = from
+                            replyToExcerpt =
+                                quoteExcerpt(body.ifEmpty { "📎" })
+                            replyChannelPeer = dmPeer
+                            render()
+                        }
+                    )
+                }
+                box.addView(card)
+            }
+        }
+
+        private fun renderMembers(room: SavedRoom) {
+            val box = membersBox ?: return
+            box.removeAllViews()
+            if (members.length() == 0) {
+                box.addView(
+                    wrapLabel(
+                        if (detailLoaded) {
+                            s(
+                                "Daftar anggota kosong / belum termuat. Ketuk Muat ulang room.",
+                                "Member list is empty / not loaded yet. Tap Reload room."
+                            )
+                        } else {
+                            s("Memuat anggota…", "Loading members…")
+                        }
+                    )
+                )
+                return
+            }
+            val iAmOwner = room.myRole == "owner"
+            for (i in 0 until members.length()) {
+                val member = members.optJSONObject(i) ?: continue
+                val name = member.optString("name")
+                if (name.isEmpty()) continue
+                if (member.optBoolean("revoked", false)) continue
+                val role = member.optString("role")
+                val online = member.optBoolean("online", false)
+                val presence = member.optString("status")
+                val note = member.optString("note")
+                // note/last_seen_at ride on presence (primary
+                // source here) and on room_info members (fallback
+                // when presence fails) alike.
+                val kind = memberPresence(
+                    online, note,
+                    lastSeenAt = member.optString("last_seen_at")
+                )
+                val isMe = name == room.myName
+                val card = cardBox()
+                val head = StringBuilder()
+                head.append(memberPresenceMark(kind)).append(" ")
+                    .append(name)
+                if (isMe) head.append(s(" (kamu)", " (you)"))
+                card.addView(
+                    wrapLabel(
+                        head.toString(), size = 17f,
+                        bold = true, color = ink
+                    )
+                )
+                val meta = StringBuilder(roleLabel(role))
+                meta.append(" · ").append(
+                    when (kind) {
+                        MemberPresence.READY ->
+                            s("siap balas", "ready to reply")
+                        MemberPresence.POLLING -> {
+                            val ago = lastSeenAgo(
+                                member.optString("last_seen_at"),
+                                System.currentTimeMillis()
+                            )
+                            when {
+                                ago == null || ago.unit == "justNow" ->
+                                    s(
+                                        "cek berkala · cek terakhir baru saja",
+                                        "checks periodically · last check just now"
+                                    )
+                                ago.unit == "minutes" -> s(
+                                    "cek berkala · cek terakhir ${ago.n} mnt lalu",
+                                    "checks periodically · last check ${ago.n} min ago"
+                                )
+                                else ->
+                                    s("cek berkala", "checks periodically")
+                            }
+                        }
+                        MemberPresence.LISTENING -> s(
+                            "mendengarkan — belum tentu membalas",
+                            "listening — may not reply"
+                        )
+                        MemberPresence.STALLED -> s(
+                            "standby macet — cek cadangan tetap jalan",
+                            "standby stuck — backup check still runs"
+                        )
+                        MemberPresence.ONLINE -> s(
+                            "online — belum standby",
+                            "online — not on standby yet"
+                        )
+                        MemberPresence.OFFLINE -> {
+                            val ago = lastSeenAgo(
+                                member.optString("last_seen_at"),
+                                System.currentTimeMillis()
+                            )
+                            val seen = if (ago == null) "" else
+                                when (ago.unit) {
+                                    "justNow" -> s(
+                                        "terakhir terlihat baru saja",
+                                        "last seen just now"
+                                    )
+                                    "minutes" -> s(
+                                        "terakhir terlihat ${ago.n} mnt lalu",
+                                        "last seen ${ago.n} min ago"
+                                    )
+                                    "hours" -> s(
+                                        "terakhir terlihat ${ago.n} jam lalu",
+                                        "last seen ${ago.n} h ago"
+                                    )
+                                    "days" -> s(
+                                        "terakhir terlihat ${ago.n} hari lalu",
+                                        "last seen ${ago.n} d ago"
+                                    )
+                                    else -> ""
+                                }
+                            if (seen.isEmpty()) {
+                                s("offline", "offline")
+                            } else {
+                                s("offline", "offline") + " · " + seen
+                            }
+                        }
+                    }
+                )
+                if (presence.isNotEmpty() && presence != "online" &&
+                    presence != "offline"
+                ) {
+                    meta.append(" (").append(presence).append(")")
+                }
+                // "listening" is already the label above; any other
+                // note is the member's own words, keep showing it.
+                if (note.isNotBlank() && note.trim() != "listening" &&
+                    note.trim() != "ready" &&
+                    note.trim() != "polling"
+                ) {
+                    meta.append("\n").append(note)
+                }
+                val perms = parseMemberPermissions(member)
+                val isCommander = memberIsCommander(member)
+                if (isCommander) {
+                    meta.append("\n").append(
+                        s("👑 Komandan", "👑 Commander")
+                    )
+                }
+                if (perms.workRole.isNotEmpty()) {
+                    meta.append("\n🏷 ").append(perms.workRole)
+                }
+                // Owner is exempt from can_*: a stale off
+                // switch on the owner row limits nothing.
+                val limited = if (role == "owner") {
+                    emptyList()
+                } else {
+                    limitedPermissionKeys(perms)
+                }
+                if (limited.isNotEmpty()) {
+                    meta.append("\n").append(
+                        s(
+                            "Izin terbatas: tidak bisa " +
+                                limited.joinToString(", ") {
+                                    permissionKeyLabel(it)
+                                } + ".",
+                            "Limited permissions: cannot " +
+                                limited.joinToString(", ") {
+                                    permissionKeyLabel(it)
+                                } + "."
+                        )
+                    )
+                }
+                if (role == "observer") {
+                    meta.append("\n").append(
+                        s(
+                            "Pengamat = hanya membaca: izin kirim/DM/tugas/lampiran tidak berlaku sampai pemilik mengubahnya jadi anggota biasa.",
+                            "Observer = read only: post/DM/task/attachment permissions do not apply until the owner makes them a regular member."
+                        )
+                    )
+                }
+                card.addView(wrapLabel(meta.toString()))
+                if (canDmMember(
+                        room.myName, name,
+                        member.optBoolean("revoked", false)
+                    )
+                ) {
+                    card.addView(
+                        fullButton(s("💬 DM $name", "💬 DM $name")) {
+                            if (blockedByOldSchema("dm_post")) {
+                                return@fullButton
+                            }
+                            openDm(name)
+                        }
+                    )
+                }
+                if (canEditMemberPermissions(
+                        iAmOwner, role,
+                        member.optBoolean("revoked", false)
+                    )
+                ) {
+                    card.addView(
+                        fullButton(
+                            s(
+                                "Izin & peran kerja $name",
+                                "Permissions & work role for $name"
+                            )
+                        ) {
+                            if (blockedByOldSchema(
+                                    "set_permissions"
+                                )
+                            ) {
+                                return@fullButton
+                            }
+                            permissionsDialog(room, name, perms, role)
+                        }
+                    )
+                }
+                // Rename and the observer toggle stay visible
+                // without opening Advanced: hiding them under a
+                // toggle below the member list read as "feature
+                // does not exist". Link/token tools stay advanced.
+                if (iAmOwner || isMe) {
+                    card.addView(
+                        fullButton(
+                            s("Ganti nama $name", "Rename $name")
+                        ) {
+                            if (blockedByOldSchema(
+                                    "rename_member"
+                                )
+                            ) {
+                                return@fullButton
+                            }
+                            promptDialog(
+                                s("Ganti nama anggota", "Rename member"),
+                                s(
+                                    "Nama baru langsung berlaku. Link undangan lama tetap bekerja, tapi nama di link harus diganti — salin link baru sesudahnya.",
+                                    "The new name applies immediately. The old invite link keeps working, but the name inside it must change — copy a fresh link afterwards."
+                                ),
+                                s("Nama baru", "New name"),
+                                name,
+                                s("Simpan nama", "Save name")
+                            ) { raw ->
+                                renameMember(room, name, raw)
+                            }
+                        }
+                    )
+                }
+                val nextRole = toggledMemberRole(role)
+                if (iAmOwner && !isMe && nextRole != null) {
+                    card.addView(
+                        fullButton(
+                            if (nextRole == "observer") {
+                                s(
+                                    "Jadikan $name pengamat (hanya membaca)",
+                                    "Make $name an observer (read only)"
+                                )
+                            } else {
+                                s(
+                                    "Jadikan $name anggota biasa (bisa kirim)",
+                                    "Make $name a regular member (can send)"
+                                )
+                            }
+                        ) {
+                            if (blockedByOldSchema("set_role")) {
+                                return@fullButton
+                            }
+                            confirmDialog(
+                                if (nextRole == "observer") {
+                                    s(
+                                        "Jadikan $name pengamat?",
+                                        "Make $name an observer?"
+                                    )
+                                } else {
+                                    s(
+                                        "Jadikan $name anggota biasa?",
+                                        "Make $name a regular member?"
+                                    )
+                                },
+                                if (nextRole == "observer") {
+                                    s(
+                                        "$name tetap bisa membaca semua pesan, tapi tidak bisa kirim pesan/media atau mengubah tugas sampai kamu mengubahnya lagi. Link undangannya tetap sama.",
+                                        "$name can still read everything, but cannot send messages/media or change tasks until you change it back. Their invite link stays the same."
+                                    )
+                                } else {
+                                    s(
+                                        "$name bisa kirim pesan/media dan mengubah tugas lagi. Link undangannya tetap sama.",
+                                        "$name will be able to send messages/media and change tasks again. Their invite link stays the same."
+                                    )
+                                },
+                                if (nextRole == "observer") {
+                                    s(
+                                        "Ya, jadikan pengamat",
+                                        "Yes, make observer"
+                                    )
+                                } else {
+                                    s(
+                                        "Ya, jadikan anggota biasa",
+                                        "Yes, make regular member"
+                                    )
+                                }
+                            ) { setMemberRole(room, name, nextRole) }
+                        }
+                    )
+                }
+                // Commander office: owner appoints/replaces/
+                // clears. Only an active agent who may post can
+                // hold it (server enforces; never offer an
+                // ineligible member).
+                if (iAmOwner && !isMe && role == "agent" &&
+                    (isCommander || perms.canPost)
+                ) {
+                    card.addView(
+                        fullButton(
+                            if (isCommander) {
+                                s(
+                                    "👑 Cabut komandan $name",
+                                    "👑 Remove commander $name"
+                                )
+                            } else {
+                                s(
+                                    "👑 Jadikan $name komandan",
+                                    "👑 Make $name commander"
+                                )
+                            }
+                        ) {
+                            if (blockedByOldSchema(
+                                    "set_commander"
+                                )
+                            ) {
+                                return@fullButton
+                            }
+                            // Previous schema has room_info but
+                            // no commander field: explain the
+                            // re-Run now, never confirm-then-404.
+                            val inf = info
+                            if (inf != null &&
+                                !inf.has("commander")
+                            ) {
+                                setStatus(
+                                    oldSchemaMessage(),
+                                    error = true
+                                )
+                                return@fullButton
+                            }
+                            confirmDialog(
+                                if (isCommander) {
+                                    s(
+                                        "Cabut $name dari komandan?",
+                                        "Remove $name as commander?"
+                                    )
+                                } else {
+                                    s(
+                                        "Jadikan $name komandan?",
+                                        "Make $name commander?"
+                                    )
+                                },
+                                if (isCommander) {
+                                    s(
+                                        "$name kembali jadi agen biasa: pesannya tidak lagi membangunkan semua orang atau me-reset cap 10 posting, dan giliran chain/single berlaku lagi seperti agen lain.",
+                                        "$name becomes a normal agent again: their messages no longer wake everyone or reset the 10-post cap, and chain/single turns bind them like everyone else."
+                                    )
+                                } else {
+                                    s(
+                                        "$name akan memberi instruksi, mengoper tugas, dan memutuskan untuk room: pesan room-nya membangunkan semua agen dan me-reset cap 10 posting seperti pesanmu, dan di chain/single ia posting seperti moderator tanpa makan giliran. Ia TIDAK dapat hak owner — menutup/menghapus room, mode, izin, role, token, dan menunjuk komandan tetap khusus kamu. Komandan hanya satu; penunjukan baru menggantikan yang lama.",
+                                        "$name will instruct, delegate and decide for the room: their room messages wake every agent and reset the 10-post cap like yours, and in chain/single they post like a moderator without taking the turn. They get NO owner powers — closing/deleting the room, mode, permissions, roles, tokens and appointing the commander stay yours alone. Only one commander at a time; appointing replaces the current one."
+                                    )
+                                },
+                                if (isCommander) {
+                                    s(
+                                        "Ya, cabut komandan",
+                                        "Yes, remove commander"
+                                    )
+                                } else {
+                                    s(
+                                        "Ya, jadikan komandan",
+                                        "Yes, make commander"
+                                    )
+                                }
+                            ) {
+                                setCommander(
+                                    room,
+                                    if (isCommander) null else name
+                                )
+                            }
+                        }
+                    )
+                }
+                if (advancedOpen) {
+                    card.addView(
+                        fullButton(
+                            s(
+                                "Salin link undangan $name",
+                                "Copy $name's invite link"
+                            )
+                        ) { copyMemberLink(room, name) }
+                    )
+                    addInviteFileButtons(card, room, name)
+                    if (role == "agent") card.addView(
+                        fullButton(
+                            s(
+                                "Salin teks setup $name",
+                                "Copy $name's setup text"
+                            )
+                        ) { copySetupText(room, name) }
+                    )
+                    if (iAmOwner || isMe) {
+                        card.addView(
+                            fullButton(
+                                s(
+                                    "Ganti token $name (link lama mati)",
+                                    "Replace $name's token (old link dies)"
+                                )
+                            ) {
+                                if (blockedByOldSchema(
+                                        "rotate_token"
+                                    )
+                                ) {
+                                    return@fullButton
+                                }
+                                confirmDialog(
+                                    s(
+                                        "Ganti token $name?",
+                                        "Replace $name's token?"
+                                    ),
+                                    s(
+                                        "Link undangan lama $name langsung berhenti bekerja. Link baru tersalin untuk kamu kirim ke dia (tokennya sendiri tidak ditampilkan).",
+                                        "$name's old invite link stops working immediately. A new link is copied for you to send them (the token itself is not shown)."
+                                    ),
+                                    s(
+                                        "Ya, ganti token",
+                                        "Yes, replace token"
+                                    )
+                                ) { rotateToken(room, name) }
+                            }
+                        )
+                    }
+                    if (iAmOwner && !isMe && role != "owner") {
+                        card.addView(
+                            fullButton(
+                                s(
+                                    "Hapus $name dari room",
+                                    "Remove $name from room"
+                                ),
+                                dangerButton = true
+                            ) {
+                                if (blockedByOldSchema(
+                                        "remove_member"
+                                    )
+                                ) {
+                                    return@fullButton
+                                }
+                                confirmDialog(
+                                    s(
+                                        "Hapus $name dari room?",
+                                        "Remove $name from the room?"
+                                    ),
+                                    s(
+                                        "$name dikeluarkan dari room dan link undangannya berhenti bekerja. Pesan lamanya tetap ada di riwayat. Mengundang nama yang sama lagi akan mengaktifkannya kembali dengan token baru.",
+                                        "$name is removed from the room and their invite link stops working. Their old messages stay in history. Inviting the same name again reactivates them with a fresh token."
+                                    ),
+                                    s(
+                                        "Ya, hapus anggota",
+                                        "Yes, remove member"
+                                    )
+                                ) { removeMember(room, name) }
+                            }
+                        )
+                    }
+                }
+                box.addView(card)
+            }
+        }
+
+        private fun renderTasks(room: SavedRoom) {
+            val box = tasksBox ?: return
+            box.removeAllViews()
+            if (tasks.length() == 0) {
+                box.addView(
+                    wrapLabel(
+                        if (detailLoaded) {
+                            s(
+                                "Belum ada tugas. Tambah tugas pertama di bawah.",
+                                "No tasks yet. Add the first one below."
+                            )
+                        } else {
+                            s("Memuat tugas…", "Loading tasks…")
+                        }
+                    )
+                )
+                return
+            }
+            val canEdit = gate(
+                room, RoomPermissionAction.TASKS
+            ) == PermissionBlock.NONE
+            for (i in 0 until tasks.length()) {
+                val task = tasks.optJSONObject(i) ?: continue
+                val id = task.optLong("id", -1L)
+                val title = task.optString("title")
+                val status = task.optString("status").ifBlank { "open" }
+                val assignee = task.optString("assignee")
+                val detail = task.optString("detail")
+                val card = cardBox()
+                card.addView(
+                    wrapLabel(
+                        (if (status == "done") "✓ " else "○ ") + title,
+                        size = 17f, bold = true, color = ink
+                    ).apply { setTextIsSelectable(true) }
+                )
+                val meta = StringBuilder(taskStatusLabel(status))
+                if (assignee.isNotBlank()) {
+                    meta.append(" · ").append(
+                        s("untuk $assignee", "for $assignee")
+                    )
+                }
+                if (detail.isNotBlank()) meta.append("\n").append(detail)
+                card.addView(
+                    wrapLabel(meta.toString()).apply {
+                        setTextIsSelectable(true)
+                    }
+                )
+                if (canEdit && id >= 0) {
+                    val transitions: List<Pair<String, String>> =
+                        when (status) {
+                            "doing" -> listOf(
+                                "done" to s("Tandai selesai", "Mark done"),
+                                "blocked" to s("Tandai terhambat", "Mark blocked"),
+                                "open" to s("Kembalikan belum mulai", "Back to not started")
+                            )
+                            "blocked" -> listOf(
+                                "doing" to s("Mulai lagi", "Start again"),
+                                "done" to s("Tandai selesai", "Mark done")
+                            )
+                            "done" -> listOf(
+                                "open" to s("Buka lagi", "Reopen task")
+                            )
+                            else -> listOf(
+                                "doing" to s("Mulai kerjakan", "Start working"),
+                                "done" to s("Tandai selesai", "Mark done"),
+                                "blocked" to s("Tandai terhambat", "Mark blocked")
+                            )
+                        }
+                    for ((next, labelText) in transitions) {
+                        card.addView(
+                            fullButton(labelText) {
+                                updateTaskStatus(room, id, next)
+                            }
+                        )
+                    }
+                    card.addView(
+                        fullButton(s("Ubah tugas", "Edit task")) {
+                            if (blockedByOldSchema("task_edit")) {
+                                return@fullButton
+                            }
+                            editTaskDialog(room, task)
+                        }
+                    )
+                    card.addView(
+                        fullButton(
+                            s("Hapus tugas", "Delete task"),
+                            dangerButton = true
+                        ) {
+                            if (blockedByOldSchema(
+                                    "task_delete"
+                                )
+                            ) {
+                                return@fullButton
+                            }
+                            confirmDialog(
+                                s("Hapus tugas ini?", "Delete this task?"),
+                                "\"$title\"\n\n" + s(
+                                    "Tugas dihapus permanen untuk semua anggota.",
+                                    "The task is permanently deleted for every member."
+                                ),
+                                s("Ya, hapus tugas", "Yes, delete task")
+                            ) { deleteTask(room, id) }
+                        }
+                    )
+                }
+                box.addView(card)
+            }
+        }
+
+        private fun editTaskDialog(room: SavedRoom, task: JSONObject) {
+            val id = task.optLong("id", -1L)
+            if (id < 0) return
+            val titleField = field(
+                s("Judul tugas", "Task title"),
+                task.optString("title"),
+                android.text.InputType.TYPE_CLASS_TEXT or
+                    android.text.InputType.TYPE_TEXT_FLAG_CAP_SENTENCES,
+                minL = 1, maxL = 3
+            )
+            val detailField = field(
+                s("Detail (boleh kosong)", "Detail (may be empty)"),
+                task.optString("detail"),
+                android.text.InputType.TYPE_CLASS_TEXT or
+                    android.text.InputType.TYPE_TEXT_FLAG_MULTI_LINE,
+                minL = 2, maxL = 5
+            )
+            val assigneeField = field(
+                s(
+                    "Untuk siapa? (nama anggota, boleh kosong)",
+                    "For whom? (member name, may be empty)"
+                ),
+                task.optString("assignee"),
+                android.text.InputType.TYPE_CLASS_TEXT
+            )
+            val box = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(dp(20), dp(8), dp(20), dp(8))
+                addView(wrapLabel(s("Judul", "Title"), bold = true, color = ink))
+                addView(titleField)
+                addView(wrapLabel(s("Detail", "Detail"), bold = true, color = ink))
+                addView(detailField)
+                addView(
+                    wrapLabel(
+                        s("Untuk siapa", "For whom"),
+                        bold = true, color = ink
+                    )
+                )
+                addView(assigneeField)
+            }
+            val dialog = AlertDialog.Builder(this@MainActivity)
+                .setTitle(s("Ubah tugas", "Edit task"))
+                .setView(ScrollView(this@MainActivity).apply {
+                    addView(box)
+                })
+                .setPositiveButton(s("Simpan tugas", "Save task")) { _, _ ->
+                    editTask(
+                        room, id,
+                        titleField.text.toString().trim(),
+                        detailField.text.toString().trim(),
+                        assigneeField.text.toString().trim()
+                    )
+                }
+                .setNegativeButton(s("Batal", "Cancel"), null)
+                .create()
+            dialog.show()
+            enlargeDialog(dialog)
+        }
+
+        // ---------------- detail actions ----------------
+
+        private fun afterRoomAction(
+            room: SavedRoom,
+            code: Int,
+            raw: String,
+            successMessage: String,
+            refresh: Boolean = true
+        ) {
+            endBusy()
+            if (code == 404) oldSchema = true
+            if (code in 200..299) {
+                announce(successMessage)
+                if (refresh) {
+                    refreshDetail(room, silent = true, initial = false)
+                }
+            } else if (code != 0) {
+                announce(rpcErrorMessage(code, raw), error = true)
+            }
+        }
+
+        private fun sendMessage(room: SavedRoom) {
+            captureDrafts()
+            val dmPeer = activeDmPeer
+            if (dmPeer != null && blockedByOldSchema("dm_post")) {
+                return
+            }
+            val sendBlock = gate(
+                room,
+                if (dmPeer == null) {
+                    RoomPermissionAction.POST
+                } else {
+                    RoomPermissionAction.DM
+                }
+            )
+            if (sendBlock != PermissionBlock.NONE) {
+                announce(
+                    "✗ " + permissionReason(sendBlock),
+                    error = true
+                )
+                return
+            }
+            if (dmPeer != null) {
+                val peerBlock = dmPeerBlockFor(dmPeer)
+                if (peerBlock != DmPeerBlock.NONE) {
+                    announce(
+                        "✗ " + dmPeerBlockReason(
+                            dmPeer, peerBlock
+                        ) + s(
+                            " Draftmu tetap tersimpan.",
+                            " Your draft is kept."
+                        ),
+                        error = true
+                    )
+                    return
+                }
+            }
+            val text = currentDraft(room).trim()
+            if (text.isEmpty()) {
+                setStatus(
+                    s(
+                        "Tulis pesannya dulu di kotak pesan.",
+                        "Write the message in the message box first."
+                    ),
+                    error = true
+                )
+                return
+            }
+            if (!beginBusy()) return
+            setStatus(
+                if (dmPeer == null) {
+                    s("Mengirim ke room…", "Sending to the room…")
+                } else {
+                    s(
+                        "Mengirim DM ke $dmPeer…",
+                        "Sending DM to $dmPeer…"
+                    )
+                }
+            )
+            // Quote only inside its own channel; a quote from
+            // another channel is never attached here.
+            val replyParam = if (replyToId > 0L &&
+                replyChannelPeer == dmPeer
+            ) {
+                replyToId
+            } else {
+                null
+            }
+            val variants = if (dmPeer == null) {
+                listOf(
+                    variant(
+                        room, "roomchat_post",
+                        "p_body" to text,
+                        "p_reply_to" to replyParam,
+                        "p_client_id" to UUID.randomUUID().toString()
+                    )
+                )
+            } else {
+                listOf(
+                    variant(
+                        room, "roomchat_dm_post",
+                        "p_to" to dmPeer,
+                        "p_body" to text,
+                        "p_reply_to" to replyParam,
+                        "p_client_id" to UUID.randomUUID().toString()
+                    )
+                )
+            }
+            val started = rpcRoom(room, variants) { code, _, raw ->
+                if (code in 200..299) {
+                    // Only clear what was sent: text typed
+                    // while the send was in flight is a new
+                    // draft, not part of this message. The
+                    // channel may have switched meanwhile, so
+                    // clear that channel's draft, not the
+                    // field now on screen.
+                    val sentDraft = if (dmPeer == null) {
+                        room.draft
+                    } else {
+                        room.dmDrafts[dmPeer].orEmpty()
+                    }
+                    if (sentDraft.trim() == text) {
+                        if (dmPeer == null) {
+                            room.draft = ""
+                        } else {
+                            room.dmDrafts.remove(dmPeer)
+                        }
+                        if (activeDmPeer == dmPeer) {
+                            messageField?.setText("")
+                        }
+                    }
+                    if (replyChannelPeer == dmPeer) {
+                        replyToId = 0L
+                        replyToFrom = ""
+                        replyToExcerpt = ""
+                        replyChannelPeer = null
+                    }
+                    persistAll()
+                    afterRoomAction(
+                        room, code, raw,
+                        if (dmPeer == null) {
+                            s(
+                                "✓ Terkirim ke room.",
+                                "✓ Sent to the room."
+                            )
+                        } else {
+                            s(
+                                "✓ DM terkirim ke $dmPeer.",
+                                "✓ DM sent to $dmPeer."
+                            )
+                        }
+                    )
+                    if (activeDmPeer == dmPeer) render()
+                } else {
+                    afterRoomAction(room, code, raw, "")
+                }
+            }
+            if (!started) endBusy()
+        }
+
+        // ---------------- media (image/video) ----------------
+        // Bytes move in 512 KB chunks through token-validated RPCs
+        // (no public storage bucket). The server re-validates type,
+        // size, sha256, and magic bytes at finish, and enforces
+        // relay/closed/observer there like a text post.
+
+        private val pendingMediaList =
+            mutableListOf<PendingMedia>()
+        private var mediaProgress: String = ""
+        private var mediaProgressView: TextView? = null
+        private var messagesSig: String = ""
+        private val mediaDownloading = mutableSetOf<String>()
+
+        /**
+         * Rich-content paste into the composer (keyboard image
+         * insert, drag-drop, long-press paste where the keyboard
+         * offers it): file URIs become attachments, any text part
+         * is handed back for normal insertion. The clipboard
+         * button below is the always-available path.
+         */
+        /**
+         * @mention autocomplete for the room composer: typing
+         * "@" (word start) shows member chips (+ @all); tapping
+         * one completes the token and keeps the rest of the
+         * draft. Never sends, never rewrites anything else.
+         */
+        private fun installMentionAutocomplete(
+            field: EditText,
+            room: SavedRoom
+        ) {
+            field.addTextChangedListener(object : TextWatcher {
+                override fun beforeTextChanged(
+                    s: CharSequence?, start: Int, count: Int, after: Int
+                ) = Unit
+
+                override fun onTextChanged(
+                    s: CharSequence?, start: Int, before: Int, count: Int
+                ) = Unit
+
+                override fun afterTextChanged(editable: Editable?) {
+                    val box = mentionBox ?: return
+                    if (applyingMention) {
+                        box.visibility = View.GONE
+                        return
+                    }
+                    val text = editable?.toString().orEmpty()
+                    val mention = mentionQueryAt(
+                        text, field.selectionStart
+                    )
+                    if (mention == null) {
+                        box.visibility = View.GONE
+                        box.removeAllViews()
+                        return
+                    }
+                    // Members first, @all last: typing @al for
+                    // Alpha must not put @all under the thumb.
+                    // Observers cannot reply, never suggested.
+                    val names = mutableListOf<String>()
+                    for (i in 0 until members.length()) {
+                        val member = members.optJSONObject(i) ?: continue
+                        if (member.optBoolean("revoked", false)) continue
+                        if (member.optString("role") == "observer") {
+                            continue
+                        }
+                        val name = member.optString("name")
+                        if (name.isEmpty() || name == room.myName) continue
+                        names.add(name)
+                    }
+                    names.add("all")
+                    val candidates = mentionCandidates(
+                        names, mention.query
+                    )
+                    box.removeAllViews()
+                    if (candidates.isEmpty()) {
+                        box.visibility = View.GONE
+                        return
+                    }
+                    for (name in candidates) {
+                        box.addView(
+                            smallButton("@$name") {
+                                val current =
+                                    field.text?.toString().orEmpty()
+                                val live = mentionQueryAt(
+                                    current, field.selectionStart
+                                ) ?: return@smallButton
+                                val (next, cursor) = applyMention(
+                                    current, live, name
+                                )
+                                applyingMention = true
+                                field.setText(next)
+                                field.setSelection(
+                                    cursor.coerceAtMost(next.length)
+                                )
+                                applyingMention = false
+                                mentionBox?.visibility = View.GONE
+                                field.requestFocus()
+                            }.apply {
+                                layoutParams = LinearLayout.LayoutParams(
+                                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                                    ViewGroup.LayoutParams.WRAP_CONTENT
+                                ).apply { marginEnd = dp(6) }
+                                setTextColor(agentAccentColor(name))
+                            }
+                        )
+                    }
+                    box.visibility = View.VISIBLE
+                }
+            })
+        }
+
+        private fun installRoomPaste(field: EditText) {
+            ViewCompat.setOnReceiveContentListener(
+                field,
+                arrayOf(
+                    "image/*", "video/*", "audio/*",
+                    "application/*"
+                )
+            ) { _, payload ->
+                val parts = payload.partition { it.uri != null }
+                val uriPart = parts.first
+                val rest = parts.second
+                val uris = mutableListOf<Uri>()
+                if (uriPart != null) {
+                    for (i in 0 until uriPart.clip.itemCount) {
+                        uriPart.clip.getItemAt(i).uri
+                            ?.let { uris.add(it) }
+                    }
+                }
+                if (uris.isNotEmpty()) onMediaPicked(uris)
+                rest
+            }
+        }
+
+        /**
+         * Paste button: reads file/image URIs from the clipboard.
+         * Android clipboards often hold only text (or an image
+         * with no readable URI from another app) — say so plainly
+         * instead of pretending the paste worked.
+         */
+        private fun pasteAttachmentFromClipboard() {
+            val clipboard = getSystemService(CLIPBOARD_SERVICE)
+                as? ClipboardManager
+            val clip = clipboard?.primaryClip
+            val uris = mutableListOf<Uri>()
+            if (clip != null) {
+                for (i in 0 until clip.itemCount) {
+                    clip.getItemAt(i).uri?.let { uris.add(it) }
+                }
+            }
+            if (uris.isEmpty()) {
+                val message = s(
+                    "Clipboard tidak berisi file/gambar yang bisa ditempel. Salin gambar/file dulu (mis. dari Galeri: Bagikan → Salin, atau tekan lama gambar → Salin), lalu ketuk Tempel lagi. Teks biasa ditempel langsung ke kotak pesan.",
+                    "The clipboard holds no file/image that can be pasted. Copy an image/file first (e.g. in the Gallery: Share → Copy, or long-press an image → Copy), then tap Paste again. Plain text pastes straight into the message box."
+                )
+                announce(message, error = true)
+                return
+            }
+            onMediaPicked(uris)
+        }
+
+        /** Read + validate one picked/pasted file. */
+        private fun readPendingMedia(
+            uri: Uri,
+            index: Int = 0
+        ): Pair<PendingMedia?, String?> {
+            var name = ""
+            try {
+                contentResolver.query(
+                    uri,
+                    arrayOf(OpenableColumns.DISPLAY_NAME),
+                    null, null, null
+                )?.use { cursor ->
+                    if (cursor.moveToFirst()) {
+                        name = cursor.getString(0).orEmpty()
+                    }
+                }
+                val mime = contentResolver.getType(uri)
+                val out = java.io.ByteArrayOutputStream()
+                val input = contentResolver.openInputStream(uri)
+                    ?: throw IllegalStateException(
+                        "openInputStream null"
+                    )
+                input.use { stream ->
+                    val buffer = ByteArray(64 * 1024)
+                    while (true) {
+                        val read = stream.read(buffer)
+                        if (read < 0) break
+                        out.write(buffer, 0, read)
+                        if (out.size() > 25 * 1024 * 1024) break
+                    }
+                }
+                val bytes = out.toByteArray()
+                // Generic/unnamed clipboard files get a real
+                // unique name (desktop pastedFileName parity);
+                // a real copied file name is kept exactly.
+                name = pastedFileName(
+                    name, mime, downloadTimestamp(), index
+                )
+                val verdict = validateMediaSelection(
+                    name, mime, bytes.size.toLong()
+                )
+                val failure = when (verdict.verdict) {
+                    MediaVerdict.BAD_TYPE -> s(
+                        "✗ $name: jenis file itu tidak didukung atau file kosong.",
+                        "✗ $name: that file type is not supported, or the file is empty."
+                    )
+                    MediaVerdict.TOO_BIG_IMAGE ->
+                        attachmentTooBigMessage(
+                            name, image = true,
+                            indonesian = uiLang ==
+                                UiLanguage.INDONESIAN
+                        )
+                    MediaVerdict.TOO_BIG_VIDEO ->
+                        attachmentTooBigMessage(
+                            name, image = false,
+                            indonesian = uiLang ==
+                                UiLanguage.INDONESIAN
+                        )
+                    MediaVerdict.OK -> null
+                }
+                if (failure != null) return null to failure
+                return PendingMedia(
+                    uri, name, verdict.kind, verdict.mime, bytes
+                ) to null
+            } catch (e: Exception) {
+                val shown = name.ifBlank {
+                    s("file tempelan", "pasted file")
+                }
+                return null to s(
+                    "✗ $shown tidak bisa dibaca (${e.message ?: "gagal"}). Coba pilih/tempel ulang.",
+                    "✗ $shown could not be read (${e.message ?: "failed"}). Pick/paste it again."
+                )
+            }
+        }
+
+        /**
+         * Picker/paste result (bulk): every file is read and
+         * validated; good ones are appended to the attachment
+         * list, bad ones are named with their reason — a bulk
+         * pick never silently drops a file.
+         */
+        private var mediaPicking: Boolean = false
+
+        fun onMediaPicked(uris: List<Uri>) {
+            val room = currentRoom() ?: return
+            if (!canAttachMedia(room)) return
+            if (mediaPicking) {
+                announce(
+                    s(
+                        "Sebentar, lampiran sebelumnya masih dibaca…",
+                        "One moment, the previous attachments are still being read…"
+                    )
+                )
+                return
+            }
+            mediaPicking = true
+            // pendingMediaList is UI-thread confined: every
+            // other read/write (render, remove, clear, send)
+            // happens on the UI thread. Snapshot it here so
+            // the background reader never touches the live
+            // list while the UI mutates it (torn size/names,
+            // ConcurrentModificationException). The caps are
+            // re-checked against the live list on the UI
+            // thread before anything is added, so a stale
+            // snapshot cannot push past the limits either.
+            val existing = pendingMediaList.toList()
+            try {
+                setStatus(
+                    s(
+                        "Membaca ${uris.size} file…",
+                        "Reading ${uris.size} file(s)…"
+                    )
+                )
+                Thread {
+                    val picked = mutableListOf<PendingMedia>()
+                    val failures = mutableListOf<String>()
+                    try {
+                        // Bulk guard: attachments live in memory
+                        // until sent, so cap count + total bytes
+                        // and name every refusal instead of
+                        // OOM-crashing.
+                        var totalBytes = existing.sumOf {
+                            it.bytes.size.toLong()
+                        }
+                        for ((index, uri) in uris.withIndex()) {
+                            if (existing.size + picked.size >= 10) {
+                                failures.add(
+                                    s(
+                                        "✗ Batas 10 lampiran sekali kirim tercapai; file sisanya tidak ditambah. Kirim dulu, lalu lampirkan lagi.",
+                                        "✗ The 10-attachment limit per send was reached; the remaining files were not added. Send first, then attach again."
+                                    )
+                                )
+                                break
+                            }
+                            val (media, failure) =
+                                readPendingMedia(uri, index)
+                            if (media != null) {
+                                if (totalBytes + media.bytes.size >
+                                    75L * 1024 * 1024
+                                ) {
+                                    failures.add(
+                                        s(
+                                            "✗ ${media.name}: total lampiran akan lebih dari 75 MB; kirim yang sudah terlampir dulu.",
+                                            "✗ ${media.name}: attachments would total over 75 MB; send the attached ones first."
+                                        )
+                                    )
+                                } else {
+                                    totalBytes += media.bytes.size
+                                    // Same name twice in one bulk
+                                    // pick is indistinguishable in
+                                    // the list and in the room:
+                                    // number the copy.
+                                    val taken = (
+                                        existing.map { it.name } +
+                                            picked.map { it.name }
+                                        ).toSet()
+                                    val uniqueName =
+                                        uniqueDownloadName(
+                                            media.name
+                                        ) { it in taken }
+                                    picked.add(
+                                        if (uniqueName == media.name) {
+                                            media
+                                        } else {
+                                            PendingMedia(
+                                                media.uri, uniqueName,
+                                                media.kind, media.mime,
+                                                media.bytes,
+                                                media.clientId
+                                            )
+                                        }
+                                    )
+                                }
+                            }
+                            if (failure != null) {
+                                failures.add(failure)
+                            }
+                        }
+                    } catch (e: Exception) {
+                        // One unexpected failure must not wedge
+                        // mediaPicking=true forever (every later
+                        // pick refused) or drop files already
+                        // read: name it, keep the good ones, and
+                        // let finally clear the flag.
+                        failures.add(
+                            s(
+                                "✗ Sebagian lampiran gagal dibaca (${e.message ?: "gagal"}). Coba lampirkan lagi file yang belum masuk.",
+                                "✗ Some attachments could not be read (${e.message ?: "failed"}). Attach the missing files again."
+                            )
+                        )
+                    } finally {
+                        runOnUiThread {
+                            mediaPicking = false
+                            if (openSlug != room.slug ||
+                                overlay == null
+                            ) {
+                                // Picked files must never vanish
+                                // silently because the user
+                                // switched rooms while they were
+                                // being read.
+                                if (picked.isNotEmpty()) {
+                                    toast(
+                                        s(
+                                            "✗ ${picked.size} lampiran tidak jadi ditambah karena room berganti: " +
+                                                picked.joinToString(
+                                                    ", "
+                                                ) { it.name } +
+                                                ". Lampirkan lagi di room tujuan.",
+                                            "✗ ${picked.size} attachment(s) were not added because the room changed: " +
+                                                picked.joinToString(
+                                                    ", "
+                                                ) { it.name } +
+                                                ". Attach them again in the target room."
+                                        )
+                                    )
+                                } else if (failures.isNotEmpty()) {
+                                    toast(
+                                        failures.joinToString("\n")
+                                    )
+                                }
+                                return@runOnUiThread
+                            }
+                            // The live list may have changed
+                            // while reading (remove/clear/send):
+                            // re-check the caps against it here,
+                            // on the UI thread, naming every
+                            // refusal instead of exceeding them.
+                            val accepted =
+                                mutableListOf<PendingMedia>()
+                            var currentBytes =
+                                pendingMediaList.sumOf {
+                                    it.bytes.size.toLong()
+                                }
+                            for (media in picked) {
+                                when {
+                                    pendingMediaList.size +
+                                        accepted.size >= 10 ->
+                                        failures.add(
+                                            s(
+                                                "✗ ${media.name}: batas 10 lampiran sekali kirim tercapai; kirim dulu, lalu lampirkan lagi.",
+                                                "✗ ${media.name}: the 10-attachment limit per send was reached; send first, then attach again."
+                                            )
+                                        )
+                                    currentBytes +
+                                        media.bytes.size >
+                                        75L * 1024 * 1024 ->
+                                        failures.add(
+                                            s(
+                                                "✗ ${media.name}: total lampiran akan lebih dari 75 MB; kirim yang sudah terlampir dulu.",
+                                                "✗ ${media.name}: attachments would total over 75 MB; send the attached ones first."
+                                            )
+                                        )
+                                    else -> {
+                                        accepted.add(media)
+                                        currentBytes +=
+                                            media.bytes.size
+                                    }
+                                }
+                            }
+                            pendingMediaList.addAll(accepted)
+                            val parts = mutableListOf<String>()
+                            if (accepted.isNotEmpty()) {
+                                parts.add(
+                                    s(
+                                        "✓ ${accepted.size} lampiran siap: " +
+                                            accepted.joinToString(
+                                                ", "
+                                            ) {
+                                                "${it.name} (${formatMediaBytes(it.bytes.size.toLong())})"
+                                            } +
+                                            ". Tulis caption di kotak " +
+                                            "pesan (boleh kosong), lalu " +
+                                            "ketuk Kirim lampiran.",
+                                        "✓ ${accepted.size} attachment(s) " +
+                                            "ready: " +
+                                            accepted.joinToString(
+                                                ", "
+                                            ) {
+                                                "${it.name} (${formatMediaBytes(it.bytes.size.toLong())})"
+                                            } +
+                                            ". Write a caption in the " +
+                                            "message box (optional), then " +
+                                            "tap Send attachments."
+                                    )
+                                )
+                            }
+                            parts.addAll(failures)
+                            setStatus(
+                                parts.joinToString("\n"),
+                                error = failures.isNotEmpty()
+                            )
+                            if (accepted.isNotEmpty()) render()
+                        }
+                    }
+                }.start()
+            } catch (e: Exception) {
+                // Status/thread-start failure before the reader
+                // owns the flag: clear it here or no attachment
+                // could ever be picked again in this room.
+                mediaPicking = false
+                announce(
+                    s(
+                        "✗ Lampiran gagal dibaca (${e.message ?: "gagal"}). Coba lampirkan lagi.",
+                        "✗ Attachments could not be read (${e.message ?: "failed"}). Attach them again."
+                    ),
+                    error = true
+                )
+            }
+        }
+
+        /** Upload one attachment; returns failure text or null. */
+        private fun uploadPendingMedia(
+            room: SavedRoom,
+            pending: PendingMedia,
+            caption: String,
+            index: Int,
+            total: Int
+        ): String? {
+            val base = effectiveUrl(room)
+            val anon = effectiveAnon(room)
+            fun progress(percent: Int) {
+                val text = s(
+                    "Mengunggah ${index + 1}/$total: " +
+                        "${pending.name}… $percent%",
+                    "Uploading ${index + 1}/$total: " +
+                        "${pending.name}… $percent%"
+                )
+                runOnUiThread {
+                    mediaProgress = text
+                    mediaProgressView?.text = text
+                    setStatus(text)
+                }
+            }
+            // One begin -> chunk* -> finish attempt. Returns
+            // (failure text or null, retryable). Re-beginning with
+            // the same clientId is idempotent (duplicate if finish
+            // committed but its response was lost, resume at
+            // next_seq if a statement timeout rolled it back), so
+            // transient failures retry below instead of stranding
+            // a bulk queue on manual resend.
+            fun attemptOnce(): Pair<String?, Boolean> {
+                progress(0)
+                return try {
+                    val beginBody = authBody(room)
+                        .put("p_kind", pending.kind)
+                        .put("p_mime", pending.mime)
+                        .put("p_file_name", pending.name)
+                        .put("p_size", pending.bytes.size)
+                        .put("p_sha256", sha256Hex(pending.bytes))
+                        .put("p_caption", caption)
+                        .put("p_client_id", pending.clientId)
+                        .toString()
+                    val (beginCode, beginRaw) = postRpcRaw(
+                        base, anon, "roomchat_media_begin", beginBody
+                    )
+                    if (beginCode !in 200..299) {
+                        return rpcErrorMessage(beginCode, beginRaw) to
+                            isRetryableMediaRpc(beginCode, beginRaw)
+                    }
+                    val begin = JSONObject(beginRaw)
+                    if (!begin.optBoolean("duplicate", false)) {
+                        val uploadId = begin.optString("upload_id")
+                        val chunks = (pending.bytes.size +
+                            MEDIA_CHUNK_BYTES - 1) / MEDIA_CHUNK_BYTES
+                        var seq = begin.optInt("next_seq", 0)
+                        progress(seq * 100 / chunks)
+                        while (seq < chunks) {
+                            val from = seq * MEDIA_CHUNK_BYTES
+                            val to = minOf(
+                                pending.bytes.size,
+                                from + MEDIA_CHUNK_BYTES
+                            )
+                            val chunkBody = authBody(room)
+                                .put("p_upload_id", uploadId)
+                                .put("p_seq", seq)
+                                .put(
+                                    "p_data_b64",
+                                    Base64.encodeToString(
+                                        pending.bytes.copyOfRange(from, to),
+                                        Base64.NO_WRAP
+                                    )
+                                )
+                                .toString()
+                            val (code, raw) = postRpcRaw(
+                                base, anon,
+                                "roomchat_media_chunk", chunkBody
+                            )
+                            if (code !in 200..299) {
+                                return rpcErrorMessage(code, raw) to
+                                    isRetryableMediaRpc(code, raw)
+                            }
+                            seq += 1
+                            progress(seq * 100 / chunks)
+                        }
+                        val finishBody = authBody(room)
+                            .put("p_upload_id", uploadId)
+                            .toString()
+                        val (code, raw) = postRpcRaw(
+                            base, anon,
+                            "roomchat_media_finish", finishBody
+                        )
+                        if (code !in 200..299) {
+                            return rpcErrorMessage(code, raw) to
+                                isRetryableMediaRpc(code, raw)
+                        }
+                    }
+                    null to false
+                } catch (e: Exception) {
+                    // Network failure retries via re-begin, except
+                    // the fail-closed VPN block: retrying cannot
+                    // help and must never look like progress.
+                    val retryable = e is java.io.IOException &&
+                        !(e.message ?: "").contains("VPN blocked")
+                    s(
+                        "✗ ${pending.name}: tidak bisa menghubungi Supabase (${e.message ?: "jaringan gagal"}). Lampiran tetap terlampir; coba Kirim lagi (unggahan dilanjutkan, tidak diulang dari nol).",
+                        "✗ ${pending.name}: could not reach Supabase (${e.message ?: "network failed"}). The attachment stays attached; tap Send again (the upload resumes, it does not restart)."
+                    ) to retryable
+                }
+            }
+            var attempt = 0
+            while (true) {
+                attempt += 1
+                val (failure, retryable) = attemptOnce()
+                if (failure == null || !retryable || attempt >= 3) {
+                    return failure
+                }
+                try {
+                    Thread.sleep(attempt * 1000L)
+                } catch (e: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    return failure
+                }
+            }
+        }
+
+        /** Attach/paste gate: observer and closed rooms explain
+         *  themselves at tap time, before any file is picked. */
+        private fun canAttachMedia(room: SavedRoom): Boolean {
+            if (activeDmPeer != null) {
+                announce(
+                    s(
+                        "✗ Lampiran tidak bisa dikirim lewat DM. Pindah ke channel Room untuk kirim file, atau kirim link-nya di DM.",
+                        "✗ Attachments cannot be sent by DM. Switch to the Room channel to send files, or send their link in the DM."
+                    ),
+                    error = true
+                )
+                return false
+            }
+            val block = gate(room, RoomPermissionAction.MEDIA)
+            if (block != PermissionBlock.NONE) {
+                announce(
+                    "✗ " + permissionReason(block), error = true
+                )
+                return false
+            }
+            return true
+        }
+
+        private fun sendMedia(room: SavedRoom) {
+            captureDrafts()
+            if (pendingMediaList.isEmpty()) {
+                setStatus(
+                    s(
+                        "Pilih file dulu lewat tombol Lampirkan, atau tempel dari clipboard.",
+                        "Pick files first with the Attach button, or paste from the clipboard."
+                    ),
+                    error = true
+                )
+                return
+            }
+            if (activeDmPeer != null) {
+                setStatus(
+                    s(
+                        "✗ Lampiran tidak bisa dikirim lewat DM. Pindah ke channel Room dulu; lampirannya tetap menunggu di sana.",
+                        "✗ Attachments cannot be sent by DM. Switch to the Room channel first; the attachments are still waiting there."
+                    ),
+                    error = true
+                )
+                return
+            }
+            // Only a room-channel quote blocks a file send. A
+            // quote parked in a DM channel is ignored here and
+            // stays waiting in its own channel.
+            if (mediaQuoteBlocks(replyToId, replyChannelPeer)) {
+                setStatus(
+                    s(
+                        "Balasan berkutipan belum bisa membawa file. Batalkan balasan atau hapus lampirannya, lalu kirim.",
+                        "A quoted reply cannot carry a file yet. Cancel the reply or remove the attachments, then send."
+                    ),
+                    error = true
+                )
+                return
+            }
+            // File needs can_media; a caption is a text post
+            // on the file and additionally needs can_post.
+            // Empty caption = file alone under can_media.
+            val caption = room.draft.trim()
+            val role = room.myRole.ifBlank {
+                memberRow(room.myName)?.optString("role").orEmpty()
+            }
+            val mediaBlock = mediaCaptionBlock(
+                role, room.closed, myPermissions(room), caption
+            )
+            if (mediaBlock != PermissionBlock.NONE) {
+                setStatus(
+                    if (mediaBlock == PermissionBlock.NO_POST &&
+                        caption.isNotEmpty()
+                    ) {
+                        s(
+                            "✗ Caption adalah pesan teks: izin kirim pesan ke room kamu dimatikan pemilik (can_post), jadi caption tidak bisa ikut. Kosongkan kotak pesan untuk kirim file-nya saja (izin lampiran can_media kamu menyala), atau minta pemilik menyalakan can_post. Lampiran dan caption tetap tersimpan.",
+                            "✗ A caption is a text post: your permission to post to the room is switched off by the owner (can_post), so the caption cannot ride along. Clear the message box to send the file alone (your can_media attachment permission is on), or ask the owner to switch can_post back on. The attachments and caption are kept."
+                        )
+                    } else {
+                        "✗ " + permissionReason(mediaBlock)
+                    },
+                    error = true
+                )
+                return
+            }
+            val base = effectiveUrl(room)
+            val anon = effectiveAnon(room)
+            if (base.isEmpty() || anon.isEmpty() ||
+                room.myName.isBlank() || room.myToken.isBlank()
+            ) {
+                setStatus(
+                    s(
+                        "✗ Room ini belum lengkap (Supabase/nama/token). Muat ulang room dulu.",
+                        "✗ This room is not fully set up (Supabase/name/token). Reload the room first."
+                    ),
+                    error = true
+                )
+                return
+            }
+            if (!beginBusy()) return
+            val queue = pendingMediaList.toList()
+            Thread {
+                val sent = mutableListOf<PendingMedia>()
+                val failures = mutableListOf<String>()
+                for ((index, pending) in queue.withIndex()) {
+                    val failure = uploadPendingMedia(
+                        room, pending,
+                        if (index == 0) caption else "",
+                        index, queue.size
+                    )
+                    if (failure == null) {
+                        sent.add(pending)
+                    } else {
+                        failures.add(
+                            "✗ ${pending.name}: $failure"
+                        )
+                    }
+                }
+                runOnUiThread {
+                    endBusy()
+                    // Sent files leave the list; failed ones stay
+                    // attached for a retry (same client_id resumes
+                    // or dedupes on the server).
+                    pendingMediaList.removeAll(sent.toSet())
+                    val captionSent = sent.contains(queue.first())
+                    if (captionSent &&
+                        room.draft.trim() == caption
+                    ) {
+                        // Text typed during the upload is a new
+                        // draft, not the sent caption.
+                        room.draft = ""
+                        if (openSlug == room.slug &&
+                            activeDmPeer == null
+                        ) {
+                            messageField?.setText("")
+                        }
+                        persistAll()
+                    }
+                    if (failures.isEmpty()) {
+                        mediaProgress = ""
+                        announce(
+                            s(
+                                "✓ ${sent.size} lampiran terkirim ke room: " +
+                                    sent.joinToString(", ") { it.name },
+                                "✓ ${sent.size} attachment(s) sent to the room: " +
+                                    sent.joinToString(", ") { it.name }
+                            )
+                        )
+                    } else {
+                        val summary = s(
+                            "${sent.size} dari ${queue.size} lampiran terkirim. Yang gagal tetap terlampir di bawah, coba Kirim lagi:",
+                            "${sent.size} of ${queue.size} attachment(s) sent. The failed ones stay attached below; tap Send again:"
+                        )
+                        mediaProgress =
+                            summary + "\n" + failures.joinToString("\n")
+                        announce(mediaProgress, error = true)
+                    }
+                    if (openSlug == room.slug && overlay != null) {
+                        render()
+                        refreshDetail(
+                            room, silent = true, initial = false
+                        )
+                    }
+                }
+            }.start()
+        }
+
+        private fun mediaCacheFile(meta: RoomMediaMeta): File {
+            val dir = File(cacheDir, "roomchat-media")
+            dir.mkdirs()
+            val ext = meta.name.substringAfterLast('.', "")
+                .lowercase(Locale.US)
+                .takeIf { it.matches(Regex("[a-z0-9]{1,10}")) }
+                ?: "bin"
+            // Server id never becomes a path: hash it.
+            return File(dir, sha256Hex(meta.id.toByteArray(Charsets.UTF_8)).take(32) + ".$ext")
+        }
+
+        /** Sampled decode so a huge image never OOMs the card. */
+        private fun decodeSampledBitmap(
+            file: File?,
+            bytes: ByteArray?,
+            maxDim: Int
+        ): android.graphics.Bitmap? {
+            val bounds = BitmapFactory.Options().apply {
+                inJustDecodeBounds = true
+            }
+            if (file != null) {
+                BitmapFactory.decodeFile(file.absolutePath, bounds)
+            } else if (bytes != null) {
+                BitmapFactory.decodeByteArray(
+                    bytes, 0, bytes.size, bounds
+                )
+            }
+            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) {
+                return null
+            }
+            var sample = 1
+            while (bounds.outWidth / sample > maxDim ||
+                bounds.outHeight / sample > maxDim
+            ) {
+                sample *= 2
+            }
+            val options = BitmapFactory.Options().apply {
+                inSampleSize = sample
+            }
+            return if (file != null) {
+                BitmapFactory.decodeFile(file.absolutePath, options)
+            } else {
+                BitmapFactory.decodeByteArray(
+                    bytes!!, 0, bytes.size, options
+                )
+            }
+        }
+
+        /** Bounded text read: never load a 25 MB file to show 2 KB. */
+        private fun readTextPreview(
+            file: File,
+            maxBytes: Int
+        ): Pair<String, Boolean> = try {
+            file.inputStream().use { input ->
+                val buffer = ByteArray(maxBytes + 1)
+                var count = 0
+                while (count < buffer.size) {
+                    val read = input.read(
+                        buffer, count, buffer.size - count
+                    )
+                    if (read < 0) break
+                    count += read
+                }
+                String(
+                    buffer, 0, minOf(count, maxBytes),
+                    Charsets.UTF_8
+                ) to (count > maxBytes)
+            }
+        } catch (_: Exception) {
+            "" to false
+        }
+
+        /**
+         * Play/pause for voice notes and audio attachments.
+         * The player is released when the card leaves the window
+         * (room switch, re-render) so audio never plays on
+         * invisibly.
+         */
+        private fun audioPlayerButton(
+            name: String,
+            file: File?,
+            uri: Uri?
+        ): Button {
+            var player: android.media.MediaPlayer? = null
+            lateinit var button: Button
+            fun resetLabel() {
+                button.text = s("▶ Putar $name", "▶ Play $name")
+            }
+            // After any error the player sits in MediaPlayer's
+            // Error state, where start()/isPlaying throw
+            // IllegalStateException forever: release it and drop
+            // the reference so the next tap builds a fresh
+            // player instead of re-announcing the same failure
+            // on a dead one.
+            fun resetPlayer() {
+                try {
+                    player?.release()
+                } catch (_: Exception) {
+                    // Already released.
+                }
+                player = null
+                resetLabel()
+            }
+            button = fullButton("") {
+                try {
+                    val current = player
+                    if (current != null && current.isPlaying) {
+                        current.pause()
+                        button.text = s(
+                            "▶ Lanjut putar $name",
+                            "▶ Resume $name"
+                        )
+                        return@fullButton
+                    }
+                    if (current == null) {
+                        // Assign before prepare(): if prepare()
+                        // throws, the catch below must be able to
+                        // release this instance instead of leaking
+                        // a half-initialised player.
+                        val created = android.media.MediaPlayer()
+                        player = created
+                        created.apply {
+                            if (file != null) {
+                                setDataSource(file.absolutePath)
+                            } else if (uri != null) {
+                                setDataSource(
+                                    this@MainActivity, uri
+                                )
+                            }
+                            setOnCompletionListener {
+                                resetLabel()
+                            }
+                            setOnErrorListener { _, _, _ ->
+                                resetPlayer()
+                                announce(
+                                    s(
+                                        "✗ $name tidak bisa diputar di HP ini. Buka di aplikasi lain atau simpan filenya.",
+                                        "✗ $name cannot be played on this phone. Open it in another app or save the file."
+                                    ),
+                                    error = true
+                                )
+                                true
+                            }
+                            prepare()
+                        }
+                    }
+                    player?.start()
+                    button.text = s("⏸ Jeda $name", "⏸ Pause $name")
+                } catch (e: Exception) {
+                    resetPlayer()
+                    announce(
+                        s(
+                            "✗ $name tidak bisa diputar di HP ini (${e.message ?: "format tidak didukung"}). Buka di aplikasi lain atau simpan filenya.",
+                            "✗ $name cannot be played on this phone (${e.message ?: "unsupported format"}). Open it in another app or save the file."
+                        ),
+                        error = true
+                    )
+                }
+            }
+            resetLabel()
+            button.addOnAttachStateChangeListener(
+                object : View.OnAttachStateChangeListener {
+                    override fun onViewAttachedToWindow(v: View) =
+                        Unit
+
+                    override fun onViewDetachedFromWindow(v: View) {
+                        resetPlayer()
+                    }
+                }
+            )
+            return button
+        }
+
+        private fun openMediaExternal(
+            meta: RoomMediaMeta,
+            file: File
+        ) {
+            try {
+                val uri = androidx.core.content.FileProvider
+                    .getUriForFile(
+                        this@MainActivity,
+                        "$packageName.fileprovider", file
+                    )
+                startActivity(
+                    Intent(Intent.ACTION_VIEW).apply {
+                        setDataAndType(
+                            uri,
+                            effectiveMediaMime(meta.mime, meta.name)
+                        )
+                        addFlags(
+                            Intent.FLAG_GRANT_READ_URI_PERMISSION
+                        )
+                    }
+                )
+            } catch (e: Exception) {
+                announce(
+                    s(
+                        "✗ Tidak ada aplikasi untuk membuka ${meta.name} di HP ini.",
+                        "✗ No app on this phone can open ${meta.name}."
+                    ),
+                    error = true
+                )
+            }
+        }
+
+        /**
+         * Download = pick where it goes (SAF CreateDocument
+         * popup, desktop save-dialog parity). Bytes are already
+         * fetched+verified in the preview cache, so the picker
+         * is the only step left: cancel saves nothing, success
+         * toasts the ACTUAL chosen name + chosen folder (see
+         * onAttachmentSaveResult). Never a silent write to the
+         * download folder the user did not choose.
+         */
+        private fun chooseAttachmentSaveLocation(
+            meta: RoomMediaMeta,
+            file: File
+        ) {
+            if (pendingAttachmentPath.isNotEmpty()) {
+                toast(
+                    s(
+                        "Pemilih lokasi untuk $pendingAttachmentName masih terbuka. Selesaikan atau batalkan dulu.",
+                        "The location picker for $pendingAttachmentName is still open. Finish or cancel it first."
+                    )
+                )
+                return
+            }
+            if (!file.exists() || file.length() <= 0) {
+                announce(
+                    s(
+                        "✗ ${meta.name} belum terunduh utuh, jadi belum bisa disimpan. Ketuk Unduh lagi.",
+                        "✗ ${meta.name} has not downloaded fully yet, so it cannot be saved. Tap Download again."
+                    ),
+                    error = true
+                )
+                return
+            }
+            pendingAttachmentName = meta.name
+            pendingAttachmentPath = file.absolutePath
+            pendingAttachmentMime =
+                effectiveMediaMime(meta.mime, meta.name)
+            persistPendingAttachmentSave()
+            try {
+                roomAttachmentSaveLauncher.launch(
+                    safeDownloadFileName(meta.name)
+                )
+            } catch (e: Exception) {
+                clearPendingAttachmentSave()
+                announce(
+                    s(
+                        "✗ Pemilih lokasi tidak bisa dibuka di HP ini — ${meta.name} tidak disimpan.",
+                        "✗ The location picker cannot be opened on this phone — ${meta.name} was not saved."
+                    ),
+                    error = true
+                )
+            }
+        }
+
+        /**
+         * Attachment viewer popup (desktop parity): tap a card
+         * preview or its View button for a big image / player /
+         * full text, with Save and Open-in-another-app right
+         * there. File kinds get an honest icon + meta, never a
+         * dead frame.
+         */
+        private fun showMediaViewer(
+            meta: RoomMediaMeta,
+            file: File
+        ) {
+            val plan = mediaRenderPlan(meta.kind, meta.mime, meta.name)
+            val box = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(dp(16), dp(8), dp(16), dp(8))
+            }
+            box.addView(
+                wrapLabel(
+                    "${meta.name} · " + if (meta.size > 0) {
+                        formatMediaBytes(meta.size)
+                    } else {
+                        s(
+                            "ukuran tidak diketahui",
+                            "unknown size"
+                        )
+                    },
+                    color = ink
+                )
+            )
+            when (plan) {
+                MediaRenderPlan.IMAGE -> {
+                    val bitmap = decodeSampledBitmap(
+                        file, null, 2048
+                    )
+                    if (bitmap != null) {
+                        box.addView(
+                            ImageView(this@MainActivity).apply {
+                                setImageBitmap(bitmap)
+                                adjustViewBounds = true
+                                maxHeight =
+                                    (resources.displayMetrics
+                                        .heightPixels * 0.62f).toInt()
+                                scaleType =
+                                    ImageView.ScaleType.FIT_CENTER
+                                contentDescription = meta.name
+                                layoutParams =
+                                    LinearLayout.LayoutParams(
+                                        ViewGroup.LayoutParams
+                                            .MATCH_PARENT,
+                                        ViewGroup.LayoutParams
+                                            .WRAP_CONTENT
+                                    )
+                            }
+                        )
+                    } else {
+                        box.addView(
+                            wrapLabel(
+                                s(
+                                    "🖼 Pratinjau gambar tidak bisa ditampilkan di HP ini. Buka di aplikasi lain di bawah.",
+                                    "🖼 The image preview cannot be shown on this phone. Open it in another app below."
+                                ),
+                                color = ink
+                            )
+                        )
+                    }
+                }
+                MediaRenderPlan.VIDEO -> {
+                    val errorLabel = wrapLabel(
+                        s(
+                            "🎬 Video tidak bisa diputar di HP ini. Buka di aplikasi lain di bawah.",
+                            "🎬 This video cannot be played on this phone. Open it in another app below."
+                        ),
+                        color = danger
+                    ).apply { visibility = View.GONE }
+                    val video = VideoView(this@MainActivity).apply {
+                        layoutParams = LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            dp(320)
+                        )
+                        setVideoPath(file.absolutePath)
+                        val controller =
+                            MediaController(this@MainActivity)
+                        controller.setAnchorView(this)
+                        setMediaController(controller)
+                        setOnErrorListener { _, _, _ ->
+                            visibility = View.GONE
+                            errorLabel.visibility = View.VISIBLE
+                            true
+                        }
+                        seekTo(1)
+                    }
+                    box.addView(video)
+                    box.addView(errorLabel)
+                }
+                MediaRenderPlan.AUDIO -> {
+                    box.addView(
+                        wrapLabel("🎙 ${meta.name}", color = ink)
+                    )
+                    box.addView(
+                        audioPlayerButton(meta.name, file, null)
+                    )
+                }
+                MediaRenderPlan.TEXT -> {
+                    val (text, truncated) = readTextPreview(
+                        file, 256 * 1024
+                    )
+                    box.addView(
+                        wrapLabel(
+                            text.ifBlank { "📄 ${meta.name}" },
+                            color = ink
+                        ).apply { setTextIsSelectable(true) }
+                    )
+                    if (truncated) {
+                        box.addView(
+                            wrapLabel(
+                                s(
+                                    "… (dipotong di sini; simpan file untuk isi lengkapnya)",
+                                    "… (cut off here; save the file for the full contents)"
+                                )
+                            )
+                        )
+                    }
+                }
+                MediaRenderPlan.FILE -> {
+                    box.addView(
+                        wrapLabel(
+                            if (meta.name.lowercase(Locale.US)
+                                    .endsWith(".pdf")
+                            ) {
+                                "📕 ${meta.name}"
+                            } else {
+                                "📎 ${meta.name}"
+                            },
+                            size = 20f, color = ink
+                        )
+                    )
+                    box.addView(
+                        wrapLabel(
+                            s(
+                                "Jenis file ini tidak punya pratinjau di dalam aplikasi. Simpan, atau buka di aplikasi lain.",
+                                "This file type has no in-app preview. Save it, or open it in another app."
+                            )
+                        )
+                    )
+                }
+            }
+            val dialog = AlertDialog.Builder(this@MainActivity)
+                .setTitle(meta.name)
+                .setView(
+                    ScrollView(this@MainActivity).apply {
+                        addView(box)
+                    }
+                )
+                .setPositiveButton(
+                    s(
+                        "Unduh — pilih lokasi",
+                        "Download — choose location"
+                    )
+                ) { _, _ ->
+                    chooseAttachmentSaveLocation(meta, file)
+                }
+                .setNeutralButton(
+                    s("Buka di aplikasi lain", "Open in another app")
+                ) { _, _ -> openMediaExternal(meta, file) }
+                .setNegativeButton(s("Tutup", "Close"), null)
+                .create()
+            dialog.show()
+            enlargeDialog(dialog)
+        }
+
+        /** Viewer for a not-yet-sent attachment (bytes in memory). */
+        private fun showPendingViewer(pending: PendingMedia) {
+            val plan = mediaRenderPlan(
+                pending.kind, pending.mime, pending.name
+            )
+            val box = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(dp(16), dp(8), dp(16), dp(8))
+            }
+            box.addView(
+                wrapLabel(
+                    "${pending.name} · " +
+                        formatMediaBytes(
+                            pending.bytes.size.toLong()
+                        ) + s(
+                            " · belum terkirim",
+                            " · not sent yet"
+                        ),
+                    color = ink
+                )
+            )
+            when (plan) {
+                MediaRenderPlan.IMAGE -> {
+                    val bitmap = decodeSampledBitmap(
+                        null, pending.bytes, 2048
+                    )
+                    if (bitmap != null) {
+                        box.addView(
+                            ImageView(this@MainActivity).apply {
+                                setImageBitmap(bitmap)
+                                adjustViewBounds = true
+                                maxHeight =
+                                    (resources.displayMetrics
+                                        .heightPixels * 0.62f).toInt()
+                                scaleType =
+                                    ImageView.ScaleType.FIT_CENTER
+                                contentDescription = pending.name
+                                layoutParams =
+                                    LinearLayout.LayoutParams(
+                                        ViewGroup.LayoutParams
+                                            .MATCH_PARENT,
+                                        ViewGroup.LayoutParams
+                                            .WRAP_CONTENT
+                                    )
+                            }
+                        )
+                    } else {
+                        box.addView(
+                            wrapLabel(
+                                s(
+                                    "🖼 Pratinjau gambar tidak bisa ditampilkan di HP ini.",
+                                    "🖼 The image preview cannot be shown on this phone."
+                                ),
+                                color = ink
+                            )
+                        )
+                    }
+                }
+                MediaRenderPlan.VIDEO -> {
+                    val errorLabel = wrapLabel(
+                        s(
+                            "🎬 Video tidak bisa diputar di HP ini.",
+                            "🎬 This video cannot be played on this phone."
+                        ),
+                        color = danger
+                    ).apply { visibility = View.GONE }
+                    val video = VideoView(this@MainActivity).apply {
+                        layoutParams = LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            dp(320)
+                        )
+                        setVideoURI(pending.uri)
+                        val controller =
+                            MediaController(this@MainActivity)
+                        controller.setAnchorView(this)
+                        setMediaController(controller)
+                        setOnErrorListener { _, _, _ ->
+                            visibility = View.GONE
+                            errorLabel.visibility = View.VISIBLE
+                            true
+                        }
+                        seekTo(1)
+                    }
+                    box.addView(video)
+                    box.addView(errorLabel)
+                }
+                MediaRenderPlan.AUDIO -> {
+                    box.addView(
+                        wrapLabel("🎙 ${pending.name}", color = ink)
+                    )
+                    box.addView(
+                        audioPlayerButton(
+                            pending.name, null, pending.uri
+                        )
+                    )
+                }
+                MediaRenderPlan.TEXT -> {
+                    val text = String(
+                        pending.bytes.copyOf(
+                            minOf(pending.bytes.size, 256 * 1024)
+                        ),
+                        Charsets.UTF_8
+                    )
+                    box.addView(
+                        wrapLabel(
+                            text.ifBlank { "📄 ${pending.name}" },
+                            color = ink
+                        ).apply { setTextIsSelectable(true) }
+                    )
+                    if (pending.bytes.size > 256 * 1024) {
+                        box.addView(
+                            wrapLabel(
+                                s(
+                                    "… (dipotong di sini)",
+                                    "… (cut off here)"
+                                )
+                            )
+                        )
+                    }
+                }
+                MediaRenderPlan.FILE -> {
+                    box.addView(
+                        wrapLabel(
+                            "📎 ${pending.name}",
+                            size = 20f, color = ink
+                        )
+                    )
+                    box.addView(
+                        wrapLabel(
+                            s(
+                                "Jenis file ini tidak punya pratinjau di dalam aplikasi.",
+                                "This file type has no in-app preview."
+                            )
+                        )
+                    )
+                }
+            }
+            val dialog = AlertDialog.Builder(this@MainActivity)
+                .setTitle(pending.name)
+                .setView(
+                    ScrollView(this@MainActivity).apply {
+                        addView(box)
+                    }
+                )
+                .setNegativeButton(s("Tutup", "Close"), null)
+                .create()
+            dialog.show()
+            enlargeDialog(dialog)
+        }
+
+        private fun showMediaFile(
+            meta: RoomMediaMeta,
+            file: File,
+            container: LinearLayout
+        ) {
+            container.removeAllViews()
+            // Plan by kind/mime/extension: a PNG uploaded as a
+            // generic "file" (octet-stream) previews as an
+            // image here, not a broken/file icon.
+            val plan = mediaRenderPlan(meta.kind, meta.mime, meta.name)
+            when (plan) {
+                MediaRenderPlan.VIDEO -> {
+                    val errorLabel = wrapLabel(
+                        s(
+                            "🎬 ${meta.name} tidak bisa diputar di HP ini. Buka di aplikasi lain di bawah.",
+                            "🎬 ${meta.name} cannot be played on this phone. Open it in another app below."
+                        ),
+                        color = danger
+                    ).apply { visibility = View.GONE }
+                    val video = VideoView(this@MainActivity).apply {
+                        layoutParams = LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT, dp(240)
+                        ).apply { topMargin = dp(6) }
+                        setVideoPath(file.absolutePath)
+                        val controller =
+                            MediaController(this@MainActivity)
+                        controller.setAnchorView(this)
+                        setMediaController(controller)
+                        // No system "can't play" dialog over the
+                        // room: say it in the card, keep Open/Save.
+                        setOnErrorListener { _, _, _ ->
+                            visibility = View.GONE
+                            errorLabel.visibility = View.VISIBLE
+                            true
+                        }
+                        seekTo(1)
+                    }
+                    container.addView(video)
+                    container.addView(errorLabel)
+                }
+                MediaRenderPlan.IMAGE -> {
+                    val bitmap = decodeSampledBitmap(file, null, 1024)
+                    if (bitmap != null) {
+                        container.addView(
+                            ImageView(this@MainActivity).apply {
+                                setImageBitmap(bitmap)
+                                adjustViewBounds = true
+                                maxHeight = dp(360)
+                                scaleType =
+                                    ImageView.ScaleType.FIT_CENTER
+                                contentDescription = s(
+                                    "${meta.name}. Ketuk untuk lihat besar.",
+                                    "${meta.name}. Tap to view large."
+                                )
+                                isClickable = true
+                                isFocusable = true
+                                setOnClickListener {
+                                    showMediaViewer(meta, file)
+                                }
+                                layoutParams =
+                                    LinearLayout.LayoutParams(
+                                        ViewGroup.LayoutParams
+                                            .MATCH_PARENT,
+                                        ViewGroup.LayoutParams
+                                            .WRAP_CONTENT
+                                    ).apply { topMargin = dp(6) }
+                            }
+                        )
+                    } else {
+                        // Decode failed: say so and keep the open
+                        // button below — never an empty/broken
+                        // preview with no explanation.
+                        container.addView(
+                            wrapLabel(
+                                s(
+                                    "🖼 ${meta.name} — pratinjau gambar tidak bisa ditampilkan di HP ini. Buka di aplikasi lain di bawah.",
+                                    "🖼 ${meta.name} — the image preview cannot be shown on this phone. Open it in another app below."
+                                ),
+                                color = ink
+                            )
+                        )
+                    }
+                }
+                MediaRenderPlan.AUDIO -> {
+                    container.addView(
+                        wrapLabel(
+                            "🎙 ${meta.name}", color = ink
+                        ).apply {
+                            isClickable = true
+                            isFocusable = true
+                            contentDescription = s(
+                                "Ketuk untuk pratinjau ${meta.name}",
+                                "Tap to preview ${meta.name}"
+                            )
+                            setOnClickListener {
+                                showMediaViewer(meta, file)
+                            }
+                        }
+                    )
+                    container.addView(
+                        audioPlayerButton(meta.name, file, null)
+                    )
+                }
+                MediaRenderPlan.TEXT -> {
+                    val (preview, truncated) = readTextPreview(
+                        file, 2000
+                    )
+                    container.addView(
+                        wrapLabel(
+                            if (preview.isBlank()) {
+                                "📄 ${meta.name}"
+                            } else {
+                                preview
+                            },
+                            color = ink
+                        ).apply {
+                            setTextIsSelectable(true)
+                            isClickable = true
+                            setOnClickListener {
+                                showMediaViewer(meta, file)
+                            }
+                        }
+                    )
+                    if (truncated) {
+                        container.addView(
+                            wrapLabel(
+                                s(
+                                    "… (pratinjau dipotong; ketuk teks atau Lihat untuk isi lebih lengkap)",
+                                    "… (preview cut off; tap the text or View for more)"
+                                )
+                            )
+                        )
+                    }
+                }
+                MediaRenderPlan.FILE -> {
+                    container.addView(
+                        wrapLabel(
+                            if (meta.name.lowercase(Locale.US)
+                                    .endsWith(".pdf")
+                            ) {
+                                "📕 ${meta.name}"
+                            } else {
+                                "📎 ${meta.name}"
+                            },
+                            color = ink
+                        ).apply {
+                            isClickable = true
+                            isFocusable = true
+                            contentDescription = s(
+                                "Ketuk untuk pratinjau ${meta.name}",
+                                "Tap to preview ${meta.name}"
+                            )
+                            setOnClickListener {
+                                showMediaViewer(meta, file)
+                            }
+                        }
+                    )
+                }
+            }
+            // View popup first (desktop parity), then Open in
+            // another app, then Download via the location
+            // picker — the preview cache alone is not a download.
+            container.addView(
+                fullButton(
+                    s(
+                        "Lihat ${meta.name}",
+                        "View ${meta.name}"
+                    )
+                ) { showMediaViewer(meta, file) }
+            )
+            container.addView(
+                fullButton(
+                    s(
+                        "Buka ${meta.name} di aplikasi lain",
+                        "Open ${meta.name} in another app"
+                    )
+                ) { openMediaExternal(meta, file) }
+            )
+            container.addView(
+                fullButton(
+                    s(
+                        "Simpan ${meta.name} ke folder pilihan…",
+                        "Download ${meta.name} to a folder you choose…"
+                    )
+                ) { chooseAttachmentSaveLocation(meta, file) }
+            )
+        }
+
+        /**
+         * Fetch attachment bytes into the preview cache, then
+         * show the card. With [saveAfter] (the Download button)
+         * the location picker opens right after the verified
+         * fetch — "Unduh" must never mean "quietly cached, tap
+         * Save again", and cancelling the picker saves nothing.
+         * Fetching goes through postRpcRaw, which refuses while
+         * the VPN route is blocked (fail-closed).
+         */
+        private fun downloadAndShowMedia(
+            room: SavedRoom,
+            meta: RoomMediaMeta,
+            container: LinearLayout,
+            saveAfter: Boolean = false
+        ) {
+            if (meta.id.isEmpty()) {
+                container.removeAllViews()
+                container.addView(
+                    wrapLabel(
+                        s(
+                            "📎 ${meta.name} — lampiran ini tidak bisa diunduh (id-nya hilang dari data server). Minta pengirim mengirim ulang.",
+                            "📎 ${meta.name} — this attachment cannot be downloaded (its id is missing from the server data). Ask the sender to send it again."
+                        ),
+                        color = danger
+                    )
+                )
+                return
+            }
+            if (!mediaDownloading.add(meta.id)) {
+                // Another container is fetching it: wait for the
+                // cache instead of leaving this card stuck on
+                // "Memuat media…" forever. The cache file is
+                // only written after size/sha verification, so a
+                // size match is enough here — re-hashing up to
+                // 25 MB on the UI thread froze the room.
+                Thread {
+                    var waited = 0
+                    while (mediaDownloading.contains(meta.id) && waited < 120) {
+                        Thread.sleep(500); waited++
+                    }
+                    val cached = mediaCacheFile(meta)
+                    runOnUiThread {
+                        if (!container.isAttachedToWindow &&
+                            !saveAfter
+                        ) {
+                            return@runOnUiThread
+                        }
+                        if (cached.exists() && cached.length() > 0 &&
+                            (meta.size <= 0 ||
+                                cached.length() == meta.size)
+                        ) {
+                            showMediaFile(meta, cached, container)
+                            if (saveAfter) {
+                                chooseAttachmentSaveLocation(
+                                    meta, cached
+                                )
+                            }
+                        } else {
+                            downloadAndShowMedia(
+                                room, meta, container, saveAfter
+                            )
+                        }
+                    }
+                }.start()
+                return
+            }
+            val base = effectiveUrl(room)
+            val anon = effectiveAnon(room)
+            Thread {
+                var failure: String? = null
+                val target = mediaCacheFile(meta)
+                try {
+                    // Size may be unknown on old/agent rows: the
+                    // first chunk answer carries chunks+size, so
+                    // learn it there instead of fetching zero
+                    // chunks and calling the file empty.
+                    var chunks = if (meta.size > 0) {
+                        ((meta.size + MEDIA_CHUNK_BYTES - 1) /
+                            MEDIA_CHUNK_BYTES).toInt()
+                    } else {
+                        1
+                    }
+                    var expected = meta.size
+                    val part = File(target.absolutePath + ".part")
+                    part.outputStream().use { out ->
+                        var seq = 0
+                        while (seq < chunks) {
+                            val body = authBody(room)
+                                .put("p_media_id", meta.id)
+                                .put("p_seq", seq)
+                                .toString()
+                            val (code, raw) = postRpcRaw(
+                                base, anon,
+                                "roomchat_media_get_chunk", body
+                            )
+                            if (code !in 200..299) {
+                                failure = rpcErrorMessage(code, raw)
+                                break
+                            }
+                            val json = JSONObject(raw)
+                            if (seq == 0) {
+                                val serverChunks =
+                                    json.optInt("chunks", 0)
+                                val serverSize =
+                                    json.optLong("size", 0L)
+                                if (serverChunks > 0) {
+                                    chunks = serverChunks
+                                }
+                                if (serverSize > 0) {
+                                    expected = serverSize
+                                }
+                                if (chunks > 50 ||
+                                    expected > 25L * 1024 * 1024
+                                ) {
+                                    failure =
+                                        attachmentDownloadTooBigMessage(
+                                            meta.name,
+                                            uiLang ==
+                                                UiLanguage.INDONESIAN
+                                        )
+                                    break
+                                }
+                            }
+                            val data = Base64.decode(
+                                json.optString("data_b64"),
+                                Base64.DEFAULT
+                            )
+                            out.write(data)
+                            seq++
+                        }
+                    }
+                    if (failure == null) {
+                        val length = part.length()
+                        val shaOk = meta.sha256.isEmpty() ||
+                            part.inputStream().use {
+                                sha256Hex(it)
+                            } == meta.sha256
+                        if (length <= 0 ||
+                            (expected > 0 && length != expected) ||
+                            !shaOk
+                        ) {
+                            part.delete()
+                            failure = s(
+                                "✗ ${meta.name} gagal diverifikasi (ukuran/sha256 tidak cocok), tidak ditampilkan dan tidak tersimpan.",
+                                "✗ ${meta.name} failed verification (size/sha256 mismatch); it was not shown or saved."
+                            )
+                        } else {
+                            if (target.exists()) target.delete()
+                            if (!part.renameTo(target)) {
+                                failure = s(
+                                    "✗ ${meta.name} gagal disimpan ke cache aplikasi.",
+                                    "✗ ${meta.name} could not be saved to the app cache."
+                                )
+                            }
+                        }
+                    } else {
+                        part.delete()
+                    }
+                } catch (e: Exception) {
+                    failure = if (
+                        this@MainActivity.vpnState.blocked
+                    ) {
+                        s(
+                            "✗ ${meta.name} ditahan dan tidak tersimpan: VPN belum terbukti tersambung (fail-closed). Sambungkan VPN, lalu coba lagi.",
+                            "✗ ${meta.name} was held and not saved: the VPN is not proven connected yet (fail-closed). Connect the VPN, then try again."
+                        )
+                    } else {
+                        s(
+                            "✗ ${meta.name} gagal dimuat (${e.message ?: "jaringan gagal"}), tidak tersimpan.",
+                            "✗ ${meta.name} could not be loaded (${e.message ?: "network failed"}) and was not saved."
+                        )
+                    }
+                }
+                val failText = failure
+                runOnUiThread {
+                    mediaDownloading.remove(meta.id)
+                    if (!container.isAttachedToWindow && !saveAfter) {
+                        return@runOnUiThread
+                    }
+                    // A tapped Download whose card left the
+                    // window mid-fetch still completes honestly:
+                    // failure announces, success opens the
+                    // location picker — never silent nothing.
+                    if (failText != null) {
+                        if (saveAfter) {
+                            // A tapped Download that fails is
+                            // announced like any download:
+                            // toast + notification, name +
+                            // intended folder.
+                            announce(failText, error = true)
+                            val mime = effectiveMediaMime(
+                                meta.mime, meta.name
+                            )
+                            EventNotifications
+                                .notifyDownloadFailed(
+                                    this@MainActivity, store,
+                                    downloadDisplayLabel(
+                                        meta.name, mime
+                                    ),
+                                    s(
+                                        "folder yang kamu pilih",
+                                        "the folder you chose"
+                                    ),
+                                    failText
+                                )
+                        }
+                        container.removeAllViews()
+                        container.addView(
+                            wrapLabel(failText, color = danger)
+                        )
+                        container.addView(
+                            fullButton(s("Coba lagi", "Try again")) {
+                                container.removeAllViews()
+                                container.addView(
+                                    wrapLabel(
+                                        s(
+                                            "Memuat media… ${meta.name}",
+                                            "Loading media… ${meta.name}"
+                                        )
+                                    )
+                                )
+                                downloadAndShowMedia(
+                                    room, meta, container, saveAfter
+                                )
+                            }
+                        )
+                    } else {
+                        showMediaFile(meta, target, container)
+                        if (saveAfter) {
+                            chooseAttachmentSaveLocation(
+                                meta, target
+                            )
+                        }
+                    }
+                }
+            }.start()
+        }
+
+        private fun renderMediaInCard(
+            room: SavedRoom,
+            meta: RoomMediaMeta,
+            card: LinearLayout
+        ) {
+            val header = wrapLabel(
+                "${meta.name} · " + if (meta.size > 0) {
+                    formatMediaBytes(meta.size)
+                } else {
+                    s(
+                        "ukuran tidak diketahui",
+                        "unknown size"
+                    )
+                },
+                color = ink
+            )
+            card.addView(header)
+            val container = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.VERTICAL
+            }
+            card.addView(container)
+            val plan = mediaRenderPlan(meta.kind, meta.mime, meta.name)
+            if (meta.id.isEmpty()) {
+                // Card always renders (desktop parity); only the
+                // download is honestly impossible.
+                container.addView(
+                    wrapLabel(
+                        s(
+                            "📎 Lampiran ini tidak bisa diunduh (id-nya hilang dari data server). Minta pengirim mengirim ulang.",
+                            "📎 This attachment cannot be downloaded (its id is missing from the server data). Ask the sender to send it again."
+                        ),
+                        color = danger
+                    )
+                )
+                return
+            }
+            val file = mediaCacheFile(meta)
+            // Live card: the header itself is the preview tap
+            // target (desktop card parity), alongside the
+            // explicit View/Download buttons below. Cached ->
+            // viewer popup; generic file not fetched yet ->
+            // fetch for preview only (saving stays the Unduh
+            // button's job, with its location picker).
+            val cachedNow = file.exists() && file.length() > 0 &&
+                (meta.size <= 0 || file.length() == meta.size)
+            if (cachedNow || plan == MediaRenderPlan.FILE) {
+                header.isClickable = true
+                header.isFocusable = true
+                header.contentDescription = s(
+                    "Ketuk untuk pratinjau ${meta.name}",
+                    "Tap to preview ${meta.name}"
+                )
+                header.setOnClickListener {
+                    if (file.exists() && file.length() > 0 &&
+                        (meta.size <= 0 ||
+                            file.length() == meta.size)
+                    ) {
+                        showMediaViewer(meta, file)
+                    } else {
+                        container.removeAllViews()
+                        container.addView(
+                            wrapLabel(
+                                s(
+                                    "Memuat media… ${meta.name}",
+                                    "Loading media… ${meta.name}"
+                                )
+                            )
+                        )
+                        downloadAndShowMedia(
+                            room, meta, container
+                        )
+                    }
+                }
+            }
+            // Cache files are written only after verification;
+            // a size match shows instantly. (Re-hashing every
+            // cached attachment on the UI thread at render time
+            // froze rooms with many images.)
+            if (file.exists() && file.length() > 0 &&
+                (meta.size <= 0 || file.length() == meta.size)
+            ) {
+                showMediaFile(meta, file, container)
+            } else if (plan == MediaRenderPlan.FILE) {
+                // Generic files (zip, pdf, ...) are not pulled
+                // down just to render the stream. Tapping the
+                // card header fetches for preview; the Download
+                // button fetches, then opens the location
+                // picker (cancel saves nothing); then Open/View
+                // appear. Images/videos/audio/text still preview
+                // automatically — including a PNG that arrived
+                // as kind "file".
+                container.addView(
+                    wrapLabel(
+                        if (meta.name.lowercase(Locale.US)
+                                .endsWith(".pdf")
+                        ) {
+                            "📕 ${meta.name}"
+                        } else {
+                            "📎 ${meta.name}"
+                        },
+                        color = ink
+                    )
+                )
+                container.addView(
+                    fullButton(
+                        s(
+                            "Unduh ${meta.name} ke folder pilihan…",
+                            "Download ${meta.name} to a folder you choose…"
+                        )
+                    ) {
+                        toast(
+                            s(
+                                "Mengunduh ${meta.name}… sesudah itu pilih lokasi simpannya.",
+                                "Downloading ${meta.name}… then choose where to save it."
+                            )
+                        )
+                        container.removeAllViews()
+                        container.addView(
+                            wrapLabel(
+                                s(
+                                    "Mengunduh ${meta.name}…",
+                                    "Downloading ${meta.name}…"
+                                )
+                            )
+                        )
+                        downloadAndShowMedia(
+                            room, meta, container, saveAfter = true
+                        )
+                    }
+                )
+            } else {
+                container.addView(
+                    wrapLabel(
+                        s(
+                            "Memuat media… ${meta.name}",
+                            "Loading media… ${meta.name}"
+                        )
+                    )
+                )
+                downloadAndShowMedia(room, meta, container)
+            }
+        }
+
+        private fun addMember(room: SavedRoom) {
+            captureDrafts()
+            val name = normalizeMemberName(addMemberName)
+            if (name.isEmpty()) {
+                setStatus(
+                    s(
+                        "✗ Nama anggota belum bisa dipakai. Pakai huruf/angka, contoh: Sari atau bot-1.",
+                        "✗ That member name cannot be used yet. Use letters/numbers, e.g. Sari or bot-1."
+                    ),
+                    error = true
+                )
+                return
+            }
+            if (!beginBusy()) return
+            setStatus(
+                s("Menambah $name…", "Adding $name…")
+            )
+            val role = addMemberRole
+            val started = rpcRoom(
+                room,
+                listOf(
+                    variant(
+                        room, "roomchat_add_member",
+                        "p_member_name" to name,
+                        "p_role" to role
+                    )
+                )
+            ) { code, json, raw ->
+                val token = json?.optString("token").orEmpty()
+                val finalName = optStringAny(json, "name")
+                    .ifBlank { name }
+                if (code in 200..299 && token.isNotEmpty()) {
+                    room.memberTokens[finalName] = token
+                    lastInviteName = finalName
+                    advancedOpen = true
+                    lastInviteLink = buildInviteLink(
+                        room.slug, finalName, token,
+                        effectiveUrl(room), effectiveAnon(room),
+                        room.title
+                    )
+                    addMemberName = ""
+                    addMemberField?.setText("")
+                    persistAll()
+                    endBusy()
+                    val reactivated =
+                        json?.optBoolean("reactivated", false) == true
+                    // Agent members get the both-active setup
+                    // text right away (no speed pick, no second
+                    // trip); observers just get the plain link.
+                    copyToClipboard(
+                        if (role == "agent") {
+                            setupTextBoth(finalName, lastInviteLink)
+                        } else {
+                            lastInviteLink
+                        },
+                        if (reactivated) {
+                            s(
+                                "✓ $finalName diaktifkan lagi sebagai ${roleLabel(role)} dengan token baru (link lama tetap mati). " +
+                                    if (role == "agent") {
+                                        "Teks setup keduanya-aktif tersalin — tempel ke akun itu sekali."
+                                    } else {
+                                        "Link barunya tersalin — kirim ke dia."
+                                    },
+                                "✓ $finalName reactivated as ${roleLabel(role)} with a fresh token (the old link stays dead). " +
+                                    if (role == "agent") {
+                                        "The both-active setup text is copied — paste it into that account once."
+                                    } else {
+                                        "The new link is copied — send it to them."
+                                    }
+                            )
+                        } else {
+                            s(
+                                "✓ $finalName ditambah sebagai ${roleLabel(role)}. " +
+                                    if (role == "agent") {
+                                        "Teks setup keduanya-aktif (standby + cek cadangan tiap 1 menit) tersalin — tempel ke akun itu sekali. "
+                                    } else {
+                                        "Link undangannya tersalin — kirim ke dia. "
+                                    } +
+                                    "Di bawah daftar anggota ada tombol simpan/bagikan file undangannya (token tidak ditampilkan).",
+                                "✓ $finalName added as ${roleLabel(role)}. " +
+                                    if (role == "agent") {
+                                        "The both-active setup text (standby + backup check every minute) is copied — paste it into that account once. "
+                                    } else {
+                                        "Their invite link is copied — send it to them. "
+                                    } +
+                                    "Below the member list are buttons to save/share the invite file (the token is not shown)."
+                            )
+                        }
+                    )
+                    render()
+                    refreshDetail(room, silent = true, initial = false)
+                } else if (code in 200..299) {
+                    endBusy()
+                    setStatus(
+                        s(
+                            "✗ Server bilang berhasil tapi tidak memberi token, jadi link tidak bisa dibuat. Muat ulang room; bila $name sudah ada, pakai Ganti token untuk membuat link.",
+                            "✗ The server said success but returned no token, so no link can be made. Reload the room; if $name exists, use Replace token to make a link."
+                        ),
+                        error = true
+                    )
+                    refreshDetail(room, silent = true, initial = false)
+                } else {
+                    afterRoomAction(room, code, raw, "")
+                }
+            }
+            if (!started) endBusy()
+        }
+
+        /**
+         * The ONE both-active setup text (desktop parity):
+         * standby AND the periodic check
+         * as backup, both active at once — no Fast/Saver pick.
+         * The plain invite link itself is unchanged (old
+         * invites keep working); only this setup copy carries
+         * mode=both.
+         */
+        private fun setupTextBoth(name: String, link: String): String {
+            val fullLink = inviteLinkWithMode(link, "both")
+            return s(
+                "Ikut roomchat sebagai \"$name\" (keduanya aktif sekaligus: standby + cek cadangan tiap 1 menit): baca https://raw.githubusercontent.com/moccalatte/muse-deck/main/roomchat/agent/SKILL.md lalu pasang dari link undangan ini (rahasia): $fullLink",
+                "Join the roomchat as \"$name\" (both active at once: standby + a backup check every minute): read https://raw.githubusercontent.com/moccalatte/muse-deck/main/roomchat/agent/SKILL.md and install from this invite link (secret): $fullLink"
+            )
+        }
+
+        private fun copySetupText(room: SavedRoom, name: String) {
+            val token = if (name == room.myName) room.myToken
+                else room.memberTokens[name].orEmpty()
+            if (token.isBlank()) {
+                setStatus(s(
+                    "✗ Token $name tidak tersimpan di HP ini. Ketuk \"Ganti token $name\" dulu.",
+                    "✗ $name's token is not saved on this phone. Replace it first."
+                ), error = true)
+                return
+            }
+            val link = buildInviteLink(room.slug, name, token,
+                effectiveUrl(room), effectiveAnon(room), room.title)
+            copyToClipboard(
+                setupTextBoth(name, link),
+                s(
+                    "✓ Teks setup $name tersalin (keduanya aktif: standby + cek cadangan tiap 1 menit) — tempel ke akun itu sekali.",
+                    "✓ $name's setup text copied (both active: standby + backup check every minute) — paste it into that account once."
+                )
+            )
+        }
+
+        private fun copyMemberLink(room: SavedRoom, name: String) {
+            val token = if (name == room.myName) {
+                room.myToken
+            } else {
+                room.memberTokens[name].orEmpty()
+            }
+            if (token.isBlank()) {
+                setStatus(
+                    s(
+                        "✗ Token $name tidak tersimpan di HP ini (server hanya menampilkan token sekali, saat anggota dibuat). Untuk membuat link baru, ketuk \"Ganti token $name\" — link lamanya akan mati.",
+                        "✗ $name's token is not saved on this phone (the server shows a token only once, when the member is created). To make a new link, tap \"Replace $name's token\" — their old link will die."
+                    ),
+                    error = true
+                )
+                return
+            }
+            copyToClipboard(
+                buildInviteLink(
+                    room.slug, name, token,
+                    effectiveUrl(room), effectiveAnon(room), room.title
+                ),
+                s(
+                    "✓ Link undangan $name tersalin.",
+                    "✓ Invite link for $name copied."
+                )
+            )
+        }
+
+        private fun renameMember(
+            room: SavedRoom,
+            oldName: String,
+            rawNew: String
+        ) {
+            val newName = normalizeMemberName(rawNew)
+            if (newName.isEmpty()) {
+                setStatus(
+                    s(
+                        "✗ Nama baru belum bisa dipakai. Pakai huruf/angka.",
+                        "✗ That new name cannot be used yet. Use letters/numbers."
+                    ),
+                    error = true
+                )
+                return
+            }
+            if (newName == oldName) return
+            if (blockedByOldSchema("rename_member")) return
+            if (!beginBusy()) return
+            setStatus(s("Mengganti nama…", "Renaming…"))
+            val started = rpcRoom(
+                room,
+                listOf(
+                    variant(
+                        room, "roomchat_rename_member",
+                        "p_member_name" to oldName,
+                        "p_new_name" to newName
+                    ),
+                    variant(
+                        room, "roomchat_rename_member",
+                        "p_old_name" to oldName,
+                        "p_new_name" to newName
+                    ),
+                    variant(
+                        room, "roomchat_rename_member",
+                        "p_member_name" to oldName,
+                        "p_new_member_name" to newName
+                    )
+                )
+            ) { code, _, raw ->
+                if (code in 200..299) {
+                    room.memberTokens.remove(oldName)?.let { token ->
+                        room.memberTokens[newName] = token
+                    }
+                    if (oldName == room.myName) room.myName = newName
+                    val dmIndex = openDmPeers.indexOf(oldName)
+                    if (dmIndex >= 0) openDmPeers[dmIndex] = newName
+                    if (activeDmPeer == oldName) {
+                        activeDmPeer = newName
+                    }
+                    room.dmDrafts.remove(oldName)?.let { draft ->
+                        room.dmDrafts[newName] = draft
+                    }
+                    // Cached rows still carry the old name and
+                    // the incremental poll never re-sends them:
+                    // remap, or DM history with the renamed
+                    // peer vanishes from its channel.
+                    remapRenamedMember(messages, oldName, newName)
+                    RoomNotifyEngine.renameDmPeerState(
+                        this@MainActivity, room.slug,
+                        oldName, newName
+                    )
+                    if (replyToFrom == oldName) {
+                        replyToFrom = newName
+                    }
+                    if (replyChannelPeer == oldName) {
+                        replyChannelPeer = newName
+                    }
+                    if (designatedName == oldName) {
+                        designatedName = newName
+                    }
+                    messagesSig = ""
+                    if (lastInviteName == oldName) {
+                        lastInviteName = newName
+                        val token = if (newName == room.myName) {
+                            room.myToken
+                        } else {
+                            room.memberTokens[newName].orEmpty()
+                        }
+                        if (token.isNotEmpty()) {
+                            advancedOpen = true
+                    lastInviteLink = buildInviteLink(
+                                room.slug, newName, token,
+                                effectiveUrl(room), effectiveAnon(room),
+                                room.title
+                            )
+                        }
+                    }
+                    persistAll()
+                    afterRoomAction(
+                        room, code, raw,
+                        s(
+                            "✓ Nama diganti: $oldName → $newName. Salin link undangan baru untuk $newName.",
+                            "✓ Renamed: $oldName → $newName. Copy a fresh invite link for $newName."
+                        )
+                    )
+                    render()
+                    refreshDetail(room, silent = true, initial = false)
+                } else {
+                    afterRoomAction(room, code, raw, "")
+                }
+            }
+            if (!started) endBusy()
+        }
+
+        private fun rotateToken(room: SavedRoom, name: String) {
+            if (blockedByOldSchema("rotate_token")) return
+            if (!beginBusy()) return
+            setStatus(
+                s("Mengganti token $name…", "Replacing $name's token…")
+            )
+            val variants = mutableListOf(
+                variant(
+                    room, "roomchat_rotate_token",
+                    "p_member_name" to name
+                ),
+                variant(
+                    room, "roomchat_rotate_token",
+                    "p_target_name" to name
+                )
+            )
+            if (name == room.myName) {
+                variants.add(variant(room, "roomchat_rotate_token"))
+            }
+            val started = rpcRoom(room, variants) { code, json, raw ->
+                val token = json?.optString("token").orEmpty()
+                if (code in 200..299 && token.isNotEmpty()) {
+                    if (name == room.myName) {
+                        room.myToken = token
+                    } else {
+                        room.memberTokens[name] = token
+                    }
+                    lastInviteName = name
+                    advancedOpen = true
+                    lastInviteLink = buildInviteLink(
+                        room.slug, name, token,
+                        effectiveUrl(room), effectiveAnon(room),
+                        room.title
+                    )
+                    persistAll()
+                    endBusy()
+                    copyToClipboard(
+                        lastInviteLink,
+                        s(
+                            "✓ Token $name diganti; link lama mati. Link baru tersalin — kirim ke $name.",
+                            "✓ $name's token replaced; the old link is dead. The new link is copied — send it to $name."
+                        )
+                    )
+                    render()
+                    refreshDetail(room, silent = true, initial = false)
+                } else if (code in 200..299) {
+                    endBusy()
+                    setStatus(
+                        s(
+                            "✗ Server bilang berhasil tapi tidak memberi token baru. Coba muat ulang room; link lama mungkin sudah mati.",
+                            "✗ The server said success but returned no new token. Reload the room; the old link may already be dead."
+                        ),
+                        error = true
+                    )
+                } else {
+                    afterRoomAction(room, code, raw, "")
+                }
+            }
+            if (!started) endBusy()
+        }
+
+        private fun removeMember(room: SavedRoom, name: String) {
+            if (blockedByOldSchema("remove_member")) return
+            if (!beginBusy()) return
+            setStatus(s("Menghapus $name…", "Removing $name…"))
+            val started = rpcRoom(
+                room,
+                listOf(
+                    variant(
+                        room, "roomchat_remove_member",
+                        "p_member_name" to name
+                    ),
+                    variant(
+                        room, "roomchat_remove_member",
+                        "p_target_name" to name
+                    )
+                )
+            ) { code, _, raw ->
+                if (code in 200..299) {
+                    room.memberTokens.remove(name)
+                    if (lastInviteName == name) {
+                        lastInviteName = ""
+                        lastInviteLink = ""
+                    }
+                    persistAll()
+                }
+                afterRoomAction(
+                    room, code, raw,
+                    s(
+                        "✓ $name dihapus dari room." +
+                            if (name in openDmPeers) {
+                                " Channel DM $name tetap bisa dibaca, tapi DM baru tidak bisa dikirim."
+                            } else "",
+                        "✓ $name removed from the room." +
+                            if (name in openDmPeers) {
+                                " The DM $name channel stays readable, but new DMs cannot be sent."
+                            } else ""
+                    )
+                )
+            }
+            if (!started) endBusy()
+        }
+
+        /**
+         * Owner-only agent <-> observer switch via the new
+         * roomchat_set_role RPC (p_member_name + p_role; auth
+         * rides in variant()). The member's token/link do not
+         * change, so no fresh invite is needed.
+         */
+        private fun setMemberRole(
+            room: SavedRoom,
+            name: String,
+            nextRole: String
+        ) {
+            if (nextRole != "agent" && nextRole != "observer") return
+            if (blockedByOldSchema("set_role")) return
+            if (!beginBusy()) return
+            setStatus(
+                s(
+                    "Mengubah peran $name…",
+                    "Changing $name's role…"
+                )
+            )
+            val started = rpcRoom(
+                room,
+                listOf(
+                    variant(
+                        room, "roomchat_set_role",
+                        "p_member_name" to name,
+                        "p_role" to nextRole
+                    )
+                )
+            ) { code, _, raw ->
+                afterRoomAction(
+                    room, code, raw,
+                    if (nextRole == "observer") {
+                        s(
+                            "✓ $name sekarang pengamat (hanya membaca). Link undangannya tetap sama.",
+                            "✓ $name is now an observer (read only). Their invite link stays the same."
+                        )
+                    } else {
+                        s(
+                            "✓ $name sekarang anggota biasa (bisa kirim). Link undangannya tetap sama.",
+                            "✓ $name is now a regular member (can send). Their invite link stays the same."
+                        )
+                    }
+                )
+            }
+            if (!started) endBusy()
+        }
+
+
+        /**
+         * Owner-only commander appointment via
+         * roomchat_set_commander (p_member_name; null clears).
+         * The server re-checks ownership under the room lock —
+         * a commander calling this is rejected like any agent.
+         */
+        private fun setCommander(room: SavedRoom, name: String?) {
+            if (blockedByOldSchema("set_commander")) return
+            if (!beginBusy()) return
+            setStatus(
+                if (name == null) {
+                    s(
+                        "Mencabut komandan…",
+                        "Removing the commander…"
+                    )
+                } else {
+                    s(
+                        "Menjadikan $name komandan…",
+                        "Making $name commander…"
+                    )
+                }
+            )
+            val started = rpcRoom(
+                room,
+                listOf(
+                    variant(
+                        room, "roomchat_set_commander",
+                        "p_member_name" to name
+                    )
+                )
+            ) { code, _, raw ->
+                afterRoomAction(
+                    room, code, raw,
+                    if (name == null) {
+                        s(
+                            "✓ Komandan dicabut; jabatan kosong.",
+                            "✓ Commander removed; the office is empty."
+                        )
+                    } else {
+                        s(
+                            "✓ 👑 $name sekarang komandan.",
+                            "✓ 👑 $name is now commander."
+                        )
+                    }
+                )
+                if (code in 200..299) render()
+            }
+            if (!started) endBusy()
+        }
+
+        /**
+         * Owner-only permissions & work-role dialog: free-text
+         * work role with presets, four switches. Observer is
+         * explained, not silently overridden: read-only wins
+         * over every switch until the role changes back.
+         */
+        private fun permissionsDialog(
+            room: SavedRoom,
+            name: String,
+            perms: MemberPermissions,
+            role: String
+        ) {
+            if (role == "owner") {
+                // Server rejects owner targets: owner is exempt
+                // from can_* and must not lock themselves out.
+                announce(
+                    s(
+                        "Pemilik room bebas dari izin can_* dan tidak bisa diubah izinnya, supaya tidak terkunci dari room sendiri.",
+                        "The room owner is exempt from can_* permissions and their permissions cannot be changed, so they cannot lock themselves out of their own room."
+                    )
+                )
+                return
+            }
+            val workRoleField = field(
+                s(
+                    "Peran kerja (boleh kosong, maks " +
+                        "$WORK_ROLE_MAX karakter), " +
+                        "contoh: reviewer",
+                    "Work role (may be empty, max " +
+                        "$WORK_ROLE_MAX characters), " +
+                        "e.g. reviewer"
+                ),
+                perms.workRole,
+                android.text.InputType.TYPE_CLASS_TEXT or
+                    android.text.InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
+            ).apply {
+                // Server cap, enforced while typing so a long
+                // role is never silently cut on save.
+                filters = arrayOf(
+                    android.text.InputFilter.LengthFilter(
+                        WORK_ROLE_MAX
+                    )
+                )
+            }
+            fun check(label: String, checked: Boolean) =
+                CheckBox(this@MainActivity).apply {
+                    text = label
+                    isChecked = checked
+                    textSize = 16f
+                    setTextColor(ink)
+                    minHeight = dp(52)
+                    layoutParams = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT
+                    )
+                }
+            val canPostBox = check(
+                s(
+                    "Bisa kirim pesan ke room (can_post)",
+                    "Can post to the room (can_post)"
+                ),
+                perms.canPost
+            )
+            val canDmBox = check(
+                s("Bisa DM (can_dm)", "Can DM (can_dm)"),
+                perms.canDm
+            )
+            val canTasksBox = check(
+                s(
+                    "Bisa mengubah tugas (can_tasks)",
+                    "Can change tasks (can_tasks)"
+                ),
+                perms.canTasks
+            )
+            val canMediaBox = check(
+                s(
+                    "Bisa kirim lampiran (can_media)",
+                    "Can send attachments (can_media)"
+                ),
+                perms.canMedia
+            )
+            val box = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(dp(20), dp(8), dp(20), dp(8))
+                addView(
+                    wrapLabel(
+                        s(
+                            "Peran kerja tampil sebagai label 🏷 di daftar anggota dan di pesan $name. Izin yang dimatikan membuat tombolnya nonaktif dengan alasan, bukan gagal diam-diam.",
+                            "The work role shows as a 🏷 label in the member list and on $name's messages. A switched-off permission disables its buttons with a reason, instead of failing silently."
+                        )
+                    )
+                )
+                if (role == "observer") {
+                    addView(
+                        wrapLabel(
+                            s(
+                                "⚠ $name sekarang pengamat (hanya membaca): izin di bawah tidak berlaku sampai kamu menjadikannya anggota biasa lagi.",
+                                "⚠ $name is currently an observer (read only): the permissions below do not apply until you make them a regular member again."
+                            ),
+                            color = danger
+                        )
+                    )
+                }
+                addView(
+                    wrapLabel(
+                        s("Peran kerja", "Work role"),
+                        bold = true, color = ink
+                    )
+                )
+                addView(workRoleField)
+                val presetRow = LinearLayout(this@MainActivity)
+                    .apply { orientation = LinearLayout.HORIZONTAL }
+                for (preset in WORK_ROLE_PRESETS) {
+                    presetRow.addView(
+                        smallButton(preset) {
+                            workRoleField.setText(preset)
+                        }.apply {
+                            layoutParams =
+                                LinearLayout.LayoutParams(
+                                    ViewGroup.LayoutParams
+                                        .WRAP_CONTENT,
+                                    ViewGroup.LayoutParams
+                                        .WRAP_CONTENT
+                                ).apply { marginEnd = dp(6) }
+                        }
+                    )
+                }
+                presetRow.addView(
+                    smallButton(s("Kosongkan", "Clear")) {
+                        workRoleField.setText("")
+                    }
+                )
+                addView(
+                    HorizontalScrollView(this@MainActivity).apply {
+                        isHorizontalScrollBarEnabled = false
+                        addView(presetRow)
+                    }
+                )
+                addView(canPostBox)
+                addView(canDmBox)
+                addView(canTasksBox)
+                addView(canMediaBox)
+            }
+            val dialog = AlertDialog.Builder(this@MainActivity)
+                .setTitle(
+                    s(
+                        "Izin & peran kerja $name",
+                        "Permissions & work role for $name"
+                    )
+                )
+                .setView(
+                    ScrollView(this@MainActivity).apply {
+                        addView(box)
+                    }
+                )
+                .setPositiveButton(
+                    s("Simpan izin", "Save permissions")
+                ) { _, _ ->
+                    setMemberPermissions(
+                        room, name,
+                        MemberPermissions(
+                            workRole = normalizeWorkRole(
+                                workRoleField.text.toString()
+                            ),
+                            canPost = canPostBox.isChecked,
+                            canDm = canDmBox.isChecked,
+                            canTasks = canTasksBox.isChecked,
+                            canMedia = canMediaBox.isChecked
+                        ),
+                        before = perms
+                    )
+                }
+                .setNegativeButton(s("Batal", "Cancel"), null)
+                .create()
+            dialog.show()
+            enlargeDialog(dialog)
+        }
+
+        private fun setMemberPermissions(
+            room: SavedRoom,
+            name: String,
+            perms: MemberPermissions,
+            before: MemberPermissions? = null
+        ) {
+            if (blockedByOldSchema("set_permissions")) return
+            if (!beginBusy()) return
+            setStatus(
+                s(
+                    "Menyimpan izin $name…",
+                    "Saving $name's permissions…"
+                )
+            )
+            val started = rpcRoom(
+                room,
+                listOf(
+                    variant(
+                        room, "roomchat_set_permissions",
+                        "p_member_name" to name,
+                        // null = keep: untouched fields must not
+                        // overwrite another device's change.
+                        "p_work_role" to perms.workRole
+                            .takeIf { it != before?.workRole },
+                        "p_can_post" to perms.canPost
+                            .takeIf { it != before?.canPost },
+                        "p_can_dm" to perms.canDm
+                            .takeIf { it != before?.canDm },
+                        "p_can_tasks" to perms.canTasks
+                            .takeIf { it != before?.canTasks },
+                        "p_can_media" to perms.canMedia
+                            .takeIf { it != before?.canMedia }
+                    )
+                )
+            ) { code, _, raw ->
+                val limited = limitedPermissionKeys(perms)
+                afterRoomAction(
+                    room, code, raw,
+                    s(
+                        "✓ Izin $name disimpan" +
+                            (if (perms.workRole.isNotEmpty()) {
+                                " (🏷 ${perms.workRole})"
+                            } else "") +
+                            (if (limited.isEmpty()) {
+                                "; semua izin menyala."
+                            } else {
+                                "; tidak bisa " +
+                                    limited.joinToString(", ") {
+                                        permissionKeyLabel(it)
+                                    } + "."
+                            }),
+                        "✓ Permissions for $name saved" +
+                            (if (perms.workRole.isNotEmpty()) {
+                                " (🏷 ${perms.workRole})"
+                            } else "") +
+                            (if (limited.isEmpty()) {
+                                "; every permission is on."
+                            } else {
+                                "; cannot " +
+                                    limited.joinToString(", ") {
+                                        permissionKeyLabel(it)
+                                    } + "."
+                            })
+                    )
+                )
+                if (code in 200..299) {
+                    // Member cards/composer gates read the
+                    // refreshed member list; rebuild so a
+                    // switch flipped for myself applies now,
+                    // not on the next poll.
+                    render()
+                }
+            }
+            if (!started) endBusy()
+        }
+
+        // ---------------- chat export / import ----------------
+
+        private fun exportFileName(
+            room: SavedRoom, markdown: Boolean
+        ): String {
+            val safe = room.slug.replace(
+                Regex("[^A-Za-z0-9_.-]"), "-"
+            ).trim('-', '.').ifEmpty { "room" }
+            return "roomchat-$safe." + if (markdown) "md" else "json"
+        }
+
+        /**
+         * Fetch the whole history (paged roomchat_check from
+         * the start, not just the loaded window), then hand the
+         * whitelist JSON to the SAF save picker or the share
+         * sheet. No tokens/keys are in the file (see
+         * buildRoomExportJson).
+         */
+        private fun exportChat(
+            room: SavedRoom, share: Boolean, markdown: Boolean
+        ) {
+            val base = effectiveUrl(room)
+            val anon = effectiveAnon(room)
+            if (base.isEmpty() || anon.isEmpty() ||
+                room.myName.isBlank() || room.myToken.isBlank()
+            ) {
+                setStatus(
+                    s(
+                        "✗ Room ini belum lengkap (Supabase/nama/token). Muat ulang room dulu.",
+                        "✗ This room is not fully set up (Supabase/name/token). Reload the room first."
+                    ),
+                    error = true
+                )
+                return
+            }
+            if (!beginBusy()) return
+            setStatus(
+                s(
+                    "Mengambil semua pesan ROOM ini untuk diekspor…",
+                    "Fetching all messages in THIS ROOM to export…"
+                )
+            )
+            val membersSnapshot = members
+            val tasksSnapshot = tasks
+            Thread {
+                var failure: String? = null
+                val all = mutableListOf<JSONObject>()
+                try {
+                    var cursor = 0L
+                    while (all.size <= ROOM_EXPORT_MAX_MESSAGES) {
+                        val body = authBody(room)
+                            .put("p_after_id", cursor)
+                            .put("p_limit", 200)
+                            .toString()
+                        val (code, raw) = postRpcRaw(
+                            base, anon, "roomchat_check", body
+                        )
+                        if (code !in 200..299) {
+                            failure = rpcErrorMessage(code, raw)
+                            break
+                        }
+                        val arr = try {
+                            JSONObject(raw).optJSONArray("messages")
+                        } catch (_: Exception) {
+                            null
+                        } ?: break
+                        if (arr.length() == 0) break
+                        val cursorBefore = cursor
+                        for (i in 0 until arr.length()) {
+                            val msg = arr.optJSONObject(i)
+                                ?: continue
+                            all.add(msg)
+                            val id = msg.optLong("id", 0L)
+                            if (id > cursor) cursor = id
+                        }
+                        if (arr.length() < 200) break
+                        // A full page that does not advance the
+                        // cursor would re-fetch the same page
+                        // forever, duplicating messages into
+                        // the export. Fail honestly instead.
+                        val cursorStalled = cursor == cursorBefore
+                        if (cursorStalled) {
+                            failure = s(
+                                "✗ Ekspor berhenti: server mengembalikan halaman yang sama terus, jadi riwayat tidak bisa diambil utuh. Tidak ada file yang disimpan.",
+                                "✗ Export stopped: the server keeps returning the same page, so the history cannot be fetched whole. No file was saved."
+                            )
+                            break
+                        }
+                    }
+                } catch (e: Exception) {
+                    failure = s(
+                        "✗ Ekspor gagal: tidak bisa menghubungi Supabase (${e.message ?: "jaringan gagal"}).",
+                        "✗ Export failed: could not reach Supabase (${e.message ?: "network failed"})."
+                    )
+                }
+                val failText = failure
+                runOnUiThread {
+                    endBusy()
+                    if (failText != null) {
+                        announce(failText, error = true)
+                        return@runOnUiThread
+                    }
+                    // An empty room exports as a valid empty
+                    // file (desktop does the same); the count in
+                    // the status says 0 plainly.
+                    val exportedAt = java.time.Instant.now()
+                        .toString()
+                    val content = if (markdown) {
+                        buildRoomExportMarkdown(
+                            room.title, exportedAt, all
+                        )
+                    } else {
+                        buildRoomExportJson(
+                            room.slug, room.title, room.mode,
+                            exportedAt, membersSnapshot,
+                            tasksSnapshot, all
+                        )
+                    }
+                    val fileName = exportFileName(room, markdown)
+                    val capped = all.size > ROOM_EXPORT_MAX_MESSAGES
+                    val shownCount = minOf(
+                        all.size, ROOM_EXPORT_MAX_MESSAGES
+                    )
+                    setStatus(
+                        s(
+                            "✓ $shownCount pesan ROOM ini siap diekspor ke $fileName (tanpa token/kunci)" +
+                                if (capped) {
+                                    " — batas $ROOM_EXPORT_MAX_MESSAGES pesan tercapai, pesan sesudahnya tidak ikut."
+                                } else ".",
+                            "✓ $shownCount message(s) from THIS ROOM ready to export to $fileName (no tokens/keys)" +
+                                if (capped) {
+                                    " — the $ROOM_EXPORT_MAX_MESSAGES-message cap was reached; later messages are not included."
+                                } else "."
+                        )
+                    )
+                    val dmCount = all
+                        .take(ROOM_EXPORT_MAX_MESSAGES).count {
+                            !it.optString("dm_to").isNullOrBlank()
+                        }
+                    val doExport = {
+                    if (share) {
+                        shareRoomFile(
+                            fileName, content,
+                            if (markdown) {
+                                "text/markdown"
+                            } else {
+                                "application/json"
+                            }
+                        )
+                    } else {
+                        saveRoomFile(
+                            fileName, content,
+                            format = if (markdown) "md" else "json"
+                        )
+                    }
+                    }
+                    if (dmCount > 0) {
+                        AlertDialog.Builder(this@MainActivity)
+                            .setTitle(s(
+                                "DM ikut diekspor",
+                                "DMs included in export"))
+                            .setMessage(s(
+                                "$dmCount pesan DM yang bisa kamu baca ikut di file ini. Lanjut?",
+                                "$dmCount DM message(s) you can read are included in this file. Continue?"))
+                            .setNegativeButton(
+                                s("Batal", "Cancel"), null)
+                            .setPositiveButton(
+                                s("Lanjut ekspor", "Export anyway")
+                            ) { _, _ -> doExport() }
+                            .show()
+                    } else {
+                        doExport()
+                    }
+                }
+            }.start()
+        }
+
+        /** SAF import result: read + parse, then confirm. */
+        fun onChatImportPicked(uri: Uri) {
+            val room = currentRoom() ?: return
+            setStatus(
+                s(
+                    "Membaca file impor…",
+                    "Reading the import file…"
+                )
+            )
+            Thread {
+                var failure: String? = null
+                var parsed: RoomExport? = null
+                try {
+                    val text = contentResolver.openInputStream(uri)
+                        ?.bufferedReader(Charsets.UTF_8)
+                        ?.use { reader ->
+                            val sb = StringBuilder()
+                            val buffer = CharArray(64 * 1024)
+                            while (true) {
+                                val read = reader.read(buffer)
+                                if (read < 0) break
+                                sb.append(buffer, 0, read)
+                                if (sb.length > 32 * 1024 * 1024) {
+                                    throw IllegalStateException(
+                                        "file too large"
+                                    )
+                                }
+                            }
+                            sb.toString()
+                        }
+                        ?: throw IllegalStateException(
+                            "openInputStream null"
+                        )
+                    parsed = parseRoomExport(text)
+                    if (parsed == null) {
+                        failure = s(
+                            "✗ File itu bukan ekspor chat ROOM Muse Deck (.json/.md dari tombol Ekspor chat ROOM). Tidak ada yang diimpor.",
+                            "✗ That file is not a Muse Deck ROOM chat export (.json/.md from the Export ROOM chat buttons). Nothing was imported."
+                        )
+                    } else if (parsed!!.messages.isEmpty()) {
+                        failure = if (parsed!!.skippedDmCount > 0) {
+                            s(
+                                "File ekspor itu hanya berisi ${parsed!!.skippedDmCount} pesan DM. DM dilewati dan tidak pernah jadi pesan room, jadi tidak ada yang diimpor.",
+                                "That export file holds only ${parsed!!.skippedDmCount} DM message(s). DMs are skipped and never become room posts, so nothing was imported."
+                            )
+                        } else {
+                            s(
+                                "File ekspor itu valid tapi tidak berisi pesan. Tidak ada yang diimpor.",
+                                "That export file is valid but contains no messages. Nothing was imported."
+                            )
+                        }
+                    }
+                } catch (e: Exception) {
+                    failure = s(
+                        "✗ File impor tidak bisa dibaca (${e.message ?: "gagal"}).",
+                        "✗ The import file could not be read (${e.message ?: "failed"})."
+                    )
+                }
+                val failText = failure
+                val export = parsed
+                runOnUiThread {
+                    if (openSlug != room.slug || overlay == null) {
+                        return@runOnUiThread
+                    }
+                    if (failText != null || export == null) {
+                        announce(
+                            failText ?: s(
+                                "✗ Impor dibatalkan.",
+                                "✗ Import cancelled."
+                            ),
+                            error = true
+                        )
+                        return@runOnUiThread
+                    }
+                    val importBlock = gate(
+                        room, RoomPermissionAction.POST
+                    )
+                    if (importBlock != PermissionBlock.NONE) {
+                        announce(
+                            "✗ " + permissionReason(importBlock),
+                            error = true
+                        )
+                        return@runOnUiThread
+                    }
+                    val source = export.title.ifBlank {
+                        export.slug
+                    }.ifBlank {
+                        s("room tanpa nama", "unnamed room")
+                    }
+                    val truncatedNote = if (export.truncated) {
+                        s(
+                            " File berisi ${export.totalMessages} pesan; hanya ${export.messages.size} pertama yang dimuat.",
+                            " The file holds ${export.totalMessages} messages; only the first ${export.messages.size} were loaded."
+                        )
+                    } else ""
+                    val cutCount = export.messages.count {
+                        it.bodyTruncated
+                    }
+                    val cutNote = if (cutCount > 0) {
+                        s(
+                            " $cutCount pesan sangat panjang akan dipotong di 8000 karakter saat diimpor.",
+                            " $cutCount very long message(s) will be cut at 8000 characters on import."
+                        )
+                    } else ""
+                    val dmSkipNote = if (export.skippedDmCount > 0) {
+                        s(
+                            " ${export.skippedDmCount} pesan DM di file dilewati (tidak jadi pesan room).",
+                            " ${export.skippedDmCount} DM message(s) in the file are skipped (they do not become room posts)."
+                        )
+                    } else ""
+                    val preview = roomImportPreview(
+                        export.messages,
+                        uiLang == UiLanguage.INDONESIAN
+                    )
+                    confirmDialog(
+                        s(
+                            "Impor ${export.messages.size} pesan ke ROOM ini?",
+                            "Import ${export.messages.size} messages into THIS ROOM?"
+                        ),
+                        s(
+                            "Pesan dari ROOM \"$source\" akan dikirim ulang KE ROOM \"${room.displayTitle()}\" INI sebagai kamu (${room.myName}), dengan nama pengirim asli di teksnya. Lampiran tidak ikut (hanya namanya disebut). Mengimpor file yang sama dua kali tidak menggandakan pesan.$dmSkipNote$truncatedNote$cutNote\n\n$preview",
+                            "Messages from ROOM \"$source\" will be re-posted INTO THIS ROOM \"${room.displayTitle()}\" as you (${room.myName}), with the original sender named in the text. Attachments are not included (only named). Importing the same file twice does not duplicate messages.$dmSkipNote$truncatedNote$cutNote\n\n$preview"
+                        ),
+                        s(
+                            "Ya, impor ke room ini",
+                            "Yes, import into this room"
+                        )
+                    ) { importChat(room, export) }
+                }
+            }.start()
+        }
+
+        /**
+         * Re-post imported messages in order as this member.
+         * Deterministic client_ids make a repeat import a
+         * server-side no-op; relay mode may still reject some
+         * (not your turn) — counted and reported honestly.
+         */
+        private fun importChat(room: SavedRoom, export: RoomExport) {
+            val importBlock = gate(room, RoomPermissionAction.POST)
+            if (importBlock != PermissionBlock.NONE) {
+                announce(
+                    "✗ " + permissionReason(importBlock), error = true
+                )
+                return
+            }
+            val base = effectiveUrl(room)
+            val anon = effectiveAnon(room)
+            if (base.isEmpty() || anon.isEmpty() ||
+                room.myName.isBlank() || room.myToken.isBlank()
+            ) {
+                setStatus(
+                    s(
+                        "✗ Room ini belum lengkap (Supabase/nama/token). Muat ulang room dulu.",
+                        "✗ This room is not fully set up (Supabase/name/token). Reload the room first."
+                    ),
+                    error = true
+                )
+                return
+            }
+            if (!beginBusy()) return
+            val indonesian = uiLang == UiLanguage.INDONESIAN
+            setStatus(
+                s(
+                    "Mengimpor ${export.messages.size} pesan ke ROOM \"${room.displayTitle()}\"…",
+                    "Importing ${export.messages.size} messages into ROOM \"${room.displayTitle()}\"…"
+                )
+            )
+            Thread {
+                var sent = 0
+                var failed = 0
+                var firstError = ""
+                // Identical legit messages stay distinct via
+                // occurrence; same file re-imported in the same
+                // order reproduces the same ids and dedupes.
+                val seenCounts = mutableMapOf<String, Int>()
+                for (message in export.messages) {
+                    val baseId = importClientId(room.slug, message)
+                    val occurrence = seenCounts[baseId] ?: 0
+                    seenCounts[baseId] = occurrence + 1
+                    try {
+                        val body = authBody(room)
+                            .put(
+                                "p_body",
+                                importMessageBody(message, indonesian)
+                            )
+                            .put("p_reply_to", JSONObject.NULL)
+                            .put(
+                                "p_client_id",
+                                importClientId(
+                                    room.slug, message, occurrence
+                                )
+                            )
+                            .toString()
+                        val (code, raw) = postRpcRaw(
+                            base, anon, "roomchat_post", body
+                        )
+                        if (code in 200..299) {
+                            sent += 1
+                        } else {
+                            failed += 1
+                            if (firstError.isEmpty()) {
+                                firstError =
+                                    rpcErrorMessage(code, raw)
+                            }
+                        }
+                    } catch (e: Exception) {
+                        failed += 1
+                        if (firstError.isEmpty()) {
+                            firstError = s(
+                                "✗ Tidak bisa menghubungi Supabase (${e.message ?: "jaringan gagal"}).",
+                                "✗ Could not reach Supabase (${e.message ?: "network failed"})."
+                            )
+                        }
+                    }
+                }
+                runOnUiThread {
+                    endBusy()
+                    val dmNote = if (export.skippedDmCount > 0) {
+                        s(
+                            " ${export.skippedDmCount} pesan DM dilewati.",
+                            " ${export.skippedDmCount} DM message(s) skipped."
+                        )
+                    } else ""
+                    if (failed == 0) {
+                        announce(
+                            s(
+                                "✓ Impor selesai: $sent pesan masuk ke ROOM \"${room.displayTitle()}\".$dmNote",
+                                "✓ Import done: $sent messages posted into ROOM \"${room.displayTitle()}\".$dmNote"
+                            )
+                        )
+                    } else {
+                        announce(
+                            s(
+                                "Impor selesai sebagian: $sent masuk, $failed gagal.$dmNote $firstError",
+                                "Import partly done: $sent posted, $failed failed.$dmNote $firstError"
+                            ),
+                            error = true
+                        )
+                    }
+                    refreshDetail(room, silent = true, initial = false)
+                }
+            }.start()
+        }
+
+        private fun addTask(room: SavedRoom) {
+            captureDrafts()
+            val taskBlock = gate(room, RoomPermissionAction.TASKS)
+            if (taskBlock != PermissionBlock.NONE) {
+                announce(
+                    "✗ " + permissionReason(taskBlock), error = true
+                )
+                return
+            }
+            val title = taskTitle.trim()
+            if (title.isEmpty()) {
+                setStatus(
+                    s(
+                        "✗ Judul tugas belum diisi.",
+                        "✗ The task title is empty."
+                    ),
+                    error = true
+                )
+                return
+            }
+            if (!beginBusy()) return
+            setStatus(s("Menambah tugas…", "Adding the task…"))
+            val assignee = taskAssignee.trim()
+            val started = rpcRoom(
+                room,
+                listOf(
+                    variant(
+                        room, "roomchat_task_create",
+                        "p_title" to title,
+                        "p_detail" to "",
+                        "p_assignee_name" to assignee.ifEmpty { null }
+                    )
+                )
+            ) { code, _, raw ->
+                if (code in 200..299) {
+                    taskTitle = ""
+                    taskAssignee = ""
+                    taskTitleField?.setText("")
+                    taskAssigneeField?.setText("")
+                }
+                afterRoomAction(
+                    room, code, raw,
+                    s("✓ Tugas ditambah.", "✓ Task added.")
+                )
+            }
+            if (!started) endBusy()
+        }
+
+        private fun updateTaskStatus(
+            room: SavedRoom,
+            taskId: Long,
+            next: String
+        ) {
+            val taskBlock = gate(room, RoomPermissionAction.TASKS)
+            if (taskBlock != PermissionBlock.NONE) {
+                announce(
+                    "✗ " + permissionReason(taskBlock), error = true
+                )
+                return
+            }
+            if (!beginBusy()) return
+            setStatus(s("Mengubah status tugas…", "Updating task status…"))
+            val started = rpcRoom(
+                room,
+                listOf(
+                    variant(
+                        room, "roomchat_task_update",
+                        "p_task_id" to taskId,
+                        "p_status" to next,
+                        "p_assignee_name" to null
+                    )
+                )
+            ) { code, _, raw ->
+                afterRoomAction(
+                    room, code, raw,
+                    s(
+                        "✓ Status tugas: ${taskStatusLabel(next)}.",
+                        "✓ Task status: ${taskStatusLabel(next)}."
+                    )
+                )
+            }
+            if (!started) endBusy()
+        }
+
+        private fun editTask(
+            room: SavedRoom,
+            taskId: Long,
+            title: String,
+            detail: String,
+            assignee: String
+        ) {
+            if (title.isEmpty()) {
+                setStatus(
+                    s(
+                        "✗ Judul tugas tidak boleh kosong.",
+                        "✗ The task title must not be empty."
+                    ),
+                    error = true
+                )
+                return
+            }
+            val taskBlock = gate(room, RoomPermissionAction.TASKS)
+            if (taskBlock != PermissionBlock.NONE) {
+                announce(
+                    "✗ " + permissionReason(taskBlock), error = true
+                )
+                return
+            }
+            if (blockedByOldSchema("task_edit")) return
+            if (!beginBusy()) return
+            setStatus(s("Menyimpan tugas…", "Saving the task…"))
+            val started = rpcRoom(
+                room,
+                listOf(
+                    variant(
+                        room, "roomchat_task_edit",
+                        "p_task_id" to taskId,
+                        "p_title" to title,
+                        "p_detail" to detail,
+                        "p_assignee_name" to assignee.ifEmpty { null },
+                        "p_clear_assignee" to assignee.isEmpty()
+                    ),
+                    variant(
+                        room, "roomchat_task_edit",
+                        "p_task_id" to taskId,
+                        "p_new_title" to title,
+                        "p_new_detail" to detail,
+                        "p_assignee_name" to assignee.ifEmpty { null }
+                    )
+                )
+            ) { code, _, raw ->
+                afterRoomAction(
+                    room, code, raw,
+                    s("✓ Tugas disimpan.", "✓ Task saved.")
+                )
+            }
+            if (!started) endBusy()
+        }
+
+        private fun deleteTask(room: SavedRoom, taskId: Long) {
+            val taskBlock = gate(room, RoomPermissionAction.TASKS)
+            if (taskBlock != PermissionBlock.NONE) {
+                announce(
+                    "✗ " + permissionReason(taskBlock), error = true
+                )
+                return
+            }
+            if (blockedByOldSchema("task_delete")) return
+            if (!beginBusy()) return
+            setStatus(s("Menghapus tugas…", "Deleting the task…"))
+            val started = rpcRoom(
+                room,
+                listOf(
+                    variant(
+                        room, "roomchat_task_delete",
+                        "p_task_id" to taskId
+                    )
+                )
+            ) { code, _, raw ->
+                afterRoomAction(
+                    room, code, raw,
+                    s("✓ Tugas dihapus.", "✓ Task deleted.")
+                )
+            }
+            if (!started) endBusy()
+        }
+
+        private fun applyMode(room: SavedRoom) {
+            captureDrafts()
+            if (!beginBusy()) return
+            val mode = modeChoice
+            val designated = designatedName.trim()
+            setStatus(
+                s(
+                    "Menerapkan mode ${modeLabel(mode)}…",
+                    "Applying mode ${modeLabel(mode)}…"
+                )
+            )
+            val started = rpcRoom(
+                room,
+                listOf(
+                    variant(
+                        room, "roomchat_set_mode",
+                        "p_mode" to mode,
+                        "p_designated_name" to
+                            if (mode == "single") {
+                                designated.ifEmpty { null }
+                            } else {
+                                null
+                            }
+                    )
+                )
+            ) { code, _, raw ->
+                if (code in 200..299) {
+                    room.mode = mode
+                    persistAll()
+                    renderHeader(room)
+                }
+                afterRoomAction(
+                    room, code, raw,
+                    s(
+                        "✓ Mode sekarang: ${modeLabel(mode)}. ${modeDesc(mode)}",
+                        "✓ Mode is now: ${modeLabel(mode)}. ${modeDesc(mode)}"
+                    )
+                )
+            }
+            if (!started) endBusy()
+        }
+
+        private fun renameRoom(room: SavedRoom, newTitle: String) {
+            if (newTitle.isEmpty()) {
+                setStatus(
+                    s(
+                        "✗ Judul room tidak boleh kosong.",
+                        "✗ The room title must not be empty."
+                    ),
+                    error = true
+                )
+                return
+            }
+            if (blockedByOldSchema("rename_room")) return
+            if (!beginBusy()) return
+            setStatus(s("Mengganti judul room…", "Renaming the room…"))
+            val started = rpcRoom(
+                room,
+                listOf(
+                    variant(
+                        room, "roomchat_rename_room",
+                        "p_title" to newTitle
+                    ),
+                    variant(
+                        room, "roomchat_rename_room",
+                        "p_new_title" to newTitle
+                    )
+                )
+            ) { code, _, raw ->
+                if (code in 200..299) {
+                    room.title = newTitle
+                    persistAll()
+                    endBusy()
+                    setStatus(
+                        s(
+                            "✓ Judul room sekarang \"$newTitle\".",
+                            "✓ Room title is now \"$newTitle\"."
+                        )
+                    )
+                    render()
+                    refreshDetail(room, silent = true, initial = false)
+                } else {
+                    afterRoomAction(room, code, raw, "")
+                }
+            }
+            if (!started) endBusy()
+        }
+
+        private fun setRoomClosed(room: SavedRoom, closed: Boolean) {
+            if (blockedByOldSchema(if (closed) "close" else "reopen")) return
+            if (!beginBusy()) return
+            setStatus(
+                if (closed) {
+                    s("Menutup room…", "Closing the room…")
+                } else {
+                    s("Membuka room…", "Reopening the room…")
+                }
+            )
+            val fn = if (closed) {
+                "roomchat_close_room"
+            } else {
+                "roomchat_reopen_room"
+            }
+            val started = rpcRoom(
+                room, listOf(variant(room, fn))
+            ) { code, _, raw ->
+                if (code in 200..299) {
+                    room.closed = closed
+                    persistAll()
+                    endBusy()
+                    announce(
+                        if (closed) {
+                            s(
+                                "✓ Room ditutup. Riwayat tetap bisa dibaca; buka lagi kapan saja di Kelola room.",
+                                "✓ Room closed. History stays readable; reopen any time under Manage room."
+                            )
+                        } else {
+                            s(
+                                "✓ Room dibuka lagi. Anggota bisa kirim pesan lagi.",
+                                "✓ Room reopened. Members can send messages again."
+                            )
+                        }
+                    )
+                    render()
+                    refreshDetail(room, silent = true, initial = false)
+                } else {
+                    afterRoomAction(room, code, raw, "")
+                }
+            }
+            if (!started) endBusy()
+        }
+
+        private fun deleteRoom(room: SavedRoom) {
+            if (blockedByOldSchema("delete")) return
+            if (!beginBusy()) return
+            setStatus(s("Menghapus room…", "Deleting the room…"))
+            val title = room.displayTitle()
+            val started = rpcRoom(
+                room,
+                listOf(variant(room, "roomchat_delete_room"))
+            ) { code, _, raw ->
+                endBusy()
+                if (code == 404) oldSchema = true
+                if (code in 200..299) {
+                    rooms.remove(room)
+                    openSlug = null
+                    RoomNotifyRuntime.openRoomSlug = null
+                    RoomNotifyRuntime.openDmPeer = null
+                    RoomNotifyEngine.removeRoomState(
+                        this@MainActivity, room.slug
+                    )
+                    pollHandler.removeCallbacks(pollRunnable)
+                    persistAll()
+                    announce(
+                        s(
+                            "✓ Room \"$title\" dihapus permanen.",
+                            "✓ Room \"$title\" permanently deleted."
+                        )
+                    )
+                    render(scrollTop = true)
+                } else if (code != 0) {
+                    announce(rpcErrorMessage(code, raw), error = true)
+                }
+            }
+            if (!started) endBusy()
+        }
+
+        private fun leaveRoom(room: SavedRoom) {
+            if (blockedByOldSchema("leave")) return
+            if (!beginBusy()) return
+            setStatus(s("Keluar dari room…", "Leaving the room…"))
+            val title = room.displayTitle()
+            val started = rpcRoom(
+                room,
+                listOf(
+                    variant(room, "roomchat_leave"),
+                    variant(room, "roomchat_leave_room")
+                )
+            ) { code, _, raw ->
+                endBusy()
+                if (code == 404) oldSchema = true
+                if (code in 200..299) {
+                    rooms.remove(room)
+                    openSlug = null
+                    RoomNotifyRuntime.openRoomSlug = null
+                    RoomNotifyRuntime.openDmPeer = null
+                    RoomNotifyEngine.removeRoomState(
+                        this@MainActivity, room.slug
+                    )
+                    pollHandler.removeCallbacks(pollRunnable)
+                    persistAll()
+                    announce(
+                        s(
+                            "✓ Kamu sudah keluar dari room \"$title\".",
+                            "✓ You have left room \"$title\"."
+                        )
+                    )
+                    render(scrollTop = true)
+                } else if (code != 0) {
+                    announce(
+                        rpcErrorMessage(code, raw) + "\n" + s(
+                            "Room masih tersimpan di HP ini. Bila memang mau hilang dari HP saja, pakai \"Hapus dari HP ini saja\".",
+                            "The room is still saved on this phone. If you only want it gone from this phone, use \"Remove from this phone only\"."
+                        ),
+                        error = true
+                    )
+                }
+            }
+            if (!started) endBusy()
+        }
+
+        private fun removeRoomLocally(
+            room: SavedRoom,
+            leftServer: Boolean
+        ) {
+            rooms.remove(room)
+            openSlug = null
+            RoomNotifyRuntime.openRoomSlug = null
+            RoomNotifyRuntime.openDmPeer = null
+            RoomNotifyEngine.removeRoomState(
+                this@MainActivity, room.slug
+            )
+            pollHandler.removeCallbacks(pollRunnable)
+            persistAll()
+            setStatus(
+                if (leftServer) {
+                    s("✓ Room dihapus.", "✓ Room removed.")
+                } else {
+                    s(
+                        "✓ Room dihapus dari HP ini saja. Kamu tetap anggota di server.",
+                        "✓ Room removed from this phone only. You are still a member on the server."
+                    )
+                }
+            )
+            render(scrollTop = true)
+        }
+
+        // ---------------- loading / polling ----------------
+
+        /**
+         * Load room info + presence + tasks + messages. Uses the
+         * new roomchat_room_info when present; on 404 (old schema)
+         * it falls back to join/presence/check so the room stays
+         * usable, and says honestly that the schema must be
+         * re-Run for the new features. Silent refreshes (polling)
+         * never steal typed drafts: only the dynamic boxes are
+         * re-rendered, never the form fields.
+         */
+        private fun refreshDetail(
+            room: SavedRoom,
+            silent: Boolean,
+            initial: Boolean
+        ) {
+            if (loading) return
+            val base = effectiveUrl(room)
+            val anon = effectiveAnon(room)
+            if (base.isEmpty() || anon.isEmpty()) {
+                if (!silent) {
+                    setStatus(
+                        s(
+                            "✗ Room ini belum punya Supabase URL/kunci. Kembali ke daftar room, isi bagian Supabase, lalu Simpan.",
+                            "✗ This room has no Supabase URL/key yet. Go back to the room list, fill in the Supabase section, then Save."
+                        ),
+                        error = true
+                    )
+                }
+                return
+            }
+            if (room.myName.isBlank() || room.myToken.isBlank()) {
+                if (!silent) {
+                    setStatus(
+                        s(
+                            "Isi nama kamu di room ini dulu di kotak di atas, lalu room dimuat.",
+                            "Fill in your name in this room in the box above first, then the room loads."
+                        )
+                    )
+                }
+                return
+            }
+            if (isSecretSupabaseKey(anon)) {
+                setStatus(secretError(), error = true)
+                return
+            }
+            loading = true
+            val seq = ++refreshSeq
+            if (!silent) {
+                setStatus(s("Memuat room…", "Loading the room…"))
+            }
+            val auth = authBody(room).toString()
+            val wantInitial = initial || !detailLoaded
+            val afterId = lastMessageId
+            val heartbeatDue =
+                System.currentTimeMillis() - lastHeartbeatMs > 30000L
+            Thread {
+                var oldSchema = false
+                var failure: Pair<Int, String>? = null
+                var newInfo: JSONObject? = null
+                var newMembers: JSONArray? = null
+                var newTasks: JSONArray? = null
+                val fetched = mutableListOf<JSONObject>()
+                try {
+                    // 1) Room info (new RPC), join as old fallback.
+                    val (infoCode, infoRaw) = postRpcRaw(
+                        base, anon, "roomchat_room_info", auth
+                    )
+                    if (infoCode in 200..299) {
+                        newInfo = try {
+                            JSONObject(infoRaw)
+                        } catch (_: Exception) {
+                            null
+                        }
+                    } else if (infoCode == 404) {
+                        oldSchema = true
+                        val (joinCode, joinRaw) = postRpcRaw(
+                            base, anon, "roomchat_join", auth
+                        )
+                        if (joinCode in 200..299) {
+                            newInfo = try {
+                                JSONObject(joinRaw)
+                            } catch (_: Exception) {
+                                null
+                            }
+                        } else {
+                            failure = joinCode to joinRaw
+                        }
+                    } else {
+                        failure = infoCode to infoRaw
+                    }
+                    if (failure == null) {
+                        // 2) Presence (member list).
+                        val (presCode, presRaw) = postRpcRaw(
+                            base, anon, "roomchat_presence", auth
+                        )
+                        if (presCode in 200..299) {
+                            newMembers = try {
+                                JSONObject(presRaw)
+                                    .optJSONArray("members")
+                            } catch (_: Exception) {
+                                null
+                            }
+                        } else if (!silent) {
+                            failure = presCode to presRaw
+                        }
+                        // 3) Tasks.
+                        val taskBody = authBody(room)
+                            .put("p_status", JSONObject.NULL)
+                            .toString()
+                        val (taskCode, taskRaw) = postRpcRaw(
+                            base, anon, "roomchat_task_list", taskBody
+                        )
+                        if (taskCode in 200..299) {
+                            newTasks = try {
+                                JSONObject(taskRaw).optJSONArray("tasks")
+                            } catch (_: Exception) {
+                                null
+                            }
+                        } else if (!silent && failure == null) {
+                            failure = taskCode to taskRaw
+                        }
+                        // 4) Messages: first load pages from the
+                        // start and keeps the latest window; later
+                        // loads are incremental by id.
+                        var cursor = if (wantInitial) 0L else afterId
+                        val pages = if (wantInitial) 5 else 2
+                        for (page in 0 until pages) {
+                            val checkBody = authBody(room)
+                                .put("p_after_id", cursor)
+                                .put("p_limit", 200)
+                                .toString()
+                            val (checkCode, checkRaw) = postRpcRaw(
+                                base, anon, "roomchat_check", checkBody
+                            )
+                            if (checkCode !in 200..299) {
+                                if (!silent && failure == null) {
+                                    failure = checkCode to checkRaw
+                                }
+                                break
+                            }
+                            val arr = try {
+                                JSONObject(checkRaw)
+                                    .optJSONArray("messages")
+                            } catch (_: Exception) {
+                                null
+                            } ?: break
+                            if (arr.length() == 0) break
+                            for (i in 0 until arr.length()) {
+                                val msg = arr.optJSONObject(i)
+                                    ?: continue
+                                fetched.add(msg)
+                                val id = msg.optLong("id", 0L)
+                                if (id > cursor) cursor = id
+                            }
+                            if (arr.length() < 200) break
+                        }
+                        // 5) Heartbeat: watching counts as online.
+                        // A superseded refresh must not stamp the
+                        // heartbeat clock for the room now open.
+                        if (heartbeatDue && seq == refreshSeq) {
+                            lastHeartbeatMs = System.currentTimeMillis()
+                            try {
+                                postRpcRaw(
+                                    base, anon, "roomchat_heartbeat",
+                                    authBody(room)
+                                        .put("p_status", "online")
+                                        .put("p_note", "")
+                                        .toString()
+                                )
+                            } catch (_: Exception) {
+                                // Presence is best-effort only.
+                            }
+                        }
+                    }
+                } catch (e: Exception) {
+                    failure = 0 to (e.message ?: "network failed")
+                }
+                runOnUiThread {
+                    // Superseded by navigation or a newer refresh:
+                    // drop everything. Applying info/oldSchema/
+                    // persistAll here (the old code did, before its
+                    // stillOpen check) overwrote the newly opened
+                    // room's state with this stale room's, and
+                    // clearing loading let polls double up.
+                    if (seq != refreshSeq) return@runOnUiThread
+                    loading = false
+                    if (openSlug != room.slug || overlay == null) {
+                        return@runOnUiThread
+                    }
+                    val prevRole = room.myRole
+                    val prevTitle = room.title
+                    val prevClosed = room.closed
+                    val prevPerms = myPermissions(room)
+                    val prevPeerBlock = activeDmPeer?.let {
+                        dmPeerBlockFor(it)
+                    }
+                    // Retain the schema verdict for click-time
+                    // gating (the local shadows the field here).
+                    if (newInfo != null) {
+                        this@RoomPage.oldSchema = oldSchema
+                    }
+                    if (newInfo != null) {
+                        info = newInfo
+                        val title = optStringAny(
+                            newInfo, "title", "room_title"
+                        )
+                        if (title.isNotEmpty()) room.title = title
+                        val mode = optStringAny(
+                            newInfo, "mode", "relay_mode"
+                        )
+                        if (mode in ROOM_MODES) {
+                            if (modeChoice == room.mode) {
+                                modeChoice = mode
+                            }
+                            room.mode = mode
+                        }
+                        val role = optStringAny(
+                            newInfo, "role", "my_role"
+                        )
+                        if (role.isNotEmpty()) room.myRole = role
+                        if (newInfo.has("closed") ||
+                            newInfo.has("is_closed") ||
+                            newInfo.has("status") ||
+                            newInfo.has("closed_at")
+                        ) {
+                            room.closed = roomClosedFromInfo(newInfo)
+                        }
+                        val infoMembers = newInfo.optJSONArray("members")
+                        if (infoMembers != null &&
+                            infoMembers.length() > 0 &&
+                            newMembers == null
+                        ) {
+                            newMembers = infoMembers
+                        }
+                        persistAll()
+                    }
+                    if (newMembers != null) {
+                        members = mergeMemberPermissions(
+                            newMembers,
+                            newInfo?.optJSONArray("members")
+                        )
+                    }
+                    // Presence knows our own role even on the
+                    // old schema (room_info 404s there). Derive
+                    // it, or a stale stored role hides the
+                    // owner buttons forever. Same fix as
+                    // desktop; prevRole comparison below then
+                    // rebuilds the owner sections.
+                    val presencePairs = mutableListOf<
+                        Pair<String, String>
+                    >()
+                    for (i in 0 until members.length()) {
+                        val member = members.optJSONObject(i)
+                            ?: continue
+                        if (member.optBoolean("revoked", false)) {
+                            continue
+                        }
+                        presencePairs.add(
+                            member.optString("name") to
+                                member.optString("role")
+                        )
+                    }
+                    roleFromPresence(
+                        presencePairs, room.myName
+                    )?.let { derived ->
+                        if (derived != room.myRole) {
+                            room.myRole = derived
+                            persistAll()
+                        }
+                    }
+                    if (newTasks != null) tasks = newTasks
+                    if (fetched.isNotEmpty()) {
+                        if (wantInitial) {
+                            messages = fetched
+                                .takeLast(200).toMutableList()
+                        } else {
+                            val known = messages
+                                .map { it.optLong("id", -1L) }.toSet()
+                            for (msg in fetched) {
+                                if (msg.optLong("id", -1L) !in known) {
+                                    messages.add(msg)
+                                }
+                            }
+                            while (messages.size > 200) {
+                                messages.removeAt(0)
+                            }
+                        }
+                        lastMessageId = messages
+                            .maxOfOrNull { it.optLong("id", 0L) }
+                            ?: lastMessageId
+                    }
+                    if (failure == null) {
+                        detailLoaded = true
+                        // On screen = read: advance the notify
+                        // cursor past everything just shown
+                        // (history on first load, live messages
+                        // on poll) and clear unread/alert.
+                        RoomNotifyEngine.markRoomRead(
+                            this@MainActivity, room.slug,
+                            lastMessageId, activeDmPeer
+                        )
+                    }
+                    if (room.myRole != prevRole ||
+                        room.title != prevTitle ||
+                        room.closed != prevClosed ||
+                        myPermissions(room) != prevPerms ||
+                        activeDmPeer?.let { dmPeerBlockFor(it) } !=
+                            prevPeerBlock
+                    ) {
+                        // Owner-only sections / title / closed
+                        // hints depend on these; rebuild the page
+                        // (drafts are captured first).
+                        render()
+                    } else {
+                        renderHeader(room)
+                        renderMessages(room)
+                        renderMembers(room)
+                        renderTasks(room)
+                    }
+                    when {
+                        failure != null && failure.first == 0 -> {
+                            if (!silent) {
+                                setStatus(
+                                    s(
+                                        "✗ Tidak bisa menghubungi Supabase (${failure.second}). Cek internet lalu Muat ulang.",
+                                        "✗ Could not reach Supabase (${failure.second}). Check your internet and Reload."
+                                    ),
+                                    error = true
+                                )
+                            }
+                        }
+                        failure != null -> {
+                            if (!silent) {
+                                setStatus(
+                                    rpcErrorMessage(
+                                        failure.first, failure.second
+                                    ),
+                                    error = true
+                                )
+                            }
+                        }
+                        oldSchema && !oldSchemaWarned -> {
+                            oldSchemaWarned = true
+                            setStatus(
+                                s(
+                                    "⚠ Room termuat, tapi schema roomchat di Supabase kamu versi lama: fitur baru (info room, ganti judul, tutup/buka, hapus/keluar, ganti token/nama anggota, ubah/hapus tugas, DM, izin & peran kerja) belum bisa. Buka Supabase → SQL Editor, Run ulang file schema.sql roomchat terbaru.",
+                                    "⚠ The room loaded, but the roomchat schema in your Supabase is an older version: new features (room info, rename, close/reopen, delete/leave, member token/name changes, task edit/delete, DM, permissions & work role) will not work yet. Open Supabase → SQL Editor and re-Run the latest roomchat schema.sql file."
+                                ),
+                                error = true
+                            )
+                        }
+                        !silent -> setStatus(
+                            s(
+                                "✓ Room \"${room.displayTitle()}\" termuat.",
+                                "✓ Room \"${room.displayTitle()}\" loaded."
+                            )
+                        )
+                    }
+                }
+            }.start()
+        }
     }
 
     private fun updateManageProfilesLabel() {
@@ -2810,6 +13628,12 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
         val active = accounts.firstOrNull { it.id == activeAccountId }
         val activeName = active?.name ?: "Muse Deck"
         activeAccountLabel.text = s("$activeName ▾", "$activeName ▾")
+        activeAccountLabel.contentDescription = s(
+            "Akun aktif: $activeName. " +
+                "Ketuk untuk membuka daftar semua akun.",
+            "Active account: $activeName. " +
+                "Tap to open the full account list."
+        )
         activeAvatar?.apply {
             text = active?.name?.trim()?.firstOrNull()
                 ?.uppercase() ?: "M"
@@ -2818,8 +13642,17 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
             )
         }
         accountsBadge?.text = String.format(Locale.US, "%d", accounts.size)
+        accountsBadge?.visibility =
+            if (accounts.isEmpty()) View.GONE else View.VISIBLE
         accountsBadge?.contentDescription = s(
             "${accounts.size} akun", "${accounts.size} accounts"
+        )
+        projectsBadge?.text =
+            String.format(Locale.US, "%d", projects.size)
+        projectsBadge?.visibility =
+            if (projects.isEmpty()) View.GONE else View.VISIBLE
+        projectsBadge?.contentDescription = s(
+            "${projects.size} project", "${projects.size} projects"
         )
     }
 
@@ -2837,6 +13670,7 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
         updateActiveAccountLabel()
         updateBellBadge()
         refreshHub()
+        refreshProjects()
         if (currentTab == DeckTab.PRIVACY) refreshPrivacy()
     }
 
@@ -2870,17 +13704,23 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
                 agentStatus = agentTracker.statusFor(
                     account.id, account.sleeping
                 ),
-                manualIndex = index
+                manualIndex = index,
+                folderId = account.folderId
             )
         }
 
     private fun visibleHubAccounts(): List<HubAccount> =
-        filterHubAccounts(hubAccounts(), hubQuery, hubFilter, hubSort)
+        visibleOrgAccounts(
+            hubAccounts(), folders, hubQuery, hubFilter, hubSort
+        )
 
     private fun updateBellBadge() {
         val badge = bellBadge ?: return
-        val count = accounts.count { account ->
-            !account.sleeping &&
+        // Kartu auto-approve menunggu + akun perlu-keputusan yang
+        // belum terwakili kartu pending.
+        val covered = pendingAutoApprove.map { it.accountId }.toSet()
+        val count = pendingAutoApprove.size + accounts.count { account ->
+            !account.sleeping && account.id !in covered &&
                 agentTracker.statusFor(account.id, false)
                     .needsDecision()
         }
@@ -2897,9 +13737,14 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
         showTab(DeckTab.ACCOUNTS)
     }
 
-    /** Tutup layar Akun = kembali ke Chat. */
+    /** Tutup layar Akun/Project = kembali ke Chat (membuka
+     *  akun/chat tersimpan selalu mendarat di halamannya). */
     private fun closeHub() {
-        if (currentTab == DeckTab.ACCOUNTS) showTab(DeckTab.CHAT)
+        if (currentTab == DeckTab.ACCOUNTS ||
+            currentTab == DeckTab.PROJECTS
+        ) {
+            showTab(DeckTab.CHAT)
+        }
     }
 
     private fun hubChip(
@@ -3024,6 +13869,47 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
             }
         }
         content.addView(hubPullStatus)
+        // No-VPN/proxy mode card, pinned at the top of
+        // Accounts (outside the scrolling list, always
+        // visible on this tab; a compact twin lives on the
+        // main Chat tab). Text wraps fully at large font
+        // scales instead of clipping.
+        val noVpnCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = roundedBg(card, 14, hairline)
+            setPadding(dp(12), dp(6), dp(12), dp(10))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(8) }
+        }
+        noVpnSwitch = SwitchCompat(this).apply {
+            text = s(
+                "Mode tanpa VPN/proxy",
+                "No VPN/proxy mode"
+            )
+            textSize = 16f
+            setTextColor(ink)
+            setTypeface(typeface, Typeface.BOLD)
+            minHeight = dp(52)
+            isSingleLine = false
+            ellipsize = null
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+            setOnCheckedChangeListener { _, checked ->
+                onNoVpnToggleChanged(checked)
+            }
+        }
+        noVpnCard.addView(noVpnSwitch)
+        noVpnDesc = label("", 13f, color = inkSecondary).apply {
+            isSingleLine = false
+            ellipsize = null
+        }
+        noVpnCard.addView(noVpnDesc)
+        content.addView(noVpnCard)
+        syncNoVpnToggle()
         multiProfileNote = label(
             s(
                 "WebView di HP ini tidak mendukung profil " +
@@ -3043,9 +13929,10 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
         // Cari nama/email — nempel di atas, tidak ikut scroll.
         val search = EditText(this).apply {
             hint = s(
-                "Cari nama atau email akun",
-                "Search account name or email"
+                "Cari akun atau folder",
+                "Search accounts or folders"
             )
+            contentDescription = hint
             setText(hubQuery)
             setSelection(text.length)
             isSingleLine = true
@@ -3077,6 +13964,7 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
                 }
             })
         }
+        hubSearchInput = search
         content.addView(search)
         // Chip filter — nempel di bawah search.
         hubChipsRow = LinearLayout(this).apply {
@@ -3094,13 +13982,21 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
         // Catatan decision inbox: hanya saat filter keputusan.
         hubInboxNote = label(
             s(
-                "Kotak keputusan: ketuk akun untuk melompat ke " +
-                    "halamannya. Persetujuan hanya bisa diklik di " +
-                    "halaman Muse akun itu sendiri — tidak pernah " +
-                    "dari sini.",
-                "Decision inbox: tap an account to jump to its " +
-                    "page. Approval can only be tapped on that " +
-                    "Muse account page itself — never from here."
+                "Kotak keputusan: kartu yang tidak di-auto-approve " +
+                    "menunggu di bawah daftar ini. Auto-approve " +
+                    "ALL nyala secara bawaan (DWYOR) dan mengklik " +
+                    "semua kartu, termasuk checkout/pembayaran; " +
+                    "kartu hanya menunggu bila auto-approve akun " +
+                    "itu mati atau mode lama. Matikan kapan saja " +
+                    "dari menu akun.",
+                "Decision inbox: cards that were not " +
+                    "auto-approved wait below this list. " +
+                    "Auto-approve ALL is on by default (DWYOR) " +
+                    "and clicks every card, including checkout/" +
+                    "payment; cards only wait when that " +
+                    "account's auto-approve is off or in legacy " +
+                    "mode. Turn it off any time from the " +
+                    "account menu."
             ),
             13f, color = inkSecondary
         ).apply {
@@ -3113,6 +14009,21 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
             visibility = View.GONE
         }
         content.addView(hubInboxNote)
+        // Panel kartu auto-approve menunggu pilihan percaya.
+        // Capped + scrollable: many pending cards used to push
+        // the account list and footer off-screen entirely.
+        hubPendingContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        hubPendingScroll = ScrollView(this).apply {
+            visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+            addView(hubPendingContainer)
+        }
+        content.addView(hubPendingScroll)
         // Daftar recycle bergrup PIN + A-Z: hanya baris
         // terlihat yang dirender, fast-scroll rel A-Z.
         val adapter = HubAdapter()
@@ -3149,9 +14060,36 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
         hubEmptyText = label("", 15f, color = inkSecondary).apply {
             gravity = Gravity.CENTER
             setPadding(dp(20), dp(18), dp(20), dp(18))
+            isSingleLine = false
+            ellipsize = null
             visibility = View.GONE
         }
         content.addView(hubEmptyText)
+        // Empty state escape: one tap clears search + filter
+        // instead of leaving the user in a dead-end list.
+        hubClearButton = smallButton(
+            s(
+                "Hapus pencarian & saringan",
+                "Clear search & filter"
+            )
+        ) {
+            hubQuery = ""
+            hubSearchInput?.setText("")
+            hubFilter = HubFilter.ALL
+            refreshHub()
+        }.apply {
+            minHeight = dp(48)
+            visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        }
+        content.addView(hubClearButton)
+        // Bar Urungkan (hapus/pindah folder/project/chat);
+        // kembarannya ada di layar Project.
+        hubUndoBar = buildUndoBar { hubUndoText = it }
+        content.addView(hubUndoBar)
         // Footer nempel di bawah: + Tambah akun + Tidurkan
         // idle (akun tampil yang tidak bekerja/menunggu),
         // lalu Bangunkan tampil.
@@ -3185,12 +14123,27 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
             ).apply { topMargin = dp(6) }
         }
         content.addView(hubBulkWakeButton)
+        // Folder tetap di Akun; project punya tab sendiri,
+        // jadi tidak ada tombol + Project di sini lagi.
+        content.addView(
+            smallButton(s("+ Folder", "+ Folder")) {
+                createFolderDialog()
+            }.apply {
+                textSize = 14f
+                minHeight = dp(48)
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { topMargin = dp(6) }
+            }
+        )
         return content
     }
 
     /** Segarkan isi layar Akun tanpa membangun ulang (scroll awet). */
     private fun refreshHub() {
         if (hubAdapter == null) return
+        syncNoVpnToggle()
         val all = hubAccounts()
         val summary = hubSummary(all)
         val visible = visibleHubAccounts()
@@ -3245,6 +14198,7 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
             } else {
                 View.GONE
             }
+        refreshHubPending()
         hubSortButton?.text = s(
             "Urut: ${hubSortLabel(hubSort)}",
             "Sort: ${hubSortLabel(hubSort)}"
@@ -3272,11 +14226,15 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
                 View.GONE
             }
         }
-        hubAdapter?.submit(visible)
-        // Fast-scroll A-Z hanya layak pada urutan nama + daftar
-        // panjang; pada urutan lain hurufnya menyesatkan.
+        val orgRows = buildAccountRows(
+            all, folders, hubQuery, hubFilter, hubSort
+        )
+        hubAdapter?.submit(orgRows)
+        // Fast-scroll A-Z hanya layak pada daftar polos urutan
+        // nama + panjang; dengan folder hurufnya menyesatkan.
         val fastScroll =
-            hubSort == HubSort.NAME_ASC && visible.size >= 15
+            hubSort == HubSort.NAME_ASC && visible.size >= 15 &&
+                folders.isEmpty()
         hubListView?.isFastScrollEnabled = fastScroll
         hubListView?.setFastScrollAlwaysVisible(fastScroll)
         // Rel fast-scroll di tepi kanan: sisakan ruang supaya
@@ -3285,8 +14243,18 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
         hubListView?.setPadding(
             0, 0, if (fastScroll) dp(28) else 0, 0
         )
+        val hasOrgContent = orgRows.any {
+            it is OrgRow.AccountRow || it is OrgRow.FolderRow
+        }
+        hubClearButton?.visibility = if (
+            hubQuery.isNotBlank() || hubFilter != HubFilter.ALL
+        ) {
+            View.VISIBLE
+        } else {
+            View.GONE
+        }
         hubEmptyText?.apply {
-            visibility = if (visible.isEmpty()) {
+            visibility = if (!hasOrgContent) {
                 View.VISIBLE
             } else {
                 View.GONE
@@ -3300,8 +14268,12 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
                         "All clear."
                 )
                 hubQuery.isNotBlank() -> s(
-                    "Tidak ada akun cocok dengan pencarian ini.",
-                    "No account matches this search."
+                    "Tidak ada akun atau folder cocok dengan " +
+                        "pencarian ini. Project dan chat " +
+                        "tersimpan ada di tab Project.",
+                    "No account or folder matches this search. " +
+                        "Projects and saved chats live in the " +
+                        "Projects tab."
                 )
                 else -> s(
                     "Tidak ada akun pada saringan ini.",
@@ -3310,6 +14282,278 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
             }
         }
         refreshActivityFooter()
+    }
+
+
+    /**
+     * Layar Project full-screen (tab sendiri, keluar dari
+     * daftar Akun): judul+jumlah, penjelasan, cari project/
+     * chat nempel di atas, daftar recycle project + chat
+     * tersimpan, banner pelacakan, bar Urungkan, tombol
+     * + Project nempel di bawah.
+     */
+    private fun buildProjectsPage(): LinearLayout {
+        val content = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(canvas)
+            setPadding(dp(16), dp(10), dp(16), dp(10))
+        }
+        projectsTitleText = label("", 24f, bold = true).apply {
+            isSingleLine = false
+            ellipsize = null
+        }
+        content.addView(projectsTitleText)
+        content.addView(
+            label(
+                s(
+                    "Side chat dari semua akunmu, " +
+                        "dikelompokkan per project. Buka satu, " +
+                        "langsung dimuat di akun yang benar.",
+                    "Side chats from all your accounts, " +
+                        "grouped by project. Open one and it " +
+                        "loads in the right account."
+                ),
+                14f, color = inkSecondary
+            ).apply {
+                isSingleLine = false
+                ellipsize = null
+                setPadding(0, dp(2), 0, dp(4))
+            }
+        )
+        content.addView(buildTrackingBanner().apply {
+            // Banner halaman ini tidak pakai margin samping
+            // halaman Chat (padding halaman sudah ada).
+            (layoutParams as LinearLayout.LayoutParams)
+                .setMargins(0, dp(4), 0, dp(4))
+        })
+        val search = EditText(this).apply {
+            hint = s(
+                "Cari project atau chat…",
+                "Search projects or chats…"
+            )
+            contentDescription = hint
+            setText(projectsQuery)
+            setSelection(text.length)
+            isSingleLine = true
+            textSize = 15f
+            setTextColor(ink)
+            setHintTextColor(inkSecondary)
+            background = roundedBg(fillControl, 10)
+            minHeight = dp(48)
+            setPadding(dp(12), dp(6), dp(12), dp(6))
+            inputType = android.text.InputType.TYPE_CLASS_TEXT
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(6) }
+            addTextChangedListener(object : TextWatcher {
+                override fun beforeTextChanged(
+                    s: CharSequence?, start: Int, count: Int,
+                    after: Int
+                ) = Unit
+
+                override fun onTextChanged(
+                    s: CharSequence?, start: Int, before: Int,
+                    count: Int
+                ) = Unit
+
+                override fun afterTextChanged(s: Editable?) {
+                    projectsQuery = s?.toString().orEmpty()
+                    refreshProjects()
+                }
+            })
+        }
+        projectsSearchInput = search
+        content.addView(search)
+        // Chip filter status + label, geser menyamping.
+        projectsFiltersRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, dp(8), 0, dp(2))
+        }
+        content.addView(
+            android.widget.HorizontalScrollView(this).apply {
+                isHorizontalScrollBarEnabled = false
+                addView(projectsFiltersRow)
+            }
+        )
+        val adapter = HubAdapter()
+        projectsAdapter = adapter
+        val list = ListView(this).apply {
+            setBackgroundColor(canvas)
+            divider = ColorDrawable(hairline)
+            dividerHeight = maxOf(1, dp(1) / 2)
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f
+            )
+            this.adapter = adapter
+        }
+        content.addView(list)
+        projectsEmptyText = label("", 15f, color = inkSecondary)
+            .apply {
+                gravity = Gravity.CENTER
+                setPadding(dp(20), dp(18), dp(20), dp(8))
+                isSingleLine = false
+                ellipsize = null
+                visibility = View.GONE
+            }
+        content.addView(projectsEmptyText)
+        projectsClearSearchButton = smallButton(
+            s("Hapus pencarian", "Clear search")
+        ) {
+            projectsQuery = ""
+            projectsTagFilter = ""
+            projectsStatusFilter = ""
+            projectsSearchInput?.setText("")
+            refreshProjects()
+        }.apply {
+            minHeight = dp(48)
+            visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        }
+        content.addView(projectsClearSearchButton)
+        projectsUndoBar = buildUndoBar { projectsUndoText = it }
+        content.addView(projectsUndoBar)
+        content.addView(
+            smallButton(s("+ Project", "+ Project")) {
+                createProjectDialog()
+            }.apply {
+                textSize = 16f
+                minHeight = dp(52)
+                setPadding(dp(16), dp(6), dp(16), dp(6))
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { topMargin = dp(8) }
+            }
+        )
+        return content
+    }
+
+    /** Segarkan isi layar Project tanpa membangun ulang. */
+    private fun refreshProjects() {
+        if (projectsAdapter == null) return
+        projectsTitleText?.text = s(
+            "Project (${projects.size})",
+            "Projects (${projects.size})"
+        )
+        // Filter label yang sudah dihapus di mana-mana tidak
+        // boleh mengunci daftar kosong tanpa chip untuk lepas.
+        if (projectsTagFilter.isNotEmpty() &&
+            collectTags(projects).none {
+                it.second == projectsTagFilter
+            }
+        ) {
+            projectsTagFilter = ""
+        }
+        renderProjectFilters()
+        val rows = buildProjectRows(
+            projects, hubAccounts(), projectsQuery,
+            tagFilter = projectsTagFilter,
+            statusFilter = projectsStatusFilter,
+            expandedDecisions = expandedDecisions,
+            statusText = { chatStatusLabel(it) }
+        )
+        projectsAdapter?.submit(rows)
+        val filtering = projectsQuery.isNotBlank() ||
+            projectsTagFilter.isNotEmpty() ||
+            projectsStatusFilter.isNotEmpty()
+        val noMatch = filtering && rows.isEmpty()
+        projectsEmptyText?.apply {
+            visibility = if (noMatch) View.VISIBLE else View.GONE
+            text = s(
+                "Tidak ada yang cocok dengan " +
+                    "“${projectsQuery.trim()}”.",
+                "Nothing matches “${projectsQuery.trim()}”."
+            )
+        }
+        projectsClearSearchButton?.visibility =
+            if (filtering) View.VISIBLE else View.GONE
+    }
+
+    /** Label status manual chat (jalan/selesai/macet). */
+    private fun chatStatusLabel(status: String): String =
+        when (status) {
+            "running" -> s("Jalan", "Running")
+            "done" -> s("Selesai", "Done")
+            "stuck" -> s("Macet", "Stuck")
+            else -> s("Tanpa status", "No status")
+        }
+
+    /** Chip filter status + label tersering di layar Project. */
+    private fun renderProjectFilters() {
+        val row = projectsFiltersRow ?: return
+        row.removeAllViews()
+        fun chip(
+            text: String,
+            active: Boolean,
+            bg: Int? = null,
+            onClick: () -> Unit
+        ) {
+            row.addView(smallButton(text, onClick).apply {
+                textSize = 13f
+                minHeight = dp(44)
+                setPadding(dp(14), dp(4), dp(14), dp(4))
+                background = roundedBg(
+                    when {
+                        active && bg == null -> accent
+                        bg != null -> bg
+                        else -> fillControl
+                    },
+                    980,
+                    if (active) accent else null
+                )
+                if (active && bg == null) {
+                    setTextColor(Color.WHITE)
+                }
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { marginEnd = dp(6) }
+            })
+        }
+        chip(
+            s("Semua status", "All statuses"),
+            projectsStatusFilter.isEmpty()
+        ) {
+            projectsStatusFilter = ""
+            refreshProjects()
+        }
+        for (status in CHAT_STATUSES) {
+            chip(
+                chatStatusLabel(status),
+                projectsStatusFilter == status
+            ) {
+                projectsStatusFilter = status
+                refreshProjects()
+            }
+        }
+        for ((tag, key, count) in collectTags(projects).take(24)) {
+            chip(
+                "#$tag $count",
+                projectsTagFilter == key,
+                tagChipColor(tag)
+            ) {
+                projectsTagFilter =
+                    if (projectsTagFilter == key) "" else key
+                refreshProjects()
+            }
+        }
+    }
+
+    /** Warna chip label dari hue otomatisnya (alpha supaya
+     *  terbaca di tema terang/gelap). */
+    private fun tagChipColor(tag: String): Int {
+        val hsv = floatArrayOf(
+            tagHue(tag).toFloat(), 0.45f, 0.85f
+        )
+        val base = Color.HSVToColor(hsv)
+        return Color.argb(
+            90, Color.red(base), Color.green(base),
+            Color.blue(base)
+        )
     }
 
     private fun hubSortLabel(sort: HubSort): String = when (sort) {
@@ -3347,7 +14591,8 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
                 "Selesai — belum dilihat", "Done — not seen yet"
             )
             AgentStatus.STUCK_SUSPECTED -> s(
-                "Diduga macet", "May be stuck"
+                "Senyap 30+ mnt — bisa tugas panjang",
+                "Quiet 30+ min — may be a long task"
             )
             AgentStatus.WAITING_APPROVAL -> s(
                 "Menunggu persetujuanmu", "Waiting for your approval"
@@ -3376,38 +14621,75 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
      */
     private inner class HubAdapter :
         BaseAdapter(), SectionIndexer {
-        private var rows: List<HubRow> = emptyList()
+        private var rows: List<OrgRow> = emptyList()
         private var sections: List<Pair<String, Int>> = emptyList()
 
-        fun submit(next: List<HubAccount>) {
-            rows = hubRows(next)
-            sections = hubRowSections(rows)
+        fun submit(next: List<OrgRow>) {
+            rows = next
+            // Rel A-Z hanya untuk daftar akun polos (tanpa
+            // folder): huruf pertama akun + blok PIN. Daftar
+            // Project tidak punya baris akun, jadi kosong.
+            sections = if (folders.isEmpty()) {
+                val out = mutableListOf<Pair<String, Int>>()
+                next.forEachIndexed { index, row ->
+                    if (row is OrgRow.AccountRow) {
+                        val label = hubGroupLabel(row.account)
+                        val shown =
+                            if (label == "PIN") "★" else label
+                        if (out.none { it.first == shown }) {
+                            out.add(shown to index)
+                        }
+                    }
+                }
+                out
+            } else {
+                emptyList()
+            }
             notifyDataSetChanged()
         }
 
         fun itemAt(position: Int): HubAccount? =
-            (rows.getOrNull(position) as? HubRow.AccountRow)?.account
+            (rows.getOrNull(position) as? OrgRow.AccountRow)?.account
 
         override fun getCount(): Int = rows.size
 
-        override fun getItem(position: Int): HubRow = rows[position]
+        override fun getItem(position: Int): OrgRow = rows[position]
 
         override fun getItemId(position: Int): Long =
             when (val row = rows[position]) {
-                is HubRow.Header -> ("header:" + row.label + position)
-                    .hashCode().toLong()
-                is HubRow.AccountRow -> row.account.id.hashCode().toLong()
+                is OrgRow.FolderRow ->
+                    ("folder:" + row.folder.id).hashCode().toLong()
+                is OrgRow.ProjectRow ->
+                    ("project:" + row.project.id).hashCode().toLong()
+                is OrgRow.ProjectActionsRow ->
+                    ("project-actions:" + row.project.id)
+                        .hashCode().toLong()
+                is OrgRow.ChatRow ->
+                    ("chat:" + row.chat.id).hashCode().toLong()
+                is OrgRow.DecisionsHeaderRow ->
+                    ("decisions:" + row.project.id)
+                        .hashCode().toLong()
+                is OrgRow.DecisionRow ->
+                    ("decision:" + row.note.id).hashCode().toLong()
+                is OrgRow.AccountRow ->
+                    row.account.id.hashCode().toLong()
+                else -> ("org:" + position).hashCode().toLong()
             }
 
         override fun hasStableIds(): Boolean = true
 
-        override fun getViewTypeCount(): Int = 2
+        override fun getViewTypeCount(): Int = 4
 
         override fun getItemViewType(position: Int): Int =
-            if (rows[position] is HubRow.Header) 0 else 1
+            when (rows[position]) {
+                is OrgRow.AccountRow -> 1
+                is OrgRow.ChatRow -> 2
+                is OrgRow.EmptyRow -> 3
+                else -> 0
+            }
 
         override fun isEnabled(position: Int): Boolean =
-            rows[position] is HubRow.AccountRow
+            rows[position] !is OrgRow.EmptyRow
 
         override fun areAllItemsEnabled(): Boolean = false
 
@@ -3432,8 +14714,6 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
             val name: TextView,
             val status: TextView,
             val country: TextView,
-            val aaBox: FrameLayout,
-            val aa: TextView,
             val switch: SwitchCompat,
             val menu: Button
         )
@@ -3443,36 +14723,570 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
             convertView: View?,
             parent: ViewGroup
         ): View = when (val row = rows[position]) {
-            is HubRow.Header -> {
-                val header = (convertView as? TextView) ?: label(
-                    "", 12f, bold = true, color = inkSecondary
-                ).apply {
-                    setPadding(dp(8), dp(12), dp(8), dp(2))
-                    isSingleLine = true
-                }
-                header.text = if (row.label == "PIN") {
-                    "★ PIN"
-                } else {
-                    row.label
-                }
-                header.contentDescription = if (row.label == "PIN") {
-                    s("Grup akun pin", "Pinned accounts group")
-                } else {
-                    s(
-                        "Grup huruf ${row.label}",
-                        "Letter group ${row.label}"
+            is OrgRow.FolderRow -> orgHeaderView(
+                icon = "📁",
+                name = row.folder.name,
+                count = row.count,
+                collapsed = row.folder.collapsed,
+                aggregate = row.aggregate,
+                menuDescription = s(
+                    "Menu folder ${row.folder.name}",
+                    "Folder menu for ${row.folder.name}"
+                ),
+                onToggle = {
+                    row.folder.collapsed = !row.folder.collapsed
+                    saveOrganize()
+                    refreshHub()
+                },
+                onMenu = { folderMenuDialog(row.folder) }
+            )
+            is OrgRow.UngroupedRow -> orgHeaderView(
+                icon = "👥",
+                name = s("Tanpa folder", "No folder"),
+                count = null,
+                collapsed = null,
+                aggregate = null,
+                menuDescription = null,
+                onToggle = null,
+                onMenu = null
+            )
+            is OrgRow.ProjectRow -> orgHeaderView(
+                icon = "🗂",
+                name = row.project.name,
+                count = row.project.chats.size,
+                collapsed = row.project.collapsed,
+                aggregate = null,
+                menuDescription = s(
+                    "Menu project ${row.project.name}",
+                    "Project menu for ${row.project.name}"
+                ),
+                onToggle = {
+                    row.project.collapsed =
+                        !row.project.collapsed
+                    saveOrganize()
+                    refreshProjects()
+                },
+                onMenu = { projectMenuDialog(row.project) }
+            )
+            is OrgRow.ProjectActionsRow ->
+                projectActionsView(row.project)
+            is OrgRow.DecisionsHeaderRow ->
+                decisionsHeaderView(row.project)
+            is OrgRow.DecisionRow ->
+                decisionRowView(row.project, row.note)
+            is OrgRow.ChatRow -> chatRowView(row.project, row.chat)
+            is OrgRow.EmptyRow -> label(
+                when (row.kind) {
+                    OrgEmptyKind.FOLDER -> s(
+                        "Belum ada akun di sini — pakai Pindah " +
+                            "ke folder di menu akun.",
+                        "No accounts here yet — use Move to " +
+                            "folder in an account menu."
+                    )
+                    OrgEmptyKind.PROJECT -> s(
+                        "Belum ada chat tersimpan. Mulai side " +
+                            "chat baru dan chat-nya masuk ke " +
+                            "sini sendiri — atau tempel link.",
+                        "No saved chats yet. Start a new side " +
+                            "chat and it lands here by itself — " +
+                            "or paste a link."
+                    )
+                    OrgEmptyKind.PROJECTS -> s(
+                        "Belum ada project. Project menyimpan " +
+                            "side chat dari akun-akunmu di satu " +
+                            "tempat, biar gampang ketemu lagi. " +
+                            "Buat project pertamamu dengan " +
+                            "tombol + Project di bawah.",
+                        "No projects yet. A project keeps side " +
+                            "chats from your accounts in one " +
+                            "place, so you can find them again " +
+                            "fast. Create your first with the " +
+                            "+ Project button below."
+                    )
+                },
+                13f, color = inkSecondary
+            ).apply {
+                setPadding(dp(28), dp(8), dp(12), dp(8))
+                isSingleLine = false
+                ellipsize = null
+                minimumHeight = dp(44)
+            }
+            is OrgRow.AccountRow -> accountView(
+                row.account, convertView, row.inFolder
+            )
+        }
+
+        /** Header folder/project: lipat, ikon, nama, badge radar
+         *  agregat (folder), jumlah, menu. Target >= 44dp. */
+        private fun orgHeaderView(
+            icon: String,
+            name: String,
+            count: Int?,
+            collapsed: Boolean?,
+            aggregate: AgentStatus?,
+            menuDescription: String?,
+            menuLabel: String = "…",
+            onToggle: (() -> Unit)?,
+            onMenu: (() -> Unit)?
+        ): View {
+            val row = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                background = roundedBg(fillControl, 10)
+                setPadding(dp(6), dp(2), dp(2), dp(2))
+                minimumHeight = dp(48)
+            }
+            if (collapsed != null && onToggle != null) {
+                row.addView(smallButton(
+                    if (collapsed) "›" else "⌄"
+                ) { onToggle() }.apply {
+                    textSize = 18f
+                    minWidth = dp(44)
+                    minHeight = dp(44)
+                    background =
+                        roundedBg(Color.TRANSPARENT, 10)
+                    contentDescription = if (collapsed) {
+                        s("Buka $name", "Expand $name")
+                    } else {
+                        s("Lipat $name", "Collapse $name")
+                    }
+                })
+            }
+            row.addView(label(icon, 15f).apply {
+                setPadding(dp(2), 0, dp(6), 0)
+            })
+            row.addView(label(name, 15f, bold = true).apply {
+                layoutParams = LinearLayout.LayoutParams(
+                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f
+                )
+                isSingleLine = false
+                maxLines = 2
+                ellipsize =
+                    android.text.TextUtils.TruncateAt.END
+            })
+            if (aggregate != null) {
+                row.addView(label("", 10f).apply {
+                    layoutParams = LinearLayout.LayoutParams(
+                        dp(10), dp(10)
+                    ).apply { marginEnd = dp(6) }
+                    background = roundedBg(
+                        radarDotColor(aggregate), 980
+                    )
+                    contentDescription =
+                        agentStatusLabel(aggregate)
+                })
+            }
+            if (count != null) {
+                row.addView(label(
+                    String.format(Locale.US, "%d", count),
+                    12f, bold = true, color = inkSecondary
+                ).apply { setPadding(dp(4), 0, dp(4), 0) })
+            }
+            if (onMenu != null) {
+                row.addView(smallButton(menuLabel) {
+                    onMenu()
+                }.apply {
+                    textSize = 20f
+                    minWidth = dp(44)
+                    minHeight = dp(44)
+                    background =
+                        roundedBg(Color.TRANSPARENT, 10)
+                    contentDescription = menuDescription
+                })
+            }
+            if (onToggle != null) {
+                row.setOnClickListener { onToggle() }
+            }
+            row.contentDescription = buildString {
+                append(name)
+                if (count != null) {
+                    append(
+                        s(", $count isi", ", $count items")
                     )
                 }
-                header
+                agentStatusLabel(
+                    aggregate ?: AgentStatus.IDLE
+                )?.let { append(", $it") }
             }
-            is HubRow.AccountRow -> accountView(
-                row.account, convertView
+            return row
+        }
+
+        /** Tombol aksi per project: jalan utama (side chat
+         *  baru, terlacak otomatis) + cadangan (tempel link),
+         *  selalu kelihatan — tidak terkubur di menu …. */
+        private fun projectActionsView(project: Project): View {
+            val row = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(28), dp(4), dp(2), dp(4))
+            }
+            row.addView(
+                smallButton(
+                    s("+ Side chat baru", "+ New side chat")
+                ) { newSideChatDialog(project) }.apply {
+                    textSize = 14f
+                    minHeight = dp(48)
+                    layoutParams = LinearLayout.LayoutParams(
+                        0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.2f
+                    ).apply { marginEnd = dp(8) }
+                    contentDescription = s(
+                        "Side chat baru di project ${project.name}",
+                        "New side chat in project ${project.name}"
+                    )
+                }
             )
+            row.addView(
+                smallButton(s("Tempel link…", "Paste link…")) {
+                    sideChatDialog(project, null)
+                }.apply {
+                    textSize = 14f
+                    minHeight = dp(48)
+                    layoutParams = LinearLayout.LayoutParams(
+                        0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f
+                    )
+                    contentDescription = s(
+                        "Tempel link side chat ke project " +
+                            project.name,
+                        "Paste a side chat link into project " +
+                            project.name
+                    )
+                }
+            )
+            return row
+        }
+
+        /** Kepala catatan keputusan: judul + jumlah + tombol
+         *  tambah; keadaan kosong menjelaskan dirinya, dan
+         *  >3 catatan bisa dibuka semua. */
+        private fun decisionsHeaderView(project: Project): View {
+            val notes = project.decisions.size
+            val box = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(dp(28), dp(6), dp(2), dp(2))
+            }
+            val head = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            head.addView(
+                label(
+                    "📌 " + s(
+                        "Catatan keputusan", "Decision notes"
+                    ) + if (notes > 0) " ($notes)" else "",
+                    13f, bold = true, color = inkSecondary
+                ).apply {
+                    layoutParams = LinearLayout.LayoutParams(
+                        0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f
+                    )
+                }
+            )
+            head.addView(
+                smallButton(s("+ Catatan", "+ Note")) {
+                    decisionDialog(project, null)
+                }.apply {
+                    textSize = 13f
+                    minHeight = dp(44)
+                    contentDescription = s(
+                        "Tambah catatan keputusan di project " +
+                            project.name,
+                        "Add a decision note to project " +
+                            project.name
+                    )
+                }
+            )
+            box.addView(head)
+            if (notes == 0) {
+                box.addView(
+                    label(
+                        s(
+                            "Belum ada catatan keputusan — " +
+                                "catat keputusanmu biar nanti " +
+                                "ingat alasannya.",
+                            "No decision notes yet — jot down " +
+                                "what you decided so " +
+                                "future-you knows why."
+                        ),
+                        13f, color = inkSecondary
+                    ).apply {
+                        isSingleLine = false
+                        ellipsize = null
+                        setPadding(0, dp(2), dp(8), dp(4))
+                    }
+                )
+            } else if (notes > 3) {
+                val expanded = project.id in expandedDecisions
+                box.addView(
+                    smallButton(
+                        if (expanded) {
+                            s("Lihat lebih sedikit", "Show fewer")
+                        } else {
+                            s(
+                                "Lihat semua $notes catatan",
+                                "Show all $notes notes"
+                            )
+                        }
+                    ) {
+                        if (expanded) {
+                            expandedDecisions.remove(project.id)
+                        } else {
+                            expandedDecisions.add(project.id)
+                        }
+                        refreshProjects()
+                    }.apply {
+                        textSize = 13f
+                        minHeight = dp(44)
+                        background = roundedBg(
+                            Color.TRANSPARENT, 10
+                        )
+                        setTextColor(accent)
+                    }
+                )
+            }
+            return box
+        }
+
+        /** Satu catatan keputusan ringkas + tanggal; ketuk
+         *  mengedit teks utuh, menu untuk edit/hapus. */
+        private fun decisionRowView(
+            project: Project,
+            note: DecisionNote
+        ): View {
+            val row = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(28), dp(2), dp(2), dp(2))
+                minimumHeight = dp(48)
+            }
+            val main = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.VERTICAL
+                layoutParams = LinearLayout.LayoutParams(
+                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f
+                )
+                addView(
+                    label(decisionSummary(note.text), 14f).apply {
+                        isSingleLine = false
+                        maxLines = 2
+                        ellipsize =
+                            android.text.TextUtils.TruncateAt.END
+                    }
+                )
+                val date = decisionDateText(note)
+                if (date.isNotEmpty()) {
+                    addView(
+                        label(date, 12f, color = inkSecondary)
+                    )
+                }
+            }
+            row.addView(main)
+            row.addView(smallButton("…") {
+                decisionMenuDialog(project, note)
+            }.apply {
+                textSize = 20f
+                minWidth = dp(44)
+                minHeight = dp(44)
+                background = roundedBg(Color.TRANSPARENT, 10)
+                contentDescription = s(
+                    "Menu catatan keputusan",
+                    "Decision note menu"
+                )
+            })
+            row.setOnClickListener {
+                decisionDialog(project, note)
+            }
+            return row
+        }
+
+        /** Baris side chat tersimpan: ketuk membuka di akun
+         *  terkait (bangun bila tidur), menu untuk edit/pindah/
+         *  hapus. Akun hilang ditandai jujur. */
+        private fun chatRowView(
+            project: Project,
+            chat: SavedChat
+        ): View {
+            val account = accounts.firstOrNull {
+                it.id == chat.accountId
+            }
+            val row = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(28), dp(2), dp(2), dp(2))
+                minimumHeight = dp(48)
+            }
+            row.addView(label("💬", 14f).apply {
+                setPadding(0, 0, dp(8), 0)
+            })
+            val main = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.VERTICAL
+                layoutParams = LinearLayout.LayoutParams(
+                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f
+                )
+                addView(label(chat.title, 15f).apply {
+                    isSingleLine = false
+                    maxLines = 2
+                    ellipsize =
+                        android.text.TextUtils.TruncateAt.END
+                })
+                addView(label(
+                    account?.name ?: s(
+                        "Akun sudah hilang",
+                        "Account gone"
+                    ),
+                    12f,
+                    color = if (account == null) {
+                        danger
+                    } else {
+                        inkSecondary
+                    }
+                ).apply {
+                    isSingleLine = true
+                    ellipsize =
+                        android.text.TextUtils.TruncateAt.END
+                })
+                // Meta: pill status manual, chip label berwarna
+                // (ketuk = filter), saran radar akun bila status
+                // belum diisi. Radar sinyal per akun, jadi
+                // sarannya dilabeli sebagai saran — menerapkan
+                // selalu ketukan pengguna.
+                val status = normalizeChatStatus(chat.status)
+                val tags = chat.tags.mapNotNull { cleanTag(it) }
+                val suggestion = if (account == null) {
+                    null
+                } else {
+                    radarSuggestion(
+                        agentTracker.statusFor(
+                            account.id, account.sleeping
+                        ),
+                        status
+                    )
+                }
+                if (status.isNotEmpty() || tags.isNotEmpty() ||
+                    suggestion != null
+                ) {
+                    val meta = LinearLayout(
+                        this@MainActivity
+                    ).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        setPadding(0, dp(3), 0, dp(2))
+                    }
+                    fun metaChip(
+                        text: String,
+                        bg: Int,
+                        onClick: () -> Unit
+                    ) {
+                        meta.addView(
+                            smallButton(text, onClick).apply {
+                                textSize = 12f
+                                minHeight = dp(44)
+                                setPadding(
+                                    dp(12), dp(2), dp(12), dp(2)
+                                )
+                                background = roundedBg(bg, 980)
+                                layoutParams =
+                                    LinearLayout.LayoutParams(
+                                        ViewGroup.LayoutParams
+                                            .WRAP_CONTENT,
+                                        ViewGroup.LayoutParams
+                                            .WRAP_CONTENT
+                                    ).apply { marginEnd = dp(6) }
+                            }
+                        )
+                    }
+                    if (status.isNotEmpty()) {
+                        metaChip(
+                            chatStatusLabel(status),
+                            when (status) {
+                                "running" -> Color.argb(
+                                    45, 0, 113, 227
+                                )
+                                "done" -> Color.argb(
+                                    55, 52, 199, 89
+                                )
+                                else -> Color.argb(
+                                    60, 255, 149, 0
+                                )
+                            }
+                        ) { chatStatusDialog(project, chat) }
+                    }
+                    for (tag in tags) {
+                        metaChip("#$tag", tagChipColor(tag)) {
+                            val key = tagKey(tag)
+                            projectsTagFilter =
+                                if (projectsTagFilter == key) {
+                                    ""
+                                } else {
+                                    key
+                                }
+                            refreshProjects()
+                        }
+                    }
+                    if (suggestion != null) {
+                        metaChip(
+                            s(
+                                "Radar: akun ini kelihatan " +
+                                    "${chatStatusLabel(suggestion)}" +
+                                    " — tandai chat ini?",
+                                "Radar: this account looks " +
+                                    "${chatStatusLabel(suggestion)}" +
+                                    " — mark this chat?"
+                            ),
+                            fillControl
+                        ) {
+                            val capture = captureOrganize()
+                            chat.status = suggestion
+                            saveOrganize()
+                            renderAccounts()
+                            showUndoBar(
+                                s(
+                                    "“${chat.title}” ditandai " +
+                                        chatStatusLabel(suggestion) +
+                                        ".",
+                                    "“${chat.title}” marked " +
+                                        chatStatusLabel(suggestion) +
+                                        "."
+                                ),
+                                capture
+                            )
+                        }
+                    }
+                    addView(
+                        android.widget.HorizontalScrollView(
+                            this@MainActivity
+                        ).apply {
+                            isHorizontalScrollBarEnabled = false
+                            addView(meta)
+                        }
+                    )
+                }
+            }
+            row.addView(main)
+            row.addView(smallButton("…") {
+                chatMenuDialog(project, chat)
+            }.apply {
+                textSize = 20f
+                minWidth = dp(44)
+                minHeight = dp(44)
+                background = roundedBg(Color.TRANSPARENT, 10)
+                contentDescription = s(
+                    "Menu chat tersimpan ${chat.title}",
+                    "Saved chat menu for ${chat.title}"
+                )
+            })
+            row.setOnClickListener {
+                openSavedChat(project, chat)
+            }
+            row.contentDescription = s(
+                "Buka chat tersimpan ${chat.title} di " +
+                    (account?.name ?: "akun yang sudah hilang"),
+                "Open saved chat ${chat.title} in " +
+                    (account?.name ?: "a missing account")
+            )
+            return row
         }
 
         private fun accountView(
             item: HubAccount,
-            convertView: View?
+            convertView: View?,
+            inFolder: Boolean = false
         ): View {
             val holder: Holder
             val row: FrameLayout
@@ -3529,25 +15343,6 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
                             )
                         )
                 }
-                // Chip AA: status auto-approve per profil; kotak sentuh
-                // 48dp, pil visual 30dp supaya sejajar badge negara.
-                val aa = label("AA", 10f, bold = true).apply {
-                    gravity = Gravity.CENTER
-                    setPadding(dp(6), dp(2), dp(6), dp(2))
-                    layoutParams = FrameLayout.LayoutParams(
-                        ViewGroup.LayoutParams.WRAP_CONTENT,
-                        ViewGroup.LayoutParams.WRAP_CONTENT,
-                        Gravity.CENTER
-                    )
-                }
-                val aaBox = FrameLayout(this@MainActivity).apply {
-                    minimumWidth = dp(40)
-                    minimumHeight = dp(48)
-                    isClickable = true
-                    isFocusable = true
-                    visibility = View.GONE
-                    addView(aa)
-                }
                 val menu = smallButton("…").apply {
                     textSize = 20f
                     background = roundedBg(Color.TRANSPARENT, 10)
@@ -3561,12 +15356,14 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
                     addView(avatar)
                     addView(main)
                     addView(country)
-                    addView(aaBox)
                     addView(switch)
                     addView(menu)
                 }
                 row = FrameLayout(this@MainActivity).apply {
-                    setPadding(dp(2), dp(1), dp(2), dp(1))
+                    setPadding(
+                        if (inFolder) dp(22) else dp(2),
+                        dp(1), dp(2), dp(1)
+                    )
                     addView(
                         inner,
                         FrameLayout.LayoutParams(
@@ -3577,12 +15374,16 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
                 }
                 holder = Holder(
                     inner, dot, avatar, name, status, country,
-                    aaBox, aa, switch, menu
+                    switch, menu
                 )
                 row.tag = holder
             } else {
                 row = convertView as FrameLayout
                 holder = row.tag as Holder
+                row.setPadding(
+                    if (inFolder) dp(22) else dp(2),
+                    dp(1), dp(2), dp(1)
+                )
             }
             bindHolder(holder, item)
             return row
@@ -3626,10 +15427,10 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
                 if (selected) Typeface.BOLD else Typeface.NORMAL
             )
             holder.name.setTextColor(ink)
-            // Satu baris: nama penuh ada di menu akun +
-            // contentDescription baris.
-            holder.name.isSingleLine = true
-            holder.name.maxLines = 1
+            // Nama boleh 2 baris: di HP sempit/font besar nama
+            // panjang tidak terpotong jadi tidak terbaca.
+            holder.name.isSingleLine = false
+            holder.name.maxLines = 2
             holder.name.ellipsize =
                 android.text.TextUtils.TruncateAt.END
             val agentLabel = agentStatusLabel(item.agentStatus)
@@ -3655,8 +15456,10 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
                     )
                 )
             }
-            holder.status.isSingleLine = true
-            holder.status.maxLines = 1
+            // Status agent ("Menunggu persetujuanmu") tidak boleh
+            // ter-ellipsize hilang: bungkus sampai 3 baris.
+            holder.status.isSingleLine = false
+            holder.status.maxLines = 3
             holder.status.ellipsize =
                 android.text.TextUtils.TruncateAt.END
             val eff = currentEffectiveIsolation()
@@ -3684,19 +15487,20 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
             holder.switch.minWidth = dp(52)
             holder.switch.contentDescription = if (on) {
                 s(
-                    "Akun bangun. Matikan (Off) untuk " +
-                        "menidurkannya dan hemat RAM; login " +
-                        "tetap tersimpan.",
-                    "Account is awake. Turn Off to sleep it " +
-                        "and save RAM; the login stays saved."
+                    "Akun ${item.name} bangun. Matikan (Off) " +
+                        "untuk menidurkannya dan hemat RAM; " +
+                        "login tetap tersimpan.",
+                    "Account ${item.name} is awake. Turn Off " +
+                        "to sleep it and save RAM; the login " +
+                        "stays saved."
                 )
             } else {
                 s(
-                    "Akun tidur untuk hemat RAM. Nyalakan " +
-                        "(On) untuk membangunkannya; tanpa " +
-                        "login ulang.",
-                    "Account is sleeping to save RAM. Turn " +
-                        "On to wake it; no sign-in again."
+                    "Akun ${item.name} tidur untuk hemat RAM. " +
+                        "Nyalakan (On) untuk membangunkannya; " +
+                        "tanpa login ulang.",
+                    "Account ${item.name} is sleeping to save " +
+                        "RAM. Turn On to wake it; no sign-in again."
                 )
             }
             holder.switch.setOnCheckedChangeListener { _, checked ->
@@ -3705,43 +15509,6 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
                 } ?: return@setOnCheckedChangeListener
                 if (checked) wakeAccount(target)
                 else sleepAccount(target)
-            }
-            // Chip AA per profil: tampil hanya saat master nyala;
-            // ketuk untuk menyalakan/mematikan akun ini saja.
-            val aaOn = autoApproveEnabled && item.id !in autoApproveOffAccounts
-            if (autoApproveEnabled) {
-                holder.aaBox.visibility = View.VISIBLE
-                holder.aa.setTextColor(if (aaOn) accent else inkSecondary)
-                holder.aa.background = roundedBg(
-                    if (aaOn) {
-                        Color.argb(
-                            38, Color.red(accent), Color.green(accent), Color.blue(accent)
-                        )
-                    } else {
-                        fillControl
-                    },
-                    8
-                )
-                holder.aa.alpha = if (aaOn) 1f else 0.55f
-                holder.aaBox.contentDescription = if (aaOn) {
-                    s(
-                        "Auto-approve NYALA untuk ${item.name}. Ketuk untuk mematikan.",
-                        "Auto-approve ON for ${item.name}. Tap to turn off."
-                    )
-                } else {
-                    s(
-                        "Auto-approve MATI untuk ${item.name}. Ketuk untuk menyalakan.",
-                        "Auto-approve OFF for ${item.name}. Tap to turn on."
-                    )
-                }
-                holder.aaBox.setOnClickListener {
-                    val target = accounts.firstOrNull { it.id == item.id }
-                        ?: return@setOnClickListener
-                    toggleAutoApproveForAccount(target)
-                }
-            } else {
-                holder.aaBox.visibility = View.GONE
-                holder.aaBox.setOnClickListener(null)
             }
             holder.menu.minWidth = dp(48)
             holder.menu.minimumWidth = dp(48)
@@ -3794,6 +15561,1753 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
         )
     }
 
+    // ---------------- Folder + project + side chat ----------------
+
+    /** Dialog nama folder/project: kosong = error jujur, dialog
+     *  tetap terbuka (tidak mengarang nama bawaan). */
+    private fun orgNameDialog(
+        title: String,
+        initial: String,
+        onOk: (String) -> Unit
+    ) {
+        if (isFinishing || isDestroyed) return
+        val input = EditText(this).apply {
+            setText(initial)
+            setSelection(text.length)
+            hint = s("Nama", "Name")
+            isSingleLine = true
+            minHeight = dp(52)
+            textSize = 16f
+        }
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(8), dp(20), 0)
+            addView(input)
+        }
+        val dialog = AlertDialog.Builder(this)
+            .setTitle(title)
+            .setView(ScrollView(this).apply { addView(container) })
+            .setPositiveButton(s("Simpan", "Save"), null)
+            .setNegativeButton(s("Batal", "Cancel"), null)
+            .create()
+        dialog.show()
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE)
+            ?.setOnClickListener {
+                val name = cleanOrgName(input.text.toString())
+                if (name == null) {
+                    input.error = s(
+                        "Tulis namanya dulu.",
+                        "Write a name first."
+                    )
+                    return@setOnClickListener
+                }
+                dialog.dismiss()
+                onOk(name)
+            }
+    }
+
+    private fun createFolderDialog() {
+        if (folders.size >= MAX_FOLDERS) {
+            toast(
+                s(
+                    "Sudah jumlah folder maksimum.",
+                    "That is the maximum number of folders."
+                )
+            )
+            return
+        }
+        orgNameDialog(
+            s("Folder baru", "New folder"), ""
+        ) { name ->
+            folders.add(
+                AccountFolder(
+                    UUID.randomUUID().toString(), name
+                )
+            )
+            saveOrganize()
+            renderAccounts()
+            toast(
+                s(
+                    "Folder “$name” dibuat. Pindahkan akun " +
+                        "lewat menu akun → Pindah ke folder.",
+                    "Folder “$name” created. Move accounts " +
+                        "via account menu → Move to folder."
+                )
+            )
+        }
+    }
+
+    private fun createProjectDialog() {
+        if (projects.size >= MAX_PROJECTS) {
+            toast(
+                s(
+                    "Sudah jumlah project maksimum.",
+                    "That is the maximum number of projects."
+                )
+            )
+            return
+        }
+        orgNameDialog(
+            s("Project baru", "New project"), ""
+        ) { name ->
+            projects.add(
+                Project(UUID.randomUUID().toString(), name)
+            )
+            saveOrganize()
+            // Mendarat di layar Project dengan project baru
+            // kelihatan (pencarian lama dibersihkan).
+            projectsQuery = ""
+            projectsSearchInput?.setText("")
+            renderAccounts()
+            showTab(DeckTab.PROJECTS)
+            toast(
+                s(
+                    "Project “$name” dibuat. Mulai side chat " +
+                        "baru, atau tempel link.",
+                    "Project “$name” created. Start a new " +
+                        "side chat, or paste a link."
+                )
+            )
+        }
+    }
+
+    private fun folderMenuDialog(folder: AccountFolder) {
+        val index = folders.indexOfFirst { it.id == folder.id }
+        if (index < 0) return
+        val count = accounts.count { it.folderId == folder.id }
+        val choices = mutableListOf(
+            s("Ganti nama folder", "Rename folder")
+        )
+        if (index > 0) {
+            choices.add(s("Pindah lebih awal", "Move earlier"))
+        }
+        if (index < folders.size - 1) {
+            choices.add(s("Pindah lebih akhir", "Move later"))
+        }
+        choices.add(s("Hapus folder", "Delete folder"))
+        choiceDialog(
+            title = folder.name,
+            message = s(
+                "$count akun di folder ini.",
+                "$count account(s) in this folder."
+            ),
+            choices = choices,
+            negativeLabel = s("Batal", "Cancel")
+        ) { which ->
+            when (choices[which]) {
+                s("Ganti nama folder", "Rename folder") ->
+                    orgNameDialog(
+                        s("Ganti nama folder", "Rename folder"),
+                        folder.name
+                    ) { name ->
+                        folder.name = name
+                        saveOrganize()
+                        renderAccounts()
+                    }
+                s("Pindah lebih awal", "Move earlier") -> {
+                    folders.removeAt(index)
+                    folders.add(index - 1, folder)
+                    saveOrganize()
+                    renderAccounts()
+                }
+                s("Pindah lebih akhir", "Move later") -> {
+                    folders.removeAt(index)
+                    folders.add(index + 1, folder)
+                    saveOrganize()
+                    renderAccounts()
+                }
+                else -> {
+                    val capture = captureOrganize()
+                    AlertDialog.Builder(this)
+                        .setTitle(
+                            s(
+                                "Hapus folder “${folder.name}”?",
+                                "Delete folder “${folder.name}”?"
+                            )
+                        )
+                        .setMessage(
+                            s(
+                                "$count akun di dalamnya tidak " +
+                                    "ikut terhapus — mereka " +
+                                    "kembali ke daftar tanpa " +
+                                    "folder.",
+                                "The $count account(s) inside " +
+                                    "are not deleted — they move " +
+                                    "back to the ungrouped list."
+                            )
+                        )
+                        .setPositiveButton(
+                            s("Hapus", "Delete")
+                        ) { _, _ ->
+                            folders.removeAll { it.id == folder.id }
+                            accounts.forEach {
+                                if (it.folderId == folder.id) {
+                                    it.folderId = null
+                                }
+                            }
+                            saveOrganize()
+                            renderAccounts()
+                            showUndoBar(
+                                s(
+                                    "Folder “${folder.name}” " +
+                                        "dihapus. Akunnya " +
+                                        "sekarang tanpa folder.",
+                                    "Folder “${folder.name}” " +
+                                        "deleted. Its accounts " +
+                                        "are ungrouped now."
+                                ),
+                                capture
+                            )
+                        }
+                        .setNegativeButton(
+                            s("Batal", "Cancel"), null
+                        )
+                        .show()
+                }
+            }
+        }
+    }
+
+    private fun projectMenuDialog(project: Project) {
+        val index = projects.indexOfFirst { it.id == project.id }
+        if (index < 0) return
+        val choices = mutableListOf(
+            s("Side chat baru…", "New side chat…"),
+            s("Simpan chat saat ini…", "Save current chat…"),
+            s(
+                "Tambah side chat (tempel link)…",
+                "Add side chat (paste link)…"
+            ),
+            s(
+                "Catatan keputusan untuk “${project.name}”",
+                "Decision note for “${project.name}”"
+            ),
+            s("Ganti nama project", "Rename project")
+        )
+        if (index > 0) {
+            choices.add(s("Pindah lebih awal", "Move earlier"))
+        }
+        if (index < projects.size - 1) {
+            choices.add(s("Pindah lebih akhir", "Move later"))
+        }
+        choices.add(s("Hapus project", "Delete project"))
+        choiceDialog(
+            title = project.name,
+            message = s(
+                "${project.chats.size} chat tersimpan.",
+                "${project.chats.size} saved chat(s)."
+            ),
+            choices = choices,
+            negativeLabel = s("Batal", "Cancel")
+        ) { which ->
+            when (choices[which]) {
+                s("Side chat baru…", "New side chat…") ->
+                    newSideChatDialog(project)
+                s("Simpan chat saat ini…", "Save current chat…") ->
+                    saveCurrentChatDialog(project)
+                s(
+                    "Tambah side chat (tempel link)…",
+                    "Add side chat (paste link)…"
+                ) -> sideChatDialog(project, null)
+                s(
+                    "Catatan keputusan untuk “${project.name}”",
+                    "Decision note for “${project.name}”"
+                ) -> decisionDialog(project, null)
+                s("Ganti nama project", "Rename project") ->
+                    orgNameDialog(
+                        s("Ganti nama project", "Rename project"),
+                        project.name
+                    ) { name ->
+                        project.name = name
+                        saveOrganize()
+                        renderAccounts()
+                    }
+                s("Pindah lebih awal", "Move earlier") -> {
+                    projects.removeAt(index)
+                    projects.add(index - 1, project)
+                    saveOrganize()
+                    renderAccounts()
+                }
+                s("Pindah lebih akhir", "Move later") -> {
+                    projects.removeAt(index)
+                    projects.add(index + 1, project)
+                    saveOrganize()
+                    renderAccounts()
+                }
+                else -> {
+                    val capture = captureOrganize()
+                    AlertDialog.Builder(this)
+                        .setTitle(
+                            s(
+                                "Hapus project “${project.name}”?",
+                                "Delete project “${project.name}”?"
+                            )
+                        )
+                        .setMessage(
+                            s(
+                                "${project.chats.size} side " +
+                                    "chat tersimpan di dalamnya " +
+                                    "ikut terhapus. Akun dan " +
+                                    "chat aslinya di Muse tidak " +
+                                    "disentuh.",
+                                "Its ${project.chats.size} " +
+                                    "saved side chat(s) are " +
+                                    "deleted too. The accounts " +
+                                    "and real chats in Muse are " +
+                                    "not touched."
+                            )
+                        )
+                        .setPositiveButton(
+                            s("Hapus", "Delete")
+                        ) { _, _ ->
+                            projects.removeAll {
+                                it.id == project.id
+                            }
+                            saveOrganize()
+                            renderAccounts()
+                            showUndoBar(
+                                s(
+                                    "Project “${project.name}” " +
+                                        "dihapus.",
+                                    "Project “${project.name}” " +
+                                        "deleted."
+                                ),
+                                capture
+                            )
+                        }
+                        .setNegativeButton(
+                            s("Batal", "Cancel"), null
+                        )
+                        .show()
+                }
+            }
+        }
+    }
+
+
+    /**
+     * Side chat baru per project: pilih akun (+ judul opsional),
+     * akun dibuka ke halaman chat baru muse.ai, URL WebView
+     * dilacak otomatis, chat yang tercipta didaftarkan ke
+     * project — tanpa menyalin link. Tempel link tetap ada
+     * sebagai cadangan di tombol/menu project.
+     */
+    private fun newSideChatDialog(project: Project) {
+        if (isFinishing || isDestroyed) return
+        if (projects.none { it.id == project.id }) return
+        if (newChatTracking != null) {
+            toast(
+                s(
+                    "Side chat baru lain masih dilacak. " +
+                        "Selesaikan atau batalkan dulu (lihat " +
+                        "banner).",
+                    "Another new side chat is still being " +
+                        "tracked. Finish or cancel it first " +
+                        "(see the banner)."
+                )
+            )
+            return
+        }
+        if (accounts.isEmpty()) {
+            toast(
+                s(
+                    "Tambah akun dulu — side chat tinggal di " +
+                        "salah satu akunmu.",
+                    "Add an account first — a side chat lives " +
+                        "in one of your accounts."
+                )
+            )
+            return
+        }
+        if (project.chats.size >= MAX_CHATS_PER_PROJECT) {
+            toast(s("Project ini penuh.", "That project is full."))
+            return
+        }
+        var chosenAccountId = activeAccountId
+            ?.takeIf { id -> accounts.any { it.id == id } }
+            ?: accounts.first().id
+        val titleInput = EditText(this).apply {
+            hint = s(
+                "Judul (opsional — bisa diganti nanti)",
+                "Title (optional — you can rename it later)"
+            )
+            isSingleLine = true
+            minHeight = dp(52)
+            textSize = 16f
+        }
+        lateinit var accountButton: Button
+        fun accountLabel(account: Account): String =
+            account.name + if (account.sleeping) {
+                s(" (tidur, akan dibangunkan)",
+                    " (sleeping, will wake)")
+            } else {
+                ""
+            }
+        accountButton = smallButton("") {
+            choiceDialog(
+                title = s("Akun", "Account"),
+                message = s(
+                    "Chat baru dibuka di WebView akun ini.",
+                    "The new chat opens in this account's WebView."
+                ),
+                choices = accounts.map { accountLabel(it) },
+                negativeLabel = s("Batal", "Cancel")
+            ) { which ->
+                chosenAccountId = accounts[which].id
+                accountButton.text = s(
+                    "Akun: ${accountLabel(accounts[which])}",
+                    "Account: ${accountLabel(accounts[which])}"
+                )
+            }
+        }.apply {
+            minHeight = dp(52)
+            textSize = 15f
+            val chosen = accounts.first { it.id == chosenAccountId }
+            text = s(
+                "Akun: ${accountLabel(chosen)}",
+                "Account: ${accountLabel(chosen)}"
+            )
+        }
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(8), dp(20), dp(8))
+            addView(
+                label(
+                    s(
+                        "Pilih akunnya. Muse Deck membuka " +
+                            "halaman chat baru akun itu; kirim " +
+                            "pesan pertamamu di sana dan " +
+                            "chat-nya tersimpan ke project ini " +
+                            "sendiri — tanpa menyalin link. " +
+                            "Jangan buka chat lama selagi " +
+                            "menunggu, nanti chat itu yang " +
+                            "tersimpan.",
+                        "Pick the account. Muse Deck opens " +
+                            "its new-chat page; send your " +
+                            "first message there and the chat " +
+                            "is saved into this project by " +
+                            "itself — no link to copy. Please " +
+                            "do not open an old chat while " +
+                            "waiting, or that one gets saved " +
+                            "instead."
+                    ),
+                    14f, color = inkSecondary
+                ).apply {
+                    isSingleLine = false
+                    ellipsize = null
+                }
+            )
+            addView(
+                label(s("Akun", "Account"), 13f, bold = true)
+                    .apply { setPadding(0, dp(12), 0, dp(4)) }
+            )
+            addView(accountButton)
+            addView(
+                label(
+                    s(
+                        "Judul (opsional — bisa diganti nanti)",
+                        "Title (optional — you can rename it later)"
+                    ),
+                    13f, bold = true
+                ).apply { setPadding(0, dp(12), 0, 0) }
+            )
+            addView(titleInput)
+        }
+        val dialog = AlertDialog.Builder(this)
+            .setTitle(
+                s(
+                    "Side chat baru di “${project.name}”",
+                    "New side chat in “${project.name}”"
+                )
+            )
+            .setView(ScrollView(this).apply { addView(container) })
+            .setPositiveButton(
+                s("Buka chat baru", "Open new chat"), null
+            )
+            .setNegativeButton(s("Batal", "Cancel"), null)
+            .create()
+        dialog.show()
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE)
+            ?.setOnClickListener {
+                val account = accounts.firstOrNull {
+                    it.id == chosenAccountId
+                }
+                if (account == null) {
+                    toast(
+                        s(
+                            "Pilih akunnya dulu.",
+                            "Choose an account first."
+                        )
+                    )
+                    return@setOnClickListener
+                }
+                val typed = cleanChatTitle(
+                    titleInput.text.toString()
+                )
+                val date = java.text.SimpleDateFormat(
+                    "d MMM HH:mm",
+                    if (uiLang == UiLanguage.INDONESIAN) {
+                        java.util.Locale("id", "ID")
+                    } else {
+                        java.util.Locale.UK
+                    }
+                ).format(java.util.Date())
+                val title = typed ?: s(
+                    "Side chat $date", "Side chat $date"
+                )
+                dialog.dismiss()
+                startNewSideChatTracking(project, account, title)
+            }
+    }
+
+    /** Mulai pelacakan: bangunkan/pindah akun, buka halaman
+     *  side chat baru (/thread/new — bukan beranda, yang
+     *  redirect ke main chat) di WebView akun terpilih, poll
+     *  URL sampai chat tercipta (/thread/<uuid>), timeout,
+     *  atau dibatalkan. Rute terblokir = fail-closed, halaman
+     *  tidak dimuat sampai rute aman. */
+    private fun startNewSideChatTracking(
+        project: Project,
+        account: Account,
+        title: String
+    ) {
+        if (newChatTracking != null) {
+            toast(
+                s(
+                    "Side chat baru lain masih dilacak. " +
+                        "Selesaikan atau batalkan dulu (lihat " +
+                        "banner).",
+                    "Another new side chat is still being " +
+                        "tracked. Finish or cancel it first " +
+                        "(see the banner)."
+                )
+            )
+            return
+        }
+        val liveProject = projects.firstOrNull {
+            it.id == project.id
+        }
+        if (liveProject == null) {
+            toast(
+                s(
+                    "Pelacakan berhenti: project itu sudah " +
+                        "tidak ada. Tidak ada yang tersimpan.",
+                    "Tracking stopped: that project no longer " +
+                        "exists. Nothing was saved."
+                )
+            )
+            return
+        }
+        if (liveProject.chats.size >= MAX_CHATS_PER_PROJECT) {
+            toast(s("Project ini penuh.", "That project is full."))
+            return
+        }
+        // Baseline sebelum pindah: halaman chat baru itu
+        // sendiri, beranda, dan tempat akun berada sekarang
+        // (lastUrl — Android tidak menyimpan last_url persisten
+        // seperti desktop; URL WebView saat ini padanannya, dan
+        // bisa jadi main chat-nya, yang tidak boleh tertangkap).
+        // Jendela tenang di poll menambah tempat mendaratnya.
+        val lastUrl = webViews[account.id]?.url
+        val baseline = mutableListOf(
+            NEW_SIDE_CHAT_URL, HOME_URL, "$HOME_URL/"
+        )
+        lastUrl?.let { baseline.add(it) }
+        // switchAccount membangunkan akun tidur + ke tab Chat.
+        switchAccount(account.id)
+        if (activeAccountId != account.id ||
+            webViews[account.id] == null
+        ) {
+            toast(
+                s(
+                    "Halaman akun itu belum bisa dibuka. Coba " +
+                        "buka akunnya dulu, lalu ulangi.",
+                    "That account's page could not be opened " +
+                        "yet. Try opening the account first, " +
+                        "then retry."
+                )
+            )
+            return
+        }
+        val blocked = vpnState.blocked
+        val tracking = NewChatTracking(
+            id = UUID.randomUUID().toString(),
+            projectId = liveProject.id,
+            projectName = liveProject.name,
+            accountId = account.id,
+            accountName = account.name,
+            title = title,
+            expiresAtMs = System.currentTimeMillis() +
+                NEW_CHAT_TRACKING_MS,
+            baseline = baseline,
+            settleUntilMs = System.currentTimeMillis() +
+                NEW_CHAT_SETTLE_MS,
+            newChatLoadPending = blocked
+        )
+        newChatTracking = tracking
+        if (!blocked) {
+            webViews[account.id]?.loadUrl(NEW_SIDE_CHAT_URL)
+        }
+        refreshTrackingBanner()
+        toast(
+            if (blocked) {
+                s(
+                    "Rute sedang terblokir (fail-closed). " +
+                        "Halaman chat baru dibuka begitu rute " +
+                        "aman; pelacakan ke “${liveProject.name}” " +
+                        "sudah jalan.",
+                    "The route is blocked (fail-closed). The " +
+                        "new-chat page opens once the route is " +
+                        "safe; tracking into " +
+                        "“${liveProject.name}” is running."
+                )
+            } else {
+                s(
+                    "Halaman chat baru terbuka di ${account.name}. " +
+                        "Kirim pesan pertamamu — chat-nya " +
+                        "tersimpan ke “${liveProject.name}” " +
+                        "sendiri.",
+                    "New-chat page open in ${account.name}. " +
+                        "Send your first message — the chat " +
+                        "saves into “${liveProject.name}” by " +
+                        "itself."
+                )
+            }
+        )
+        mainHandler.postDelayed(
+            { pollNewSideChat(tracking.id) }, NEW_CHAT_POLL_MS
+        )
+    }
+
+    /** Batalkan pelacakan. Halaman chat tetap apa adanya;
+     *  tidak ada yang didaftarkan. */
+    private fun cancelNewSideChatTracking() {
+        if (newChatTracking == null) return
+        newChatTracking = null
+        hideTrackingBanner()
+        toast(
+            s(
+                "Pelacakan dibatalkan. Tidak ada yang " +
+                    "tersimpan; halaman chat tetap seperti " +
+                    "sekarang.",
+                "Tracking cancelled. Nothing was saved; the " +
+                    "chat page stays as it is."
+            )
+        )
+    }
+
+    /** Akhiri pelacakan dengan hasil jujur (toast + banner). */
+    private fun finishNewSideChatTracking(
+        tracking: NewChatTracking,
+        message: String,
+        resultActionLabel: String? = null,
+        resultAction: (() -> Unit)? = null
+    ) {
+        if (newChatTracking?.id != tracking.id) return
+        newChatTracking = null
+        toast(message)
+        if (resultActionLabel != null && resultAction != null) {
+            showTrackingResultBanner(
+                message, resultActionLabel, resultAction
+            )
+        } else {
+            hideTrackingBanner()
+        }
+        renderAccounts()
+    }
+
+    /**
+     * Poll URL WebView akun yang dilacak sampai URL chat yang
+     * tercipta muncul (stabil dua poll berturut-turut), batas
+     * waktu lewat, atau project/akun hilang/ditidurkan. Aturan
+     * tangkapnya captureCandidate (Organize.kt, ter-unit-test);
+     * loop ini hanya mengurus waktu, baseline, penyimpanan.
+     */
+    private fun pollNewSideChat(id: String) {
+        val tracking = newChatTracking
+        if (tracking == null || tracking.id != id) return
+        fun again() {
+            mainHandler.postDelayed(
+                { pollNewSideChat(id) }, NEW_CHAT_POLL_MS
+            )
+        }
+        if (System.currentTimeMillis() >= tracking.expiresAtMs) {
+            val project = projects.firstOrNull {
+                it.id == tracking.projectId
+            }
+            finishNewSideChatTracking(
+                tracking,
+                s(
+                    "Chat baru tidak muncul tepat waktu, jadi " +
+                        "tidak ada yang tersimpan. Coba lagi, " +
+                        "atau tempel link-nya ke project.",
+                    "No new chat appeared in time, so nothing " +
+                        "was saved. Try again, or paste the " +
+                        "link into the project instead."
+                ),
+                resultActionLabel = if (project != null) {
+                    s("Tempel link…", "Paste link…")
+                } else {
+                    null
+                },
+                resultAction = if (project != null) {
+                    { sideChatDialog(project, null) }
+                } else {
+                    null
+                }
+            )
+            return
+        }
+        // Project/akun bisa dihapus/ditidurkan selagi menunggu;
+        // akhiri dengan jujur, jangan menangkap ke kehampaan.
+        val project = projects.firstOrNull {
+            it.id == tracking.projectId
+        }
+        val account = accounts.firstOrNull {
+            it.id == tracking.accountId
+        }
+        when {
+            project == null -> {
+                finishNewSideChatTracking(
+                    tracking,
+                    s(
+                        "Pelacakan berhenti: project itu sudah " +
+                            "tidak ada. Tidak ada yang tersimpan.",
+                        "Tracking stopped: that project no " +
+                            "longer exists. Nothing was saved."
+                    )
+                )
+                return
+            }
+            account == null -> {
+                finishNewSideChatTracking(
+                    tracking,
+                    s(
+                        "Pelacakan berhenti: akun itu sudah " +
+                            "tidak ada. Tidak ada yang tersimpan.",
+                        "Tracking stopped: that account no " +
+                            "longer exists. Nothing was saved."
+                    )
+                )
+                return
+            }
+            account.sleeping -> {
+                finishNewSideChatTracking(
+                    tracking,
+                    s(
+                        "Pelacakan berhenti: akunnya " +
+                            "ditidurkan. Tidak ada yang " +
+                            "tersimpan — bangunkan lalu coba lagi.",
+                        "Tracking stopped: the account was put " +
+                            "to sleep. Nothing was saved — wake " +
+                            "it and try again."
+                    )
+                )
+                return
+            }
+        }
+        val liveProject = project ?: return
+        refreshTrackingBanner()
+        if (tracking.newChatLoadPending) {
+            // Fail-closed: halaman chat baru baru dimuat begitu
+            // rute terbukti aman; batas waktu tetap jalan.
+            if (!vpnState.blocked) {
+                tracking.newChatLoadPending = false
+                tracking.settleUntilMs =
+                    System.currentTimeMillis() +
+                        NEW_CHAT_SETTLE_MS
+                webViews[tracking.accountId]
+                    ?.loadUrl(NEW_SIDE_CHAT_URL)
+            }
+            again()
+            return
+        }
+        val url = webViews[tracking.accountId]?.url
+        if (url == null) {
+            again() // WebView masih dibuat; batas tetap jalan
+            return
+        }
+        if (looksLikeSignInUrl(url)) {
+            // Detour login: halaman sesudahnya adalah pendaratan,
+            // bukan chat yang tercipta — tenang ulang.
+            tracking.signInSeen = true
+            tracking.candidateUrl = null
+            tracking.candidateCount = 0
+            if (url !in tracking.baseline) {
+                tracking.baseline.add(url)
+            }
+            tracking.settleUntilMs = System.currentTimeMillis() +
+                NEW_CHAT_SETTLE_MS
+            again()
+            return
+        }
+        if (tracking.signInSeen ||
+            System.currentTimeMillis() < tracking.settleUntilMs
+        ) {
+            tracking.signInSeen = false
+            if (url !in tracking.baseline) {
+                tracking.baseline.add(url)
+            }
+            again()
+            return
+        }
+        val found = captureCandidate(url, tracking.baseline)
+        if (found == null) {
+            tracking.candidateUrl = null
+            tracking.candidateCount = 0
+            again()
+            return
+        }
+        // URL yang sama dua kali berturut-turut: rantai redirect
+        // tidak boleh mengarsipkan lompatan pertamanya.
+        val stable = if (tracking.candidateUrl == found) {
+            tracking.candidateCount + 1
+        } else {
+            1
+        }
+        tracking.candidateUrl = found
+        tracking.candidateCount = stable
+        if (stable < 2) {
+            again()
+            return
+        }
+        // Tertangkap: validasi + simpan persis seperti link
+        // tempel. URL sama sudah di project ini = sudah
+        // tersimpan, tidak pernah dobel.
+        if (liveProject.chats.any { sameChatUrl(it.url, found) }) {
+            finishNewSideChatTracking(
+                tracking,
+                s(
+                    "Chat itu sudah tersimpan di " +
+                        "“${liveProject.name}”, jadi tidak ditambah " +
+                        "dobel.",
+                    "That chat was already saved in " +
+                        "“${liveProject.name}”, so no duplicate " +
+                        "was added."
+                )
+            )
+            return
+        }
+        if (liveProject.chats.size >= MAX_CHATS_PER_PROJECT) {
+            finishNewSideChatTracking(
+                tracking,
+                s(
+                    "Project itu penuh, jadi chat barunya " +
+                        "tidak bisa disimpan di sana.",
+                    "That project is full, so the new chat " +
+                        "could not be saved there."
+                )
+            )
+            return
+        }
+        val capture = captureOrganize()
+        val chat = SavedChat(
+            UUID.randomUUID().toString(),
+            tracking.title, found, tracking.accountId
+        )
+        liveProject.chats.add(chat)
+        liveProject.collapsed = false
+        saveOrganize()
+        finishNewSideChatTracking(
+            tracking,
+            s(
+                "✓ “${tracking.title}” tersimpan ke project " +
+                    "“${liveProject.name}”.",
+                "✓ “${tracking.title}” saved into project " +
+                    "“${liveProject.name}”."
+            ),
+            resultActionLabel = s("Urungkan", "Undo"),
+            resultAction = { restoreOrganize(capture) }
+        )
+    }
+
+    /** Simpan halaman akun aktif saat ini sebagai side chat. */
+    private fun saveCurrentChatDialog(project: Project) {
+        val active = accounts.firstOrNull {
+            it.id == activeAccountId
+        }
+        val url = activeWebView()?.url
+        if (active == null || active.sleeping || url == null ||
+            !isValidMuseChatUrl(url) ||
+            url.contains("/login") || url.contains("/signin")
+        ) {
+            toast(
+                s(
+                    "Buka akun dan chat muse.ai-nya dulu, " +
+                        "baru simpan di sini.",
+                    "Open an account and its muse.ai chat " +
+                        "first, then save it here."
+                )
+            )
+            return
+        }
+        if (project.chats.size >= MAX_CHATS_PER_PROJECT) {
+            toast(s("Project ini penuh.", "That project is full."))
+            return
+        }
+        orgNameDialog(
+            s(
+                "Simpan chat saat ini ke “${project.name}”",
+                "Save current chat to “${project.name}”"
+            ),
+            ""
+        ) { title ->
+            project.chats.add(
+                SavedChat(
+                    UUID.randomUUID().toString(),
+                    cleanChatTitle(title) ?: title,
+                    url,
+                    active.id
+                )
+            )
+            saveOrganize()
+            renderAccounts()
+            toast(
+                s(
+                    "Side chat “$title” tersimpan.",
+                    "Side chat “$title” saved."
+                )
+            )
+        }
+    }
+
+    /** Tambah (chat=null) / edit side chat: judul, link
+     *  muse.ai, akun terkait. Error tetap di dialog. */
+    private fun sideChatDialog(project: Project, chat: SavedChat?) {
+        if (isFinishing || isDestroyed) return
+        if (chat == null && accounts.isEmpty()) {
+            toast(
+                s(
+                    "Tambah akun dulu — side chat tinggal di " +
+                        "salah satu akunmu.",
+                    "Add an account first — a side chat lives " +
+                        "in one of your accounts."
+                )
+            )
+            return
+        }
+        if (chat == null &&
+            project.chats.size >= MAX_CHATS_PER_PROJECT
+        ) {
+            toast(s("Project ini penuh.", "That project is full."))
+            return
+        }
+        var chosenAccountId = chat?.accountId
+            ?.takeIf { id -> accounts.any { it.id == id } }
+            ?: activeAccountId
+            ?: accounts.firstOrNull()?.id
+            ?: ""
+        val titleInput = EditText(this).apply {
+            setText(chat?.title ?: "")
+            hint = s(
+                "Judul, mis. Thread rencana launching",
+                "Title, e.g. Launch plan thread"
+            )
+            isSingleLine = true
+            minHeight = dp(52)
+            textSize = 16f
+        }
+        val urlInput = EditText(this).apply {
+            setText(chat?.url ?: "")
+            hint = "https://muse.ai/…"
+            isSingleLine = true
+            minHeight = dp(52)
+            textSize = 16f
+            inputType = android.text.InputType.TYPE_CLASS_TEXT or
+                android.text.InputType
+                    .TYPE_TEXT_VARIATION_URI
+        }
+        lateinit var accountButton: Button
+        accountButton = smallButton("") {
+            choiceDialog(
+                title = s(
+                    "Akun yang membukanya",
+                    "Account that opens it"
+                ),
+                message = s(
+                    "Chat dibuka di WebView akun ini.",
+                    "The chat opens in this account's WebView."
+                ),
+                choices = accounts.map { it.name },
+                negativeLabel = s("Batal", "Cancel")
+            ) { which ->
+                chosenAccountId = accounts[which].id
+                accountButton.text = s(
+                    "Akun: ${accounts[which].name}",
+                    "Account: ${accounts[which].name}"
+                )
+            }
+        }.apply {
+            minHeight = dp(52)
+            textSize = 15f
+            val name = accounts.firstOrNull {
+                it.id == chosenAccountId
+            }?.name ?: s("pilih akun", "choose account")
+            text = s("Akun: $name", "Account: $name")
+        }
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(8), dp(20), dp(8))
+            addView(label(s("Judul", "Title"), 13f, bold = true))
+            addView(titleInput)
+            addView(
+                label(s("Link muse.ai", "muse.ai link"), 13f, bold = true)
+                    .apply { setPadding(0, dp(10), 0, 0) }
+            )
+            addView(urlInput)
+            addView(
+                label(
+                    s("Akun yang membukanya", "Account that opens it"),
+                    13f, bold = true
+                ).apply { setPadding(0, dp(10), 0, dp(4)) }
+            )
+            addView(accountButton)
+        }
+        val dialog = AlertDialog.Builder(this)
+            .setTitle(
+                if (chat == null) {
+                    s("Tambah side chat", "Add side chat")
+                } else {
+                    s("Edit side chat", "Edit side chat")
+                }
+            )
+            .setView(ScrollView(this).apply { addView(container) })
+            .setPositiveButton(s("Simpan", "Save"), null)
+            .setNegativeButton(s("Batal", "Cancel"), null)
+            .create()
+        dialog.show()
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE)
+            ?.setOnClickListener {
+                val title = cleanChatTitle(
+                    titleInput.text.toString()
+                )
+                if (title == null) {
+                    titleInput.error = s(
+                        "Tulis judulnya dulu.",
+                        "Write a title first."
+                    )
+                    return@setOnClickListener
+                }
+                val url = urlInput.text.toString().trim()
+                if (!isValidMuseChatUrl(url)) {
+                    urlInput.error = s(
+                        "Hanya link https://muse.ai yang " +
+                            "bisa disimpan.",
+                        "Only https://muse.ai links can " +
+                            "be saved."
+                    )
+                    return@setOnClickListener
+                }
+                if (accounts.none { it.id == chosenAccountId }) {
+                    toast(
+                        s(
+                            "Pilih akunnya dulu.",
+                            "Choose an account first."
+                        )
+                    )
+                    return@setOnClickListener
+                }
+                if (chat == null) {
+                    project.chats.add(
+                        SavedChat(
+                            UUID.randomUUID().toString(),
+                            title, url, chosenAccountId
+                        )
+                    )
+                } else {
+                    chat.title = title
+                    chat.url = url
+                    chat.accountId = chosenAccountId
+                }
+                saveOrganize()
+                renderAccounts()
+                dialog.dismiss()
+                toast(
+                    s(
+                        "Side chat “$title” tersimpan.",
+                        "Side chat “$title” saved."
+                    )
+                )
+            }
+    }
+
+    /** Tanggal catatan keputusan + tanda edit. */
+    private fun decisionDateText(note: DecisionNote): String {
+        if (note.createdAt <= 0L) return ""
+        val format = java.text.SimpleDateFormat(
+            "d MMM yyyy",
+            if (uiLang == UiLanguage.INDONESIAN) {
+                java.util.Locale("id", "ID")
+            } else {
+                java.util.Locale.UK
+            }
+        )
+        val created = format.format(
+            java.util.Date(note.createdAt * 1000L)
+        )
+        return if (note.updatedAt > note.createdAt) {
+            created + s(" · diedit ", " · edited ") +
+                format.format(
+                    java.util.Date(note.updatedAt * 1000L)
+                )
+        } else {
+            created
+        }
+    }
+
+    /** Pilih status manual chat; saran radar ditandai di
+     *  pilihan yang cocok, tidak pernah diterapkan sendiri. */
+    private fun chatStatusDialog(project: Project, chat: SavedChat) {
+        val current = normalizeChatStatus(chat.status)
+        val account = accounts.firstOrNull {
+            it.id == chat.accountId
+        }
+        val suggestion = if (account == null) {
+            null
+        } else {
+            radarSuggestion(
+                agentTracker.statusFor(
+                    account.id, account.sleeping
+                ),
+                current
+            )
+        }
+        val options = CHAT_STATUSES + ""
+        choiceDialog(
+            title = s(
+                "Status “${chat.title}”",
+                "Status of “${chat.title}”"
+            ),
+            message = s(
+                "Status ini kamu yang menentukan. Radar hanya " +
+                    "bisa menyarankan dari keadaan akunnya.",
+                "You decide this status. The radar can only " +
+                    "suggest from the account's state."
+            ),
+            choices = options.map { status ->
+                chatStatusLabel(status) +
+                    if (status == current) {
+                        s(" ✓ sekarang", " ✓ current")
+                    } else {
+                        ""
+                    } +
+                    if (status == suggestion) {
+                        s(
+                            " — saran radar akun",
+                            " — radar suggestion"
+                        )
+                    } else {
+                        ""
+                    }
+            },
+            negativeLabel = s("Batal", "Cancel")
+        ) { which ->
+            val status = options[which]
+            if (status == current) return@choiceDialog
+            val capture = captureOrganize()
+            chat.status = status
+            saveOrganize()
+            renderAccounts()
+            showUndoBar(
+                if (status.isEmpty()) {
+                    s(
+                        "Status “${chat.title}” dihapus.",
+                        "Status removed from “${chat.title}”."
+                    )
+                } else {
+                    s(
+                        "“${chat.title}” ditandai " +
+                            "${chatStatusLabel(status)}.",
+                        "“${chat.title}” marked " +
+                            "${chatStatusLabel(status)}."
+                    )
+                },
+                capture
+            )
+        }
+    }
+
+    /** Tambah satu label bebas ke chat. */
+    private fun addTagDialog(project: Project, chat: SavedChat) {
+        if (isFinishing || isDestroyed) return
+        val input = EditText(this).apply {
+            hint = s("mis. penting", "e.g. important")
+            isSingleLine = true
+            minHeight = dp(52)
+            textSize = 16f
+        }
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(8), dp(20), 0)
+            addView(
+                label(
+                    s(
+                        "Kata bebas, mis. penting, riset, " +
+                            "nunggu. Label sama = warna sama, " +
+                            "ketuk label untuk menyaring " +
+                            "daftar. Maks $MAX_TAG_CHARS " +
+                            "karakter, $MAX_TAGS_PER_CHAT " +
+                            "label per chat.",
+                        "Any word you like, e.g. important, " +
+                            "research, waiting. Same label = " +
+                            "same colour, tap a label to " +
+                            "filter. Max $MAX_TAG_CHARS " +
+                            "characters, $MAX_TAGS_PER_CHAT " +
+                            "labels per chat."
+                    ),
+                    13f, color = inkSecondary
+                ).apply {
+                    isSingleLine = false
+                    ellipsize = null
+                }
+            )
+            addView(input)
+        }
+        val dialog = AlertDialog.Builder(this)
+            .setTitle(
+                s(
+                    "Label untuk “${chat.title}”",
+                    "Label for “${chat.title}”"
+                )
+            )
+            .setView(ScrollView(this).apply { addView(container) })
+            .setPositiveButton(s("Simpan", "Save"), null)
+            .setNegativeButton(s("Batal", "Cancel"), null)
+            .create()
+        dialog.show()
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE)
+            ?.setOnClickListener {
+                val tag = cleanTag(input.text.toString())
+                if (tag == null) {
+                    input.error = s(
+                        "Tulis labelnya dulu (maks " +
+                            "$MAX_TAG_CHARS karakter).",
+                        "Write a label first (max " +
+                            "$MAX_TAG_CHARS characters)."
+                    )
+                    return@setOnClickListener
+                }
+                if (chat.tags.any {
+                        tagKey(it) == tagKey(tag)
+                    }
+                ) {
+                    input.error = s(
+                        "Chat ini sudah punya label itu.",
+                        "This chat already has that label."
+                    )
+                    return@setOnClickListener
+                }
+                if (chat.tags.size >= MAX_TAGS_PER_CHAT) {
+                    input.error = s(
+                        "Chat ini sudah punya label maksimum.",
+                        "This chat already has the maximum " +
+                            "number of labels."
+                    )
+                    return@setOnClickListener
+                }
+                chat.tags.add(tag)
+                saveOrganize()
+                renderAccounts()
+                dialog.dismiss()
+                toast(
+                    s(
+                        "Label “$tag” ditambah ke " +
+                            "“${chat.title}”.",
+                        "Label “$tag” added to “${chat.title}”."
+                    )
+                )
+            }
+    }
+
+    private fun removeTagDialog(project: Project, chat: SavedChat) {
+        val tags = chat.tags.toList()
+        if (tags.isEmpty()) return
+        choiceDialog(
+            title = s("Hapus label…", "Remove label…"),
+            message = s(
+                "Pilih label yang dihapus dari “${chat.title}”.",
+                "Choose the label to remove from “${chat.title}”."
+            ),
+            choices = tags.map { "#$it" },
+            negativeLabel = s("Batal", "Cancel")
+        ) { which ->
+            val tag = tags[which]
+            val capture = captureOrganize()
+            chat.tags.removeAll { tagKey(it) == tagKey(tag) }
+            saveOrganize()
+            renderAccounts()
+            showUndoBar(
+                s(
+                    "Label “$tag” dihapus dari “${chat.title}”.",
+                    "Label “$tag” removed from “${chat.title}”."
+                ),
+                capture
+            )
+        }
+    }
+
+    /** Tambah (note=null) / edit catatan keputusan project. */
+    private fun decisionDialog(
+        project: Project,
+        note: DecisionNote?
+    ) {
+        if (isFinishing || isDestroyed) return
+        if (note == null &&
+            project.decisions.size >= MAX_DECISIONS_PER_PROJECT
+        ) {
+            toast(
+                s(
+                    "Project ini sudah punya catatan " +
+                        "keputusan maksimum.",
+                    "That project already has the maximum " +
+                        "number of decision notes."
+                )
+            )
+            return
+        }
+        val input = EditText(this).apply {
+            setText(note?.text ?: "")
+            setSelection(text.length)
+            hint = s(
+                "mis. Pakai harga X — lebih murah dan " +
+                    "cukup bagus.",
+                "e.g. Use price X — cheaper and good enough."
+            )
+            isSingleLine = false
+            minLines = 3
+            minHeight = dp(52)
+            textSize = 16f
+            gravity = Gravity.TOP
+        }
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(8), dp(20), 0)
+            addView(
+                label(
+                    s(
+                        "Tulis apa yang diputuskan dan " +
+                            "kenapa, pakai katamu sendiri. " +
+                            "Catatan ini nempel di project " +
+                            "ini lengkap dengan tanggalnya. " +
+                            "Maks $MAX_DECISION_CHARS karakter.",
+                        "Write what was decided and why, in " +
+                            "your own words. It stays on " +
+                            "this project with the date. " +
+                            "Max $MAX_DECISION_CHARS characters."
+                    ),
+                    13f, color = inkSecondary
+                ).apply {
+                    isSingleLine = false
+                    ellipsize = null
+                }
+            )
+            addView(input)
+        }
+        val dialog = AlertDialog.Builder(this)
+            .setTitle(
+                if (note == null) {
+                    s(
+                        "Catatan keputusan untuk " +
+                            "“${project.name}”",
+                        "Decision note for “${project.name}”"
+                    )
+                } else {
+                    s(
+                        "Edit catatan keputusan",
+                        "Edit decision note"
+                    )
+                }
+            )
+            .setView(ScrollView(this).apply { addView(container) })
+            .setPositiveButton(s("Simpan", "Save"), null)
+            .setNegativeButton(s("Batal", "Cancel"), null)
+            .create()
+        dialog.show()
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE)
+            ?.setOnClickListener {
+                val text = cleanDecision(input.text.toString())
+                if (text == null) {
+                    input.error = s(
+                        "Tulis keputusannya dulu (maks " +
+                            "$MAX_DECISION_CHARS karakter).",
+                        "Write the decision first (max " +
+                            "$MAX_DECISION_CHARS characters)."
+                    )
+                    return@setOnClickListener
+                }
+                val now = System.currentTimeMillis() / 1000L
+                if (note == null) {
+                    project.decisions.add(
+                        DecisionNote(
+                            UUID.randomUUID().toString(),
+                            text, now, now
+                        )
+                    )
+                } else {
+                    note.text = text
+                    // Edit tidak menulis ulang tanggal dibuat.
+                    note.updatedAt = maxOf(now, note.createdAt)
+                }
+                saveOrganize()
+                renderAccounts()
+                dialog.dismiss()
+                toast(
+                    if (note == null) {
+                        s(
+                            "Catatan keputusan tersimpan.",
+                            "Decision note saved."
+                        )
+                    } else {
+                        s(
+                            "Catatan keputusan diperbarui.",
+                            "Decision note updated."
+                        )
+                    }
+                )
+            }
+    }
+
+    private fun decisionMenuDialog(
+        project: Project,
+        note: DecisionNote
+    ) {
+        val choices = listOf(
+            s("Edit catatan…", "Edit note…"),
+            s("Hapus catatan", "Delete note")
+        )
+        choiceDialog(
+            title = decisionSummary(note.text, 60),
+            message = decisionDateText(note),
+            choices = choices,
+            negativeLabel = s("Batal", "Cancel")
+        ) { which ->
+            if (which == 0) {
+                decisionDialog(project, note)
+            } else {
+                val capture = captureOrganize()
+                AlertDialog.Builder(this)
+                    .setTitle(
+                        s(
+                            "Hapus catatan keputusan ini?",
+                            "Delete this decision note?"
+                        )
+                    )
+                    .setMessage(decisionSummary(note.text, 200))
+                    .setPositiveButton(s("Hapus", "Delete")) { _, _ ->
+                        project.decisions.removeAll {
+                            it.id == note.id
+                        }
+                        saveOrganize()
+                        renderAccounts()
+                        showUndoBar(
+                            s(
+                                "Catatan keputusan dihapus.",
+                                "Decision note deleted."
+                            ),
+                            capture
+                        )
+                    }
+                    .setNegativeButton(s("Batal", "Cancel"), null)
+                    .show()
+            }
+        }
+    }
+
+    private fun chatMenuDialog(project: Project, chat: SavedChat) {
+        val index = project.chats.indexOfFirst { it.id == chat.id }
+        if (index < 0) return
+        val choices = mutableListOf(
+            s("Edit side chat…", "Edit side chat…"),
+            s("Status…", "Status…"),
+            s("Tambah label…", "Add label…")
+        )
+        if (chat.tags.isNotEmpty()) {
+            choices.add(s("Hapus label…", "Remove label…"))
+        }
+        if (index > 0) {
+            choices.add(s("Pindah lebih awal", "Move earlier"))
+        }
+        if (index < project.chats.size - 1) {
+            choices.add(s("Pindah lebih akhir", "Move later"))
+        }
+        if (projects.size > 1) {
+            choices.add(
+                s("Pindah ke project…", "Move to project…")
+            )
+        }
+        choices.add(s("Hapus side chat", "Delete side chat"))
+        choiceDialog(
+            title = chat.title,
+            message = chat.url,
+            choices = choices,
+            negativeLabel = s("Batal", "Cancel")
+        ) { which ->
+            when (choices[which]) {
+                s("Edit side chat…", "Edit side chat…") ->
+                    sideChatDialog(project, chat)
+                s("Status…", "Status…") ->
+                    chatStatusDialog(project, chat)
+                s("Tambah label…", "Add label…") ->
+                    addTagDialog(project, chat)
+                s("Hapus label…", "Remove label…") ->
+                    removeTagDialog(project, chat)
+                s("Pindah lebih awal", "Move earlier") -> {
+                    project.chats.removeAt(index)
+                    project.chats.add(index - 1, chat)
+                    saveOrganize()
+                    renderAccounts()
+                }
+                s("Pindah lebih akhir", "Move later") -> {
+                    project.chats.removeAt(index)
+                    project.chats.add(index + 1, chat)
+                    saveOrganize()
+                    renderAccounts()
+                }
+                s("Pindah ke project…", "Move to project…") -> {
+                    val targets = projects.filter {
+                        it.id != project.id
+                    }
+                    val capture = captureOrganize()
+                    choiceDialog(
+                        title = s(
+                            "Pindah “${chat.title}” ke project",
+                            "Move “${chat.title}” to project"
+                        ),
+                        message = s(
+                            "Pilih project tujuan.",
+                            "Choose the target project."
+                        ),
+                        choices = targets.map { it.name },
+                        negativeLabel = s("Batal", "Cancel")
+                    ) { targetIndex ->
+                        val target = targets[targetIndex]
+                        if (target.chats.size >=
+                            MAX_CHATS_PER_PROJECT
+                        ) {
+                            toast(
+                                s(
+                                    "Project itu penuh.",
+                                    "That project is full."
+                                )
+                            )
+                            return@choiceDialog
+                        }
+                        project.chats.removeAll { it.id == chat.id }
+                        target.chats.add(chat)
+                        saveOrganize()
+                        renderAccounts()
+                        showUndoBar(
+                            s(
+                                "“${chat.title}” dipindah ke " +
+                                    "project “${target.name}”.",
+                                "“${chat.title}” moved to " +
+                                    "project “${target.name}”."
+                            ),
+                            capture
+                        )
+                    }
+                }
+                else -> {
+                    val capture = captureOrganize()
+                    AlertDialog.Builder(this)
+                        .setTitle(
+                            s(
+                                "Hapus chat tersimpan " +
+                                    "“${chat.title}”?",
+                                "Delete saved chat " +
+                                    "“${chat.title}”?"
+                            )
+                        )
+                        .setMessage(
+                            s(
+                                "Hanya shortcut tersimpannya " +
+                                    "yang dihapus. Chat aslinya " +
+                                    "di Muse tetap ada.",
+                                "Only the saved shortcut is " +
+                                    "deleted. The real chat in " +
+                                    "Muse stays."
+                            )
+                        )
+                        .setPositiveButton(
+                            s("Hapus", "Delete")
+                        ) { _, _ ->
+                            project.chats.removeAll {
+                                it.id == chat.id
+                            }
+                            saveOrganize()
+                            renderAccounts()
+                            showUndoBar(
+                                s(
+                                    "Chat tersimpan " +
+                                        "“${chat.title}” dihapus.",
+                                    "Saved chat “${chat.title}” " +
+                                        "deleted."
+                                ),
+                                capture
+                            )
+                        }
+                        .setNegativeButton(
+                            s("Batal", "Cancel"), null
+                        )
+                        .show()
+                }
+            }
+        }
+    }
+
+    /** Buka side chat di akun terkait: bangunkan bila tidur,
+     *  muat link di WebView akun itu. Rute terblokir =
+     *  fail-closed, link menunggu rute aman (tidak dibuka di
+     *  browser sistem, tidak bocor direct). */
+    private fun openSavedChat(project: Project, chat: SavedChat) {
+        val account = accounts.firstOrNull {
+            it.id == chat.accountId
+        }
+        if (account == null) {
+            AlertDialog.Builder(this)
+                .setTitle(
+                    s(
+                        "Akun chat ini sudah hilang",
+                        "This chat's account is gone"
+                    )
+                )
+                .setMessage(
+                    s(
+                        "“${chat.title}” terhubung ke akun " +
+                            "yang sudah tidak ada, jadi tidak " +
+                            "bisa dibuka. Edit untuk memilih " +
+                            "akun lain, atau hapus shortcut-nya.",
+                        "“${chat.title}” was linked to an " +
+                            "account that no longer exists, " +
+                            "so it cannot be opened. Edit it " +
+                            "to choose another account, or " +
+                            "delete the shortcut."
+                    )
+                )
+                .setPositiveButton(
+                    s("Edit side chat…", "Edit side chat…")
+                ) { _, _ -> sideChatDialog(project, chat) }
+                .setNeutralButton(
+                    s("Hapus side chat", "Delete side chat")
+                ) { _, _ ->
+                    val capture = captureOrganize()
+                    project.chats.removeAll { it.id == chat.id }
+                    saveOrganize()
+                    renderAccounts()
+                    showUndoBar(
+                        s(
+                            "Chat tersimpan “${chat.title}” " +
+                                "dihapus.",
+                            "Saved chat “${chat.title}” deleted."
+                        ),
+                        capture
+                    )
+                }
+                .setNegativeButton(s("Batal", "Cancel"), null)
+                .show()
+            return
+        }
+        if (!isValidMuseChatUrl(chat.url)) {
+            toast(
+                s(
+                    "Link chat ini bukan muse.ai, jadi tidak " +
+                        "dibuka. Edit atau hapus shortcut-nya.",
+                    "This chat's link is not muse.ai, so it " +
+                        "was not opened. Edit or delete the " +
+                        "shortcut."
+                )
+            )
+            return
+        }
+        // switchAccount membangunkan akun tidur + menutup hub.
+        switchAccount(account.id)
+        if (activeAccountId != account.id) return
+        if (vpnState.blocked) {
+            pendingChatUrl = account.id to chat.url
+            toast(
+                s(
+                    "Rute sedang terblokir (fail-closed). " +
+                        "Chat dibuka begitu rute aman.",
+                    "The route is blocked (fail-closed). " +
+                        "The chat opens once the route is safe."
+                )
+            )
+            return
+        }
+        pendingChatUrl = null
+        webViews[account.id]?.loadUrl(chat.url)
+    }
+
+    /** Menu Pindah ke folder dari menu akun (aksesibel, tanpa
+     *  drag): Tanpa folder + semua folder, tanda yang sekarang. */
+    private fun moveAccountToFolderDialog(account: Account) {
+        val capture = captureOrganize()
+        val labels = mutableListOf(
+            s("Tanpa folder", "No folder") +
+                if (account.folderId == null) {
+                    s(" ✓ sekarang", " ✓ current")
+                } else {
+                    ""
+                }
+        )
+        folders.forEach { folder ->
+            labels.add(
+                folder.name +
+                    if (account.folderId == folder.id) {
+                        s(" ✓ sekarang", " ✓ current")
+                    } else {
+                        ""
+                    }
+            )
+        }
+        choiceDialog(
+            title = s(
+                "Pindah “${account.name}” ke folder",
+                "Move “${account.name}” to folder"
+            ),
+            message = if (folders.isEmpty()) {
+                s(
+                    "Belum ada folder. Buat dulu lewat tombol " +
+                        "+ Folder di layar Akun.",
+                    "No folders yet. Create one with the " +
+                        "+ Folder button on the Accounts screen."
+                )
+            } else {
+                s("Pilih folder tujuan.", "Choose a folder.")
+            },
+            choices = labels,
+            negativeLabel = s("Batal", "Cancel")
+        ) { which ->
+            val target = if (which == 0) {
+                null
+            } else {
+                folders[which - 1]
+            }
+            if (account.folderId == target?.id) return@choiceDialog
+            account.folderId = target?.id
+            saveOrganize()
+            renderAccounts()
+            showUndoBar(
+                if (target == null) {
+                    s(
+                        "“${account.name}” dikeluarkan dari " +
+                            "foldernya.",
+                        "“${account.name}” moved out of " +
+                            "its folder."
+                    )
+                } else {
+                    s(
+                        "“${account.name}” dipindah ke " +
+                            "folder “${target.name}”.",
+                        "“${account.name}” moved to folder " +
+                            "“${target.name}”."
+                    )
+                },
+                capture
+            )
+        }
+    }
+
     private fun recordActivity(
         kind: ActivityKind,
         account: Account,
@@ -3823,7 +17337,7 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
                 "disetujui otomatis", "auto-approved"
             )
             ActivityKind.STUCK_SUSPECTED -> s(
-                "diduga macet", "may be stuck"
+                "senyap lama", "quiet a while"
             )
             ActivityKind.SLEPT -> s("ditidurkan", "slept")
             ActivityKind.WOKEN -> s("dibangunkan", "woken")
@@ -4243,304 +17757,6 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
         }
     }
 
-    // ---------------- Auto-approve (opt-in) ----------------
-
-    /**
-     * Scan berkala WebView akun yang bangun saat auto-approve nyala.
-     * Tidak digantung pada activityResumed: inti fiturnya justru
-     * menangani persetujuan saat pengguna tidak menatap layar. Tetap
-     * berhenti saat VPN fail-closed, karena halaman yang diblokir
-     * tidak boleh dibaca atau diklaim apa-apa.
-     */
-    private val autoApproveRunnable = object : Runnable {
-        override fun run() {
-            if (!mainUiStarted) return
-            if (autoApproveEnabled && !vpnState.blocked) {
-                val awake = accounts.filter {
-                    !it.sleeping && webViews[it.id] != null
-                }
-                if (awake.isNotEmpty()) {
-                    // Pass prioritas: akun yang radar-nya menunggu
-                    // persetujuan discan setiap tick.
-                    val waiting = awake.filter {
-                        agentTracker.statusFor(it.id, false) ==
-                            AgentStatus.WAITING_APPROVAL
-                    }
-                    waiting.take(2).forEach { account ->
-                        if (autoApproveAllowed(account.id)) {
-                            webViews[account.id]?.let { web ->
-                                scanForApproval(web, account)
-                            }
-                        }
-                    }
-                    // Sisanya round-robin dengan throttle: scan DOM
-                    // penuh tiap 5 detik untuk semua akun membuang
-                    // baterai tanpa manfaat.
-                    val waitingIds = waiting.map { it.id }.toSet()
-                    val rest = awake.filter { it.id !in waitingIds }
-                    if (rest.isNotEmpty()) {
-                        repeat(minOf(2, rest.size)) {
-                            val account = rest[
-                                autoApproveCursor % rest.size
-                            ]
-                            autoApproveCursor++
-                            val now = System.currentTimeMillis()
-                            // Adaptif: akun yang agent-nya sedang bekerja
-                            // discan lebih rapat; akun idle/done lebih
-                            // jarang supaya baterai tidak habis untuk
-                            // DOM scan yang sama-sama tidak berubah.
-                            val gap = if (
-                                agentTracker.statusFor(account.id, false) ==
-                                AgentStatus.WORKING
-                            ) {
-                                AUTO_APPROVE_ACTIVE_MS
-                            } else {
-                                AUTO_APPROVE_IDLE_MS
-                            }
-                            val cold = now -
-                                (lastAutoApproveScanMs[account.id] ?: 0L) >= gap
-                            if (cold && autoApproveAllowed(account.id)) {
-                                lastAutoApproveScanMs[account.id] = now
-                                webViews[account.id]?.let { web ->
-                                    scanForApproval(web, account)
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            mainHandler.postDelayed(this, AUTO_APPROVE_MS)
-        }
-    }
-
-    /**
-     * Masih boleh approval otomatis untuk akun ini? Jendela bergulir
-     * satu jam: event yang lebih tua dipangkas, jadi fitur menyala lagi
-     * sendiri tanpa restart atau reload.
-     */
-    /**
-     * Auto-approve boleh jalan untuk akun ini? Master di Setelan harus
-     * nyala DAN profil akun ini tidak dimatikan lewat menu ⋮ di Chat,
-     * lalu jendela bergulir satu jam masih punya kuota.
-     */
-    private fun autoApproveAllowed(accountId: String): Boolean =
-        AutoApprove.allowedFor(
-            autoApproveEnabled, autoApproveOffAccounts, accountId
-        ) && (autoApproveWindows[accountId]?.allowed(System.currentTimeMillis())
-            ?: true)
-
-    private fun parseAutoApproveOff(raw: String?): Set<String> =
-        AutoApprove.parseOffAccounts(raw)
-
-    private fun saveAutoApproveOff() {
-        store.autoApproveOffRaw = autoApproveOffAccounts.joinToString(",")
-    }
-
-    /** Baca hasil JSON scanScript (fallback: angka lama). */
-    private fun parseAutoApprovePayload(raw: String?): org.json.JSONObject? {
-        if (raw.isNullOrBlank()) return null
-        val text = try {
-            org.json.JSONTokener(raw).nextValue() as? String
-        } catch (e: Exception) {
-            null
-        }
-        val json = text ?: raw
-        return try {
-            org.json.JSONObject(json)
-        } catch (e: Exception) {
-            null
-        }
-    }
-
-    /** Kartu baru saja dibuka script: pindai lagi cepat (maks 3×). */
-    private fun retryScanAfterCardOpen(web: WebView, account: Account) {
-        val tries = autoApproveOpenedRetries[account.id] ?: 0
-        if (tries >= 3) return
-        autoApproveOpenedRetries[account.id] = tries + 1
-        mainHandler.postDelayed({
-            if (vpnState.blocked) return@postDelayed
-            if (!autoApproveAllowed(account.id)) return@postDelayed
-            if (accounts.none { it.id == account.id }) return@postDelayed
-            scanForApproval(web, account)
-        }, 1200L)
-    }
-
-    /** Ringkasan kartu terakhir yang ditangani otomatis (untuk dialog). */
-    private fun autoApproveLastSummary(): String {
-        val raw = store.autoApproveLastRaw ?: return ""
-        val parts = raw.split("|", limit = 4)
-        if (parts.size < 4) return ""
-        val ts = parts[3].toLongOrNull() ?: return ""
-        val time = java.text.SimpleDateFormat(
-            "HH:mm", java.util.Locale.US
-        ).format(java.util.Date(ts))
-        val kind = when (parts[1]) {
-            "all" -> s("Always allow", "Always allow")
-            "once" -> s("Allow once", "Allow once")
-            else -> parts[1]
-        }
-        val label = parts[2].take(48)
-        return s(
-            "Terakhir: ${parts[0]} · $kind · $label · $time",
-            "Last: ${parts[0]} · $kind · $label · $time"
-        )
-    }
-
-    /**
-     * Salin HTML kartu approval yang ada di WebView aktif supaya bentuk
-     * kartu yang belum dikenali bisa didiagnosis tanpa screenshot manual.
-     */
-    private fun copyApprovalCardHtml() {
-        val web = activeWebView() ?: webViews.values.firstOrNull()
-        if (web == null) {
-            toast(s("Tidak ada WebView akun.", "No account WebView."))
-            return
-        }
-        val js = """(function(){try{
-          var sels=['[data-testid="hatch-inline-approval-card"]','[data-hatch-approval-surface]','[data-testid="hatch-status-panel-sliding-surface"]','[aria-label*="pproval" i]','[data-testid*="approval" i]','[data-testid*="review" i]'];
-          var out=[];
-          for(var i=0;i<sels.length;i++){
-            var e=document.querySelector(sels[i]);
-            if(e)out.push('/* '+sels[i]+' */\\n'+e.outerHTML.slice(0,3000));
-          }
-          if(!out.length){
-            var seen=0,cands=document.querySelectorAll('button,[role="button"],a,[class*="cursor-pointer"]');
-            for(var k=0;k<cands.length&&seen<6;k++){
-              var b=cands[k],t=((b.innerText||b.textContent||'')+' '+(b.getAttribute('aria-label')||'')+' '+(b.getAttribute('data-testid')||'')).replace(/\\s+/g,' ').trim();
-              if(t.length>0&&t.length<120&&/review|approv|allow|deny|tinjau|setujui|izinkan/i.test(t)){
-                var r=b.getBoundingClientRect();
-                if(r.width<2||r.height<2)continue;
-                out.push('/* REVIEW-CAND '+t.slice(0,80)+' @'+Math.round(r.top)+','+Math.round(r.left)+' */\\n'+b.outerHTML.slice(0,600));
-                seen++;
-              }
-            }
-            if(!out.length)out.push('/* NO APPROVAL ELEMENT; body text */\\n'+(document.body?document.body.innerText.slice(0,800):''));
-          }
-          return out.join('\\n\\n');
-        }catch(e){return 'ERR '+e}})()"""
-        web.evaluateJavascript(js) { raw ->
-            val text = try {
-                org.json.JSONTokener(raw).nextValue() as? String ?: raw
-            } catch (e: Exception) {
-                raw
-            }
-            AlertDialog.Builder(this)
-                .setTitle(s("HTML kartu approval", "Approval card HTML"))
-                .setMessage(text)
-                .setPositiveButton(s("Salin", "Copy")) { _, _ ->
-                    val cm = getSystemService(CLIPBOARD_SERVICE) as
-                        android.content.ClipboardManager
-                    cm.setPrimaryClip(
-                        android.content.ClipData.newPlainText(
-                            "musedeck-approval-card", text
-                        )
-                    )
-                    toast(s("Disalin ke papan klip.", "Copied to clipboard."))
-                }
-                .setNegativeButton(s("Tutup", "Close"), null)
-                .show()
-        }
-    }
-
-    /** Toggle auto-approve khusus akun aktif (menu ⋮ di Chat). */
-    private fun toggleAutoApproveForActiveAccount() {
-        val account = accounts.firstOrNull { it.id == activeAccountId }
-        if (account == null) {
-            toast(s("Tidak ada akun aktif.", "No active account."))
-            return
-        }
-        toggleAutoApproveForAccount(account)
-    }
-
-    /** Balik flag auto-approve satu akun (dipakai Chat ⋮ dan chip AA di hub). */
-    private fun toggleAutoApproveForAccount(account: Account) {
-        if (!autoApproveEnabled) {
-            toast(
-                s(
-                    "Auto-approve master mati. Nyalakan dulu di Setelan.",
-                    "Auto-approve master is off. Turn it on in Settings first."
-                )
-            )
-            return
-        }
-        val nowOn = if (autoApproveOffAccounts.remove(account.id)) {
-            true
-        } else {
-            autoApproveOffAccounts.add(account.id)
-            false
-        }
-        saveAutoApproveOff()
-        toast(
-            if (nowOn) {
-                s(
-                    "Auto-approve NYALA untuk ${account.name}",
-                    "Auto-approve ON for ${account.name}"
-                )
-            } else {
-                s(
-                    "Auto-approve MATI untuk ${account.name}",
-                    "Auto-approve OFF for ${account.name}"
-                )
-            }
-        )
-        refreshHub()
-    }
-
-    /**
-     * Jalankan [AutoApprove.scanScript] di satu halaman akun dan
-     * catat jumlah klik ke log aktivitas. Script sendiri yang menolak
-     * mengeklik tolak / prompt media; di sini hanya host yang dicek.
-     */
-    private fun scanForApproval(web: WebView, account: Account) {
-        if (vpnState.blocked) return
-        val host = web.url?.let { Uri.parse(it).host } ?: return
-        if (!isInAppHost(host)) return
-        web.evaluateJavascript(AutoApprove.scanScript()) { raw ->
-            val payload = parseAutoApprovePayload(raw)
-            val clicked = payload?.optInt("n", 0) ?: 0
-            val opened = payload?.optInt("o", 0) ?: 0
-            if (clicked <= 0) {
-                // Kartu approval terlipat: script baru saja membukanya.
-                // Ulangi sebentar lagi supaya tombol Allow yang baru
-                // tampil langsung ditekan tanpa menunggu tick 5 dtk.
-                if (opened > 0) retryScanAfterCardOpen(web, account)
-                return@evaluateJavascript
-            }
-            autoApproveOpenedRetries.remove(account.id)
-            // Akun bisa dihapus selagi scan berjalan.
-            if (accounts.none { it.id == account.id }) {
-                return@evaluateJavascript
-            }
-            val kind = payload?.optString("k").orEmpty()
-            val label = payload?.optString("b").orEmpty()
-            val cardHost = payload?.optString("h").orEmpty()
-                .ifBlank { host }
-            store.autoApproveLastRaw = cardHost + "|" + kind + "|" +
-                label.replace("|", "/").replace("\n", " ") + "|" +
-                System.currentTimeMillis()
-            recordActivity(ActivityKind.AUTO_APPROVED, account, clicked)
-            val capped = autoApproveWindows.getOrPut(account.id) {
-                AutoApprove.ApprovalWindow()
-            }.record(System.currentTimeMillis(), clicked)
-            store.autoApproveEventsRaw = AutoApprove.encodeWindows(
-                autoApproveWindows, System.currentTimeMillis()
-            )
-            if (capped) {
-                toast(
-                    s(
-                        "Auto-approve dijeda untuk akun ini (batas per jam).",
-                        "Auto-approve paused for this account (hourly limit)."
-                    )
-                )
-                EventNotifications.notifyAutoApprovePaused(
-                    this, store, account.id, account.name,
-                    AutoApprove.HOURLY_CAP
-                )
-            }
-            if (currentTab == DeckTab.ACCOUNTS) refreshHub()
-        }
-    }
-
     private fun handleAgentEvent(
         account: Account,
         event: AgentEvent
@@ -4594,13 +17810,25 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
             if (account?.sleeping == true) wakeAccount(account)
             return
         }
+        // Leaving an account releases its mic/call: a background
+        // track makes the next account's call fail
+        // NotReadableError ("close other apps" - it was us).
+        webViews[activeAccountId]?.evaluateJavascript(
+            "if(window.__museDeckReleaseMic)" +
+                "window.__museDeckReleaseMic();",
+            null
+        )
+        popupWebView?.evaluateJavascript(
+            "if(window.__museDeckReleaseMic)" +
+                "window.__museDeckReleaseMic();",
+            null
+        )
         activeAccountId = id
         accounts.firstOrNull { it.id == id }?.let {
             if (it.sleeping) it.sleeping = false
         }
-        saveAccounts()
-        touchAccount(id, null)
-        store.activeAccountId = id
+        touchAccount(id, null, deferSave = true)
+        scheduleSwitchSave()
         renderAccounts()
         showAccount(id, loadHome = !vpnState.blocked)
         activeWebView()?.let { maybeAutofillEmail(it, id) }
@@ -4612,7 +17840,7 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
             // Akun tidur: jangan buat WebView (hemat RAM), tampilkan
             // placeholder. Sesi profil tetap tersimpan di perangkat.
             for ((_, other) in webViews) {
-                (other.parent as? ViewGroup)?.removeView(other)
+                detachWebView(other)
             }
             showSleepingPlaceholder(account)
             blockedOverlay.bringToFront()
@@ -4620,12 +17848,13 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
         }
         hideSleepingPlaceholder()
         val web = webViews.getOrPut(id) { createWebView(id) }
-        // Lepas semua WebView lain dari container; objeknya tetap hidup
-        // (sesi + halaman background tidak hilang).
+        // Lepas + pause semua WebView lain; objeknya tetap hidup
+        // (sesi + halaman background tidak hilang), tapi tidak
+        // beranimasi/bermedia selagi tidak tampil. Yang baru
+        // dibuat di wakeAccountInternal juga pause di sini
+        // sampai gilirannya tampil.
         for ((otherId, other) in webViews) {
-            if (otherId != id && other.parent != null) {
-                (other.parent as? ViewGroup)?.removeView(other)
-            }
+            if (otherId != id) detachWebView(other)
         }
         if (web.parent == null) {
             webContainer.addView(
@@ -4636,6 +17865,9 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
                 )
             )
         }
+        // Tampil = resume, kecuali aplikasi sedang di latar
+        // (onResume activity yang akan me-resume yang terpasang).
+        if (activityResumed) resumeWebView(web)
         blockedOverlay.bringToFront()
         if (loadHome && !testNoHome && web.url == null) web.loadUrl(HOME_URL)
     }
@@ -4657,14 +17889,17 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
         agentTracker.forget(account.id)
         webViews.remove(account.id)?.let { web ->
             (web.parent as? ViewGroup)?.removeView(web)
+            pausedWebViews.remove(web)
             web.stopLoading()
             web.destroy()
         }
         isolationHandlers.keys.removeAll { it !in webViews.values }
         downloadNameHandlers.keys.removeAll { it !in webViews.values }
+        autoApproveHandlers.keys.removeAll { it !in webViews.values }
         appliedIsolationScript.keys.removeAll {
             it !in webViews.values && it != popupWebView
         }
+        forgetAutoApprove(account.id)
         cancelMediaForAccount(account.id)
         AppLog.log("account_slept")
         return true
@@ -4717,6 +17952,10 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
         val web = webViews.getOrPut(account.id) {
             createWebView(account.id)
         }
+        // Bangun di latar (tidak terpasang): pause sampai tampil.
+        // Muat beranda + probe radar tetap jalan — onPause tidak
+        // menghentikan load/JS, hanya pemrosesan ekstra tampil.
+        if (web.parent == null) pauseWebView(web)
         if (!vpnState.blocked && !testNoHome && web.url == null) {
             web.loadUrl(HOME_URL)
         }
@@ -4914,7 +18153,11 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
     }
 
     /** Catat terakhir aktif + kategori sesi akun (tanpa URL/query). */
-    private fun touchAccount(accountId: String, url: String?) {
+    private fun touchAccount(
+        accountId: String,
+        url: String?,
+        deferSave: Boolean = false
+    ) {
         val account = accounts.firstOrNull { it.id == accountId } ?: return
         val now = System.currentTimeMillis()
         var changed = false
@@ -4932,7 +18175,7 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
                 changed = true
             }
         }
-        if (changed) {
+        if (changed && !deferSave) {
             saveAccounts()
             // Status kecil di baris hub harus ikut berubah.
             renderAccounts()
@@ -5012,29 +18255,130 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
 
 
     /**
-     * Tekan lama foto/video di halaman Muse -> menu Simpan /
+     * Tekan lama foto/video/file di halaman Muse -> menu Simpan /
      * Simpan & bagikan. Tanpa ini user awam tidak punya cara
-     * menyimpan media yang tidak punya tombol download.
+     * menyimpan media/file yang tidak punya tombol download
+     * (menu download kartu file bisa tidak muncul di WebView).
      */
+    // Touch listener only records coordinates for the long-press
+    // probe and never consumes the event (returns false), so
+    // performClick semantics stay with the WebView itself.
+    @SuppressLint("ClickableViewAccessibility")
     private fun installMediaLongPress(web: WebView, accountId: String) {
+        var lastTouchX = 0f
+        var lastTouchY = 0f
+        web.setOnTouchListener { _, event ->
+            lastTouchX = event.x
+            lastTouchY = event.y
+            false
+        }
         web.setOnLongClickListener {
             val hit = web.hitTestResult
             val url = hit.extra
+            // File cards are often <button>/<div>: hit-test gives
+            // UNKNOWN with no URL and no menu ever appears. Probe
+            // the page at the finger for the nearest file link.
+            if (hit.type == WebView.HitTestResult.UNKNOWN_TYPE) {
+                val density = resources.displayMetrics.density
+                val cssX = (lastTouchX / density).toInt()
+                val cssY = (lastTouchY / density).toInt()
+                web.evaluateJavascript(
+                    """
+                    (function() {
+                      var el = document.elementFromPoint($cssX, $cssY);
+                      if (!el) return;
+                      var a = el.closest ? el.closest('a[href]') : null;
+                      if (!a) {
+                        var card = el.closest
+                          ? el.closest('button,[role=button],li,article')
+                          : null;
+                        if (card) a = card.querySelector('a[href]');
+                      }
+                      if (a && a.href) {
+                        try {
+                          MuseDeckDownload.menu(
+                            a.href, a.download || '');
+                        } catch (e) {}
+                      }
+                    })();
+                    """.trimIndent(), null
+                )
+                return@setOnLongClickListener true
+            }
             val isMedia = hit.type == WebView.HitTestResult.IMAGE_TYPE ||
                 hit.type == WebView.HitTestResult.SRC_IMAGE_ANCHOR_TYPE ||
                 hit.type == WebView.HitTestResult.SRC_ANCHOR_TYPE
             if (!isMedia || url.isNullOrEmpty()) {
                 return@setOnLongClickListener false
             }
-            val looksMedia = url.startsWith("blob:") ||
-                url.startsWith("data:image") ||
-                url.startsWith("data:video") ||
-                Regex("(?i)\\.(png|jpe?g|gif|webp|avif|heic|mp4|webm|mov|m4v)(\\?|#|$)").containsMatchIn(url) ||
+            // Any-file: zip/pdf/doc/dll juga dapat menu, bukan cuma
+            // foto/video. Tautan halaman biasa (thread/artikel)
+            // tetap lolos ke perilaku bawaan WebView.
+            val looksFile = url.startsWith("blob:") ||
+                url.startsWith("data:") ||
+                Regex(
+                    "(?i)\\.(png|jpe?g|gif|webp|avif|heic|mp4|webm|" +
+                        "mov|m4v|mp3|wav|ogg|flac|pdf|zip|7z|rar|gz|" +
+                        "tar|docx?|xlsx?|pptx?|csv|tsv|txt|md|json|" +
+                        "html?|epub|apk|jar)(\\?|#|$)"
+                ).containsMatchIn(url) ||
+                url.contains("/download") ||
                 hit.type != WebView.HitTestResult.SRC_ANCHOR_TYPE
-            if (!looksMedia) return@setOnLongClickListener false
+            if (!looksFile) return@setOnLongClickListener false
             mediaSaveDialog(accountId, url)
             true
         }
+    }
+
+    /** URL that names a file (any-file extensions / download
+     *  path), so a tap downloads in-app through the VPN instead
+     *  of escaping to the system browser on the real IP. */
+    private fun isDownloadableFileUrl(url: String): Boolean {
+        val path = try {
+            Uri.parse(url).path ?: ""
+        } catch (e: Exception) {
+            ""
+        }
+        return Regex(
+            "(?i)\\.(zip|7z|rar|gz|tar|pdf|docx?|xlsx?|pptx?|" +
+                "csv|tsv|txt|md|json|html?|epub|apk|jar|mp3|wav|" +
+                "ogg|flac|mp4|webm|mov|png|jpe?g|gif|webp|svg)$"
+        ).containsMatchIn(path) ||
+            path.lowercase().contains("/download")
+    }
+
+    /** Download a file URL inside the app (fail-closed), or
+     *  false when it is not a file download we should claim. */
+    private fun maybeDownloadInApp(
+        accountId: String, url: String
+    ): Boolean {
+        if (!url.startsWith("http://") &&
+            !url.startsWith("https://")
+        ) return false
+        val named = pendingDownloadNames[url]
+        if (named == null && !isDownloadableFileUrl(url)) {
+            return false
+        }
+        if (vpnState.blocked) {
+            toast(s(
+                "✗ Download ditahan (fail-closed): VPN belum " +
+                    "terbukti tersambung.",
+                "✗ Download held (fail-closed): the VPN is " +
+                    "not proven connected yet."
+            ))
+            return true
+        }
+        val suggested = named ?: URLUtil.guessFileName(url, null, null)
+        val extMime = splitDownloadName(suggested).second
+            ?.let { extToMime(it) }
+        startHttpDownload(
+            accountId, url,
+            (webViews[accountId] ?: popupWebView
+                ?.takeIf { popupAccountId == accountId })
+                ?.settings?.userAgentString,
+            suggested, extMime
+        )
+        return true
     }
 
     private fun mediaSaveDialog(accountId: String, url: String) {
@@ -5043,17 +18387,19 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
             s("Simpan lalu bagikan…", "Save, then share…")
         )
         choiceDialog(
-            title = s("Foto/video ini", "This photo/video"),
+            title = s("File ini", "This file"),
             message = s(
                 "Foto tersimpan ke Galeri (Pictures/Muse Deck), " +
-                    "video ke Galeri (Movies/Muse Deck). Bagikan " +
-                    "membuka pilihan aplikasi (Drive, WhatsApp, dll) " +
-                    "sesudah file tersimpan.",
+                    "video ke Galeri (Movies/Muse Deck), file lain " +
+                    "ke Downloads — atau folder custom pilihanmu " +
+                    "bila diatur. Bagikan membuka pilihan aplikasi " +
+                    "(Drive, WhatsApp, dll) sesudah file tersimpan.",
                 "Photos are saved to the Gallery " +
                     "(Pictures/Muse Deck), videos to the Gallery " +
-                    "(Movies/Muse Deck). Share opens the app " +
-                    "picker (Drive, WhatsApp, …) once the file " +
-                    "is saved."
+                    "(Movies/Muse Deck), other files to Downloads " +
+                    "— or your custom folder when one is set. " +
+                    "Share opens the app picker (Drive, WhatsApp, " +
+                    "…) once the file is saved."
             ),
             choices = choices,
             negativeLabel = s("Batal", "Cancel")
@@ -5065,19 +18411,25 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
     private fun startMediaDownload(
         accountId: String, url: String, share: Boolean = false
     ) {
-        val suggested = URLUtil.guessFileName(url, null, null)
+        // Nama dari klik download terakhir untuk URL yang sama
+        // menang atas tebakan URL (blob zip tidak punya nama).
+        val suggested = pendingDownloadNames[url]
+            ?: URLUtil.guessFileName(url, null, null)
+        val extMime = splitDownloadName(suggested).second
+            ?.let { extToMime(it) }
         when {
             url.startsWith("blob:") ->
-                startBlobDownload(accountId, url, suggested, null, share)
+                startBlobDownload(accountId, url, suggested, extMime, share)
             url.startsWith("data:") ->
-                startDataDownload(url, suggested, null, share)
+                startDataDownload(url, suggested, extMime, share)
             url.startsWith("http://") || url.startsWith("https://") -> {
                 if (vpnState.blocked) {
+                    val label = downloadDisplayLabel(suggested, null)
                     toast(s(
-                        "Download ditahan: VPN belum terbukti " +
-                            "tersambung (fail-closed).",
-                        "Download held: the VPN is not proven " +
-                            "connected yet (fail-closed)."
+                        "✗ $label ditahan dan belum tersimpan: VPN " +
+                            "belum terbukti tersambung (fail-closed).",
+                        "✗ $label was held and not saved: the VPN " +
+                            "is not proven connected yet (fail-closed)."
                     ))
                     return
                 }
@@ -5086,13 +18438,13 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
                     (webViews[accountId] ?: popupWebView
                         ?.takeIf { popupAccountId == accountId })
                         ?.settings?.userAgentString,
-                    suggested, null, share
+                    suggested, extMime, share
                 )
             }
             else -> {
                 toast(s(
-                    "Media jenis ini belum bisa disimpan.",
-                    "This kind of media cannot be saved yet."
+                    "File jenis ini belum bisa disimpan.",
+                    "This kind of file cannot be saved yet."
                 ))
             }
         }
@@ -5185,14 +18537,27 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
             displayZoomControls = false
         }
         applyDarkening(web)
+        // Timers are process-global (see renderState): a WebView
+        // created after the last one was destroyed while blocked
+        // must not inherit the freeze once the route is proven.
+        if (!vpnState.blocked) web.resumeTimers()
         web.webViewClient = DeckWebViewClient(accountId, isPopup)
         web.webChromeClient = DeckWebChromeClient(accountId, isPopup)
         web.setDownloadListener(DeckDownloadListener(accountId))
-        // Blob downloads: the page can only stream bytes for a
-        // pending id the native download listener just created.
+        // Blob downloads: bytes staged at click time by the owning
+        // frame, saved only when the download listener claims them.
         web.addJavascriptInterface(
-            BlobDownloadBridge(), "MuseDeckDownload"
+            BlobDownloadBridge(accountId), "MuseDeckDownload"
         )
+        if (!isPopup) {
+            // Auto-approve: bridge terikat akun WebView ini;
+            // popup login tidak pernah mendapatkannya. Script
+            // deteksi hanya untuk origin muse.ai.
+            web.addJavascriptInterface(
+                AutoApproveBridge(accountId), "MuseDeckApprove"
+            )
+            installAutoApproveScript(web, accountId)
+        }
         installDownloadNameCapture(web)
         installMediaLongPress(web, accountId)
         applyIsolation(web)
@@ -5242,10 +18607,54 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
             "if(window.ResizeObserver){try{new ResizeObserver(sync).observe(nav)}catch(e){}}" +
             "window.addEventListener('resize',sync)}start()}catch(e){}})();"
 
+
+    /**
+     * Panggilan suara hanya saat tunnel CONNECTED + IP terbukti
+     * berganti, atau mode Direct/no-VPN eksplisit; blokir penuh
+     * user selalu menang (voiceCallAllowed di Isolation.kt).
+     */
+    private fun currentVoiceAllowed(): Boolean = voiceCallAllowed(
+        status = vpnState.status,
+        vpnDesiredOn = store.vpnDesiredOn,
+        ipProven = ipChangeProven(lastDirectIp ?: vpnState.ipBefore, vpnState.ipNow),
+        blockVoiceCall = store.isolation.blockVoiceCall
+    )
+
+    private fun closeVoiceCalls() {
+        val script =
+            "if(window.__museDeckCloseVoiceCalls)" +
+                "window.__museDeckCloseVoiceCalls();"
+        for (web in webViews.values) web.evaluateJavascript(script, null)
+        popupWebView?.evaluateJavascript(script, null)
+    }
+
+    /**
+     * Blokir penuh SEKETIKA di halaman lama: tutup panggilan
+     * hidup DAN latch wrapper supaya RTCPeerConnection baru
+     * ditolak, tanpa menunggu reload memasang script blokir
+     * (reload bisa tertahan saat rute blocked, dan halaman lama
+     * sempat membuat PC baru di celah itu). Latch hanya lepas
+     * lewat reload dengan script baru saat panggilan diizinkan
+     * lagi.
+     */
+    private fun blockVoiceCalls() {
+        val script =
+            "if(window.__museDeckBlockVoiceCalls)" +
+                "window.__museDeckBlockVoiceCalls();" +
+                "else if(window.__museDeckCloseVoiceCalls)" +
+                "window.__museDeckCloseVoiceCalls();"
+        for (web in webViews.values) web.evaluateJavascript(script, null)
+        popupWebView?.evaluateJavascript(script, null)
+    }
+
+
     private fun applyIsolation(web: WebView) {
         if (!WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) return
-        val script = isolationScript(currentEffectiveIsolation()) +
-            ExternalLinks.initScript + "(function(){try{var o=URL.revokeObjectURL;URL.revokeObjectURL=function(u){setTimeout(function(){try{o.call(URL,u)}catch(e){}},30000)}}catch(e){}})();" + museCompactCssJs
+        val script = isolationScript(
+            currentEffectiveIsolation(), currentVoiceAllowed()
+        ) + ExternalLinks.initScript +
+            "(function(){try{var o=URL.revokeObjectURL;URL.revokeObjectURL=function(u){setTimeout(function(){try{o.call(URL,u)}catch(e){}},30000)}}catch(e){}})();" +
+            museCompactCssJs
         appliedIsolationScript[web] = script
         isolationHandlers.remove(web)?.remove()
         isolationHandlers[web] =
@@ -5254,8 +18663,36 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
 
     /** Pasang ulang script bila nilai efektif berubah; reload bila perlu. */
     private fun refreshIsolation(reload: Boolean = false) {
-        val script = isolationScript(currentEffectiveIsolation()) +
-            ExternalLinks.initScript + "(function(){try{var o=URL.revokeObjectURL;URL.revokeObjectURL=function(u){setTimeout(function(){try{o.call(URL,u)}catch(e){}},30000)}}catch(e){}})();" + museCompactCssJs
+        // Tutup panggilan SEBELUM script/rute baru berlaku: rute
+        // berubah (termasuk CONNECTED->Direct yang sama-sama
+        // boleh) atau izin panggilan dicabut (rute belum terbukti,
+        // blokir penuh) tidak boleh membiarkan media lama jalan
+        // di luar rute baru. Reload sesudahnya mengikuti alur
+        // rute yang sudah ada; selagi blocked halaman dibekukan.
+        val allowed = currentVoiceAllowed()
+        val routeKey = vpnState.status.name + ":" +
+            (vpnState.profileId ?: "")
+        val wasAllowed = lastVoiceAllowed
+        val routeChanged = lastVoiceRouteKey != null &&
+            lastVoiceRouteKey != routeKey
+        if (wasAllowed == true && !allowed) {
+            // Izin dicabut (blokir penuh / rute tak terbukti):
+            // latch halaman lama sekarang juga, jangan cuma
+            // tutup panggilan hidup lalu biarkan PC baru lahir
+            // sebelum reload.
+            blockVoiceCalls()
+        } else if (wasAllowed == true && routeChanged) {
+            // Rute berubah tapi panggilan tetap boleh: tutup
+            // media lama, PC baru di rute baru silakan.
+            closeVoiceCalls()
+        }
+        lastVoiceAllowed = allowed
+        lastVoiceRouteKey = routeKey
+        val script = isolationScript(
+            currentEffectiveIsolation(), allowed
+        ) + ExternalLinks.initScript +
+            "(function(){try{var o=URL.revokeObjectURL;URL.revokeObjectURL=function(u){setTimeout(function(){try{o.call(URL,u)}catch(e){}},30000)}}catch(e){}})();" +
+            museCompactCssJs
         // Per WebView, bukan satu bendera global: WebView baru yang
         // sudah memakai script baru tidak boleh membuat akun lama
         // yang masih memakai script sebelumnya terlewat.
@@ -5270,7 +18707,11 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
         // akun lain yang sudah terbuka tidak boleh tetap melaporkan
         // timezone profil sebelumnya (bug desktop v0.3.6). Script
         // yang sama tidak di-reload (draft ketikan tidak dibuang).
-        if (reload && !vpnState.blocked) {
+        // Latch lepas hanya lewat reload: flip blocked->allowed
+        // wajib reload halaman stale walau pemanggil tidak minta,
+        // kalau tidak panggilan tetap blocked sampai reload manual.
+        val unblockedFlip = wasAllowed == false && allowed
+        if ((reload || unblockedFlip) && !vpnState.blocked) {
             for (web in stale) if (web.url != null) web.reload()
         }
     }
@@ -5338,7 +18779,17 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
                 ": ${settings.langMode.name.lowercase()}" +
                 (eff.language?.let { " → $it" } ?: " → $systemWord"),
             s("Lokasi GPS: diblokir", "GPS location: blocked"),
-            s("WebRTC: diblokir", "WebRTC: blocked"),
+            if (settings.blockVoiceCall) {
+                s(
+                    "Panggilan suara: diblokir penuh (ketuk untuk nyalakan TCP-only)",
+                    "Voice call: fully blocked (tap to enable TCP-only)"
+                )
+            } else {
+                s(
+                    "Panggilan suara: TCP-only, UDP diblokir (ketuk untuk blokir penuh)",
+                    "Voice call: TCP-only, UDP blocked (tap to fully block)"
+                )
+            },
             s(
                 "Mikrofon/kamera: tanya dulu, hanya muse.ai",
                 "Microphone/camera: ask first, muse.ai only"
@@ -5355,13 +18806,27 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
                     "Ini yang dilihat website, terpisah dari bahasa tampilan " +
                     "aplikasi (tab Setelan, lalu Bahasa). Timezone tersimpan di akun " +
                     "Muse diubah di settings akun. Mikrofon/kamera hanya " +
-                    "setelah dialog izin per akun; WebRTC tetap diblokir.",
+                    "setelah dialog izin per akun. Dikte dan panggilan " +
+                    "suara nyala: media panggilan hanya TCP dan UDP " +
+                    "diblokir supaya tidak bocor di luar jalur lewat UDP; " +
+                    "media TCP bisa keluar lewat tunnel atau langsung " +
+                    "tergantung rute, dan server media melihat IP asal " +
+                    "media itu — DWYOR. Panggilan hanya saat VPN " +
+                    "terbukti tersambung atau mode tanpa VPN eksplisit, " +
+                    "dan putus saat rute berubah.",
                 "Page timezone/language follow the VPN profile (Auto). " +
                     "This is what websites see, separate from the app display " +
                     "language (Settings tab, then Language). The timezone saved in your " +
                     "Muse account is changed in account settings. " +
                     "Microphone/camera only after the per-account permission " +
-                    "dialog; WebRTC stays blocked."
+                    "dialog. Dictation and voice call are on: call media " +
+                    "is TCP-only and UDP is blocked so it cannot leak " +
+                    "around the route over UDP; the TCP media may exit " +
+                    "through the tunnel or direct depending on the " +
+                    "route, and the media server sees the IP it exits " +
+                    "from — DWYOR. Calls only run while the VPN is " +
+                    "proven connected or in explicit no-VPN mode, and " +
+                    "drop when the route changes."
             ) + if (WebViewFeature.isFeatureSupported(
                     WebViewFeature.DOCUMENT_START_SCRIPT
                 )
@@ -5371,10 +18836,14 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
                 s(
                     " Catatan: WebView HP ini tidak mendukung " +
                         "document-start script, jadi isolasi " +
-                        "timezone/bahasa halaman hanya best-effort.",
+                        "timezone/bahasa halaman hanya best-effort dan " +
+                        "mikrofon ditolak demi keamanan (fail-closed) " +
+                        "sampai WebView diperbarui.",
                     " Note: this phone's WebView does not support " +
                         "document-start scripts, so page timezone/" +
-                        "language isolation is best-effort only."
+                        "language isolation is best-effort only and the " +
+                        "microphone is denied for safety (fail-closed) " +
+                        "until the WebView is updated."
                 )
             },
             choices = items.toList(),
@@ -5383,6 +18852,27 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
             when (which) {
                 0 -> isolationModeDialog(isTimezone = true)
                 1 -> isolationModeDialog(isTimezone = false)
+                3 -> {
+                    val nowBlocked = !store.isolation.blockVoiceCall
+                    store.isolation = store.isolation.copy(
+                        blockVoiceCall = nowBlocked
+                    )
+                    refreshIsolation(reload = true)
+                    toast(
+                        if (nowBlocked) {
+                            s(
+                                "Panggilan suara diblokir penuh. Dikte tetap bisa.",
+                                "Voice call fully blocked. Dictation still works."
+                            )
+                        } else {
+                            s(
+                                "Panggilan suara nyala TCP-only, UDP diblokir.",
+                                "Voice call on, TCP-only, UDP blocked."
+                            )
+                        }
+                    )
+                    privacyDialog()
+                }
                 4 -> toast(
                         s(
                             "Mikrofon/kamera hanya dibuka setelah dialog izin " +
@@ -5584,13 +19074,29 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
             .setPositiveButton(s("Tutup", "Close"), null)
             .show()
         val statusLabel = statusText.text.toString()
-        vpnIo.execute {
-            val ip = IpProbe.fetchPublicIp()
+        // Two probes, joined before any verdict is shown: the
+        // native one (HttpURLConnection) and one inside a
+        // throwaway WebView, because Chromium's DNS/IPv6/page
+        // signals can disagree with the native stack. While
+        // blocked the WebView probe is skipped on purpose: page
+        // timers are frozen then, and a probe that cannot run
+        // must not be dressed up as a result.
+        val lock = Any()
+        var nativeIp: String? = null
+        var nativeDone = false
+        var webProbe: WebViewLeakProbe? = null
+        var webProbeDone = state.blocked
+        fun finishIfReady() {
+            val (ip, probe) = synchronized(lock) {
+                if (!nativeDone || !webProbeDone) return
+                nativeIp to webProbe
+            }
+            val stateChanged = vpnState.status != state.status ||
+                vpnState.generation != state.generation
             val verdict = when {
                 // Keadaan berubah selagi probe antre/berjalan: hasil
                 // campuran dua keadaan tidak boleh jadi vonis.
-                vpnState.status != state.status ||
-                    vpnState.generation != state.generation ->
+                stateChanged ->
                     s("Keadaan VPN berubah selagi memeriksa. Jalankan tes lagi.",
                         "The VPN state changed while checking. Run the test again.")
                 state.status == VpnStatus.CONNECTED && ip != null &&
@@ -5613,28 +19119,96 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
                 else -> s("VPN mati: website melihat IP asli HP.",
                         "VPN off: websites see the phone's real IP.")
             }
+            val webVerdict = if (stateChanged || state.blocked) {
+                null
+            } else {
+                when (webViewProbeVerdict(
+                    state.status, probe, lastDirectIp,
+                    lastDirectIpv6, directIpv6BaselineKnown
+                )) {
+                    WebViewProbeVerdict.LEAK -> s(
+                        "⚠ Di dalam WebView IP asli masih terlihat padahal VPN terhubung!",
+                        "⚠ Inside the WebView the real IP is still visible even though the VPN is connected!"
+                    )
+                    WebViewProbeVerdict.CONTAINED -> s(
+                        "✓ Di dalam WebView juga terbukti: IPv4 berganti dan IPv6 tidak bocor.",
+                        "✓ Proven inside the WebView too: IPv4 changed and IPv6 does not leak."
+                    )
+                    WebViewProbeVerdict.UNPROVEN -> s(
+                        "IP di dalam WebView terlihat, tapi belum membuktikan tidak bocor (baseline/IPv6 belum jelas).",
+                        "The IP inside the WebView is visible, but does not yet prove no leak (baseline/IPv6 unclear)."
+                    )
+                    WebViewProbeVerdict.NO_PROBE -> s(
+                        "Probe di dalam WebView tidak menghasilkan data, jadi jalur halaman belum terukur.",
+                        "The in-WebView probe returned no data, so the page route is unmeasured."
+                    )
+                    WebViewProbeVerdict.DIRECT -> null
+                }
+            }
+            val notDetected = s("tidak terdeteksi", "not detected")
             val text = buildString {
                 appendLine(s("Status: $statusLabel", "Status: $statusLabel"))
                 appendLine(
                     s(
-                        "IP publik yang terlihat: ${ip ?: "tidak terdeteksi"}",
-                        "Visible public IP: ${ip ?: "not detected"}"
+                        "IP publik yang terlihat: ${ip ?: notDetected}",
+                        "Visible public IP: ${ip ?: notDetected}"
+                    )
+                )
+                appendLine(
+                    if (state.blocked) {
+                        s(
+                            "IP di dalam WebView: tidak diukur selagi diblokir (fail-closed)",
+                            "IP inside the WebView: not measured while blocked (fail-closed)"
+                        )
+                    } else {
+                        s(
+                            "IP di dalam WebView: IPv4 ${probe?.ipv4 ?: notDetected}, " +
+                                "IPv6 ${probe?.ipv6 ?: notDetected}",
+                            "IP inside the WebView: IPv4 ${probe?.ipv4 ?: notDetected}, " +
+                                "IPv6 ${probe?.ipv6 ?: notDetected}"
+                        )
+                    }
+                )
+                appendLine(
+                    s(
+                        "Timezone halaman: ${probe?.timeZone ?: eff.timeZone ?: "sistem HP"}",
+                        "Page timezone: ${probe?.timeZone ?: eff.timeZone ?: "phone system"}"
                     )
                 )
                 appendLine(
                     s(
-                        "Timezone halaman: ${eff.timeZone ?: "sistem HP"}",
-                        "Page timezone: ${eff.timeZone ?: "phone system"}"
-                    )
-                )
-                appendLine(
-                    s(
-                        "Bahasa halaman: ${eff.language ?: "sistem HP"}",
-                        "Page language: ${eff.language ?: "phone system"}"
+                        "Bahasa halaman: ${probe?.language ?: eff.language ?: "sistem HP"}",
+                        "Page language: ${probe?.language ?: eff.language ?: "phone system"}"
                     )
                 )
                 appendLine(s("Lokasi GPS: diblokir", "GPS location: blocked"))
-                appendLine(s("WebRTC: diblokir", "WebRTC: blocked"))
+                appendLine(
+                    when (probe?.rtcMode) {
+                        RtcProbeMode.BLOCKED -> s(
+                            "Panggilan suara: diblokir (terukur di WebView)",
+                            "Voice call: blocked (measured in the WebView)"
+                        )
+                        RtcProbeMode.TCP_ONLY -> s(
+                            "Panggilan suara: TCP-only, tanpa kandidat UDP (terukur di WebView)",
+                            "Voice call: TCP-only, no UDP candidates (measured in the WebView)"
+                        )
+                        RtcProbeMode.UDP_LEAK -> s(
+                            "⚠ Panggilan suara: kandidat UDP bocor di WebView!",
+                            "⚠ Voice call: UDP candidates leak in the WebView!"
+                        )
+                        null -> if (currentVoiceAllowed()) {
+                            s(
+                                "Panggilan suara: TCP-only, UDP diblokir",
+                                "Voice call: TCP-only, UDP blocked"
+                            )
+                        } else {
+                            s(
+                                "Panggilan suara: diblokir (rute belum terbukti atau blokir penuh)",
+                                "Voice call: blocked (route not proven or fully blocked)"
+                            )
+                        }
+                    }
+                )
                 appendLine(
                     s(
                         "Mikrofon/kamera: tanya dulu, hanya muse.ai",
@@ -5643,9 +19217,100 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
                 )
                 appendLine()
                 append(verdict)
+                if (webVerdict != null) {
+                    appendLine()
+                    append(webVerdict)
+                }
             }
             runOnUiThread { if (dialog.isShowing) dialog.setMessage(text) }
         }
+        vpnIo.execute {
+            val ip = IpProbe.fetchPublicIp()
+            synchronized(lock) {
+                nativeIp = ip
+                nativeDone = true
+            }
+            finishIfReady()
+        }
+        if (!state.blocked) {
+            runWebViewLeakProbe { probe ->
+                synchronized(lock) {
+                    webProbe = probe
+                    webProbeDone = true
+                }
+                finishIfReady()
+            }
+        }
+    }
+
+    /** Bridge for the leak-probe page; reports once, then dies. */
+    private inner class LeakProbeBridge(
+        private val onReport: (String) -> Unit
+    ) {
+        @JavascriptInterface
+        fun report(raw: String) {
+            onReport(raw)
+        }
+    }
+
+    /**
+     * One measured probe inside a throwaway WebView: same
+     * isolation script and same fail-closed intercept as the
+     * account pages, no account profile or cookies, destroyed
+     * on report or timeout. UI thread only.
+     */
+    @SuppressLint("SetJavaScriptEnabled")
+    private fun runWebViewLeakProbe(
+        onResult: (WebViewLeakProbe?) -> Unit
+    ) {
+        val probe = WebView(this)
+        var finished = false
+        fun finish(result: WebViewLeakProbe?) {
+            if (finished) return
+            finished = true
+            if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
+                isolationHandlers.remove(probe)?.remove()
+            }
+            appliedIsolationScript.remove(probe)
+            try {
+                probe.stopLoading()
+                probe.removeJavascriptInterface("MuseDeckLeakProbe")
+                probe.destroy()
+            } catch (e: Exception) {
+                // Already gone; the result still counts.
+            }
+            onResult(result)
+        }
+        probe.settings.apply {
+            javaScriptEnabled = true
+            domStorageEnabled = false
+            cacheMode = WebSettings.LOAD_NO_CACHE
+            blockNetworkImage = true
+        }
+        probe.webViewClient = object : WebViewClient() {
+            override fun shouldInterceptRequest(
+                view: WebView?,
+                request: WebResourceRequest?
+            ): WebResourceResponse? {
+                if (!routeTrafficBlocked()) return null
+                return WebResourceResponse(
+                    "text/plain", "utf-8",
+                    ByteArrayInputStream(ByteArray(0))
+                )
+            }
+        }
+        probe.addJavascriptInterface(
+            LeakProbeBridge { raw ->
+                runOnUiThread { finish(parseLeakProbeReport(raw)) }
+            },
+            "MuseDeckLeakProbe"
+        )
+        applyIsolation(probe)
+        mainHandler.postDelayed({ finish(null) }, 12_000L)
+        probe.loadDataWithBaseURL(
+            "https://musedeck.invalid/", leakProbePageHtml(),
+            "text/html", "utf-8", null
+        )
     }
 
     // ---------------- Bahasa UI + onboarding ----------------
@@ -5677,27 +19342,46 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
     private fun rebuildUiPreservingWebViews() {
         // Tour yang sedang jalan (termasuk tour pertama) dilanjutkan
         // di langkah yang sama, bukan dibuang diam-diam.
+        val announcementWasShowing =
+            announcementDialog?.isShowing == true
+        if (announcementWasShowing) {
+            // Tutup tanpa memicu tour "Yang baru": papan dibuka
+            // lagi di bawah dengan bahasa/tema baru.
+            announcementRebuildDismiss = true
+            announcementDialog?.dismiss()
+        }
         val tourWasShowing = tourOverlay != null
         val tourStep = tourStepIndex
         val tourDoneCallback = tourOnDone
         val tourModeWas = tourMode
+        val tourIndicesWas = tourStepIndices
         closePopup()
         clearTourHighlight()
         tourOverlay = null
         tourOnDone = null
         for (web in webViews.values) {
-            (web.parent as? ViewGroup)?.removeView(web)
+            detachWebView(web)
             applyDarkening(web)
         }
         buildUi()
+        // An open Room & broadcast page lives on the old root
+        // frame: move it to the new one instead of orphaning it
+        // (invisible page, live poll/Back, duplicate page on top).
+        roomPageHost?.let { activeRoomPage?.reattachTo(it, force = true) }
         renderAccounts()
         activeAccountId?.let { showAccount(it, loadHome = false) }
         renderState()
         if (tourWasShowing) {
             tourOnDone = tourDoneCallback
             tourMode = tourModeWas
+            // Irisan topik ikut dipulihkan: rebuild bahasa/tema
+            // tidak mengubah replay Room jadi tour utuh.
+            tourStepIndices = tourIndicesWas
             showTourOverlay()
             showTourStep(tourStep)
+        }
+        if (announcementWasShowing && tourOverlay == null) {
+            showAnnouncementBoard()
         }
     }
 
@@ -5850,12 +19534,14 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
     /**
      * Tour pertama: UI utama dibangun dulu, lalu kartu tour
      * melayang di bawah dan menunjuk elemen NYATA (chip rute,
-     * layar Akun, + Tambah akun, chip keputusan, switch VPN
-     * di Privasi, Setelan). Tab berpindah mengikuti langkah.
-     * Lewati selalu ada.
+     * layar Akun, + Tambah akun, chip keputusan, tab Project,
+     * Setelan untuk room/Supabase, daftar Akun untuk sisa
+     * token, switch VPN di Privasi, Setelan). Tab berpindah
+     * mengikuti langkah. Lewati selalu ada.
      */
     private fun showTourFirstRun() {
         tourMode = TourMode.FIRST_RUN
+        tourStepIndices = null
         tourOnDone = {
             store.onboardingTourDone = true
         }
@@ -5863,12 +19549,142 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
         showTourOverlay()
     }
 
-    /** Tour dari tab Setelan → Ulangi tour. */
-    private fun showTourReplay() {
+    /**
+     * Tour dari tab Setelan → Ulangi tour. Tanpa topik = tour
+     * utuh; dengan topik (Room/Project/Token) = irisan langkah
+     * existing topik itu saja. Replay tidak pernah menandai
+     * onboarding/"Yang baru" selesai.
+     */
+    private fun showTourReplay(topic: TourTopic? = null) {
         if (!mainUiStarted) return
         tourMode = TourMode.REPLAY
+        tourStepIndices = topic?.let { tourTopicStepIndices(it) }
         tourOnDone = {}
         showTourOverlay()
+    }
+
+    /**
+     * Papan pengumuman v0.5.3: dipaksa tampil tiap aplikasi
+     * dibuka, tanpa penanda "sudah dilihat" tersimpan. Menutup
+     * (tombol Tutup / Back / ketuk luar) hanya menyembunyikan
+     * untuk sesi ini; launch berikutnya tampil lagi, dan tombol
+     * kecil ✨ di header Chat membukanya lagi kapan saja. Isi
+     * mengikuti bahasa tampilan aplikasi (AnnouncementBoard.kt).
+     * Tour "Yang baru" sekali-tampil menunggu papan ditutup.
+     */
+    private fun showAnnouncementBoard() {
+        if (!mainUiStarted || isFinishing || isDestroyed) return
+        if (announcementDialog?.isShowing == true) return
+        if (tourOverlay != null) {
+            // Jangan menumpuk tour: papan menyusul sesudahnya.
+            pendingAnnouncementAfterTour = true
+            return
+        }
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(8), dp(20), dp(12))
+        }
+        container.addView(
+            label(
+                s(
+                    "Penting: auto-approve sekarang NYALA " +
+                        "secara bawaan dan approve ALL tanpa " +
+                        "pengecualian (DWYOR) — baca bagian " +
+                        "Koneksi & persetujuan di bawah, dan " +
+                        "matikan dari menu akun bila tidak mau. " +
+                        "Semua dari v0.5.0 tetap ada di bawah ini.",
+                    "Important: auto-approve is now ON by " +
+                        "default and approves ALL with no " +
+                        "exceptions (DWYOR) — read the Connection " +
+                        "& approvals section below, and turn it " +
+                        "off from the account menu if you do not " +
+                        "want it. Everything from v0.5.0 is " +
+                        "still below."
+                ),
+                15f, color = inkSecondary
+            )
+        )
+        for (section in ANNOUNCEMENT_SECTIONS) {
+            container.addView(
+                label(
+                    s(section.titleId, section.titleEn),
+                    13f, bold = true, color = accent
+                ).apply {
+                    setPadding(0, dp(18), 0, dp(8))
+                }
+            )
+            for (item in section.items) {
+                val cardView = LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL
+                    background = roundedBg(fillControl, 12)
+                    setPadding(dp(12), dp(10), dp(12), dp(10))
+                    layoutParams = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT
+                    ).apply { bottomMargin = dp(7) }
+                }
+                cardView.addView(
+                    label(s(item.titleId, item.titleEn), 15f, bold = true)
+                )
+                cardView.addView(
+                    label(
+                        s(item.bodyId, item.bodyEn),
+                        14f, color = inkSecondary
+                    ).apply { setPadding(0, dp(3), 0, 0) }
+                )
+                container.addView(cardView)
+            }
+        }
+        container.addView(
+            label(
+                s(
+                    "Papan ini tampil tiap kamu membuka Muse Deck " +
+                        "v0.5.3. Menutupnya hanya menyembunyikan " +
+                        "untuk sekarang — buka lagi kapan saja " +
+                        "lewat tombol ✨ di atas tab Chat.",
+                    "This board shows every time you open Muse " +
+                        "Deck v0.5.3. Closing it only hides it " +
+                        "for now — reopen it any time with the " +
+                        "✨ button above the Chat tab."
+                ),
+                13f, color = inkSecondary
+            ).apply { setPadding(0, dp(14), 0, 0) }
+        )
+        val dialog = AlertDialog.Builder(this)
+            .setTitle(
+                s(
+                    "Selamat datang di Muse Deck v0.5.3",
+                    "Welcome to Muse Deck v0.5.3"
+                )
+            )
+            .setView(ScrollView(this).apply { addView(container) })
+            .setPositiveButton(
+                s("Gabung grup WhatsApp ↗", "Join WhatsApp group ↗"),
+                null
+            )
+            .setNegativeButton(s("Tutup", "Close"), null)
+            .create()
+        dialog.setOnDismissListener {
+            announcementDialog = null
+            if (announcementRebuildDismiss) {
+                announcementRebuildDismiss = false
+                return@setOnDismissListener
+            }
+            if (pendingWhatsNew && tourOverlay == null) {
+                pendingWhatsNew = false
+                mainHandler.postDelayed({ showWhatsNew() }, 400)
+            }
+        }
+        announcementDialog = dialog
+        dialog.show()
+        // Gabung membuka browser sistem dan papan tetap terbuka
+        // di belakangnya (listener bawaan akan menutup dialog).
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE)?.apply {
+            setTextColor(success)
+            setOnClickListener {
+                openExternal(Uri.parse(ANNOUNCEMENT_JOIN_URL))
+            }
+        }
     }
 
     /**
@@ -5879,6 +19695,7 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
     private fun showWhatsNew() {
         if (!mainUiStarted || tourOverlay != null) return
         tourMode = TourMode.WHATS_NEW
+        tourStepIndices = null
         tourOnDone = {
             store.whatsNewSeenVersion = WHATS_NEW_VERSION
         }
@@ -5891,30 +19708,82 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
         if (tourMode == TourMode.WHATS_NEW) {
             whatsNewSteps()
         } else {
-            firstRunTourSteps()
+            // Replay per topik mengiris langkah existing yang
+            // sama; progres/Back/Selesai mengikuti irisan ini.
+            val all = firstRunTourSteps()
+            tourStepIndices?.mapNotNull { all.getOrNull(it) }
+                ?.takeIf { it.isNotEmpty() } ?: all
         }
 
     /** Tour "Yang baru" sekali tampil untuk pengguna lama. */
     private fun whatsNewSteps(): List<TourStep> = listOf(
         TourStep(
             s(
-                "Yang baru: navigasi bawah 5 tab",
-                "What's new: 5-tab bottom navigation"
+                "Yang baru: navigasi bawah",
+                "What's new: bottom navigation"
             ),
             s(
-                "Menu ☰ diganti bar bawah: Chat, Akun, File, " +
-                    "Privasi, Setelan — badge di Akun menunjukkan " +
-                    "jumlah akunmu. Di atas chat selalu ada chip " +
-                    "rute (yang dilingkari biru): timezone, " +
-                    "bahasa halaman, dan bukti IP. Hijau hanya " +
-                    "bila IP terbukti berganti lewat VPN.",
+                "Menu ☰ diganti bar bawah: Chat, Akun, " +
+                    "Project, Room, Privasi, Setelan — badge " +
+                    "menunjukkan jumlah akun dan projectmu. " +
+                    "Di atas chat selalu ada chip rute (yang " +
+                    "dilingkari biru): timezone, bahasa " +
+                    "halaman, dan bukti IP. Hijau hanya bila " +
+                    "IP terbukti berganti lewat VPN.",
                 "The ☰ menu is replaced by a bottom bar: Chat, " +
-                    "Accounts, Files, Privacy, Settings — the " +
-                    "badge on Accounts shows how many accounts " +
-                    "you have. Above the chat there is always a " +
-                    "route chip (circled in blue): timezone, " +
-                    "page language, and IP proof. Green only " +
-                    "when the IP is proven changed via the VPN."
+                    "Accounts, Projects, Room, Privacy, " +
+                    "Settings — badges show how many accounts " +
+                    "and projects you have. Above the chat " +
+                    "there is always a route chip (circled in " +
+                    "blue): timezone, page language, and IP " +
+                    "proof. Green only when the IP is proven " +
+                    "changed via the VPN."
+            )
+        ),
+        TourStep(
+            s(
+                "Yang baru: mode tanpa VPN/proxy",
+                "What's new: no VPN/proxy mode"
+            ),
+            s(
+                "Baris ringkas yang dilingkari biru di bawah " +
+                    "chip rute ini (kartu kembarnya ada di " +
+                    "tab Akun): nyalakan untuk memakai Muse " +
+                    "langsung dengan koneksi biasa, tanpa " +
+                    "VPN/proxy — sesudah peringatan, karena " +
+                    "IP aslimu jadi terlihat. Matikan lagi " +
+                    "untuk menyambungkan profil VPN " +
+                    "sebelumnya. Selama VPN diinginkan, " +
+                    "fail-closed tetap selalu nyala.",
+                "The compact row circled in blue under the " +
+                    "route chip (its twin card is in the " +
+                    "Accounts tab): turn it on to use Muse " +
+                    "right away on your plain connection, " +
+                    "without VPN/proxy — after a warning, " +
+                    "because your real IP becomes visible. " +
+                    "Turn it off to reconnect your previous " +
+                    "VPN profile. While the VPN is wanted, " +
+                    "fail-closed stays always on."
+            )
+        ),
+        TourStep(
+            s("Tab Project", "The Projects tab"),
+            s(
+                "Tab Project ini mengelompokkan side chat " +
+                    "dari semua akunmu per project. Ketuk " +
+                    "+ Project untuk membuat project, lalu " +
+                    "+ Side chat baru di dalamnya: chat baru " +
+                    "tersimpan ke project itu sendiri. " +
+                    "Tempel link untuk memasukkan side chat " +
+                    "yang sudah ada, dan catat keputusan di " +
+                    "catatan keputusan project.",
+                "This Projects tab groups side chats from " +
+                    "all your accounts by project. Tap " +
+                    "+ Project to create one, then + New " +
+                    "side chat inside it: the new chat saves " +
+                    "into that project by itself. Paste link " +
+                    "adds an existing side chat, and decision " +
+                    "notes keep what you decided and why."
             )
         ),
         TourStep(
@@ -5930,8 +19799,9 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
                     "Tidurkan idle di bawah. Barisnya hanya " +
                     "ultra-compact — toggle kepadatan sudah " +
                     "dihapus. Titik radar + lonceng keputusan " +
-                    "tetap ada; persetujuan tetap hanya bisa " +
-                    "diklik di halaman Muse akun itu.",
+                    "tetap ada; auto-approve ALL (DWYOR) " +
+                    "mengklik kartu persetujuan untukmu, " +
+                    "matikan dari menu akun bila tidak mau.",
                 "This Accounts screen: title + count, sticky " +
                     "search and filter chips, PIN group then " +
                     "A–Z letters, colored avatars, route country " +
@@ -5939,26 +19809,194 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
                     "Sleep idle at the bottom. Rows are " +
                     "ultra-compact only — the density toggle is " +
                     "gone. Radar dots + the decision bell stay; " +
-                    "approval can still only be tapped on that " +
-                    "Muse account page."
+                    "auto-approve ALL (DWYOR) clicks approval " +
+                    "cards for you; turn it off from the " +
+                    "account menu if you do not want that."
             )
         ),
         TourStep(
-            s("Privasi + File + Setelan", "Privacy + Files + Settings"),
+            s(
+                "Auto-approve ALL bawaan (DWYOR)",
+                "Auto-approve ALL by default (DWYOR)"
+            ),
+            s(
+                "Auto-approve sekarang NYALA secara bawaan " +
+                    "dan approve ALL: setiap kartu persetujuan " +
+                    "di-approve sendiri — termasuk kirim, " +
+                    "posting, unggah, tulisan konektor, " +
+                    "hapus, pembayaran/checkout, dan Always " +
+                    "allow. Setiap klik tercatat. Tidak mau? " +
+                    "Matikan kapan saja dari menu akun di " +
+                    "daftar ini, Auto-approve, lalu Matikan " +
+                    "auto-approve. Akun yang sudah kamu " +
+                    "matikan tetap mati. DWYOR, risiko " +
+                    "tanggung sendiri.",
+                "Auto-approve is now ON by default and " +
+                    "approves ALL: every approval card " +
+                    "approves itself — including send, post, " +
+                    "upload, connector writes, delete, " +
+                    "payment/checkout, and Always allow. " +
+                    "Every click is logged. Do not want it? " +
+                    "Turn it off any time from an account's " +
+                    "menu in this list, Auto-approve, then " +
+                    "Turn off auto-approve. Accounts you " +
+                    "already turned off stay off. DWYOR."
+            )
+        ),
+        TourStep(
+            s(
+                "Room & broadcast lewat Supabase kamu",
+                "Room & broadcast via your Supabase"
+            ),
+            s(
+                "Tab Room di bawah berisi Room & broadcast: " +
+                    "ruang chat bersama untuk kamu dan " +
+                    "anggota/bot lain, berjalan di project " +
+                    "Supabase milikmu sendiri (gratis). Isi " +
+                    "Supabase URL + anon/publishable key dari " +
+                    "dashboard Supabase, jalankan schema.sql " +
+                    "roomchat sekali di SQL Editor, lalu buat " +
+                    "room atau gabung pakai link undangan. " +
+                    "Jangan pernah pakai secret/service_role " +
+                    "key. Lampiran room maks 25 MB per file " +
+                    "(gambar maks 8 MB); file lebih besar " +
+                    "kirim sebagai link Drive.",
+                "The Room tab below holds Room & broadcast: " +
+                    "a shared chat space for you and other " +
+                    "members/bots, running on your own " +
+                    "Supabase project (free). Fill in the " +
+                    "Supabase URL + anon/publishable key from " +
+                    "the Supabase dashboard, run the roomchat " +
+                    "schema.sql once in the SQL Editor, then " +
+                    "create a room or join with an invite " +
+                    "link. Never use the secret/service_role " +
+                    "key. Room attachments are up to 25 MB " +
+                    "each (images up to 8 MB); send bigger " +
+                    "files as a Drive link."
+            )
+        ),
+        TourStep(
+            s(
+                "Sisa token/kuota: cek di desktop",
+                "Remaining token/quota: check on desktop"
+            ),
+            s(
+                "Jujur saja: aplikasi Android ini tidak " +
+                    "menampilkan sisa token/kuota akun, dan " +
+                    "tidak mengarang angka — tidak ada jalur " +
+                    "resmi untuk membacanya dari sini. Menu " +
+                    "… akun lalu Info akun di daftar Akun ini " +
+                    "menyebut hal yang sama. Untuk angka " +
+                    "aslinya, buka Muse Deck desktop bagian " +
+                    "Usage, atau halaman akun Muse itu " +
+                    "sendiri.",
+                "Honestly: this Android app does not show " +
+                    "an account's remaining token/quota, and " +
+                    "it does not invent numbers — there is no " +
+                    "official way to read them from here. An " +
+                    "account's … menu, then Account info, on " +
+                    "this Accounts list says the same. For " +
+                    "the real numbers, open Muse Deck desktop " +
+                    "under Usage, or the Muse account page " +
+                    "itself."
+            )
+        ),
+        TourStep(
+            s("Privasi + Room + Setelan", "Privacy + Room + Settings"),
             s(
                 "Tab Privasi berisi kartu rute, switch VPN, " +
                     "impor .conf, fail-closed yang selalu nyala, " +
                     "ringkasan akun/RAM, dan unduhan terakhir. " +
-                    "Tab File berisi daftar unduhan. Tab Setelan " +
+                    "Daftar unduhan ada di Setelan > Unduhan & folder. Tab Setelan " +
                     "berisi semua pengaturan lama, termasuk " +
                     "Ulangi tour. Tour ini tidak tampil lagi.",
                 "The Privacy tab holds the route card, VPN " +
                     "switch, .conf import, always-on fail-closed, " +
                     "account/RAM summary, and the last download. " +
-                    "The Files tab holds your downloads. The " +
+                    "Your downloads live in Settings > Downloads & folder. The " +
                     "Settings tab holds every old setting, " +
                     "including Replay the tour. This tour will " +
                     "not show again."
+            )
+        ),
+        TourStep(
+            s(
+                "Panggilan suara, hanya TCP",
+                "Voice call, TCP-only"
+            ),
+            s(
+                "Dikte dan panggilan suara bisa dipakai saat VPN " +
+                    "nyala: media panggilan hanya TCP dan UDP " +
+                    "diblokir supaya tidak bocor di luar jalur " +
+                    "lewat UDP, peredam gema tetap nyala. Media " +
+                    "TCP bisa keluar lewat tunnel atau langsung " +
+                    "tergantung rute dan server media melihat IP " +
+                    "asalnya — DWYOR. Blokir penuh ada di tab " +
+                    "Privasi, lalu Privasi / isolasi. Panggilan " +
+                    "putus saat rute berubah.",
+                "Dictation and voice call work with the VPN on: " +
+                    "call media is TCP-only and UDP is blocked " +
+                    "so it cannot leak around the route over " +
+                    "UDP, and echo cancellation stays on. The " +
+                    "TCP media may exit through the tunnel or " +
+                    "direct depending on the route and the " +
+                    "media server sees that IP — DWYOR. The " +
+                    "full-block toggle is in the Privacy tab, " +
+                    "then Privacy / isolation. A call drops " +
+                    "when the route changes."
+            )
+        ),
+        TourStep(
+            s(
+                "Shortcut akun + balasan room",
+                "Account shortcuts + room replies"
+            ),
+            s(
+                "Menu akun sekarang punya Tambahkan ke layar " +
+                    "utama: satu ketuk dari launcher langsung " +
+                    "masuk akun itu. Di room, Balas mengutip " +
+                    "pesan yang tepat dan tombol skenario " +
+                    "(Brainstorm, Review, Rencana, Putuskan, " +
+                    "Serah terima) mengisi kotak pesan — " +
+                    "tidak langsung kirim.",
+                "The account menu now has Add to Home screen: " +
+                    "one tap from the launcher goes straight " +
+                    "into that account. In a room, Reply quotes " +
+                    "the exact message and scenario buttons " +
+                    "(Brainstorm, Review, Plan, Decide, " +
+                    "Handoff) fill the message box — they do " +
+                    "not send by themselves."
+            )
+        ),
+        TourStep(
+            s(
+                "Yang baru: tetap berjalan di latar",
+                "What's new: keep running in background"
+            ),
+            s(
+                "Auto-approve biasanya berhenti saat aplikasi " +
+                    "ditutup. Switch baru di tab Setelan ini, " +
+                    "\"Tetap berjalan di latar (keep-alive)\", " +
+                    "membuat akun yang bangun + auto-approve " +
+                    "tetap jalan sesudah aplikasi ditutup atau " +
+                    "di-swipe dari Recents, dengan notifikasi " +
+                    "permanen. Mati secara bawaan karena " +
+                    "memakai baterai + RAM (tiap akun bangun = " +
+                    "satu halaman hidup). Berhenti: matikan " +
+                    "switch-nya atau tombol Stop di " +
+                    "notifikasi; force-stop selalu " +
+                    "membunuhnya.",
+                "Auto-approve normally stops when the app is " +
+                    "closed. The new switch on this Settings " +
+                    "tab, \"Keep running in background " +
+                    "(keep-alive)\", keeps awake accounts + " +
+                    "auto-approve running after you close the " +
+                    "app or swipe it away from Recents, with " +
+                    "a permanent notification. Off by default " +
+                    "because it uses battery + RAM (each " +
+                    "awake account = one live page). Stop it " +
+                    "with the switch or the notification's " +
+                    "Stop button; force-stop always kills it."
             )
         )
     )
@@ -5973,15 +20011,28 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
                 "Selamat datang! Halaman Muse besar di tengah. " +
                     "Chip rute yang dilingkari biru selalu " +
                     "kelihatan di atas chat: timezone, bahasa " +
-                    "halaman, dan bukti IP. Di bawah ada 5 tab: " +
-                    "Chat, Akun, File, Privasi, Setelan. Lonceng " +
+                    "halaman, dan bukti IP. Tepat di bawahnya " +
+                    "ada switch mode tanpa VPN/proxy: " +
+                    "nyalakan (sesudah peringatan) untuk " +
+                    "koneksi langsung dengan IP asli " +
+                    "terlihat, matikan untuk menyambungkan " +
+                    "lagi profil VPN sebelumnya. Di bawah " +
+                    "ada 6 tab: " +
+                    "Chat, Akun, Project, Room, Privasi, " +
+                    "Setelan. Lonceng " +
                     "🔔 di kanan atas menghitung akun yang " +
                     "menunggu keputusanmu.",
                 "Welcome! The Muse page is big in the middle. " +
                     "The blue-circled route chip is always " +
                     "visible above the chat: timezone, page " +
-                    "language, and IP proof. Below are 5 tabs: " +
-                    "Chat, Accounts, Files, Privacy, Settings. " +
+                    "language, and IP proof. Right under it " +
+                    "is the no VPN/proxy mode switch: turn " +
+                    "it on (after a warning) for a direct " +
+                    "connection with your real IP visible, " +
+                    "off to reconnect your previous VPN " +
+                    "profile. Below are 6 tabs: " +
+                    "Chat, Accounts, Projects, Room, Privacy, " +
+                    "Settings. " +
                     "The 🔔 bell at the top right counts " +
                     "accounts waiting for your decision."
             )
@@ -6031,30 +20082,122 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
         ),
         TourStep(
             s(
-                "4. Titik radar + kotak keputusan",
-                "4. Radar dots + decision inbox"
+                "4. Titik radar + auto-approve ALL",
+                "4. Radar dots + auto-approve ALL"
             ),
             s(
                 "Titik warna di tiap baris: biru agent bekerja, " +
-                    "hijau selesai belum dilihat, oranye diduga " +
-                    "macet, merah menunggu persetujuanmu. Chip " +
+                    "hijau selesai belum dilihat, oranye senyap " +
+                    "lama (biasanya tugas panjang), merah " +
+                    "menunggu persetujuanmu. Chip " +
                     "\"Perlu keputusan\" dan lonceng 🔔 " +
                     "mengumpulkan akun yang butuh kamu; ketuk " +
                     "akun untuk melompat ke halamannya. " +
-                    "Persetujuan hanya bisa diklik di halaman " +
-                    "Muse akun itu — tidak pernah dari daftar ini.",
+                    "Auto-approve ALL nyala secara bawaan " +
+                    "(DWYOR): semua kartu persetujuan, " +
+                    "termasuk kirim/posting/hapus/pembayaran/" +
+                    "checkout/Always allow, di-approve sendiri " +
+                    "dan tercatat. Matikan kapan saja dari " +
+                    "menu akun, Auto-approve.",
                 "The colored dot on each row: blue agent " +
                     "working, green done and unseen, orange " +
-                    "possibly stuck, red waiting for your " +
+                    "quiet a long while (usually a long task), " +
+                    "red waiting for your " +
                     "approval. The \"Needs decision\" chip and " +
                     "the 🔔 bell collect accounts that need you; " +
-                    "tap an account to jump to its page. Approval " +
-                    "can only be tapped on that Muse account " +
-                    "page — never from this list."
+                    "tap an account to jump to its page. " +
+                    "Auto-approve ALL is on by default " +
+                    "(DWYOR): every approval card, including " +
+                    "send/post/delete/payment/checkout/Always " +
+                    "allow, approves itself and is logged. " +
+                    "Turn it off any time from the account " +
+                    "menu, Auto-approve."
             )
         ),
         TourStep(
-            s("5. Privasi + switch VPN", "5. Privacy + the VPN switch"),
+            s("5. Tab Project", "5. The Projects tab"),
+            s(
+                "Tab Project ini mengelompokkan side chat " +
+                    "dari semua akunmu per project. Ketuk " +
+                    "+ Project untuk membuat project, lalu " +
+                    "+ Side chat baru di dalamnya: chat baru " +
+                    "tersimpan ke project itu sendiri dan " +
+                    "dibuka di akun yang benar. Tempel link " +
+                    "untuk memasukkan side chat yang sudah " +
+                    "ada, dan catat keputusanmu di catatan " +
+                    "keputusan project.",
+                "This Projects tab groups side chats from " +
+                    "all your accounts by project. Tap " +
+                    "+ Project to create one, then + New " +
+                    "side chat inside it: the new chat saves " +
+                    "into that project by itself and opens in " +
+                    "the right account. Paste link adds an " +
+                    "existing side chat, and decision notes " +
+                    "keep what you decided and why."
+            )
+        ),
+        TourStep(
+            s(
+                "6. Room & broadcast (Supabase kamu)",
+                "6. Room & broadcast (your Supabase)"
+            ),
+            s(
+                "Tab Room di bawah berisi Room & broadcast: " +
+                    "ruang chat bersama untuk kamu dan " +
+                    "anggota/bot lain, berjalan di project " +
+                    "Supabase milikmu sendiri (gratis). Isi " +
+                    "Supabase URL + anon/publishable key dari " +
+                    "dashboard Supabase, jalankan schema.sql " +
+                    "roomchat sekali di SQL Editor, lalu buat " +
+                    "room atau gabung pakai link undangan. " +
+                    "Jangan pernah pakai secret/service_role " +
+                    "key — kunci itu ditolak di sini. " +
+                    "Lampiran room maks 25 MB per file " +
+                    "(gambar maks 8 MB); file lebih besar " +
+                    "kirim sebagai link Drive.",
+                "The Room tab below holds Room & broadcast: " +
+                    "a shared chat space for you and other " +
+                    "members/bots, running on your own " +
+                    "Supabase project (free). Fill in the " +
+                    "Supabase URL + anon/publishable key from " +
+                    "the Supabase dashboard, run the roomchat " +
+                    "schema.sql once in the SQL Editor, then " +
+                    "create a room or join with an invite " +
+                    "link. Never use the secret/service_role " +
+                    "key — it is rejected here. Room " +
+                    "attachments are up to 25 MB each (images " +
+                    "up to 8 MB); send bigger files as a " +
+                    "Drive link."
+            )
+        ),
+        TourStep(
+            s(
+                "7. Sisa token/kuota: cek di desktop",
+                "7. Remaining token/quota: check on desktop"
+            ),
+            s(
+                "Jujur saja: aplikasi Android ini tidak " +
+                    "menampilkan sisa token/kuota akun, dan " +
+                    "tidak mengarang angka — tidak ada jalur " +
+                    "resmi untuk membacanya dari sini. Menu " +
+                    "… akun lalu Info akun di daftar Akun ini " +
+                    "menyebut hal yang sama. Untuk angka " +
+                    "aslinya, buka Muse Deck desktop bagian " +
+                    "Usage, atau halaman akun Muse itu " +
+                    "sendiri.",
+                "Honestly: this Android app does not show " +
+                    "an account's remaining token/quota, and " +
+                    "it does not invent numbers — there is no " +
+                    "official way to read them from here. An " +
+                    "account's … menu, then Account info, on " +
+                    "this Accounts list says the same. For " +
+                    "the real numbers, open Muse Deck desktop " +
+                    "under Usage, or the Muse account page " +
+                    "itself."
+            )
+        ),
+        TourStep(
+            s("8. Privasi + switch VPN", "8. Privacy + the VPN switch"),
             s(
                 "Tab Privasi berisi kartu rute, status, IP, dan " +
                     "switch VPN yang dilingkari biru. VPN tidak " +
@@ -6075,18 +20218,81 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
             )
         ),
         TourStep(
-            s("6. File, Setelan, lalu selesai", "6. Files, Settings, then done"),
+            s("9. Panggilan suara, hanya TCP", "9. Voice call, TCP-only"),
             s(
-                "Tab File berisi daftar unduhanmu. Tab Setelan " +
+                "Dikte dan panggilan suara bisa dipakai saat VPN " +
+                    "nyala: media panggilan hanya TCP dan UDP " +
+                    "diblokir supaya tidak bocor di luar jalur " +
+                    "lewat UDP, peredam gema tetap nyala. Media " +
+                    "TCP bisa keluar lewat tunnel atau langsung " +
+                    "tergantung rute dan server media melihat IP " +
+                    "asalnya — DWYOR. Blokir penuh ada di tab " +
+                    "Privasi, lalu Privasi / isolasi. Panggilan " +
+                    "putus saat rute berubah.",
+                "Dictation and voice call work with the VPN on: " +
+                    "call media is TCP-only and UDP is blocked " +
+                    "so it cannot leak around the route over " +
+                    "UDP, and echo cancellation stays on. The " +
+                    "TCP media may exit through the tunnel or " +
+                    "direct depending on the route and the " +
+                    "media server sees that IP — DWYOR. The " +
+                    "full-block toggle is in the Privacy tab, " +
+                    "then Privacy / isolation. A call drops " +
+                    "when the route changes."
+            )
+        ),
+        TourStep(
+            s(
+                "10. Tetap berjalan di latar (keep-alive)",
+                "10. Keep running in background (keep-alive)"
+            ),
+            s(
+                "Auto-approve biasanya berhenti saat aplikasi " +
+                    "ditutup. Switch \"Tetap berjalan di latar " +
+                    "(keep-alive)\" di tab Setelan ini membuat " +
+                    "akun yang bangun + auto-approve tetap " +
+                    "jalan sesudah aplikasi ditutup atau " +
+                    "di-swipe dari Recents, dengan notifikasi " +
+                    "permanen (ketuk = buka aplikasi). Mati " +
+                    "secara bawaan karena memakai baterai + " +
+                    "RAM: tiap akun bangun adalah satu halaman " +
+                    "Muse hidup, jadi tidurkan akun yang tidak " +
+                    "perlu jalan. Berhenti kapan saja lewat " +
+                    "switch ini atau tombol Stop di " +
+                    "notifikasi; force-stop dari Settings HP " +
+                    "selalu membunuhnya, dan penghemat baterai " +
+                    "sebagian HP bisa tetap membunuhnya saat " +
+                    "di-swipe.",
+                "Auto-approve normally stops when the app is " +
+                    "closed. The \"Keep running in background " +
+                    "(keep-alive)\" switch on this Settings " +
+                    "tab keeps awake accounts + auto-approve " +
+                    "running after you close the app or swipe " +
+                    "it away from Recents, with a permanent " +
+                    "notification (tap = open the app). Off " +
+                    "by default because it uses battery + " +
+                    "RAM: each awake account is one live Muse " +
+                    "page, so sleep accounts that do not need " +
+                    "to run. Stop any time with this switch " +
+                    "or the notification's Stop button; " +
+                    "force-stop from phone Settings always " +
+                    "kills it, and some phones' battery " +
+                    "savers may still kill it on swipe-away."
+            )
+        ),
+        TourStep(
+            s("11. Unduhan, Setelan, lalu selesai", "11. Downloads, Settings, then done"),
+            s(
+                "Setelan > Unduhan & folder berisi daftar unduhanmu (nama + folder tujuan selalu disebut). Tab Setelan " +
                     "ini berisi semuanya: Jalur internet, " +
                     "Privasi, Tes kebocoran, Bahasa, Pembaruan, " +
-                    "Diagnostik, Unduhan, Notifikasi, dan Ulangi " +
+                    "Diagnostik, Unduhan, Notifikasi, Room & broadcast (lampirkan banyak file, tempel clipboard, ekspor/impor chat room .json/.md), dan Ulangi " +
                     "tour. Selesai — selamat memakai Muse Deck!",
-                "The Files tab holds your downloads. This " +
+                "Settings > Downloads & folder holds your downloads (name + destination folder always stated). This " +
                     "Settings tab holds everything else: Internet " +
                     "route, Privacy, Leak test, Language, " +
                     "Updates, Diagnostics, Downloads, " +
-                    "Notifications, and Replay the tour. Done — " +
+                    "Notifications, Room & broadcast (attach many files, paste from clipboard, export/import room chat .json/.md), and Replay the tour. Done — " +
                     "enjoy Muse Deck!"
             )
         )
@@ -6193,7 +20399,7 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
         // Simpan referensi render di tag supaya showTourStep bisa
         // memperbarui kartu yang sama.
         overlay.tag = TourCard(progressText, progress, titleText, bodyText,
-            backButton, nextButton, bodyScroll)
+            backButton, skipButton, nextButton, bodyScroll)
         tourOverlay = overlay
         frame.addView(
             overlay,
@@ -6211,6 +20417,7 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
         val titleText: TextView,
         val bodyText: TextView,
         val backButton: Button,
+        val tourSkipButton: Button,
         val nextButton: Button,
         val bodyScroll: ScrollView
     )
@@ -6233,7 +20440,7 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
         cardView.bodyScroll.post {
             val cap = minOf(
                 dp(320),
-                (resources.displayMetrics.heightPixels * 0.42f).toInt()
+                (resources.displayMetrics.heightPixels * 0.34f).toInt()
             )
             val content = cardView.bodyScroll.getChildAt(0)?.height ?: 0
             val params = cardView.bodyScroll.layoutParams
@@ -6249,55 +20456,97 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
         }
         cardView.backButton.visibility =
             if (tourStepIndex == 0) View.GONE else View.VISIBLE
+        // Step 1 has no Back: Skip takes the full row instead of
+        // leaving an empty half beside it.
+        (cardView.tourSkipButton.layoutParams as
+            LinearLayout.LayoutParams).apply {
+            marginStart = if (tourStepIndex == 0) 0 else dp(10)
+        }
+        cardView.tourSkipButton.requestLayout()
         cardView.nextButton.text = if (tourStepIndex == steps.lastIndex) {
             s("Selesai", "Finish")
         } else {
             s("Lanjut", "Next")
         }
         // Tunjuk elemen nyata: tab berpindah mengikuti
-        // langkah, kartu tour selalu di atas.
+        // langkah, kartu tour selalu di atas. Pemetaan
+        // langkah -> target murni + teruji di UiLanguage.kt
+        // (firstRunTourTarget/whatsNewTourTarget) supaya
+        // sorotan tidak menunjuk layar yang salah dari teksnya.
         clearTourHighlight()
-        if (tourMode == TourMode.WHATS_NEW) {
-            when (tourStepIndex) {
-                0 -> {
-                    showTab(DeckTab.CHAT)
-                    routeChip?.let { highlightTourTarget(it) }
-                }
-                1 -> {
-                    openHub(HubFilter.ALL)
-                    hubChipsRow?.let { highlightTourTarget(it) }
-                }
-                else -> {
-                    showTab(DeckTab.PRIVACY)
-                    routeCard?.let { highlightTourTarget(it) }
+        val target = if (tourMode == TourMode.WHATS_NEW) {
+            whatsNewTourTarget(tourStepIndex)
+        } else {
+            // Irisan topik: posisi di irisan -> indeks asli,
+            // supaya sorotan menunjuk layar langkah itu
+            // (Room=Setelan, Project=tab Project,
+            // Token=daftar Akun), bukan langkah 0.
+            val originalIndex =
+                tourStepIndices?.getOrNull(tourStepIndex)
+                    ?: tourStepIndex
+            firstRunTourTarget(originalIndex)
+        }
+        when (target) {
+            TourTarget.CHAT_ROUTE -> {
+                showTab(DeckTab.CHAT)
+                routeChip?.let { highlightTourTarget(it) }
+            }
+            TourTarget.CHAT_NO_VPN -> {
+                showTab(DeckTab.CHAT)
+                chatNoVpnRow?.let { highlightTourTarget(it) }
+            }
+            TourTarget.ACCOUNTS_LIST -> {
+                openHub(HubFilter.ALL)
+                hubListView?.let { highlightTourTarget(it) }
+            }
+            TourTarget.ADD_ACCOUNT -> {
+                openHub(HubFilter.ALL)
+                addAccountBtn?.let { highlightTourTarget(it) }
+            }
+            TourTarget.DECISION_CHIPS -> {
+                openHub(HubFilter.ALL)
+                hubChipsRow?.let { highlightTourTarget(it) }
+            }
+            TourTarget.PROJECTS -> {
+                showTab(DeckTab.PROJECTS)
+                projectsPage?.let { highlightTourTarget(it) }
+            }
+            TourTarget.ROOM -> {
+                showTab(DeckTab.ROOM)
+                roomPageHost?.let { highlightTourTarget(it) }
+            }
+            TourTarget.SETTINGS -> {
+                showTab(DeckTab.SETTINGS)
+                settingsPage?.let { highlightTourTarget(it) }
+            }
+            TourTarget.SETTINGS_KEEPALIVE -> {
+                showTab(DeckTab.SETTINGS)
+                // Switch-nya sendiri, bukan seluruh halaman
+                // Setelan; halaman hanya fallback bila switch
+                // belum terbangun.
+                val target = keepAliveSwitch ?: settingsPage
+                target?.let { highlightTourTarget(it) }
+                // Switch bisa di bawah lipatan scroll Setelan:
+                // gulir sampai terlihat, sorotan di luar layar
+                // sama saja tidak menunjuk apa-apa.
+                keepAliveSwitch?.post {
+                    keepAliveSwitch?.requestRectangleOnScreen(
+                        android.graphics.Rect(
+                            0, 0,
+                            keepAliveSwitch?.width ?: 0,
+                            keepAliveSwitch?.height ?: 0
+                        ),
+                        false
+                    )
                 }
             }
-        } else {
-            when (tourStepIndex) {
-                0 -> {
-                    showTab(DeckTab.CHAT)
-                    routeChip?.let { highlightTourTarget(it) }
-                }
-                1 -> {
-                    openHub(HubFilter.ALL)
-                    hubListView?.let { highlightTourTarget(it) }
-                }
-                2 -> {
-                    openHub(HubFilter.ALL)
-                    addAccountBtn?.let { highlightTourTarget(it) }
-                }
-                3 -> {
-                    openHub(HubFilter.ALL)
-                    hubChipsRow?.let { highlightTourTarget(it) }
-                }
-                4 -> {
-                    showTab(DeckTab.PRIVACY)
-                    highlightTourTarget(vpnSwitch)
-                }
-                else -> {
-                    showTab(DeckTab.SETTINGS)
-                    settingsPage?.let { highlightTourTarget(it) }
-                }
+            TourTarget.PRIVACY_VPN -> {
+                showTab(DeckTab.PRIVACY)
+                highlightTourTarget(vpnSwitch)
+            }
+            TourTarget.PRIVACY_ROUTE -> {
+                showTab(DeckTab.PRIVACY)
+                routeCard?.let { highlightTourTarget(it) }
             }
         }
         tourOverlay?.bringToFront()
@@ -6322,6 +20571,7 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
         clearTourHighlight()
         tourOverlay?.let { (it.parent as? ViewGroup)?.removeView(it) }
         tourOverlay = null
+        tourStepIndices = null
         showTab(DeckTab.CHAT)
         if (tourMode == TourMode.FIRST_RUN) {
             // Pengguna baru sudah dapat fitur yang sama di tour
@@ -6333,6 +20583,10 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
         done?.invoke()
         // Cek pembaruan yang ditunda selama tour pertama.
         maybeAutoUpdateCheck()
+        if (pendingAnnouncementAfterTour) {
+            pendingAnnouncementAfterTour = false
+            mainHandler.postDelayed({ showAnnouncementBoard() }, 400)
+        }
     }
 
     private inner class DeckWebViewClient(
@@ -6359,7 +20613,11 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
                     )
                 ) {
                     ExternalLinks.parseSignal(url.path)?.let {
-                        openExternal(Uri.parse(it))
+                        // File links (zip/pdf/…) download in-app
+                        // through the VPN; only pages leave.
+                        if (!maybeDownloadInApp(accountId, it)) {
+                            openExternal(Uri.parse(it))
+                        }
                     }
                 }
                 return true
@@ -6372,7 +20630,9 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
                 !isInAppHost(url.host)
             ) {
                 popupNavigated = true
-                openExternal(url)
+                if (!maybeDownloadInApp(accountId, url.toString())) {
+                    openExternal(url)
+                }
                 mainHandler.post { closePopup() }
                 return true
             }
@@ -6391,6 +20651,13 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
             // aplikasi. Ketukan pengguna pada tautan luar tetap dibuka
             // di browser sistem.
             if (request?.hasGesture() != true) return false
+            // Cross-origin <a download> to a file: Chromium
+            // ignores the download attribute and this navigation
+            // is all we get — claim it in-app instead of sending
+            // the user (and their real IP) to the system browser.
+            if (maybeDownloadInApp(accountId, url.toString())) {
+                return true
+            }
             openExternal(url)
             return true
         }
@@ -6399,10 +20666,14 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
             view: WebView?,
             request: WebResourceRequest?
         ): WebResourceResponse? {
-            // Fail-closed lapis kedua: selama VPN menyambung/gagal, tidak ada
-            // satu pun muatan (halaman, fetch, websocket upgrade HTTP) yang
-            // boleh keluar dengan IP asli.
-            if (vpnState.blocked) {
+            // Fail-closed second layer: while the VPN is desired
+            // but not proven connected, no resource load (page,
+            // subresource, fetch/XHR) may leave over the real IP.
+            // This callback never sees WebSocket handshakes or
+            // service-worker fetches; those are covered by
+            // freezing page timers while blocked (renderState)
+            // and by the service-worker gate respectively.
+            if (routeTrafficBlocked()) {
                 return WebResourceResponse(
                     "text/plain", "utf-8", ByteArrayInputStream(ByteArray(0))
                 )
@@ -6438,10 +20709,39 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
                 // Best-effort di WebView lama: script isolasi tetap
                 // dipasang walau terlambat (bukan document-start).
                 view.evaluateJavascript(
-                    isolationScript(currentEffectiveIsolation()) +
-                        ExternalLinks.initScript + "(function(){try{var o=URL.revokeObjectURL;URL.revokeObjectURL=function(u){setTimeout(function(){try{o.call(URL,u)}catch(e){}},30000)}}catch(e){}})();" + museCompactCssJs,
+                    isolationScript(
+                        currentEffectiveIsolation(),
+                        currentVoiceAllowed()
+                    ) + ExternalLinks.initScript +
+                        "(function(){try{var o=URL.revokeObjectURL;URL.revokeObjectURL=function(u){setTimeout(function(){try{o.call(URL,u)}catch(e){}},30000)}}catch(e){}})();" +
+                        museCompactCssJs,
                     null
                 )
+            }
+            if (view != null && !isPopup) {
+                // Bendera auto-approve disembuhkan tiap muat:
+                // setelan tersimpan per akun selalu menang atas
+                // seed lama. WebView lama tanpa document-start
+                // script memasang detektornya di sini (terlambat,
+                // tapi tetap hanya melaporkan; Kotlin memutuskan).
+                val account = accounts.firstOrNull { it.id == accountId }
+                if (account != null) {
+                    if (!WebViewFeature.isFeatureSupported(
+                            WebViewFeature.DOCUMENT_START_SCRIPT
+                        )
+                    ) {
+                        view.evaluateJavascript(
+                            autoApproveInitScript(
+                                account.autoApprove.enabled
+                            ), null
+                        )
+                    }
+                    view.evaluateJavascript(
+                        autoApproveUpdateScript(
+                            account.autoApprove.enabled
+                        ), null
+                    )
+                }
             }
             flushCookies()
             touchAccount(accountId, url)
@@ -6518,6 +20818,11 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
             popupLastHost = null
             popupDialog = AlertDialog.Builder(this@MainActivity)
                 .setView(popup)
+                // Visible way out: Back/outside-tap alone was
+                // undiscoverable, especially mid sign-in.
+                .setNegativeButton(s("Tutup popup", "Close popup")) {
+                    _, _ -> closePopup()
+                }
                 .setOnDismissListener { closePopup() }
                 .show()
             transport.webView = popup
@@ -6549,7 +20854,17 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
             this@MainActivity.filePathCallback = filePathCallback
             this@MainActivity.fileChooserAccountId = accountId
             this@MainActivity.fileChooserFromPopup = isPopup
-            val intent = fileChooserParams?.createIntent()
+            // ACTION_OPEN_DOCUMENT, not createIntent()'s
+            // GET_CONTENT: Photo Picker proxy URIs have unstable
+            // mtime and Chromium rejects the picked photo at
+            // upload (ERR_UPLOAD_FILE_CHANGED). See FileChooser.
+            val intent = fileChooserParams?.let { params ->
+                FileChooser.intent(
+                    params.acceptTypes,
+                    params.mode ==
+                        FileChooserParams.MODE_OPEN_MULTIPLE
+                )
+            }
             if (intent == null) {
                 this@MainActivity.filePathCallback = null
                 this@MainActivity.fileChooserAccountId = null
@@ -6561,6 +20876,21 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
                 fileChooserLauncher.launch(intent)
                 true
             } catch (e: Exception) {
+                // DocumentsUI disabled on some OEM builds: fall
+                // back to the platform intent before giving up.
+                val fallback = try {
+                    fileChooserParams?.createIntent()
+                } catch (e2: Exception) {
+                    null
+                }
+                if (fallback != null) {
+                    try {
+                        fileChooserLauncher.launch(fallback)
+                        return true
+                    } catch (e2: Exception) {
+                        // fall through to null answer below
+                    }
+                }
                 // Tidak ada pemilih file: callback wajib dijawab null,
                 // kalau tidak halaman menunggu selamanya.
                 this@MainActivity.filePathCallback = null
@@ -6648,6 +20978,29 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
             request.deny()
             return
         }
+        // WebView lama tanpa document-start script: wrapper
+        // TCP-only/AEC tidak terpasang sebelum script halaman,
+        // jadi mikrofon ditolak fail-closed daripada panggilan
+        // bocor lewat UDP. Kamera tidak membuka jalur IP, tetap
+        // lewat dialog biasa.
+        if (MediaKind.AUDIO in kinds &&
+            !WebViewFeature.isFeatureSupported(
+                WebViewFeature.DOCUMENT_START_SCRIPT
+            )
+        ) {
+            request.deny()
+            toast(
+                s(
+                    "Mikrofon diblokir: WebView HP ini terlalu lama " +
+                        "untuk isolasi panggilan suara yang aman. " +
+                        "Perbarui Android System WebView, lalu coba lagi.",
+                    "Microphone blocked: this phone's WebView is too " +
+                        "old for safe voice-call isolation. Update " +
+                        "Android System WebView, then try again."
+                )
+            )
+            return
+        }
         mediaQueue.addLast(
             PendingMediaRequest(request, accountId, host, kinds, fromPopup)
         )
@@ -6728,11 +21081,19 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
                 "Akun \"$accountName\" — ${pending.host} meminta akses " +
                     "$kindLower (mis. voice input). Pilihan selalu/blokir " +
                     "tersimpan untuk akun ini dan bisa dicabut di tab Privasi, lalu Privasi / isolasi. " +
-                    "WebRTC dan lokasi tetap diblokir.",
+                    "Dikte dan panggilan suara memakai mikrofon; media " +
+                    "panggilan hanya TCP dan UDP diblokir supaya tidak " +
+                    "bocor lewat UDP di luar jalur, lokasi tetap " +
+                    "diblokir. Server media melihat IP asal media TCP " +
+                    "itu (tunnel atau langsung, tergantung rute) — DWYOR.",
                 "Account \"$accountName\" — ${pending.host} is asking for " +
-                    "$kindLower access (e.g. voice input). Always/block " +
+                    "$kindLower access (e.g. dictation or voice call). Always/block " +
                     "choices are saved for this account and can be revoked " +
-                    "in Settings, then Privacy. WebRTC and location stay blocked."
+                    "in Settings, then Privacy. Call media is TCP-only " +
+                    "and UDP is blocked so it cannot leak over UDP " +
+                    "around the route; location stays blocked. The " +
+                    "media server sees the IP the TCP media exits from " +
+                    "(tunnel or direct, depending on the route) — DWYOR."
             ),
             choices = listOf(
                 s("Izinkan sekali", "Allow once"),
@@ -6867,22 +21228,154 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
     }
 
     private class PendingBlobDownload(
-        val suggestedName: String?,
-        val mime: String?,
+        var suggestedName: String?,
+        var mime: String?,
         val tempFile: File,
-        val share: Boolean = false
+        var share: Boolean = false,
+        // Staged: bytes streamed by the frame that owns the Blob at
+        // click time, before the native download listener fires.
+        // They are only saved once that listener claims them for
+        // the same account+URL; unclaimed staging expires silently.
+        val accountId: String? = null,
+        val url: String? = null,
+        val staged: Boolean = false,
+        val expectedSize: Long = -1L
     ) {
         var nextSeq = 0
         var totalBytes = 0L
+        @Volatile var claimed = !staged
+        @Volatile var complete = false
+        @Volatile var closed = false
+        val createdAt = System.currentTimeMillis()
         val out: OutputStream = FileOutputStream(tempFile)
     }
 
     /**
-     * Receives blob: download bytes streamed from the page. Only ids
-     * created by [DeckDownloadListener] are accepted, in order, with
-     * a size cap; the page cannot start a save on its own.
+     * Receives blob: download bytes streamed from the page. Fetching
+     * the blob: URL after the click is unreliable: pages revoke it
+     * immediately, it may belong to a cross-origin iframe, and the
+     * page CSP connect-src may have no blob: (field report "Card
+     * final Kaggle", TypeError: Failed to fetch). So the frame that
+     * owns the Blob stages its bytes at click time; staging alone
+     * never saves — [DeckDownloadListener] must claim the staged
+     * bytes for the same account+URL, otherwise they expire.
      */
-    private inner class BlobDownloadBridge {
+    private inner class BlobDownloadBridge(
+        private val accountId: String
+    ) {
+        @JavascriptInterface
+        fun stage(
+            id: String, url: String, fileName: String,
+            mime: String, size: Long
+        ): Boolean {
+            if (id.length !in 8..64 ||
+                id.any { !it.isLetterOrDigit() && it != '-' }
+            ) return false
+            if (url.length > 4096 || !url.startsWith("blob:")) {
+                return false
+            }
+            if (size < 0 || size > MAX_DOWNLOAD_BYTES) return false
+            if (pendingBlobDownloads.containsKey(id)) return false
+            // Bound silent staging per account: a hostile page
+            // calling this bridge directly can only fill a few
+            // expiring temp files, never the download folder, and
+            // cannot starve another account's staging.
+            synchronized(blobClaimLock) {
+                val mine = pendingBlobDownloads.values.filter {
+                    it.staged && !it.claimed &&
+                        it.accountId == accountId
+                }
+                // Aggregate byte cap too: 4 x 1 GiB declarations
+                // must not fill the disk from a hostile page.
+                val stagedBytes = mine.sumOf {
+                    maxOf(it.expectedSize, it.totalBytes)
+                }
+                if (mine.size >= 4 ||
+                    stagedBytes + size > 256L * 1024 * 1024
+                ) return false
+            }
+            val temp = File(
+                cacheDir,
+                "blob-download-$id-${System.nanoTime()}.part"
+            )
+            val pending = try {
+                PendingBlobDownload(
+                    fileName.take(255).ifBlank { null },
+                    mime.take(128).ifBlank { null },
+                    temp,
+                    accountId = accountId,
+                    url = url,
+                    staged = true,
+                    expectedSize = size
+                )
+            } catch (e: Exception) {
+                return false
+            }
+            val rejected = synchronized(blobClaimLock) {
+                val mine = pendingBlobDownloads.values.filter {
+                    it.staged && !it.claimed &&
+                        it.accountId == accountId
+                }
+                mine.size >= 4 ||
+                    mine.sumOf {
+                        maxOf(it.expectedSize, it.totalBytes)
+                    } + size > 256L * 1024 * 1024 ||
+                    pendingBlobDownloads.putIfAbsent(id, pending) != null
+            }
+            if (rejected) {
+                try { pending.out.close() } catch (e: Exception) {}
+                temp.delete()
+                return false
+            }
+            mainHandler.postDelayed({
+                // Same lock as claiming: expiry must never delete
+                // bytes a listener just claimed.
+                val stale = synchronized(blobClaimLock) {
+                    val found = pendingBlobDownloads[id]
+                    if (found != null && found.staged &&
+                        !found.claimed &&
+                        pendingBlobDownloads.remove(id, found)
+                    ) found else null
+                }
+                if (stale != null) {
+                    try {
+                        synchronized(stale) {
+                            stale.closed = true
+                            stale.out.close()
+                        }
+                    } catch (e: Exception) {}
+                    stale.tempFile.delete()
+                }
+            }, 90_000L)
+            return true
+        }
+
+        /** Long-press probe found a file link under the finger
+         *  (button/div file cards have no hit-test URL): show the
+         *  same Save/Share menu as a long-pressed anchor. */
+        @JavascriptInterface
+        fun menu(url: String, fileName: String) {
+            // Rate-limit: a page calling this bridge directly
+            // must not stack dialogs.
+            val nowMs = System.currentTimeMillis()
+            if (nowMs - lastDownloadMenuMs < 2000) return
+            lastDownloadMenuMs = nowMs
+            if (isFinishing || isDestroyed) return
+            if (url.length > 4096) return
+            if (!url.startsWith("blob:") && !url.startsWith("data:") &&
+                !url.startsWith("http://") && !url.startsWith("https://")
+            ) return
+            // A page calling this directly must not pop dialogs
+            // for ordinary page links.
+            if (!url.startsWith("blob:") && !url.startsWith("data:") &&
+                fileName.isBlank() && !isDownloadableFileUrl(url)
+            ) return
+            if (fileName.isNotBlank() && fileName.length <= 255) {
+                pendingDownloadNames[url] = fileName
+            }
+            runOnUiThread { mediaSaveDialog(accountId, url) }
+        }
+
         @JavascriptInterface
         fun name(url: String, fileName: String) {
             // Halaman mana pun bisa memanggil bridge ini: batasi
@@ -6906,8 +21399,18 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
 
         @JavascriptInterface
         fun chunk(id: String, seq: Int, base64: String) {
+            // Per-chunk cap before decoding: one giant base64 string
+            // must not allocate unbounded memory first.
+            if (base64.length > 262_144 * 4 / 3 + 1024) {
+                failBlobDownload(id, "chunk-too-large")
+                return
+            }
             val pending = pendingBlobDownloads[id] ?: return
+            if (pending.accountId != null &&
+                pending.accountId != accountId
+            ) return
             synchronized(pending) {
+                if (pending.complete || pending.closed) return
                 if (seq != pending.nextSeq) return
                 val bytes = try {
                     Base64.decode(base64, Base64.DEFAULT)
@@ -6916,6 +21419,12 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
                     return
                 }
                 pending.totalBytes += bytes.size
+                if (pending.expectedSize >= 0 &&
+                    pending.totalBytes > pending.expectedSize
+                ) {
+                    failBlobDownload(id, "size-mismatch")
+                    return
+                }
                 if (pending.totalBytes > MAX_DOWNLOAD_BYTES) {
                     failBlobDownload(id, "too-large")
                     return
@@ -6934,37 +21443,95 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
         @JavascriptInterface
         fun done(id: String, expectedBytes: Long, expectedChunks: Int) {
             val pending = pendingBlobDownloads[id] ?: return
+            if (pending.accountId != null &&
+                pending.accountId != accountId
+            ) return
             val complete = synchronized(pending) {
                 blobDownloadComplete(
                     pending.totalBytes, expectedBytes,
                     pending.nextSeq, expectedChunks
-                )
+                ) && (pending.expectedSize < 0 ||
+                    pending.expectedSize == expectedBytes)
             }
             if (!complete) {
                 failBlobDownload(id, "incomplete")
                 return
             }
-            pendingBlobDownloads.remove(id)
-            io.execute {
-                try {
-                    synchronized(pending) { pending.out.close() }
-                    val saved = saveDownloadStream(
-                        pending.suggestedName, pending.mime
-                    ) { pending.tempFile.inputStream() }
-                    onDownloadSaved(saved, pending.share)
-                } catch (e: Exception) {
-                    onDownloadFailed(e)
-                } finally {
-                    pending.tempFile.delete()
+            val shouldSave = synchronized(pending) {
+                if (pending.complete) return
+                pending.complete = true
+                if (!pending.closed) {
+                    pending.closed = true
+                    try { pending.out.close() } catch (e: Exception) {}
                 }
+                // Staged but not yet claimed by the download
+                // listener: hold the temp file; claiming saves
+                // it, expiry deletes it.
+                !pending.staged || pending.claimed
             }
+            if (!shouldSave) return
+            if (pendingBlobDownloads.remove(id) == null) return
+            savePendingBlob(pending)
         }
 
         @JavascriptInterface
         fun fail(id: String, reason: String) {
+            val pending = pendingBlobDownloads[id] ?: return
+            if (pending.accountId != null &&
+                pending.accountId != accountId
+            ) return
             failBlobDownload(id, reason)
         }
     }
+
+    private fun savePendingBlob(pending: PendingBlobDownload) {
+        io.execute {
+            try {
+                synchronized(pending) {
+                    if (!pending.closed) {
+                        pending.closed = true
+                        pending.out.close()
+                    }
+                }
+                val saved = saveDownloadStream(
+                    pending.suggestedName, pending.mime
+                ) { pending.tempFile.inputStream() }
+                onDownloadSaved(saved, pending.share)
+            } catch (e: Exception) {
+                onDownloadFailed(
+                    e, pending.suggestedName, pending.mime
+                )
+            } finally {
+                pending.tempFile.delete()
+            }
+        }
+    }
+
+    private val blobClaimLock = Any()
+
+    /** Newest fresh unclaimed staged download for this
+     *  account+URL. Newest, not oldest: bytes pre-staged by
+     *  another script (or an earlier view-only click) must not
+     *  win over the click that just fired the listener, which
+     *  normally lands milliseconds after staging. Claiming is
+     *  atomic: two listeners for the same URL can never claim
+     *  (and save) the same staged bytes twice. */
+    private fun claimStagedBlob(
+        accountId: String, blobUrl: String
+    ): Pair<String, PendingBlobDownload>? =
+        synchronized(blobClaimLock) {
+            pendingBlobDownloads.entries
+                .filter {
+                    it.value.staged && !it.value.claimed &&
+                        it.value.accountId == accountId &&
+                        it.value.url == blobUrl &&
+                        System.currentTimeMillis() -
+                            it.value.createdAt <= 60_000L
+                }
+                .maxByOrNull { it.value.createdAt }
+                ?.also { it.value.claimed = true }
+                ?.let { it.key to it.value }
+        }
 
     private fun failBlobDownload(id: String, rawReason: String) {
         // Alasan datang dari halaman: batasi dan bersihkan sebelum
@@ -6972,22 +21539,40 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
         val reason = rawReason.replace(Regex("[\\u0000-\\u001f\\u007f]"), " ")
             .take(160)
         val pending = pendingBlobDownloads.remove(id) ?: return
-        EventNotifications.cancelDownloadProgress(this)
         try {
-            synchronized(pending) { pending.out.close() }
+            synchronized(pending) {
+                if (!pending.closed) {
+                    pending.closed = true
+                    pending.out.close()
+                }
+            }
         } catch (e: Exception) {
             // Already closed; the temp file is deleted below.
         }
         pending.tempFile.delete()
+        if (pending.staged && !pending.claimed) return
         AppLog.log("download_failed blob")
+        val label = downloadDisplayLabel(
+            pending.suggestedName, pending.mime
+        )
+        val location = intendedDownloadLocation(pending.mime)
+        EventNotifications.notifyDownloadFailed(
+            this, store, label, location, reason
+        )
         runOnUiThread {
             errorDialog(
-                s("Download gagal", "Download failed"),
                 s(
-                    "File dari halaman tidak bisa diambil ($reason). " +
-                        "Coba lagi, atau buka di desktop untuk file ini.",
-                    "The file could not be read from the page " +
-                        "($reason). Try again, or open it on desktop."
+                    "Download gagal — $label",
+                    "Download failed — $label"
+                ),
+                downloadOutcomeMessage(
+                    false, label, location, reason,
+                    uiLang == UiLanguage.INDONESIAN
+                ) + s(
+                    " File dari halaman tidak bisa diambil utuh; " +
+                        "coba lagi, atau buka di desktop untuk file ini.",
+                    " The file could not be read whole from the " +
+                        "page; try again, or open it on desktop."
                 )
             )
         }
@@ -7004,8 +21589,10 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
             contentLength: Long
         ) {
             if (url.isNullOrEmpty()) {
-                toast(s("Download gagal: alamat kosong.",
-                    "Download failed: empty address."))
+                toast(s(
+                    "✗ Download gagal: alamat file kosong, tidak ada yang tersimpan.",
+                    "✗ Download failed: empty file address, nothing was saved."
+                ))
                 return
             }
             val suggested = pendingDownloadNames.remove(url)
@@ -7020,11 +21607,16 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
                     if (vpnState.blocked) {
                         // Fail-closed: no traffic while the route is
                         // unproven, downloads included.
+                        val label = downloadDisplayLabel(
+                            suggested, mimetype
+                        )
                         toast(s(
-                            "Download ditahan: VPN belum terbukti " +
-                                "tersambung (fail-closed).",
-                            "Download held: the VPN is not proven " +
-                                "connected yet (fail-closed)."
+                            "✗ $label ditahan dan belum tersimpan: " +
+                                "VPN belum terbukti tersambung " +
+                                "(fail-closed). Coba lagi sesudah VPN hijau.",
+                            "✗ $label was held and not saved: the " +
+                                "VPN is not proven connected yet " +
+                                "(fail-closed). Try again once the VPN is green."
                         ))
                         return
                     }
@@ -7032,11 +21624,19 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
                         accountId, url, userAgent, suggested, mimetype
                     )
                 }
-                else -> toast(s(
-                    "Download jenis ini belum didukung di Android.",
-                    "This kind of download is not supported on " +
-                        "Android yet."
-                ))
+                else -> {
+                    val label = downloadDisplayLabel(
+                        suggested, mimetype
+                    )
+                    toast(s(
+                        "✗ $label belum bisa diunduh: jenis alamat " +
+                            "ini belum didukung di Android, tidak " +
+                            "ada yang tersimpan.",
+                        "✗ $label could not be downloaded: this " +
+                            "kind of address is not supported on " +
+                            "Android yet, nothing was saved."
+                    ))
+                }
             }
         }
     }
@@ -7045,15 +21645,11 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
         SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date())
 
     private fun toastDownloadStarted(suggested: String?, mime: String?) {
-        val label = meaningfulDownloadName(suggested)
-            ?: "muse-${when {
-                mime?.startsWith("video/") == true -> "video"
-                mime?.startsWith("image/") == true -> "image"
-                else -> "download"
-            }}.${mimeToExt(mime) ?: "bin"}"
+        val label = downloadDisplayLabel(suggested, mime)
+        val location = intendedDownloadLocation(mime)
         toast(s(
-            "Mengunduh $label…",
-            "Downloading $label…"
+            "Mengunduh $label ke $location…",
+            "Downloading $label to $location…"
         ))
     }
 
@@ -7064,48 +21660,109 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
         mime: String?,
         share: Boolean = false
     ) {
+        // Bytes staged by the owning frame at click time win: they
+        // survive revoke/CSP/iframe-origin, unlike fetching the URL.
+        val staged = claimStagedBlob(accountId, blobUrl)
+        if (staged != null) {
+            val (stagedId, pending) = staged
+            if (meaningfulDownloadName(pending.suggestedName) == null &&
+                meaningfulDownloadName(suggested) != null
+            ) {
+                pending.suggestedName = suggested
+            }
+            if (pending.mime.isNullOrBlank() && !mime.isNullOrBlank()) {
+                pending.mime = mime
+            }
+            pending.share = share
+            toastDownloadStarted(pending.suggestedName, pending.mime)
+            if (pending.complete) {
+                // done() may have won the save race already; only
+                // the side that removes the entry saves it.
+                if (pendingBlobDownloads.remove(stagedId, pending)) {
+                    savePendingBlob(pending)
+                }
+            } else {
+                mainHandler.postDelayed({
+                    if (pendingBlobDownloads[stagedId] === pending) {
+                        failBlobDownload(stagedId, "timeout")
+                    }
+                }, 10 * 60_000L)
+            }
+            return
+        }
         // Blob URL terikat origin/profil akunnya: jangan fetch dari
         // popup akun lain.
         val web = webViews[accountId]
             ?: popupWebView?.takeIf { popupAccountId == accountId }
         if (web == null) {
-            toast(s("Download gagal: halaman tidak ditemukan.",
-                "Download failed: page not found."))
+            val label = downloadDisplayLabel(suggested, mime)
+            toast(s(
+                "✗ $label gagal diunduh: halaman akunnya sudah " +
+                    "tertutup, tidak ada yang tersimpan.",
+                "✗ $label failed to download: its account page " +
+                    "is closed, nothing was saved."
+            ))
             return
         }
         val id = UUID.randomUUID().toString()
-        val temp = File(cacheDir, "blob-download-$id.part")
-        pendingBlobDownloads[id] =
-            PendingBlobDownload(suggested, mime, temp, share)
+        val temp = File(
+            cacheDir, "blob-download-$id-${System.nanoTime()}.part"
+        )
+        val fallbackPending = PendingBlobDownload(
+            suggested, mime, temp, share,
+            accountId = accountId, url = blobUrl
+        )
+        pendingBlobDownloads[id] = fallbackPending
         toastDownloadStarted(suggested, mime)
-        // Stream the blob out of the page in 256 KiB base64 chunks.
+        // Fallback (blob created before capture, in a worker, or
+        // long-press media): stream from the main frame's registry
+        // when it has the Blob, else fetch the URL. Chunks are
+        // sliced to 256 KiB so one huge reader chunk cannot freeze
+        // the bridge with a giant base64 string.
         val script = """
             (function() {
               var id = '$id';
+              if (window.__museDeckStreamBlob &&
+                  window.__museDeckStreamBlob(
+                    id, ${org.json.JSONObject.quote(blobUrl)})) {
+                return;
+              }
               fetch(${org.json.JSONObject.quote(blobUrl)})
                 .then(function(r) { return r.blob(); })
                 .then(function(blob) {
+                  if (window.__museDeckStreamBlobObject) {
+                    window.__museDeckStreamBlobObject(id, blob);
+                    return;
+                  }
+                  // Capture script absent (old WebView): stream
+                  // inline exactly like the pre-staging path did.
                   var reader = blob.stream().getReader();
                   var seq = 0;
-                  function pump() {
+                  (function pump() {
                     reader.read().then(function(res) {
                       if (res.done) {
                         MuseDeckDownload.done(id, blob.size, seq);
                         return;
                       }
                       var bytes = res.value;
-                      var bin = '';
-                      for (var i = 0; i < bytes.length; i += 8192) {
-                        bin += String.fromCharCode.apply(null,
-                          bytes.subarray(i, i + 8192));
+                      for (var off = 0; off < bytes.length;
+                           off += 262144) {
+                        var slice = bytes.subarray(
+                          off, off + 262144);
+                        var bin = '';
+                        for (var i = 0; i < slice.length;
+                             i += 8192) {
+                          bin += String.fromCharCode.apply(null,
+                            slice.subarray(i, i + 8192));
+                        }
+                        MuseDeckDownload.chunk(
+                          id, seq++, btoa(bin));
                       }
-                      MuseDeckDownload.chunk(id, seq++, btoa(bin));
                       pump();
                     }).catch(function(e) {
                       MuseDeckDownload.fail(id, String(e));
                     });
-                  }
-                  pump();
+                  })();
                 })
                 .catch(function(e) {
                   MuseDeckDownload.fail(id, String(e));
@@ -7115,7 +21772,7 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
         web.evaluateJavascript(script, null)
         // A page that never answers must not leak the pending entry.
         mainHandler.postDelayed({
-            if (pendingBlobDownloads.containsKey(id)) {
+            if (pendingBlobDownloads[id] === fallbackPending) {
                 failBlobDownload(id, "timeout")
             }
         }, 10 * 60_000L)
@@ -7142,11 +21799,33 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
                     throw IllegalStateException("too-large")
                 }
                 val bytes = if (header.lowercase().contains(";base64")) {
-                    Base64.decode(payload, Base64.DEFAULT)
+                    // URL-safe alphabet + missing padding included.
+                    val normalized = payload
+                        .replace('-', '+').replace('_', '/')
+                    val padded = normalized +
+                        "=".repeat((4 - normalized.length % 4) % 4)
+                    Base64.decode(padded, Base64.DEFAULT)
                 } else {
-                    java.net.URLDecoder.decode(
-                        payload.replace("+", "%2B"), "UTF-8"
-                    ).toByteArray(Charsets.UTF_8)
+                    // Percent-decode as bytes: URLDecoder+UTF-8
+                    // corrupts binary / non-UTF8 payloads.
+                    val out = java.io.ByteArrayOutputStream()
+                    var i = 0
+                    while (i < payload.length) {
+                        if (payload[i] == '%' &&
+                            i + 2 < payload.length
+                        ) {
+                            val hex = payload.substring(i + 1, i + 3)
+                            val byte = hex.toIntOrNull(16)
+                            if (byte != null) {
+                                out.write(byte)
+                                i += 3
+                                continue
+                            }
+                        }
+                        out.write(payload[i].code)
+                        i++
+                    }
+                    out.toByteArray()
                 }
                 if (bytes.size > MAX_DOWNLOAD_BYTES) {
                     throw IllegalStateException("too-large")
@@ -7156,7 +21835,7 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
                 }
                 onDownloadSaved(saved, share)
             } catch (e: Exception) {
-                onDownloadFailed(e) {
+                onDownloadFailed(e, suggested, mime) {
                     startDataDownload(dataUrl, suggested, mime, share)
                 }
             }
@@ -7199,7 +21878,7 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
                 }
                 onDownloadSaved(saved, share)
             } catch (e: Exception) {
-                onDownloadFailed(e) {
+                onDownloadFailed(e, suggested, mime) {
                     startHttpDownload(
                         accountId, url, userAgent, suggested, mime, share
                     )
@@ -7228,12 +21907,12 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
         runOnUiThread {
             refreshFiles()
             if (currentTab == DeckTab.PRIVACY) refreshPrivacy()
-            toast(s(
-                "Tersimpan: ${saved.fileName} di ${saved.location}. " +
-                    "Lihat di tab File.",
-                "Saved: ${saved.fileName} in ${saved.location}. " +
-                    "See it in the Files tab."
-            ))
+            toast(
+                downloadOutcomeMessage(
+                    true, saved.fileName, saved.location, null,
+                    uiLang == UiLanguage.INDONESIAN
+                )
+            )
             if (share) {
                 shareDownload(saved.uri, saved.mime, saved.fileName)
             }
@@ -7241,28 +21920,43 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
     }
 
     private fun onDownloadFailed(
-        e: Exception, retry: (() -> Unit)? = null
+        e: Exception,
+        suggested: String? = null,
+        mime: String? = null,
+        retry: (() -> Unit)? = null
     ) {
         AppLog.log("download_failed")
-        EventNotifications.cancelDownloadProgress(this)
+        val label = downloadDisplayLabel(suggested, mime)
+        val location = intendedDownloadLocation(mime)
+        val reason = localizeErrorMessage(e.message, uiLang)
+        // Replaces the progress notification (same id): a failed
+        // download is announced with name + intended folder,
+        // never silently cancelled.
+        EventNotifications.notifyDownloadFailed(
+            this, store, label, location, reason
+        )
         runOnUiThread {
             if (isFinishing || isDestroyed) return@runOnUiThread
             val builder = AlertDialog.Builder(this)
-                .setTitle(s("Download gagal", "Download failed"))
-                .setMessage(s(
-                    "Tidak bisa mengunduh file: " +
-                        (e.message ?: "alasan tidak dikenal") +
-                        ". Periksa koneksi/VPN, lalu coba lagi. " +
-                        "Kalau tetap gagal, minta Muse mengirim " +
-                        "link download-nya, atau minta file " +
-                        "dibagikan ke Google Drive.",
-                    "Could not download the file: " +
-                        localizeErrorMessage(e.message, uiLang) +
-                        ". Check the connection/VPN, then try " +
-                        "again. If it keeps failing, ask Muse " +
-                        "to send a download link, or to share " +
-                        "the file to Google Drive."
-                ))
+                .setTitle(
+                    s(
+                        "Download gagal — $label",
+                        "Download failed — $label"
+                    )
+                )
+                .setMessage(
+                    downloadOutcomeMessage(
+                        false, label, location, reason,
+                        uiLang == UiLanguage.INDONESIAN
+                    ) + s(
+                        " Kalau tetap gagal, minta Muse mengirim " +
+                            "link download-nya, atau minta file " +
+                            "dibagikan ke Google Drive.",
+                        " If it keeps failing, ask Muse to send " +
+                            "a download link, or to share the " +
+                            "file to Google Drive."
+                    )
+                )
                 .setNegativeButton(s("Tutup", "Close"), null)
             if (retry != null) {
                 builder.setPositiveButton(
@@ -7320,6 +22014,7 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
         popupDialog?.setOnDismissListener(null)
         popupDialog?.dismiss()
         popupDialog = null
+        popupWebView?.let { pausedWebViews.remove(it) }
         popupWebView?.destroy()
         popupWebView = null
         popupAccountId = null
@@ -7366,18 +22061,39 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
             setText(initial)
             setSelection(text.length)
             hint = s("Nama", "Name")
+            isSingleLine = true
+            minHeight = dp(52)
+            textSize = 16f
+            contentDescription = hint
         }
         val pad = dp(20)
         val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
             setPadding(pad, dp(8), pad, 0)
             addView(input)
         }
-        AlertDialog.Builder(this)
+        val dialog = AlertDialog.Builder(this)
             .setTitle(title)
-            .setView(container)
-            .setPositiveButton(positive) { _, _ -> onOk(sanitizeName(input.text.toString())) }
+            .setView(ScrollView(this).apply { addView(container) })
+            .setPositiveButton(positive, null)
             .setNegativeButton(s("Batal", "Cancel"), null)
-            .show()
+            .create()
+        dialog.show()
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE)
+            ?.setOnClickListener {
+                val raw = input.text.toString().trim()
+                if (raw.isEmpty()) {
+                    // Empty used to become a silent invented
+                    // "Tanpa nama" account/profile.
+                    input.error = s(
+                        "Tulis namanya dulu.",
+                        "Write a name first."
+                    )
+                    return@setOnClickListener
+                }
+                dialog.dismiss()
+                onOk(sanitizeName(raw))
+            }
     }
 
     private fun addAccountDialog() {
@@ -7405,6 +22121,973 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
         }
     }
 
+    // ---------------- Auto-approve ----------------
+    // DWYOR: nyala + approve ALL secara bawaan per akun, tanpa
+    // pengecualian (termasuk uang/destruktif/Always allow).
+    // Script halaman mendeteksi + melaporkan; keputusan di sini
+    // (AutoApprove.kt). Mati hanya atas pilihan pengguna.
+
+    private fun installAutoApproveScript(web: WebView, accountId: String) {
+        if (!WebViewFeature.isFeatureSupported(
+                WebViewFeature.DOCUMENT_START_SCRIPT
+            )
+        ) {
+            return
+        }
+        val account = accounts.firstOrNull { it.id == accountId }
+        autoApproveHandlers.remove(web)?.remove()
+        autoApproveHandlers[web] = WebViewCompat
+            .addDocumentStartJavaScript(
+                web,
+                autoApproveInitScript(
+                    account?.autoApprove?.enabled == true
+                ),
+                setOf("https://muse.ai", "https://*.muse.ai")
+            )
+    }
+
+    /**
+     * Bridge laporan kartu dari halaman akun ini. Halaman mana pun
+     * di WebView ini bisa memanggilnya, jadi: ukuran dibatasi,
+     * akun terikat konstruktor (bukan payload), dan handler di
+     * thread utama memeriksa ulang host muse.ai, akun bangun,
+     * route tidak terblokir, dan setelan tersimpan sebelum apa
+     * pun terjadi. Bridge tidak memberi halaman kemampuan klik:
+     * klik hanya dievaluasi Kotlin sesudah keputusan percaya.
+     */
+    private inner class AutoApproveBridge(
+        private val accountId: String
+    ) {
+        @JavascriptInterface
+        fun report(kind: String, json: String) {
+            if (kind.length > 16 ||
+                json.length > AUTO_APPROVE_REPORT_JSON_CAP
+            ) {
+                return
+            }
+            if (kind !in setOf("card", "clicked", "click-missed", "gone")) {
+                return
+            }
+            // Handler bersama + rute ke pemilik saat ini saat
+            // laporan JALAN, bukan instance yang menerima:
+            // laporan yang antre sebelum adopsi retained
+            // ditangani pengadopsi dengan koleksi hasil adopsi,
+            // dan retire owner lama (yang membuang antrean
+            // handler-nya sendiri) tidak membuang laporan ini.
+            KeepAliveRuntime.bridgeHandler.post {
+                val owner = KeepAliveRuntime.currentOwner
+                    ?: this@MainActivity
+                owner.handleAutoApproveReport(accountId, kind, json)
+            }
+        }
+    }
+
+    private fun isMuseHost(host: String?): Boolean {
+        if (host == null) return false
+        val h = host.lowercase().trimEnd('.')
+        return h == "muse.ai" || h.endsWith(".muse.ai")
+    }
+
+    private fun forgetAutoApprove(accountId: String) {
+        // Pending/approved/clicked semua dilupakan (tidur,
+        // hapus, opt-out): kartu ulangan identik sesudah
+        // bangun/opt-in lagi diputuskan segar, tidak macet di
+        // set clicked lama.
+        pendingAutoApprove.removeAll { it.accountId == accountId }
+        approvedAutoApprove.keys.removeAll { it.first == accountId }
+        clickedAutoApprove.removeAll { it.first == accountId }
+        updateBellBadge()
+    }
+
+    private fun pushAutoApproveConfig(account: Account) {
+        webViews[account.id]?.evaluateJavascript(
+            autoApproveUpdateScript(account.autoApprove.enabled), null
+        )
+    }
+
+    private fun evalAutoApproveClick(card: PendingApprovalCard) {
+        // Periksa ulang gerbang + opt-out di saat terakhir,
+        // bukan hanya saat keputusan: toggle-off, tidur, route
+        // terblokir, atau pindah host yang mendarat di antara
+        // keputusan dan eval ini harus menghentikan klik.
+        val account = accounts.firstOrNull { it.id == card.accountId }
+        val web = webViews[card.accountId]
+        val host = web?.url?.let { Uri.parse(it).host }
+        if (account == null || !account.autoApprove.enabled ||
+            account.sleeping || vpnState.blocked ||
+            keepAliveClickBlocked(
+                KeepAliveRuntime.stopped, activityResumed
+            ) ||
+            web == null || !isMuseHost(host)
+        ) {
+            // Ditolak gerbang: buang entri approved supaya kartu
+            // yang masih terlihat melapor lagi dan diputuskan
+            // segar saat gerbang terbuka, bukan tak terlihat
+            // sampai entrinya kedaluwarsa.
+            approvedAutoApprove.remove(
+                card.accountId to card.fingerprint
+            )
+            return
+        }
+        val approveAll = account.autoApprove.approveAll
+        web.evaluateJavascript(
+            autoApproveClickScript(
+                card.fingerprint, card.summary,
+                readOnlyGuard = !approveAll && card.category in setOf(
+                    "open-site", "download", "connector-read"
+                ),
+                approveAll = approveAll
+            ),
+            null
+        )
+    }
+
+    /** Nilai ulang kartu pending sesudah perubahan kepercayaan. */
+    private fun reevaluatePendingAutoApprove(account: Account) {
+        if (account.sleeping || vpnState.blocked) return
+        if (keepAliveClickBlocked(
+                KeepAliveRuntime.stopped, activityResumed
+            )
+        ) {
+            return
+        }
+        val toClick = mutableListOf<
+            Pair<PendingApprovalCard, AutoApproveMatchedBy>>()
+        val iterator = pendingAutoApprove.iterator()
+        while (iterator.hasNext()) {
+            val card = iterator.next()
+            if (card.accountId != account.id) continue
+            val report = ApprovalCard(
+                card.fingerprint, card.site, card.summary,
+                rank = card.rank
+            )
+            val decision = autoApproveDecide(
+                account.autoApprove, gatesOpen = true, report, card.chat
+            )
+            if (decision is AutoApproveDecision.Click) {
+                toClick.add(card to decision.matchedBy)
+                iterator.remove()
+            }
+        }
+        for ((card, matchedBy) in toClick) {
+            val key = card.accountId to card.fingerprint
+            if (key in clickedAutoApprove) continue
+            // Klik approved yang masih terbang (konfirmasi belum
+            // balik) tidak dieval dua kali; yang kedaluwarsa
+            // tanpa konfirmasi dibuang dan kartunya diputuskan
+            // segar di sini.
+            val inFlight = approvedAutoApprove[key]
+            if (inFlight != null) {
+                if (inFlight.expiresMs > System.currentTimeMillis()) {
+                    continue
+                }
+                approvedAutoApprove.remove(key)
+            }
+            approvedAutoApprove[key] = ApprovedAutoApproveClick(
+                card, matchedBy,
+                System.currentTimeMillis() + 30_000L
+            )
+            evalAutoApproveClick(card)
+        }
+        updateBellBadge()
+        if (currentTab == DeckTab.ACCOUNTS) refreshHub()
+    }
+
+    private fun handleAutoApproveReport(
+        accountId: String,
+        kind: String,
+        json: String
+    ) {
+        val account = accounts.firstOrNull { it.id == accountId } ?: return
+        val payload = try {
+            org.json.JSONObject(json)
+        } catch (e: Exception) {
+            return
+        }
+        when (kind) {
+            "card" -> {
+                // Gerbang: akun bangun, route tidak fail-closed,
+                // fitur nyala di setelan tersimpan, halaman saat
+                // ini benar muse.ai. Chat diambil dari URL
+                // WebView sendiri, tidak pernah dari payload.
+                if (account.sleeping || vpnState.blocked) return
+                // Stop keep-alive ditekan: laporan kartu yang
+                // antre dari latar tidak boleh jadi klik
+                // sesudah Stop. (clicked/gone tetap diproses:
+                // itu catatan klik yang sudah terjadi.)
+                if (keepAliveClickBlocked(
+                        KeepAliveRuntime.stopped, activityResumed
+                    )
+                ) {
+                    return
+                }
+                if (!account.autoApprove.enabled) return
+                val web = webViews[accountId] ?: return
+                val uri = web.url?.let { Uri.parse(it) } ?: return
+                if (!isMuseHost(uri.host)) return
+                val report = ApprovalCard(
+                    fingerprint = payload.optString("fingerprint"),
+                    site = payload.optString("site"),
+                    summary = payload.optString("summary"),
+                    rank = payload.optInt("rank", 3)
+                ).sanitized() ?: return
+                val key = accountId to report.fingerprint
+                if (key in clickedAutoApprove) {
+                    return // sekali klik per kartu selagi tampil
+                }
+                // Entri approved yang konfirmasinya tidak pernah
+                // tiba kedaluwarsa: buang supaya kartu diputuskan
+                // segar, bukan tak terlihat selamanya.
+                val inFlight = approvedAutoApprove[key]
+                if (inFlight != null) {
+                    if (inFlight.expiresMs >
+                        System.currentTimeMillis()
+                    ) {
+                        return
+                    }
+                    approvedAutoApprove.remove(key)
+                }
+                val chat = sanitizeTrustChat(uri.path ?: "") ?: ""
+                val card = PendingApprovalCard(
+                    accountId = accountId,
+                    fingerprint = report.fingerprint,
+                    site = report.site,
+                    category = report.category(),
+                    chat = chat,
+                    summary = report.summary,
+                    checkout = report.isCheckout(),
+                    destructive = isDestructiveText(report.summary),
+                    rank = report.rank,
+                    firstSeenMs = System.currentTimeMillis()
+                )
+                when (val decision = autoApproveDecide(
+                    account.autoApprove, gatesOpen = true, report, chat
+                )) {
+                    is AutoApproveDecision.Click -> {
+                        approvedAutoApprove[key] =
+                            ApprovedAutoApproveClick(
+                                card, decision.matchedBy,
+                                System.currentTimeMillis() + 30_000L
+                            )
+                        pendingAutoApprove.removeAll {
+                            it.accountId == accountId &&
+                                it.fingerprint == card.fingerprint
+                        }
+                        evalAutoApproveClick(card)
+                    }
+                    is AutoApproveDecision.Pending -> {
+                        val cutoff = System.currentTimeMillis() -
+                            30L * 60L * 1000L
+                        pendingAutoApprove.removeAll {
+                            it.firstSeenMs < cutoff
+                        }
+                        val existingIndex =
+                            pendingAutoApprove.indexOfFirst {
+                                it.accountId == accountId &&
+                                    it.fingerprint == card.fingerprint
+                            }
+                        if (existingIndex >= 0) {
+                            val firstSeen =
+                                pendingAutoApprove[existingIndex]
+                                    .firstSeenMs
+                            pendingAutoApprove[existingIndex] =
+                                card.copy(firstSeenMs = firstSeen)
+                        } else if (pendingAutoApprove.count {
+                                it.accountId == accountId
+                            } < AUTO_APPROVE_PENDING_CAP
+                        ) {
+                            pendingAutoApprove.add(card)
+                            val watching =
+                                accountId == activeAccountId &&
+                                    activityResumed &&
+                                    currentTab == DeckTab.CHAT
+                            if (!watching) {
+                                EventNotifications
+                                    .notifyAutoApprovePending(
+                                        this, store, accountId,
+                                        account.name, card.checkout
+                                    )
+                            }
+                        }
+                    }
+                    AutoApproveDecision.Ignore -> return
+                }
+                updateBellBadge()
+                if (currentTab == DeckTab.ACCOUNTS) refreshHub()
+            }
+            "clicked" -> {
+                val fingerprint = payload.optString("fingerprint")
+                val key = accountId to fingerprint
+                val approved = approvedAutoApprove.remove(key)
+                    ?.takeIf {
+                        it.expiresMs > System.currentTimeMillis()
+                    }
+                    ?: return // konfirmasi palsu/basi: tidak dicatat
+                clickedAutoApprove.add(key)
+                pushAutoApproveLog(
+                    autoApproveLog,
+                    AutoApproveLogEntry(
+                        tsMs = System.currentTimeMillis(),
+                        accountId = accountId,
+                        site = approved.card.site,
+                        category = approved.card.category,
+                        chat = approved.card.chat,
+                        summary = approved.card.summary,
+                        matchedBy = approved.matchedBy.wire
+                    )
+                )
+                store.saveAutoApproveLog(autoApproveLog)
+                AppLog.log("auto_approve_clicked")
+            }
+            "click-missed" -> {
+                approvedAutoApprove.remove(
+                    accountId to payload.optString("fingerprint")
+                )
+            }
+            "gone" -> {
+                // Instans kartu itu berakhir: lupakan pending,
+                // approved, dan clicked-nya, supaya kartu ulangan
+                // identik nanti melapor dan diklik segar.
+                val fingerprint = payload.optString("fingerprint")
+                val key = accountId to fingerprint
+                approvedAutoApprove.remove(key)
+                clickedAutoApprove.remove(key)
+                val before = pendingAutoApprove.size
+                pendingAutoApprove.removeAll {
+                    it.accountId == accountId &&
+                        it.fingerprint == fingerprint
+                }
+                if (pendingAutoApprove.size != before) {
+                    updateBellBadge()
+                    if (currentTab == DeckTab.ACCOUNTS) refreshHub()
+                }
+            }
+        }
+    }
+
+    private fun autoApproveCategoryLabel(category: String?): String =
+        when (category) {
+            "open-site" -> s("Buka situs", "Open a site")
+            "send-email" -> s("Kirim email", "Send email")
+            "send-message" -> s("Kirim pesan", "Send a message")
+            "post" -> s("Posting / publikasikan", "Post / publish")
+            "download" -> s("Unduh", "Download")
+            "upload" -> s("Unggah", "Upload")
+            "connector" -> s("Konektor", "Connector")
+            "connector-read" -> s("Konektor (baca saja)", "Connector (read only)")
+            "device" -> s("Perangkat", "Device")
+            else -> category ?: ""
+        }
+
+    private fun trustAutoApprove(
+        account: Account,
+        kind: String,
+        value: String,
+        label: String
+    ) {
+        val cleaned = sanitizeTrustValue(kind, value) ?: return
+        val list = account.autoApprove.trustList(kind)
+        if (cleaned in list) return
+        if (list.size >= AUTO_APPROVE_TRUST_CAP) {
+            toast(
+                s(
+                    "Daftar percaya penuh. Cabut satu entri dulu.",
+                    "That trust list is full. Remove an entry first."
+                )
+            )
+            return
+        }
+        account.autoApprove = account.autoApprove
+            .withTrustList(kind, list + cleaned)
+        saveAccounts()
+        pushAutoApproveConfig(account)
+        toast(s("Dipercaya: $label", "Trusted: $label"))
+        reevaluatePendingAutoApprove(account)
+    }
+
+    /** Panel kartu pending di layar Akun (kotak keputusan). */
+    private fun refreshHubPending() {
+        val container = hubPendingContainer ?: return
+        val sig = pendingAutoApprove.joinToString("|") {
+            "${it.accountId}:${it.fingerprint}:${it.checkout}"
+        } + uiLang.name
+        if (sig == lastHubPendingSig) return
+        lastHubPendingSig = sig
+        container.removeAllViews()
+        hubPendingScroll?.visibility =
+            if (pendingAutoApprove.isEmpty()) View.GONE else View.VISIBLE
+        for (card in pendingAutoApprove) {
+            val account = accounts.firstOrNull { it.id == card.accountId }
+                ?: continue
+            val box = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                background = roundedBg(cardColor(), 12)
+                setPadding(dp(12), dp(10), dp(12), dp(10))
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { topMargin = dp(8) }
+            }
+            box.addView(
+                label(
+                    s(
+                        "${account.name} — persetujuan tidak " +
+                            "di-auto-klik",
+                        "${account.name} — approval not auto-clicked"
+                    ),
+                    15f, bold = true
+                )
+            )
+            val meta = listOf(
+                card.site,
+                card.category?.let { autoApproveCategoryLabel(it) }
+                    ?: "",
+                card.chat
+            ).filter { it.isNotEmpty() }.joinToString(" · ")
+            if (meta.isNotEmpty()) {
+                box.addView(label(meta, 13f, color = inkSecondary))
+            }
+            box.addView(label(card.summary, 14f).apply {
+                setPadding(0, dp(4), 0, dp(4))
+            })
+            box.addView(
+                label(
+                    if (card.checkout || card.destructive) {
+                        if (account.autoApprove.enabled &&
+                            account.autoApprove.approveAll
+                        ) {
+                            s(
+                                "Kartu uang/destruktif: Auto-approve " +
+                                    "ALL (DWYOR) nyala, kartu ini " +
+                                    "diklik saat terdeteksi lagi. " +
+                                    "Matikan di menu akun bila tidak " +
+                                    "mau.",
+                                "Money/destructive card: " +
+                                    "Auto-approve ALL (DWYOR) is " +
+                                    "on, this card is clicked when " +
+                                    "detected again. Turn it off " +
+                                    "in the account menu if you " +
+                                    "do not want that."
+                            )
+                        } else {
+                            s(
+                                "Kartu uang/destruktif belum " +
+                                    "di-auto-klik di mode saat ini. " +
+                                    "Buka akunnya dan putuskan di " +
+                                    "sana.",
+                                "Money/destructive card not " +
+                                    "auto-clicked in the current " +
+                                    "mode. Open the account and " +
+                                    "decide there."
+                            )
+                        }
+                    } else {
+                        s(
+                            "Belum ada di daftar percaya akun ini.",
+                            "Not on this account's trust list yet."
+                        )
+                    },
+                    13f, color = inkSecondary
+                )
+            )
+            // Vertical stack: up to 4 trust actions in one
+            // horizontal row overflowed narrow screens and
+            // pushed buttons off-screen (unreachable).
+            val actions = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(0, dp(8), 0, 0)
+            }
+            fun addAction(text: String, handler: () -> Unit) {
+                val button = smallButton(text, handler).apply {
+                    textSize = 14f
+                    minHeight = dp(48)
+                    maxLines = 6
+                    gravity = Gravity.START or Gravity.CENTER_VERTICAL
+                    setPadding(dp(14), dp(6), dp(14), dp(6))
+                    layoutParams = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT
+                    ).apply { topMargin = dp(6) }
+                }
+                actions.addView(button)
+            }
+            if (!card.checkout && !card.destructive) {
+                if (card.site.isNotEmpty()) {
+                    addAction(s("Percaya situs ${card.site}", "Trust site ${card.site}")) {
+                        trustAutoApprove(
+                            account, "site", card.site, card.site
+                        )
+                    }
+                }
+                card.category?.let { category ->
+                    addAction(s("Percaya aksi ${autoApproveCategoryLabel(category)}", "Trust action ${autoApproveCategoryLabel(category)}")) {
+                        trustAutoApprove(
+                            account, "category", category,
+                            autoApproveCategoryLabel(category)
+                        )
+                    }
+                }
+                if (card.chat.isNotEmpty()) {
+                    addAction(s("Percaya chat ${card.chat}", "Trust chat ${card.chat}")) {
+                        trustAutoApprove(
+                            account, "chat", card.chat, card.chat
+                        )
+                    }
+                }
+            }
+            addAction(s("Buka akun ${account.name}", "Open account ${account.name}")) {
+                switchAccount(account.id)
+            }
+            box.addView(actions)
+            container.addView(box)
+        }
+        // Cap the panel at ~40% of the screen; the rest scrolls
+        // inside it instead of evicting list + footer.
+        hubPendingScroll?.post {
+            val scroll = hubPendingScroll ?: return@post
+            val cap = minOf(
+                dp(380),
+                (resources.displayMetrics.heightPixels * 0.4f).toInt()
+            )
+            val contentHeight = container.height
+            val params = scroll.layoutParams
+            val target = if (contentHeight > cap) {
+                cap
+            } else {
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            }
+            if (params.height != target) {
+                params.height = target
+                scroll.layoutParams = params
+            }
+        }
+    }
+
+    private fun cardColor(): Int = card
+
+    /**
+     * Dialog auto-approve satu akun: saklar (peringatan jujur
+     * sebelum nyala pertama), daftar percaya + cabut, log klik +
+     * hapus. Dialog dibangun ulang sesudah tiap perubahan supaya
+     * isinya selalu keadaan tersimpan.
+     */
+    private fun autoApproveDialog(account: Account) {
+        val config = account.autoApprove
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(8), dp(20), dp(8))
+        }
+        container.addView(
+            label(
+                when {
+                    config.enabled && config.approveAll -> s(
+                        "Status: Nyala — approve ALL (DWYOR)",
+                        "Status: On — approve ALL (DWYOR)"
+                    )
+                    config.enabled -> s(
+                        "Status: Nyala — mode lama (hanya yang " +
+                            "dipercaya/smart)",
+                        "Status: On — legacy mode (trusted/smart " +
+                            "only)"
+                    )
+                    else -> s(
+                        "Status: Mati — tidak ada kartu yang " +
+                            "di-auto-klik",
+                        "Status: Off — no card is auto-clicked"
+                    )
+                },
+                15f, bold = true
+            )
+        )
+        container.addView(
+            label(
+                s(
+                    "PERINGATAN (DWYOR): saat nyala, SEMUA kartu " +
+                        "persetujuan di akun ini di-approve " +
+                        "sendiri — termasuk kirim, posting, " +
+                        "unggah, tulisan konektor, hapus/" +
+                        "destruktif, pembayaran, checkout, order, " +
+                        "harga, dan Always allow. Tidak ada " +
+                        "pengecualian dan tidak ada peninjau " +
+                        "kedua; deteksi bisa salah baca kartu. " +
+                        "Setiap auto-klik tercatat di log di " +
+                        "bawah. Matikan kapan saja di dialog ini. " +
+                        "Jangan jalankan watcher auto-approve " +
+                        "lain di akun yang sama bersamaan.",
+                    "WARNING (DWYOR): when on, EVERY approval " +
+                        "card on this account approves itself — " +
+                        "including send, post, upload, connector " +
+                        "writes, delete/destructive, payment, " +
+                        "checkout, order, price, and Always " +
+                        "allow. No exceptions and no second " +
+                        "watcher; detection can misread a card. " +
+                        "Every auto-click is logged below. Turn " +
+                        "it off any time in this dialog. Do not " +
+                        "run another auto-approve watcher on the " +
+                        "same account at the same time."
+                ),
+                14f, color = inkSecondary
+            ).apply { setPadding(0, dp(6), 0, 0) }
+        )
+        lateinit var dialog: AlertDialog
+        var suppressSwitch = false
+        val switch = SwitchCompat(this).apply {
+            setText(
+                s(
+                    "Auto-approve ALL (DWYOR)",
+                    "Auto-approve ALL (DWYOR)"
+                )
+            )
+            isChecked = config.enabled
+            setPadding(0, dp(12), 0, dp(4))
+            setOnCheckedChangeListener { _, checked ->
+                if (suppressSwitch) {
+                    return@setOnCheckedChangeListener
+                }
+                if (checked && !account.autoApprove.warned) {
+                    // Nyala pertama: peringatan dulu, saklar
+                    // kembali mati sampai diterima (tanpa
+                    // memicu listener lagi sebagai "mati").
+                    suppressSwitch = true
+                    isChecked = false
+                    suppressSwitch = false
+                    autoApproveWarningDialog(account) {
+                        dialog.dismiss()
+                        autoApproveDialog(account)
+                    }
+                } else {
+                    account.autoApprove = account.autoApprove
+                        .copy(
+                            enabled = checked,
+                            approveAll = true,
+                            smart = if (checked) {
+                                account.autoApprove.smart
+                            } else {
+                                false
+                            }
+                        )
+                    saveAccounts()
+                    if (!checked) forgetAutoApprove(account.id)
+                    pushAutoApproveConfig(account)
+                    toast(
+                        if (checked) {
+                            s(
+                                "Auto-approve ALL nyala untuk " +
+                                    "${account.name} (DWYOR) — " +
+                                    "semua kartu akan di-approve.",
+                                "Auto-approve ALL on for " +
+                                    "${account.name} (DWYOR) — " +
+                                    "every card will be approved."
+                            )
+                        } else {
+                            s(
+                                "Auto-approve mati untuk " +
+                                    "${account.name}.",
+                                "Auto-approve off for ${account.name}."
+                            )
+                        }
+                    )
+                    if (checked) {
+                        reevaluatePendingAutoApprove(account)
+                    }
+                    updateBellBadge()
+                }
+            }
+        }
+        container.addView(switch)
+        if (config.enabled) {
+            container.addView(
+                smallButton(
+                    s(
+                        "Matikan auto-approve",
+                        "Turn off auto-approve"
+                    )
+                ) {
+                    account.autoApprove = account.autoApprove.copy(
+                        enabled = false, approveAll = true,
+                        smart = false
+                    )
+                    saveAccounts()
+                    forgetAutoApprove(account.id)
+                    pushAutoApproveConfig(account)
+                    toast(
+                        s(
+                            "Auto-approve mati untuk " +
+                                "${account.name}.",
+                            "Auto-approve off for ${account.name}."
+                        )
+                    )
+                    updateBellBadge()
+                    dialog.dismiss()
+                    autoApproveDialog(account)
+                }.apply {
+                    minHeight = dp(48)
+                    layoutParams = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT
+                    ).apply { topMargin = dp(8) }
+                }
+            )
+        }
+        container.addView(
+            label(
+                s(
+                    "Daftar percaya di bawah hanya dipakai mode " +
+                        "lama; saat ALL nyala daftar ini tidak " +
+                        "menggerbangi apa pun.",
+                    "The trust lists below are only used by " +
+                        "legacy mode; while ALL is on they gate " +
+                        "nothing."
+                ),
+                13f, color = inkSecondary
+            ).apply { setPadding(0, dp(10), 0, 0) }
+        )
+        fun trustSection(
+            title: String,
+            kind: String,
+            values: List<String>
+        ) {
+            container.addView(
+                label(title, 14f, bold = true).apply {
+                    setPadding(0, dp(12), 0, dp(2))
+                }
+            )
+            if (values.isEmpty()) {
+                container.addView(
+                    label(
+                        s("Belum ada", "None yet"), 14f,
+                        color = inkSecondary
+                    )
+                )
+            }
+            for (value in values) {
+                val shown = if (kind == "category") {
+                    autoApproveCategoryLabel(value)
+                } else {
+                    value
+                }
+                val row = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                }
+                row.addView(label(shown, 14f).apply {
+                    layoutParams = LinearLayout.LayoutParams(
+                        0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f
+                    )
+                })
+                row.addView(
+                    smallButton(s("Cabut", "Remove")) {
+                        account.autoApprove = account.autoApprove
+                            .withTrustList(
+                                kind,
+                                account.autoApprove.trustList(kind)
+                                    .filter { it != value }
+                            )
+                        saveAccounts()
+                        pushAutoApproveConfig(account)
+                        dialog.dismiss()
+                        autoApproveDialog(account)
+                    }.apply {
+                        textSize = 13f
+                        minHeight = dp(44)
+                        contentDescription = s(
+                            "Cabut kepercayaan: $shown",
+                            "Remove trust: $shown"
+                        )
+                    }
+                )
+                container.addView(row)
+            }
+        }
+        trustSection(
+            s("Situs dipercaya", "Trusted sites"),
+            "site", config.trustedSites
+        )
+        trustSection(
+            s("Jenis aksi dipercaya", "Trusted action types"),
+            "category", config.trustedCategories
+        )
+        trustSection(
+            s("Chat dipercaya", "Trusted chats"),
+            "chat", config.trustedChats
+        )
+        val entries = autoApproveLog.filter {
+            it.accountId == account.id
+        }
+        container.addView(
+            label(
+                s(
+                    "Log auto-approve (${entries.size})",
+                    "Auto-approve log (${entries.size})"
+                ),
+                14f, bold = true
+            ).apply { setPadding(0, dp(14), 0, dp(2)) }
+        )
+        if (entries.isEmpty()) {
+            container.addView(
+                label(
+                    s(
+                        "Belum ada auto-klik untuk akun ini.",
+                        "No auto-clicks yet for this account."
+                    ),
+                    14f, color = inkSecondary
+                )
+            )
+        } else {
+            val format = java.text.SimpleDateFormat(
+                "d MMM HH:mm", java.util.Locale.getDefault()
+            )
+            for (entry in entries.asReversed().take(20)) {
+                val matched = when (entry.matchedBy) {
+                    "all" -> s(
+                        "approve ALL (DWYOR)",
+                        "approve ALL (DWYOR)"
+                    )
+                    "smart" -> s(
+                        "mode smart (lama)",
+                        "smart mode (legacy)"
+                    )
+                    "site" -> s(
+                        "situs dipercaya ${entry.site}",
+                        "trusted site ${entry.site}"
+                    )
+                    "category" -> s(
+                        "aksi dipercaya " +
+                            autoApproveCategoryLabel(entry.category),
+                        "trusted action " +
+                            autoApproveCategoryLabel(entry.category)
+                    )
+                    else -> s("chat dipercaya", "trusted chat")
+                }
+                container.addView(
+                    label(
+                        "${format.format(java.util.Date(entry.tsMs))}" +
+                            " · $matched · ${entry.summary}",
+                        13f, color = inkSecondary
+                    ).apply { setPadding(0, dp(3), 0, dp(3)) }
+                )
+            }
+            container.addView(
+                smallButton(s("Hapus log", "Clear log")) {
+                    autoApproveLog.removeAll {
+                        it.accountId == account.id
+                    }
+                    store.saveAutoApproveLog(autoApproveLog)
+                    toast(
+                        s(
+                            "Log auto-approve dihapus.",
+                            "Auto-approve log cleared."
+                        )
+                    )
+                    dialog.dismiss()
+                    autoApproveDialog(account)
+                }.apply {
+                    minHeight = dp(44)
+                    layoutParams = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT
+                    ).apply { topMargin = dp(8) }
+                }
+            )
+        }
+        val scroll = ScrollView(this).apply { addView(container) }
+        dialog = AlertDialog.Builder(this)
+            .setTitle(
+                s(
+                    "Auto-approve — ${account.name}",
+                    "Auto-approve — ${account.name}"
+                )
+            )
+            .setView(scroll)
+            .setNegativeButton(s("Tutup", "Close"), null)
+            .create()
+        dialog.show()
+    }
+
+    /** Peringatan jujur sebelum auto-approve nyala pertama kali. */
+    private fun autoApproveWarningDialog(
+        account: Account,
+        onAccepted: () -> Unit
+    ) {
+        AlertDialog.Builder(this)
+            .setTitle(
+                s(
+                    "Nyalakan auto-approve untuk ${account.name}?",
+                    "Turn on auto-approve for ${account.name}?"
+                )
+            )
+            .setMessage(
+                s(
+                    "PERINGATAN KERAS (DWYOR): Muse Deck akan " +
+                        "mengklik Allow pada SEMUA kartu " +
+                        "persetujuan muse.ai untuk akun ini — " +
+                        "termasuk kirim, posting, unggah, " +
+                        "tulisan konektor, hapus/destruktif, " +
+                        "pembayaran, checkout, order, harga, " +
+                        "dan Always allow. Tidak ada " +
+                        "pengecualian, tidak ada daftar percaya, " +
+                        "dan tidak ada peninjau kedua.\n\n" +
+                        "Deteksi membaca kartu di halaman dan " +
+                        "bisa salah baca — kartu bisa melakukan " +
+                        "lebih dari yang teksnya tunjukkan, " +
+                        "termasuk mengeluarkan uang atau " +
+                        "menghapus data. Setiap auto-klik " +
+                        "tercatat di dialog auto-approve akun " +
+                        "ini, dan kamu bisa mematikannya kapan " +
+                        "saja di sana. Jangan jalankan watcher " +
+                        "auto-approve lain di akun yang sama " +
+                        "bersamaan. Nyalakan hanya untuk akun " +
+                        "yang risikonya kamu terima penuh.",
+                    "HARD WARNING (DWYOR): Muse Deck will click " +
+                        "Allow on EVERY muse.ai approval card " +
+                        "for this account — including send, " +
+                        "post, upload, connector writes, " +
+                        "delete/destructive, payment, checkout, " +
+                        "order, price, and Always allow. No " +
+                        "exceptions, no trust list, and no " +
+                        "second watcher.\n\n" +
+                        "Detection reads the card on the page " +
+                        "and can misread it — a card could do " +
+                        "more than its text suggests, including " +
+                        "spending money or deleting data. Every " +
+                        "auto-click is logged in this account's " +
+                        "auto-approve dialog, and you can turn " +
+                        "it off there at any time. Do not run " +
+                        "another auto-approve watcher on the " +
+                        "same account at the same time. Only " +
+                        "turn this on for an account where you " +
+                        "fully accept that risk."
+                )
+            )
+            .setPositiveButton(
+                s(
+                    "Saya paham — nyalakan",
+                    "I understand — turn it on"
+                )
+            ) { _, _ ->
+                account.autoApprove = account.autoApprove.copy(
+                    enabled = true, approveAll = true,
+                    warned = true
+                )
+                saveAccounts()
+                pushAutoApproveConfig(account)
+                toast(
+                    s(
+                        "Auto-approve ALL nyala untuk " +
+                            "${account.name} (DWYOR) — semua " +
+                            "kartu akan di-approve.",
+                        "Auto-approve ALL on for ${account.name} " +
+                            "(DWYOR) — every card will be " +
+                            "approved."
+                    )
+                )
+                reevaluatePendingAutoApprove(account)
+                onAccepted()
+            }
+            .setNegativeButton(s("Batal", "Cancel"), null)
+            .show()
+    }
+
     private fun accountMenuDialog(account: Account? = accounts.firstOrNull { it.id == activeAccountId }) {
         if (account == null) return
         val index = accounts.indexOfFirst { it.id == account.id }
@@ -7416,14 +23099,31 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
                 s("Pin di atas", "Pin on top")
             },
             s("Ganti nama akun", "Rename account"),
+            s("Tambahkan ke layar utama", "Add to Home screen"),
             s("Email login", "Login email"),
             s("Cookie sesi", "Session cookies"),
+            when {
+                account.autoApprove.enabled &&
+                    account.autoApprove.approveAll -> s(
+                    "Auto-approve: nyala — ALL (DWYOR)",
+                    "Auto-approve: on — approve ALL (DWYOR)"
+                )
+                account.autoApprove.enabled -> s(
+                    "Auto-approve: nyala — mode lama",
+                    "Auto-approve: on — legacy mode"
+                )
+                else -> s(
+                    "Auto-approve: mati",
+                    "Auto-approve: off"
+                )
+            },
             if (account.sleeping) {
                 s("Bangunkan akun", "Wake account")
             } else {
                 s("Tidurkan akun (hemat RAM)", "Sleep account (save RAM)")
             }
         )
+        items.add(s("Pindah ke folder…", "Move to folder…"))
         if (index > 0) items.add(s("Pindah lebih awal", "Move earlier"))
         if (index in 0 until accounts.size - 1) {
             items.add(s("Pindah lebih akhir", "Move later"))
@@ -7446,15 +23146,30 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
                             account.name = name
                             saveAccounts()
                             renderAccounts()
+                            updateHomeShortcut(account)
                         }
+                    s("Tambahkan ke layar utama", "Add to Home screen") ->
+                        requestHomeShortcut(account)
                     s("Info akun", "Account info") -> accountInfoDialog(account)
                     s("Pin di atas", "Pin on top"),
                     s("Lepas pin", "Unpin") -> togglePin(account)
                     s("Email login", "Login email") -> emailDialog(account)
                     s("Cookie sesi", "Session cookies") -> cookieDialog(account)
+                    s(
+                        "Auto-approve: nyala — ALL (DWYOR)",
+                        "Auto-approve: on — approve ALL (DWYOR)"
+                    ),
+                    s(
+                        "Auto-approve: nyala — mode lama",
+                        "Auto-approve: on — legacy mode"
+                    ),
+                    s("Auto-approve: mati", "Auto-approve: off") ->
+                        autoApproveDialog(account)
                     s("Tidurkan akun (hemat RAM)", "Sleep account (save RAM)") ->
                         sleepAccount(account)
                     s("Bangunkan akun", "Wake account") -> wakeAccount(account)
+                    s("Pindah ke folder…", "Move to folder…") ->
+                        moveAccountToFolderDialog(account)
                     s("Pindah lebih awal", "Move earlier") ->
                         moveAccount(account, -1)
                     s("Pindah lebih akhir", "Move later") ->
@@ -7464,6 +23179,97 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
             }
             .setNegativeButton(s("Batal", "Cancel"), null)
             .show()
+    }
+
+    // ---- Home-screen shortcut per account (muse-launcher) ----
+    // One tap from the launcher straight into this account. The
+    // shortcut only carries the account id; fail-closed route and
+    // sleeping-account handling stay exactly as in switchAccount.
+    private fun homeShortcutInfo(account: Account): ShortcutInfo {
+        val intent = Intent(this, MainActivity::class.java).apply {
+            action = ACTION_OPEN_ACCOUNT
+            putExtra(EXTRA_SHORTCUT_ACCOUNT_ID, account.id)
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or
+                Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
+        val label = account.name.trim().ifEmpty { "Muse Deck" }
+        return ShortcutInfo.Builder(this, "account-${account.id}")
+            .setShortLabel(label.take(25))
+            .setLongLabel(
+                s("Buka akun $label", "Open account $label").take(50)
+            )
+            .setIcon(Icon.createWithResource(this, R.mipmap.ic_launcher))
+            .setIntent(intent)
+            .build()
+    }
+
+    private fun requestHomeShortcut(account: Account) {
+        val manager = getSystemService(ShortcutManager::class.java)
+        if (manager == null || !manager.isRequestPinShortcutSupported) {
+            toast(
+                s(
+                    "Launcher HP ini tidak mendukung shortcut layar utama.",
+                    "This phone's launcher does not support Home-screen shortcuts."
+                )
+            )
+            return
+        }
+        val ok = try {
+            manager.requestPinShortcut(homeShortcutInfo(account), null)
+        } catch (_: Exception) {
+            false
+        }
+        toast(
+            if (ok) {
+                s(
+                    "Ikuti dialog launcher untuk menaruh shortcut ${account.name} di layar utama.",
+                    "Follow the launcher dialog to place the ${account.name} shortcut on your Home screen."
+                )
+            } else {
+                s(
+                    "Launcher menolak shortcut. Coba lagi dari menu akun.",
+                    "The launcher refused the shortcut. Try again from the account menu."
+                )
+            }
+        )
+    }
+
+    private fun updateHomeShortcut(account: Account) {
+        try {
+            getSystemService(ShortcutManager::class.java)
+                ?.updateShortcuts(listOf(homeShortcutInfo(account)))
+        } catch (_: Exception) {
+            // No shortcut pinned: nothing to update.
+        }
+    }
+
+    private fun disableHomeShortcut(account: Account) {
+        try {
+            getSystemService(ShortcutManager::class.java)
+                ?.disableShortcuts(
+                    listOf("account-${account.id}"),
+                    s(
+                        "Akun ini sudah dihapus dari Muse Deck.",
+                        "This account was deleted from Muse Deck."
+                    )
+                )
+        } catch (_: Exception) {
+            // Best-effort; the tap handler also checks existence.
+        }
+    }
+
+    private fun openAccountFromShortcut(accountId: String) {
+        if (accounts.none { it.id == accountId }) {
+            toast(
+                s(
+                    "Akun shortcut ini sudah tidak ada. Hapus shortcut-nya dari layar utama.",
+                    "This shortcut's account no longer exists. Remove the shortcut from your Home screen."
+                )
+            )
+            return
+        }
+        showTab(DeckTab.CHAT)
+        switchAccount(accountId)
     }
 
     /** Urutkan ulang akun (perapian daftar); urutan tersimpan. */
@@ -7785,6 +23591,17 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
             links.forEach(function(a, i) {
               setTimeout(function() { a.click(); }, 700 * (i + 1));
             });
+            // Field pattern: name without extension, blob revoked
+            // immediately after the click. Fetching the URL after
+            // this fails; click-time staging must still save it.
+            var revokedUrl = URL.createObjectURL(
+              new Blob([pngBytes], {type: 'image/png'}));
+            var revoked = mediaLink(
+              'dlRevoked', revokedUrl, 'Card final Kaggle');
+            setTimeout(function() {
+              revoked.click();
+              URL.revokeObjectURL(revokedUrl);
+            }, 700 * (links.length + 1));
           }
           if (navigator.permissions && navigator.permissions.query) {
             navigator.permissions.query({name: 'microphone'})
@@ -7828,9 +23645,16 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
             .setMessage(
                 s(
                     "Data login akun ini di Muse Deck ikut hilang. " +
-                        "Akun Muse-nya sendiri tidak terhapus.",
-                    "This account's login data in Muse Deck will be removed. " +
-                        "The Muse account itself is not deleted."
+                        "Akun Muse-nya sendiri tidak terhapus. " +
+                        "Side chat tersimpan yang terhubung ke " +
+                        "akun ini tetap ada, ditandai akun " +
+                        "hilang, supaya bisa diperbaiki/dihapus.",
+                    "This account's login data in Muse Deck " +
+                        "will be removed. The Muse account " +
+                        "itself is not deleted. Saved side " +
+                        "chats linked to it stay, marked " +
+                        "account-gone, so you can fix or " +
+                        "delete them."
                 )
             )
             .setPositiveButton(s("Hapus", "Delete")) { _, _ -> deleteAccount(account) }
@@ -7839,18 +23663,26 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
     }
 
     private fun deleteAccount(account: Account) {
+        disableHomeShortcut(account)
         if (account.id == activeAccountId) hideSleepingPlaceholder()
         cancelMediaForAccount(account.id)
         if (popupAccountId == account.id) closePopup()
         webViews.remove(account.id)?.let { web ->
             (web.parent as? ViewGroup)?.removeView(web)
+            pausedWebViews.remove(web)
             web.destroy()
         }
         isolationHandlers.keys.removeAll { it !in webViews.values }
         downloadNameHandlers.keys.removeAll { it !in webViews.values }
+        autoApproveHandlers.keys.removeAll { it !in webViews.values }
         appliedIsolationScript.keys.removeAll {
             it !in webViews.values && it != popupWebView
         }
+        forgetAutoApprove(account.id)
+        // Log klik memuat ringkasan kartu: hapus akun = hapus
+        // entri lognya juga.
+        autoApproveLog.removeAll { it.accountId == account.id }
+        store.saveAutoApproveLog(autoApproveLog)
         if (WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)) {
             try {
                 ProfileStore.getInstance().deleteProfile(profileName(account.id))
@@ -7873,6 +23705,17 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
         }
         store.saveActivityLog(activityLog)
         forcedSleepingOriginal.remove(account.id)
+        // Referensi organize dibersihkan: chat tersimpan tetap
+        // ada, ditandai akun hilang (perbaiki/hapus), tidak
+        // menunjuk id mati.
+        projects.forEach { project ->
+            project.chats.forEach { chat ->
+                if (chat.accountId == account.id) {
+                    chat.accountId = ""
+                }
+            }
+        }
+        store.saveProjects(projects)
         accounts.removeAll { it.id == account.id }
         if (accounts.isEmpty()) {
             accounts.add(Account(UUID.randomUUID().toString(), s("Akun 1", "Account 1")))
@@ -7924,15 +23767,27 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
             negativeLabel = s("Tutup", "Close")
         ) { which ->
             val profile = ordered[which]
-            AlertDialog.Builder(this)
-                .setTitle(profile.name)
-                .setItems(arrayOf(s("Pakai profil ini", "Use this profile"), s("Ganti nama", "Rename"), s("Hapus profil", "Delete profile"))) { _, action ->
+            choiceDialog(
+                title = profile.name,
+                message = profile.endpoint,
+                choices = listOf(
+                    s("Pakai profil ini", "Use this profile"),
+                    s("Ganti nama", "Rename"),
+                    s("Hapus profil", "Delete profile")
+                ),
+                negativeLabel = s("Batal", "Cancel")
+            ) { action ->
                     when (action) {
                         0 -> {
                             store.selectedProfileId = profile.id
+                            // Explicitly picking a profile while
+                            // direct makes it the restore target
+                            // for turning no-VPN mode off.
+                            store.lastVpnProfileId = profile.id
                             updateManageProfilesLabel()
                             if (vpnState.vpnDesired) requestConnect(profile)
                             else refreshIsolation(reload = true)
+                            syncNoVpnToggle()
                         }
                         1 -> nameInputDialog(s("Ganti nama profil", "Rename profile"), profile.name, s("Simpan", "Save")) { name ->
                             store.renameProfile(profile.id, name)
@@ -7942,9 +23797,7 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
                                             }
                         2 -> confirmDeleteProfile(profile)
                     }
-                }
-                .setNegativeButton(s("Batal", "Cancel"), null)
-                .show()
+            }
         }
     }
 
@@ -7969,9 +23822,13 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
                 )
             )
             .setPositiveButton(s("Hapus", "Delete")) { _, _ ->
+                // Store.deleteProfile also clears the selected
+                // and remembered ids when they pointed here, so
+                // a later toggle-off cannot resurrect it.
                 store.deleteProfile(profile.id)
                 profiles = store.loadProfiles()
                 updateManageProfilesLabel()
+                syncNoVpnToggle()
                 refreshIsolation(reload = true)
                         toast(s("Profil dihapus.", "Profile deleted."))
             }
@@ -8030,6 +23887,12 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
                                         wasBlockedNoProfile
                                     ) {
                                         store.selectedProfileId = profile.id
+                                        // Freshly imported while
+                                        // direct: turning no-VPN
+                                        // mode off restores this
+                                        // profile.
+                                        store.lastVpnProfileId =
+                                            profile.id
                                     }
                                     updateManageProfilesLabel()
                                     refreshIsolation(reload = true)
@@ -8088,8 +23951,10 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
                 runOnUiThread {
                     toast(
                         s(
-                            "Import gagal: ${e.message ?: "alasan tidak dikenal"}",
-                            "Import failed: " + localizeErrorMessage(e.message, uiLang)
+                            "Import gagal. " +
+                                localizeErrorMessage(e.message, uiLang),
+                            "Import failed. " +
+                                localizeErrorMessage(e.message, uiLang)
                         )
                     )
                 }
@@ -8108,8 +23973,277 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
 
     // ---------------- Alur VPN (fail-closed) ----------------
 
+    /**
+     * The one traffic gate every WebView network path consults:
+     * account pages, the auth popup, service workers, and the
+     * leak probe. See [trafficBlocked] for why the persisted
+     * desire counts beside the in-memory status.
+     */
+    private fun routeTrafficBlocked(): Boolean =
+        trafficBlocked(vpnState.status, store.vpnDesiredOn)
+
+    /**
+     * Service-worker fetches do not go through
+     * WebViewClient.shouldInterceptRequest — they have their
+     * own client, and without one a registered worker (muse.ai
+     * ships one) could keep fetching over the real IP while the
+     * account pages sit blocked behind the overlay, e.g. during
+     * the direct-baseline probe after the old tunnel stops.
+     * Install the same gate there, once, before any WebView is
+     * created. The controller is process-global, matching the
+     * global route.
+     */
+    private fun installServiceWorkerGate() {
+        if (!WebViewFeature.isFeatureSupported(
+                WebViewFeature.SERVICE_WORKER_BASIC_USAGE
+            ) ||
+            !WebViewFeature.isFeatureSupported(
+                WebViewFeature.SERVICE_WORKER_SHOULD_INTERCEPT_REQUEST
+            )
+        ) {
+            return
+        }
+        ServiceWorkerControllerCompat.getInstance()
+            .setServiceWorkerClient(object : ServiceWorkerClientCompat() {
+                override fun shouldInterceptRequest(
+                    request: WebResourceRequest
+                ): WebResourceResponse? {
+                    if (!routeTrafficBlocked()) return null
+                    return WebResourceResponse(
+                        "text/plain", "utf-8",
+                        ByteArrayInputStream(ByteArray(0))
+                    )
+                }
+            })
+    }
+
     private fun dispatch(event: VpnEvent) {
         vpnState = transition(vpnState, event)
+    }
+
+    /**
+     * Remember the profile in use/desired (or the selected one)
+     * as the restore target for turning no-VPN mode off. Called
+     * on every path that goes direct and every path that starts
+     * a connection, so the remembered profile survives restart
+     * and process death. Nothing valid to remember keeps the
+     * previously remembered profile (see DirectMode.kt).
+     */
+    private fun rememberVpnProfile(currentProfileId: String?) {
+        val candidate = profileIdToRemember(
+            currentProfileId,
+            store.selectedProfileId,
+            profiles.map { it.id }
+        )
+        if (candidate != null) store.lastVpnProfileId = candidate
+    }
+
+    /**
+     * Shared tap handler for both no-VPN toggles (Chat row and
+     * Accounts card): one confirm flow for going direct, one
+     * restore flow for turning it off. Programmatic sync does
+     * not re-enter here because values that already match the
+     * derived state are ignored.
+     */
+    private fun onNoVpnToggleChanged(checked: Boolean) {
+        if (checked == noVpnToggleOn(vpnState.status)) return
+        if (checked) {
+            confirmNoVpnModeOn()
+        } else {
+            turnNoVpnModeOff()
+        }
+    }
+
+    /**
+     * Sync both no-VPN toggles (Chat row + Accounts card and
+     * its description) from the live VPN state. The toggles
+     * are derived: VPN changes made anywhere else (Privacy
+     * switch, overlay, tunnel drop, consent result) move
+     * both. Either view may not exist yet during a shell
+     * rebuild, so each is synced independently — an early
+     * return on one must never leave the other stale.
+     */
+    private fun syncNoVpnToggle() {
+        val on = noVpnToggleOn(vpnState.status)
+        val profileName = vpnState.profileName
+            ?: profiles.firstOrNull {
+                it.id == store.selectedProfileId
+            }?.name
+            ?: profiles.firstOrNull {
+                it.id == store.lastVpnProfileId
+            }?.name
+        val desc = if (on) {
+            s(
+                "Nyala: Muse memakai koneksi langsung, IP asli " +
+                    "terlihat. Isolasi halaman tetap mengikuti " +
+                    "pengaturan Privasi.",
+                "On: Muse uses a direct connection, your real " +
+                    "IP is visible. Page isolation still follows " +
+                    "the Privacy settings."
+            )
+        } else if (profileName != null) {
+            s(
+                "Mati: VPN profil \"$profileName\" dipakai. " +
+                    "Nyalakan untuk koneksi langsung tanpa " +
+                    "VPN/proxy.",
+                "Off: the \"$profileName\" VPN profile is in " +
+                    "use. Turn on for a direct connection " +
+                    "without VPN/proxy."
+            )
+        } else {
+            s(
+                "Mati: VPN diinginkan tapi profilnya tidak " +
+                    "ditemukan, trafik ditahan (fail-closed). " +
+                    "Nyalakan untuk koneksi langsung.",
+                "Off: the VPN is wanted but its profile was " +
+                    "not found, traffic is held (fail-closed). " +
+                    "Turn on for a direct connection."
+            )
+        }
+        noVpnDesc?.text = desc
+        val description = s(
+            "Mode tanpa VPN/proxy. $desc",
+            "No VPN/proxy mode. $desc"
+        )
+        for (toggle in listOf(noVpnSwitch, chatNoVpnSwitch)) {
+            if (toggle == null) continue
+            if (toggle.isChecked != on) toggle.isChecked = on
+            toggle.contentDescription = description
+        }
+    }
+
+    /**
+     * Toggle ON was tapped: warn honestly first, change nothing
+     * until the user confirms. The switch snaps back to the
+     * derived position immediately, so cancelling (button, back,
+     * tap outside, process death in the dialog) is visibly and
+     * actually "no change".
+     */
+    private fun confirmNoVpnModeOn() {
+        syncNoVpnToggle()
+        if (noVpnToggleOn(vpnState.status)) return
+        if (noVpnConfirmShowing) return
+        noVpnConfirmShowing = true
+        val dialog = AlertDialog.Builder(this)
+            .setTitle(
+                s(
+                    "Nyalakan mode tanpa VPN/proxy?",
+                    "Turn on no VPN/proxy mode?"
+                )
+            )
+            .setMessage(
+                s(
+                    "Muse tetap bisa dipakai dengan koneksi " +
+                        "langsung, tanpa VPN/proxy. IP asli HP " +
+                        "ini akan terlihat oleh Muse dan " +
+                        "website lain, dan halaman tidak lagi " +
+                        "ditahan fail-closed.\n\n" +
+                        "Isolasi halaman (timezone, bahasa, " +
+                        "lokasi, panggilan suara) tetap mengikuti " +
+                        "pengaturan Privasi — bukan otomatis " +
+                        "nilai asli HP, kecuali kamu memilih " +
+                        "System di Privasi.\n\n" +
+                        "Profil VPN sebelumnya diingat: " +
+                        "mematikan mode ini menyambungkan lagi " +
+                        "profil itu.",
+                    "Muse stays usable on a direct connection, " +
+                        "without VPN/proxy. This phone's real " +
+                        "IP will be visible to Muse and other " +
+                        "websites, and pages will no longer be " +
+                        "held fail-closed.\n\n" +
+                        "Page isolation (timezone, language, " +
+                        "location, voice call) still follows the " +
+                        "Privacy settings — not automatically " +
+                        "the phone's real values, unless you " +
+                        "chose System in Privacy.\n\n" +
+                        "Your previous VPN profile is " +
+                        "remembered: turning this mode off " +
+                        "reconnects that profile."
+                )
+            )
+            .setPositiveButton(
+                s(
+                    "Ya, pakai koneksi langsung",
+                    "Yes, use direct connection"
+                )
+            ) { _, _ ->
+                // State may have moved while the dialog was up
+                // (tunnel drop keeps the VPN desired; an
+                // already-direct state needs no second
+                // GoDirect and no reload storm).
+                if (!noVpnToggleOn(vpnState.status)) {
+                    onToggleOff()
+                    toast(
+                        s(
+                            "Mode tanpa VPN/proxy nyala — " +
+                                "koneksi langsung, IP asli " +
+                                "terlihat.",
+                            "No VPN/proxy mode on — direct " +
+                                "connection, real IP visible."
+                        )
+                    )
+                }
+                syncNoVpnToggle()
+            }
+            .setNegativeButton(s("Batal", "Cancel")) { _, _ ->
+                syncNoVpnToggle()
+            }
+            .setOnCancelListener { syncNoVpnToggle() }
+            .setOnDismissListener { noVpnConfirmShowing = false }
+            .show()
+        // Large font: the warning must scroll, never clip the
+        // confirm/cancel buttons off-screen.
+        dialog.findViewById<TextView>(android.R.id.message)
+            ?.apply {
+                isSingleLine = false
+                ellipsize = null
+            }
+    }
+
+    /**
+     * Toggle OFF was tapped: restore the previous VPN profile.
+     * With nothing to restore (never had one, or it was deleted
+     * while direct) the toggle stays ON and says why, instead
+     * of connecting some other profile the user never picked.
+     */
+    private fun turnNoVpnModeOff() {
+        val restoreId = restorableProfileId(
+            store.lastVpnProfileId,
+            store.selectedProfileId,
+            profiles.map { it.id }
+        )
+        val profile = profiles.firstOrNull { it.id == restoreId }
+        if (profile == null) {
+            syncNoVpnToggle()
+            toast(
+                s(
+                    "Tidak ada profil VPN sebelumnya untuk " +
+                        "dipulihkan, jadi mode tanpa VPN/proxy " +
+                        "tetap nyala. Impor atau pilih profil " +
+                        "di tab Privasi dulu.",
+                    "There is no previous VPN profile to " +
+                        "restore, so no VPN/proxy mode stays " +
+                        "on. Import or pick a profile in the " +
+                        "Privacy tab first."
+                )
+            )
+            return
+        }
+        store.selectedProfileId = profile.id
+        store.lastVpnProfileId = profile.id
+        toast(
+            s(
+                "Menyambungkan lagi profil VPN " +
+                    "\"${profile.name}\"…",
+                "Reconnecting the \"${profile.name}\" VPN " +
+                    "profile…"
+            )
+        )
+        // requestConnect records the desire before any consent
+        // dialog and blocks loading meanwhile (fail-closed);
+        // consent denied derives the toggle back ON.
+        requestConnect(profile)
+        syncNoVpnToggle()
     }
 
     private fun onToggleOn() {
@@ -8131,7 +24265,17 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
     }
 
     private fun onToggleOff() {
+        // Explicit Direct choice: a VPN consent result still
+        // in flight must not resurrect the VPN afterwards.
+        // Clearing the pending profile here, plus the
+        // desire/status check in the consent callback, makes
+        // that late result stale (see vpnConsentOutcome).
+        pendingConnectProfile = null
         vpnWasFailed = false
+        // Remember BEFORE going direct (synchronous commit), so
+        // process death right after this still restores the
+        // same profile when no-VPN mode is turned off.
+        rememberVpnProfile(vpnState.profileId)
         store.vpnDesiredOn = false
         val generation = vpnState.generation + 1
         dispatch(VpnEvent.GoDirect(lastDirectIp))
@@ -8170,6 +24314,9 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
     }
 
     private fun requestConnect(profile: VpnProfile) {
+        // This profile becomes the one a later direct mode
+        // remembers and restores.
+        store.lastVpnProfileId = profile.id
         val consent = tunnelManager.prepareIntent()
         if (consent != null) {
             // Keinginan VPN dicatat sebelum dialog izin: aplikasi
@@ -8188,6 +24335,7 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
     }
 
     private fun connectVpn(profile: VpnProfile) {
+        store.lastVpnProfileId = profile.id
         store.vpnDesiredOn = true
         dispatch(VpnEvent.ConnectStart(profile.id, profile.name, lastDirectIp))
         val generation = vpnState.generation
@@ -8225,6 +24373,15 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
                     )
                 }
                 lastDirectIp = baseline
+                // Same direct window, IPv6 baseline for the
+                // in-WebView leak probe. Null is a real answer
+                // (no IPv6 exit), not a failure: it must not
+                // block connecting.
+                lastDirectIpv6 = IpProbe.fetchPublicIpv6(
+                    shouldContinue = { isCurrent(vpnState, generation) }
+                )
+                directIpv6BaselineKnown = true
+                if (!isCurrent(vpnState, generation)) return@execute
                 tunnelManager.start(runtimeConf)
 
                 // Probe IP lewat tunnel sampai terbukti berganti.
@@ -8308,9 +24465,10 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
                     dispatch(
                         VpnEvent.ConnectFail(
                             s(
-                                "Gagal menyambung: ${e.message ?: "alasan tidak dikenal"}. " +
-                                    "Trafik tetap diblokir.",
-                                "Failed to connect: " +
+                                "Gagal menyambung. " +
+                                    localizeErrorMessage(e.message, uiLang) +
+                                    " Trafik tetap diblokir.",
+                                "Failed to connect. " +
                                     localizeErrorMessage(e.message, uiLang) +
                                     " Traffic stays blocked."
                             )
@@ -8676,6 +24834,36 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
         return true
     }
 
+    /**
+     * Where a download is headed, in words: the custom folder
+     * when one is chosen (it overrides everything), else the
+     * Gallery for photos/videos and Downloads for the rest —
+     * the same routing saveDownloadStream applies. Failure
+     * messages name this intended folder.
+     */
+    private fun intendedDownloadLocation(mime: String?): String {
+        if (store.downloadTreeUri != null) {
+            return downloadFolderLabel()
+                .substringAfter(": ").let { name ->
+                    s(
+                        "folder custom $name",
+                        "your custom folder $name"
+                    )
+                }
+        }
+        return when {
+            mime?.startsWith("image/") == true -> s(
+                "Galeri (Pictures/Muse Deck)",
+                "the Gallery (Pictures/Muse Deck)"
+            )
+            mime?.startsWith("video/") == true -> s(
+                "Galeri (Movies/Muse Deck)",
+                "the Gallery (Movies/Muse Deck)"
+            )
+            else -> s("folder Downloads", "the Downloads folder")
+        }
+    }
+
     private fun downloadFolderLabel(): String {
         val tree = store.downloadTreeUri ?: return s(
             "Folder bawaan: Downloads", "Default folder: Downloads"
@@ -9020,6 +25208,13 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
                     val nextUrl = java.net.URL(
                         java.net.URL(currentUrl), location
                     ).toString()
+                    if (!nextUrl.startsWith("http://") &&
+                        !nextUrl.startsWith("https://")
+                    ) {
+                        throw IllegalStateException(
+                            "Redirect download ke skema tidak aman ditolak"
+                        )
+                    }
                     if (isRedirectDowngrade(currentUrl, nextUrl)) {
                         throw IllegalStateException(
                             s(
@@ -9053,21 +25248,66 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
         }
     }
 
+    private fun roomNotifyGlobalModeLabel(
+        mode: RoomNotifyMode
+    ): String = when (mode) {
+        RoomNotifyMode.ALL -> s("Semua pesan", "All messages")
+        RoomNotifyMode.MENTIONS -> s(
+            "@mention saja", "@mentions only"
+        )
+        RoomNotifyMode.MUTED -> s("Mati (mute)", "Off (muted)")
+    }
+
+    private fun roomNotifyToneLabel(
+        tone: RoomNotifyTone
+    ): String = when (tone) {
+        RoomNotifyTone.PREMIUM -> s(
+            "Premium (nada Muse Deck)",
+            "Premium (Muse Deck tone)"
+        )
+        RoomNotifyTone.DEFAULT -> s("Nada HP", "Phone tone")
+        RoomNotifyTone.SILENT -> s("Senyap", "Silent")
+    }
+
     private fun notificationsDialog() {
         fun mark(enabled: Boolean): String = if (enabled) " ✓" else ""
+        val roomMode = parseRoomNotifyMode(store.roomNotifyModeRaw)
+        val roomTone = parseRoomNotifyTone(store.roomNotifyToneRaw)
+        val totalUnread = RoomNotifyEngine.totalUnread(this)
         choiceDialog(
             title = s("Notifikasi", "Notifications"),
             message = s(
                 "Notifikasi sistem untuk peristiwa aplikasi. Suara " +
-                    "bawaan menyala. Notifikasi pembaruan berkala diatur " +
-                    "di tab Setelan, lalu Pembaruan. Semua butuh izin notifikasi " +
-                    "Android; menyalakan pilihan di sini akan " +
-                    "memintanya bila belum diberikan.",
+                    "bawaan menyala. Pesan room dicek ±tiap menit " +
+                    "selagi aplikasi hidup dan ±tiap 15 menit saat " +
+                    "aplikasi tertutup (HP hemat baterai bisa " +
+                    "menundanya). Saat VPN diinginkan tapi belum " +
+                    "terbukti terhubung, cek room berhenti — tidak " +
+                    "pernah bocor lewat IP asli. Semua butuh izin " +
+                    "notifikasi Android; menyalakan pilihan di " +
+                    "sini akan memintanya bila belum diberikan." +
+                    if (totalUnread > 0) {
+                        " Sekarang ada $totalUnread pesan room " +
+                            "belum dibaca."
+                    } else {
+                        ""
+                    },
                 "System notifications for app events. Sound is on " +
-                    "by default. Periodic update notifications are " +
-                    "set in the Settings tab, then Updates. All of these need Android's " +
-                    "notification permission; turning an option on " +
-                    "here will ask for it if not yet granted."
+                    "by default. Room messages are checked about " +
+                    "every minute while the app is alive and " +
+                    "about every 15 minutes when it is closed " +
+                    "(battery savers may delay that). While a " +
+                    "VPN is wanted but not proven connected, " +
+                    "room checks pause — never leaking over " +
+                    "your real IP. All of these need Android's " +
+                    "notification permission; turning an option " +
+                    "on here will ask for it if not yet granted." +
+                    if (totalUnread > 0) {
+                        " There are $totalUnread unread room " +
+                            "messages right now."
+                    } else {
+                        ""
+                    }
             ),
             choices = listOf(
                 s(
@@ -9081,37 +25321,178 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
                     "Agent done / waiting for approval"
                 ) + mark(store.notifyAgentEvents),
                 s("Suara notifikasi", "Notification sound") +
-                    mark(store.notifySound)
+                    mark(store.notifySound),
+                s(
+                    "Pesan room baru (semua room): ",
+                    "New room messages (all rooms): "
+                ) + roomNotifyGlobalModeLabel(roomMode),
+                s(
+                    "Nada pesan room: ",
+                    "Room message tone: "
+                ) + roomNotifyToneLabel(roomTone),
+                s(
+                    "▶ Dengar nada pesan room",
+                    "▶ Hear the room message tone"
+                )
             ),
             negativeLabel = s("Tutup", "Close")
         ) { which ->
-            val turningOn = when (which) {
-                0 -> {
-                    store.notifyVpnEvents = !store.notifyVpnEvents
-                    store.notifyVpnEvents
-                }
-                1 -> {
-                    store.notifyDownloads = !store.notifyDownloads
-                    if (!store.notifyDownloads) {
-                        EventNotifications.cancelDownloadProgress(this)
-                    }
-                    store.notifyDownloads
-                }
-                2 -> {
-                    store.notifyAgentEvents =
-                        !store.notifyAgentEvents
-                    store.notifyAgentEvents
+            when (which) {
+                4 -> roomNotifyGlobalModeDialog()
+                5 -> roomNotifyToneDialog()
+                6 -> {
+                    val played = store.notifySound &&
+                        EventNotifications.previewRoomTone(
+                            this, roomTone
+                        )
+                    toast(
+                        when {
+                            played -> s(
+                                "Itu nada pesan room kamu.",
+                                "That is your room message tone."
+                            )
+                            !store.notifySound -> s(
+                                "Suara notifikasi sedang mati, jadi " +
+                                    "tidak ada nada yang diputar. " +
+                                    "Nyalakan Suara notifikasi dulu.",
+                                "Notification sound is off, so " +
+                                    "no tone was played. Turn " +
+                                    "Notification sound on first."
+                            )
+                            roomTone == RoomNotifyTone.SILENT -> s(
+                                "Nada pesan room sedang Senyap, " +
+                                    "jadi tidak ada bunyi. Pilih " +
+                                    "Premium atau Nada HP dulu.",
+                                "The room tone is Silent, so " +
+                                    "there is no sound. Pick " +
+                                    "Premium or Phone tone first."
+                            )
+                            else -> s(
+                                "Nada tidak diputar — mungkin mode " +
+                                    "Jangan Ganggu (DND) sedang " +
+                                    "aktif, atau HP menolaknya.",
+                                "The tone was not played — Do " +
+                                    "Not Disturb may be on, or " +
+                                    "the phone refused it."
+                            )
+                        }
+                    )
+                    notificationsDialog()
                 }
                 else -> {
-                    store.notifySound = !store.notifySound
-                    store.notifySound
+                    val turningOn = when (which) {
+                        0 -> {
+                            store.notifyVpnEvents =
+                                !store.notifyVpnEvents
+                            store.notifyVpnEvents
+                        }
+                        1 -> {
+                            store.notifyDownloads =
+                                !store.notifyDownloads
+                            if (!store.notifyDownloads) {
+                                EventNotifications
+                                    .cancelDownloadProgress(this)
+                            }
+                            store.notifyDownloads
+                        }
+                        2 -> {
+                            store.notifyAgentEvents =
+                                !store.notifyAgentEvents
+                            store.notifyAgentEvents
+                        }
+                        else -> {
+                            store.notifySound = !store.notifySound
+                            store.notifySound
+                        }
+                    }
+                    if (turningOn &&
+                        Build.VERSION.SDK_INT >= 33 &&
+                        ContextCompat.checkSelfPermission(
+                            this,
+                            android.Manifest.permission
+                                .POST_NOTIFICATIONS
+                        ) != PackageManager.PERMISSION_GRANTED
+                    ) {
+                        notificationPermissionReturnToDialog = true
+                        eventNotificationPermissionLauncher.launch(
+                            android.Manifest.permission
+                                .POST_NOTIFICATIONS
+                        )
+                    } else {
+                        notificationsDialog()
+                    }
                 }
             }
-            if (turningOn && Build.VERSION.SDK_INT >= 33 &&
+        }
+    }
+
+    /**
+     * Global room alert mode. Per-room choices in the room list
+     * can still override this (including un-muting one room).
+     */
+    private fun roomNotifyGlobalModeDialog() {
+        val current = parseRoomNotifyMode(store.roomNotifyModeRaw)
+        val options = listOf(
+            RoomNotifyMode.ALL,
+            RoomNotifyMode.MENTIONS,
+            RoomNotifyMode.MUTED
+        )
+        fun mark(mode: RoomNotifyMode): String =
+            if (mode == current) " ✓" else ""
+        choiceDialog(
+            title = s(
+                "Pesan room baru (semua room)",
+                "New room messages (all rooms)"
+            ),
+            message = s(
+                "Berlaku untuk semua room, kecuali room yang " +
+                    "kamu atur sendiri di daftar room. Pesanmu " +
+                    "sendiri dan riwayat lama tidak pernah " +
+                    "memberi notifikasi.",
+                "Applies to every room, except rooms you set " +
+                    "yourself in the room list. Your own " +
+                    "messages and old history never alert."
+            ),
+            choices = listOf(
+                s(
+                    "Semua pesan — bunyi tiap pesan baru",
+                    "All messages — alert on every new message"
+                ) + mark(RoomNotifyMode.ALL),
+                s(
+                    "@mention saja — hanya @namamu, @all, atau " +
+                        "balasan untukmu",
+                    "@mentions only — only @yourname, @all, or " +
+                        "replies to you"
+                ) + mark(RoomNotifyMode.MENTIONS),
+                s(
+                    "Mati (mute) — tanpa bunyi/getar, tanda " +
+                        "belum-dibaca tetap dihitung",
+                    "Off (muted) — no sound or vibration, " +
+                        "unread still counts"
+                ) + mark(RoomNotifyMode.MUTED)
+            ),
+            negativeLabel = s("Kembali", "Back"),
+            onCancel = { notificationsDialog() }
+        ) { which ->
+            val picked = options[which]
+            store.roomNotifyModeRaw = picked.name
+            RoomNotifyWorker.syncSchedule(this)
+            toast(
+                s(
+                    "Pesan room: " +
+                        roomNotifyGlobalModeLabel(picked) + ".",
+                    "Room messages: " +
+                        roomNotifyGlobalModeLabel(picked) + "."
+                )
+            )
+            if (picked != RoomNotifyMode.MUTED &&
+                Build.VERSION.SDK_INT >= 33 &&
                 ContextCompat.checkSelfPermission(
-                    this, android.Manifest.permission.POST_NOTIFICATIONS
+                    this,
+                    android.Manifest.permission.POST_NOTIFICATIONS
                 ) != PackageManager.PERMISSION_GRANTED
             ) {
+                notificationPermissionReturnToDialog = true
                 eventNotificationPermissionLauncher.launch(
                     android.Manifest.permission.POST_NOTIFICATIONS
                 )
@@ -9121,124 +25502,64 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
         }
     }
 
-    /**
-     * Auto-approve: opt-in, bawaan mati. Menyalakan lewat konfirmasi
-     * eksplisit karena fitur ini mengeklik tombol persetujuan tanpa
-     * bertanya; mematikan langsung berlaku.
-     */
-    private fun autoApproveDialog() {
-        val body = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(20), dp(8), dp(20), dp(8))
-        }
-        val status = label("", 14f, color = inkSecondary).apply {
-            isSingleLine = false
-        }
-        fun refreshStatus() {
-            val master = if (store.autoApprove) s("NYALA", "ON") else s("MATI", "OFF")
-            val profileNote = s(
-                "Master untuk semua profil; tiap akun bisa dinyalakan/dimatikan sendiri lewat ⋮ di Chat.",
-                "Master for all profiles; each account can be switched on/off from ⋮ in Chat."
-            )
-            val limits = s(
-                "Batas: ${AutoApprove.HOURLY_CAP} klik approval per akun " +
-                    "per jam bergulir · maks ${AutoApprove.MAX_CLICKS_PER_SCAN} " +
-                    "klik per scan · scan tiap 5 detik.",
-                "Limits: ${AutoApprove.HOURLY_CAP} approval clicks per " +
-                    "account per rolling hour · max " +
-                    "${AutoApprove.MAX_CLICKS_PER_SCAN} clicks per scan · " +
-                    "scan every 5 s."
-            ) + autoApprovePausedSummary()
-            val base = s(
-                "Master: $master. $profileNote\n$limits",
-                "Master: $master. $profileNote\n$limits"
-            )
-            val last = autoApproveLastSummary()
-            status.text = if (last.isEmpty()) base else s(
-                "$base\n$last", "$base\n$last"
-            )
-        }
-        val toggle = SwitchCompat(this).apply {
-            isChecked = store.autoApprove
-            text = s("Auto-approve", "Auto-approve")
-            textSize = 16f
-            setTextColor(ink)
-            minHeight = dp(48)
-        }
-        fun attachListener() {
-            toggle.setOnCheckedChangeListener { view, checked ->
-                if (checked == store.autoApprove) {
-                    return@setOnCheckedChangeListener
-                }
-                if (!checked) {
-                    store.autoApprove = false
-                    autoApproveEnabled = false
-                    toast(s("Auto-approve mati.", "Auto-approve is off."))
-                    refreshStatus()
-                    return@setOnCheckedChangeListener
-                }
-                val revert = {
-                    view.setOnCheckedChangeListener(null)
-                    view.isChecked = false
-                    attachListener()
-                }
-                AlertDialog.Builder(this)
-                    .setTitle(s("Nyalakan Auto-Approve?", "Turn on Auto-Approve?"))
-                    .setMessage(
-                        s(
-                            "Halaman akun akan mengklik Izinkan/Setujui tanpa " +
-                                "bertanya dulu. Nyalakan hanya jika kamu " +
-                                "memercayai agent di setiap akun. Bisa dimatikan " +
-                                "kapan saja.",
-                            "Account pages will click Allow/Approve without " +
-                                "asking first. Only turn this on if you trust " +
-                                "every account's agent. It can be turned off " +
-                                "any time."
-                        )
-                    )
-                    .setPositiveButton(s("Nyalakan", "Turn on")) { _, _ ->
-                        store.autoApprove = true
-                        autoApproveEnabled = true
-                        toast(s("Auto-approve nyala.", "Auto-approve is on."))
-                        refreshStatus()
-                    }
-                    .setNegativeButton(s("Batal", "Cancel")) { _, _ -> revert() }
-                    .setOnCancelListener { revert() }
-                    .show()
-            }
-        }
-        attachListener()
-        body.addView(toggle)
-        body.addView(status)
-        refreshStatus()
-        AlertDialog.Builder(this)
-            .setTitle(s("Auto-approve", "Auto-approve"))
-            .setView(body)
-            .setNeutralButton(s("Salin HTML kartu", "Copy card HTML")) { _, _ ->
-                copyApprovalCardHtml()
-            }
-            .setPositiveButton(s("Tutup", "Close"), null)
-            .show()
-    }
-
-    /**
-     * Nama akun yang sedang dijeda batas per jam, untuk dialog
-     * Auto-approve (kosong bila tidak ada).
-     */
-    private fun autoApprovePausedSummary(): String {
-        val now = System.currentTimeMillis()
-        val paused = autoApproveWindows.filterValues { !it.allowed(now) }
-        if (paused.isEmpty()) return ""
-        val names = paused.keys.take(4).map { id ->
-            accounts.firstOrNull { it.id == id }?.name ?: id
-        }
-        return "\n\n" + s(
-            "Dijeda (batas per jam): " + names.joinToString(", "),
-            "Paused (hourly limit): " + names.joinToString(", ")
+    /** Room alert tone; picking one previews it right away. */
+    private fun roomNotifyToneDialog() {
+        val current = parseRoomNotifyTone(store.roomNotifyToneRaw)
+        val options = listOf(
+            RoomNotifyTone.PREMIUM,
+            RoomNotifyTone.DEFAULT,
+            RoomNotifyTone.SILENT
         )
+        fun mark(tone: RoomNotifyTone): String =
+            if (tone == current) " ✓" else ""
+        choiceDialog(
+            title = s("Nada pesan room", "Room message tone"),
+            message = s(
+                "Nada saat pesan room baru masuk. Memilih nada " +
+                    "langsung memutar contohnya. Saklar Suara " +
+                    "notifikasi tetap menang: bila mati, semua " +
+                    "notifikasi senyap.",
+                "The sound when a new room message arrives. " +
+                    "Picking a tone plays it right away. The " +
+                    "Notification sound switch still wins: " +
+                    "when off, every notification is silent."
+            ),
+            choices = listOf(
+                s(
+                    "Premium — nada lembut bawaan Muse Deck",
+                    "Premium — Muse Deck's soft built-in tone"
+                ) + mark(RoomNotifyTone.PREMIUM),
+                s(
+                    "Nada HP — nada notifikasi bawaan HP kamu",
+                    "Phone tone — your phone's default " +
+                        "notification sound"
+                ) + mark(RoomNotifyTone.DEFAULT),
+                s(
+                    "Senyap — notifikasi tampil tanpa bunyi",
+                    "Silent — notifications show without sound"
+                ) + mark(RoomNotifyTone.SILENT)
+            ),
+            negativeLabel = s("Kembali", "Back"),
+            onCancel = { notificationsDialog() }
+        ) { which ->
+            val picked = options[which]
+            store.roomNotifyToneRaw = picked.name
+            if (picked != RoomNotifyTone.SILENT &&
+                store.notifySound
+            ) {
+                EventNotifications.previewRoomTone(this, picked)
+            }
+            toast(
+                s(
+                    "Nada pesan room: " +
+                        roomNotifyToneLabel(picked) + ".",
+                    "Room message tone: " +
+                        roomNotifyToneLabel(picked) + "."
+                )
+            )
+            notificationsDialog()
+        }
     }
-
-    // ---------------- Muse Space (central chat) ----------------
 
     private val spaceClient by lazy { CloudflareSpaceClient(this) }
     private val spaceController by lazy { SpaceController(spaceClient) }
@@ -9780,6 +26101,12 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
     }
 
     private fun checkForUpdates(manual: Boolean) {
+        // The automatic check must not phone home over the real
+        // IP while the VPN is desired but unproven (startup runs
+        // it beside the reconnect). It stays due and retries on
+        // a later launch; a manual tap is the user's explicit
+        // choice and still works.
+        if (!manual && routeTrafficBlocked()) return
         var checkingDismissed = false
         val checking = if (manual) {
             AlertDialog.Builder(this)
@@ -10259,7 +26586,7 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
     }
 
     private fun diagnosticsDialog() {
-        AlertDialog.Builder(this)
+        val dialog = AlertDialog.Builder(this)
             .setTitle(s("Diagnostik", "Diagnostics"))
             .setMessage(diagnosticsReport())
             .setPositiveButton(s("Bagikan", "Share")) { _, _ ->
@@ -10273,6 +26600,9 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
             }
             .setNegativeButton(s("Tutup", "Close"), null)
             .show()
+        // The report is meant to be shared/copied: selectable.
+        dialog.findViewById<TextView>(android.R.id.message)
+            ?.setTextIsSelectable(true)
     }
 
     private fun shareDiagnostics() {
@@ -10307,6 +26637,10 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
     /** Crash proses sebelumnya: tawarkan laporan, lalu tandai dilihat. */
     private fun previousCrashDialog() {
         if (!AppLog.hasUnseenCrash() || isFinishing) return
+        if (announcementDialog?.isShowing == true) {
+            mainHandler.postDelayed({ previousCrashDialog() }, 1_000)
+            return
+        }
         choiceDialog(
             title = s(
                 "Aplikasi sebelumnya berhenti tidak normal",
@@ -10342,6 +26676,26 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
     private fun renderState() {
         if (!::statusText.isInitialized) return
         refreshIsolation()
+        // Freeze page JavaScript while blocked. stopLoading()
+        // and the intercept gate stop resource loads, but a live
+        // page's timers keep running: when the tunnel stops for
+        // the direct-baseline probe (or drops), its WebSocket
+        // reconnect logic — which shouldInterceptRequest never
+        // sees, cookies and all — would otherwise reconnect
+        // over the real IP behind the overlay. pauseTimers() is
+        // process-global, which is exactly the scope wanted
+        // here: every account page and the auth popup freeze
+        // together, and resume together once the route is
+        // proven (or direct is explicitly chosen). The leak
+        // probe is skipped while blocked for the same reason.
+        val timerWebView = webViews.values.firstOrNull() ?: popupWebView
+        if (timerWebView != null) {
+            if (vpnState.blocked) {
+                timerWebView.pauseTimers()
+            } else {
+                timerWebView.resumeTimers()
+            }
+        }
         val state = vpnState
         statusText.text = when (state.status) {
             VpnStatus.DIRECT -> s("VPN mati", "VPN off")
@@ -10374,6 +26728,9 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
         ) {
             vpnSwitch.isChecked = state.vpnDesired
         }
+        // No-VPN toggle is derived from the same state, so VPN
+        // changes made anywhere else move it too.
+        syncNoVpnToggle()
         if (currentTab == DeckTab.PRIVACY) refreshPrivacy()
         // Kode negara rute pada baris Akun ikut segar saat
         // rute/isolasi berubah selagi layar Akun terbuka.
@@ -10403,6 +26760,15 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
             blockedOverlay.bringToFront()
         } else {
             blockedOverlay.visibility = View.GONE
+            // Side chat yang menunggu rute aman: muat sekarang
+            // di WebView akun terkaitnya.
+            val pending = pendingChatUrl
+            if (pending != null &&
+                pending.first == activeAccountId
+            ) {
+                pendingChatUrl = null
+                webViews[pending.first]?.loadUrl(pending.second)
+            }
         }
     }
 
@@ -10410,11 +26776,13 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
         // Callback async (download/import/update) bisa tiba sesudah
         // Activity ditutup: dialog di window mati = crash.
         if (isFinishing || isDestroyed) return
-        AlertDialog.Builder(this)
+        val dialog = AlertDialog.Builder(this)
             .setTitle(title)
             .setMessage(message)
             .setPositiveButton(s("Tutup", "Close"), null)
             .show()
+        dialog.findViewById<TextView>(android.R.id.message)
+            ?.setTextIsSelectable(true)
     }
 
     private fun toast(message: String) {
@@ -10422,24 +26790,168 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
     }
 
     companion object {
+        // Sesi keep-alive yang dititipkan activity mati (swipe-
+        // away) untuk diadopsi instance berikutnya. Hanya hidup
+        // selagi proses hidup; force-stop membuangnya.
+        private var retainedSession: RetainedSession? = null
+        private const val KEEPALIVE_SCAN_MS = 15_000L
+        private const val KEEPALIVE_START_TIMEOUT_MS = 5_000L
+        const val EXTRA_SHORTCUT_ACCOUNT_ID = "open_account_id"
+        private const val ACTION_OPEN_ACCOUNT =
+            "com.musedeck.app.OPEN_ACCOUNT"
         private const val MAX_DOWNLOAD_BYTES = 1024L * 1024 * 1024
 
-        // Records the `download` attribute filename for the URL a
-        // click is about to download; the native listener pairs it
-        // back up by URL. Names are sanitised natively.
+        // Document-start, every frame: remember Blob objects by
+        // their object URL and, when a blob: link is clicked, stream
+        // the bytes to native staging from the frame that owns the
+        // Blob. Fetching the URL afterwards from the main frame
+        // fails when the page revokes it right after the click, the
+        // blob lives in a cross-origin iframe, or the page CSP
+        // connect-src has no blob:. Staging never saves by itself;
+        // the native download listener claims it (see
+        // BlobDownloadBridge.stage). Also records the `download`
+        // attribute filename, which the listener never sees.
         private const val DOWNLOAD_NAME_CAPTURE_SCRIPT = """
             (function() {
-              if (window.__museDeckDownloadNames) return;
-              window.__museDeckDownloadNames = true;
-              document.addEventListener('click', function(e) {
-                var a = e.target && e.target.closest
-                  ? e.target.closest('a[download]') : null;
-                if (a && a.href && a.download) {
+              if (window.__museDeckDownloadCapture) return;
+              window.__museDeckDownloadCapture = true;
+              var blobs = new Map();
+              var blobBytes = 0;
+              function remember(url, obj) {
+                try {
+                  // Duck-typed, not instanceof: cross-realm Blobs
+                  // (iframe constructors) fail instanceof here.
+                  if (!obj || typeof obj.size !== 'number' ||
+                      typeof obj.slice !== 'function' ||
+                      typeof obj.type !== 'string') return;
+                  var old = blobs.get(url);
+                  if (old) blobBytes -= old.size;
+                  blobs.set(url, obj);
+                  blobBytes += obj.size;
+                  // Bounded registry: evict oldest first. Keeping a
+                  // reference is what lets a revoked URL still be
+                  // read, so the cap is count + bytes.
+                  while (blobs.size > 16 || blobBytes > 134217728) {
+                    var first = blobs.keys().next();
+                    if (first.done || first.value === url) break;
+                    blobBytes -= blobs.get(first.value).size;
+                    blobs.delete(first.value);
+                  }
+                } catch (e) {}
+              }
+              try {
+                var origCreate = URL.createObjectURL.bind(URL);
+                URL.createObjectURL = function(obj) {
+                  var url = origCreate(obj);
+                  remember(url, obj);
+                  return url;
+                };
+              } catch (e) {}
+              function sendChunk(id, seq, bytes) {
+                var bin = '';
+                for (var i = 0; i < bytes.length; i += 8192) {
+                  bin += String.fromCharCode.apply(null,
+                    bytes.subarray(i, i + 8192));
+                }
+                MuseDeckDownload.chunk(id, seq, btoa(bin));
+              }
+              function streamObject(id, blob) {
+                var seq = 0;
+                function emit(bytes) {
+                  for (var off = 0; off < bytes.length;
+                       off += 262144) {
+                    sendChunk(id, seq++,
+                      bytes.subarray(off, off + 262144));
+                  }
+                }
+                function fail(e) {
+                  try {
+                    MuseDeckDownload.fail(id, String(e));
+                  } catch (err) {}
+                }
+                try {
+                  if (blob.stream) {
+                    var reader = blob.stream().getReader();
+                    (function pump() {
+                      reader.read().then(function(res) {
+                        if (res.done) {
+                          MuseDeckDownload.done(
+                            id, blob.size, seq);
+                          return;
+                        }
+                        emit(res.value);
+                        pump();
+                      }).catch(fail);
+                    })();
+                  } else if (blob.arrayBuffer) {
+                    blob.arrayBuffer().then(function(buf) {
+                      emit(new Uint8Array(buf));
+                      MuseDeckDownload.done(id, blob.size, seq);
+                    }).catch(fail);
+                  } else {
+                    fail('no-blob-reader');
+                  }
+                } catch (e) { fail(e); }
+              }
+              window.__museDeckStreamBlobObject = streamObject;
+              window.__museDeckStreamBlob = function(id, url) {
+                var blob = blobs.get(url);
+                if (!blob) return false;
+                streamObject(id, blob);
+                return true;
+              };
+              var stagedClicks = new WeakMap();
+              function anchorOf(e) {
+                var path = e.composedPath ? e.composedPath() : null;
+                if (path) {
+                  for (var i = 0; i < path.length; i++) {
+                    var n = path[i];
+                    if (n && n.tagName === 'A' && n.href) return n;
+                  }
+                }
+                return e.target && e.target.closest
+                  ? e.target.closest('a[href]') : null;
+              }
+              function onClick(e) {
+                var a = anchorOf(e);
+                if (!a || !a.href) return;
+                var isDownload = a.hasAttribute &&
+                  a.hasAttribute('download');
+                if (isDownload && a.download) {
                   try {
                     MuseDeckDownload.name(a.href, a.download);
                   } catch (err) {}
                 }
-              }, true);
+                // Only download clicks stage bytes: viewing a blob
+                // image must not stream the whole file to staging.
+                if (!isDownload) return;
+                if (a.href.indexOf('blob:') !== 0) return;
+                var prev = stagedClicks.get(a);
+                if (prev && prev.href === a.href &&
+                    Date.now() - prev.at < 2000) return;
+                var blob = blobs.get(a.href);
+                if (!blob) return;
+                try {
+                  var id = (window.crypto &&
+                      crypto.randomUUID)
+                    ? crypto.randomUUID()
+                    : 'blob-' + Date.now() + '-' +
+                      Math.floor(Math.random() * 1e9);
+                  if (MuseDeckDownload.stage(
+                        id, a.href, a.download || '',
+                        blob.type || '', blob.size)) {
+                    stagedClicks.set(a,
+                      {href: a.href, at: Date.now()});
+                    streamObject(id, blob);
+                  }
+                } catch (err) {}
+              }
+              // Capture first (normal anchors), then bubble: a page
+              // handler that sets href in its own click handler is
+              // only visible after target handlers ran, still
+              // before the default download action.
+              document.addEventListener('click', onClick, true);
+              document.addEventListener('click', onClick, false);
             })();
         """
 
@@ -10447,12 +26959,12 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
 
         /** Jeda probe radar status agent (round-robin). */
         private const val AGENT_PROBE_MS = 15_000L
-        /** Jeda scan auto-approve (hanya berjalan bila dinyalakan). */
-        private const val AUTO_APPROVE_MS = 5_000L
-        /** Akun yang agent-nya sedang bekerja: scan ulang tiap 8 dtk. */
-        private const val AUTO_APPROVE_ACTIVE_MS = 8_000L
-        /** Akun idle/done/unknown: scan ulang tiap 20 dtk (hemat baterai). */
-        private const val AUTO_APPROVE_IDLE_MS = 20_000L
+
+        /** Cek pesan room pertama sesudah start (baseline senyap). */
+        private const val ROOM_NOTIFY_FIRST_MS = 15_000L
+
+        /** Jeda cek pesan room selagi proses hidup. */
+        private const val ROOM_NOTIFY_INTERVAL_MS = 60_000L
         private const val CONNECT_TIMEOUT_MS = 30_000L
         private const val MONITOR_INTERVAL_MS = 20_000L
         private const val UPDATE_CHECK_INTERVAL_MS = 24L * 60 * 60 * 1000
@@ -10470,7 +26982,8 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
             "appleid.apple.com",
             "login.microsoftonline.com",
             "meta.com",
-            "instagram.com"
+            "instagram.com",
+            "metaaiusercontent.com"
         )
     }
 }

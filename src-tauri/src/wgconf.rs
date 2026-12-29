@@ -395,8 +395,35 @@ pub fn build_wireproxy_conf(parsed: &WgConf, socks_port: u16) -> Result<String, 
     lines.push("[Interface]".into());
     lines.push(format!("Address = {}", parsed.interface.address.join(", ")));
     lines.push(format!("PrivateKey = {}", parsed.interface.private_key));
-    if !parsed.interface.dns.is_empty() {
-        lines.push(format!("DNS = {}", parsed.interface.dns.join(", ")));
+    // DNS must never fall back to the system resolver: wireproxy
+    // without DNS uses the OS resolver, so lookups would leave
+    // over the real connection while the IP probe still proves
+    // "connected". Keep IP-literal resolvers only (hostname /
+    // search-domain entries are not resolvers), drop loopback,
+    // and inject a public resolver when nothing usable remains
+    // (queries ride the tunnel). Mirrors Android runtimeDnsServers.
+    let usable_dns: Vec<&str> = parsed
+        .interface
+        .dns
+        .iter()
+        .map(|d| d.as_str())
+        .filter(|d| {
+            d.parse::<IpAddr>()
+                .is_ok_and(|ip| !ip.is_loopback() && !ip.is_unspecified())
+        })
+        .collect();
+    if usable_dns.is_empty() {
+        let has_ipv4 = parsed.interface.address.iter().any(|a| !a.contains(':'));
+        lines.push(format!(
+            "DNS = {}",
+            if has_ipv4 {
+                "1.1.1.1"
+            } else {
+                "2606:4700:4700::1111"
+            }
+        ));
+    } else {
+        lines.push(format!("DNS = {}", usable_dns.join(", ")));
     }
     if let Some(mtu) = parsed.interface.mtu {
         lines.push(format!("MTU = {mtu}"));

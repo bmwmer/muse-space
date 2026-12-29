@@ -92,6 +92,23 @@ class VpnStateTest {
     }
 
     @Test
+    fun `gate trafik memblokir keinginan vpn yang belum terbukti`() {
+        // Startup window: persisted desire on, in-memory status
+        // still the DIRECT default before ConnectStart lands.
+        assertTrue(trafficBlocked(VpnStatus.DIRECT, vpnDesiredOn = true))
+        // Explicit direct choice: traffic flows.
+        assertFalse(trafficBlocked(VpnStatus.DIRECT, vpnDesiredOn = false))
+        // Proven connected: traffic flows.
+        assertFalse(trafficBlocked(VpnStatus.CONNECTED, vpnDesiredOn = true))
+        // Connecting/failed block regardless of the persisted
+        // flag (it is cleared first on the way to direct).
+        assertTrue(trafficBlocked(VpnStatus.CONNECTING, vpnDesiredOn = true))
+        assertTrue(trafficBlocked(VpnStatus.CONNECTING, vpnDesiredOn = false))
+        assertTrue(trafficBlocked(VpnStatus.FAILED, vpnDesiredOn = true))
+        assertTrue(trafficBlocked(VpnStatus.FAILED, vpnDesiredOn = false))
+    }
+
+    @Test
     fun `ip terverifikasi hanya connected plus bukti berganti`() {
         var s = transition(
             VpnState(),

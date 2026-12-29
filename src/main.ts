@@ -1,9 +1,27 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { PROVIDERS, providerById } from "./providers";
-import { applyStaticI18n, setUiLanguage, t, uiLanguage, type UiLanguage } from "./i18n";
-import { initRoomchat } from "./roomchat";
+import { PROVIDERS, providerById, providerName } from "./providers";
+import { applyStaticI18n, plainBackendText, plainErrorText, setUiLanguage, t, uiLanguage, type UiLanguage } from "./i18n";
+import {
+  chimeChoiceFromStorage, copyTextToClipboard, initRoomchat, playChime,
+} from "./roomchat";
 import { shouldShowWhatsNew, WHATS_NEW_VERSION } from "./whatsnew";
+import { ANNOUNCEMENT_JOIN_URL, ANNOUNCEMENT_SECTIONS } from "./announcement";
+import {
+  chatMatchesFilter,
+  cleanTagInput,
+  collectTags,
+  decisionSummary,
+  MAX_DECISION_CHARS,
+  MAX_TAG_CHARS,
+  MAX_TAGS_PER_CHAT,
+  normalizeChatStatus,
+  radarSuggestion,
+  statusCounts,
+  tagHue,
+  tagKey,
+  type ChatStatus,
+} from "./project-meta";
 
 interface Account {
   id: string;
@@ -25,6 +43,46 @@ interface Account {
   agent_status?: unknown;
   /** Unix seconds when the current agent status began. */
   statusSince?: number | null;
+  /** Usage from the account's own Muse Usage screen; null
+   *  until seen. Never estimated. */
+  weeklyUsedPct?: number | null;
+  additionalMillions?: number | null;
+  /** Auto-approve settings (on, approve ALL, by default). */
+  autoApprove?: AutoApproveConfig;
+  /** Folder grouping this account, or null/undefined ungrouped. */
+  folderId?: string | null;
+}
+
+interface AutoApproveConfig {
+  enabled: boolean;
+  approveAll?: boolean;
+  smart?: boolean;
+  warned: boolean;
+  trustedSites: string[];
+  trustedCategories: string[];
+  trustedChats: string[];
+}
+
+interface PendingAutoApproveCard {
+  accountId: string;
+  fingerprint: string;
+  site: string;
+  category: string | null;
+  chat: string;
+  summary: string;
+  checkout: boolean;
+  destructive?: boolean;
+  firstSeen: number;
+}
+
+interface AutoApproveLogEntry {
+  ts: number;
+  accountId: string;
+  site: string;
+  category: string | null;
+  chat: string;
+  summary: string;
+  matchedBy: string;
 }
 
 interface AltProfileMeta {
@@ -60,7 +118,7 @@ interface IsolationSettings {
   languageMode: string;
   customLanguage: string;
   geolocation: string;
-  blockWebrtc: boolean;
+  blockVoiceCall: boolean;
 }
 
 interface EffectiveIsolation {
@@ -69,7 +127,7 @@ interface EffectiveIsolation {
   geolocation: string;
   latitude: number | null;
   longitude: number | null;
-  blockWebrtc: boolean;
+  blockVoiceCall: boolean;
   microphone: string;
   camera: string;
   source: string;
@@ -108,6 +166,11 @@ interface Snapshot {
   profiles: VpnProfileMeta[];
   selectedProfileId: string | null;
   route: RoutePref;
+  /** Turning no-VPN mode off restores a remembered previous route. */
+  canRestorePreviousRoute?: boolean;
+  /** Turning it off instead connects the selected VPN profile
+   *  (no previous route remembered) — worded differently. */
+  noVpnOffConnectsVpnProfile?: boolean;
   phase: "off" | "connecting" | "connected" | "failed";
   publicIp: string | null;
   directIp: string | null;
@@ -122,6 +185,9 @@ interface Snapshot {
   zoom: number;
   checkUpdates: boolean;
   closeToTray: boolean;
+  /** A tray icon actually exists; absent on old backends. When
+   *  false, closing quits instead of hiding (never invisible). */
+  trayAvailable?: boolean;
   hotkey: string;
   lockEnabled: boolean;
   autoLockMinutes: number;
@@ -137,7 +203,6 @@ interface Snapshot {
   downloadDir: string | null;
   notificationsEnabled: boolean;
   notificationSound: boolean;
-  autoApprove: boolean;
   sidebarOpen: boolean;
   /** Agent radar snapshot: map accountId -> status, or a list of
    *  { accountId/account_id/id, status }. Either naming accepted. */
@@ -148,7 +213,48 @@ interface Snapshot {
   activity?: unknown;
   activityLog?: unknown;
   activity_log?: unknown;
+  folders?: AccountFolder[];
+  projects?: Project[];
+  /** In-flight new-side-chat capture (backend poll task), if any. */
+  newChatTracking?: NewChatTracking | null;
+  /** Auto-approve cards waiting in the decision inbox. */
+  pendingAutoApprove?: PendingAutoApproveCard[];
+  /** Auto-approve click log, oldest first. */
+  autoApproveLog?: AutoApproveLogEntry[];
 }
+
+/** Auto-invite (desktop backend, src-tauri/src/autoinvite.rs):
+ *  send the exact app-made room setup text into each listed
+ *  account's own main chat. One result per target, in input
+ *  order; `ok` only when the page verified the send. `code` is
+ *  the machine label to localize ("sent", "has-draft",
+ *  "account-sleeping", "route-blocked", "no-composer", "busy",
+ *  "not-verified", …); `message` is English fallback prose and
+ *  never contains invite material. Sleeping accounts are never
+ *  woken, drafts never overwritten, and a "not-verified" result
+ *  must not be auto-retried (it may already have sent). */
+export interface AutoInviteTarget {
+  accountId: string;
+  /** Exact setupInstruction(...) text made for this account. */
+  text: string;
+}
+export interface AutoInviteResult {
+  accountId: string;
+  ok: boolean;
+  code: string;
+  message: string;
+}
+export function autoInviteToAccounts(
+  targets: AutoInviteTarget[],
+): Promise<AutoInviteResult[]> {
+  return invoke<AutoInviteResult[]>("auto_invite_to_accounts", { targets });
+}
+declare global {
+  interface Window {
+    museDeckAutoInvite: typeof autoInviteToAccounts;
+  }
+}
+window.museDeckAutoInvite = autoInviteToAccounts;
 
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
 
@@ -158,6 +264,16 @@ let connectingSince: number | null = null;
 let connectingTimer: number | undefined;
 let manualType = "socks5";
 let toastTimer: number | undefined;
+/** No-VPN toggle: one action at a time, and a rapid double-click
+ *  (or a label click that also fires the button) counts once.
+ *  The switch itself is never flipped optimistically — its state
+ *  is derived from the snapshot route in render(). */
+let noVpnBusy = false;
+/** Last toggle action actually taken, for same-direction
+ *  double-fire dedupe only: an intentional opposite flip right
+ *  after (e.g. escaping a connecting restored route) must never
+ *  be swallowed by the debounce window. */
+let lastNoVpnAction: { enabled: boolean; at: number } | null = null;
 
 // ------------------------------------------------- profile hub state
 // Ultra-compact account column (single density — there is no
@@ -166,7 +282,7 @@ let toastTimer: number | undefined;
 // command when it exists; localStorage is the fallback store. No
 // token/quota numbers are ever shown — session + agent status only.
 
-type PanelId = "accounts" | "route" | "privacy" | "settings" | "room";
+type PanelId = "accounts" | "projects" | "route" | "privacy" | "settings" | "room";
 type AccountFilter = "all" | "on" | "sleeping" | "pinned";
 type AccountSort = "name" | "recent" | "pinned";
 type AgentStatusKind = "working" | "done" | "stuck" | "waiting-approval";
@@ -235,6 +351,11 @@ function avatarColor(account: Account): string {
 }
 
 let activePanel: PanelId = "accounts";
+/** Only Room is a full page. Projects is a sidebar like
+ *  Accounts (wider, 340px) so the Muse stays visible. */
+function isFullPagePanel(panel: PanelId): boolean {
+  return panel === "room";
+}
 /** Route country code shown on every account row (e.g. "SG"),
  *  derived from the effective isolation timezone/language. */
 let currentCountryCode = "";
@@ -370,26 +491,124 @@ function agentStatusLabel(kind: AgentStatusKind): string {
         : t("agentWaitingApproval");
 }
 
-/** Accounts that need the user: waiting for approval, or possibly
- *  stuck (a guess). The inbox only navigates — it never approves. */
+/** Accounts that need the user: waiting for approval only. A
+ *  quiet page is usually a long task, not a decision — putting
+ *  it here false-alarmed (Dre 2026-12-24). The inbox only
+ *  navigates — it never approves. */
 function decisionAccounts(snap: Snapshot): Array<{ account: Account; info: AgentStatusInfo }> {
   const out: Array<{ account: Account; info: AgentStatusInfo }> = [];
   for (const account of snap.accounts) {
     const info = agentStatusFor(snap, account);
-    if (info && (info.kind === "waiting-approval" || info.kind === "stuck")) {
+    if (info && info.kind === "waiting-approval") {
       out.push({ account, info });
     }
   }
-  // Waiting-for-approval first, then oldest first.
-  out.sort((a, b) => {
-    const rank = (k: AgentStatusKind) => (k === "waiting-approval" ? 0 : 1);
-    return (
-      rank(a.info.kind) - rank(b.info.kind) ||
-      (a.info.since ?? 0) - (b.info.since ?? 0) ||
-      a.account.name.localeCompare(b.account.name)
-    );
-  });
+  // Oldest wait first.
+  out.sort((a, b) =>
+    (a.info.since ?? 0) - (b.info.since ?? 0) ||
+    a.account.name.localeCompare(b.account.name));
   return out;
+}
+
+// ------------------------------------------------- auto-approve
+// Per-account, ON by default in approve-ALL mode (DWYOR): every
+// recognised card clicks, including payment/checkout, delete,
+// and Always allow. The backend decides and clicks; the shell
+// shows the on/off state, the opt-out, pending leftovers, and
+// the click log. No trust list is needed in ALL mode.
+
+function autoApproveOf(account: Account): AutoApproveConfig {
+  if (!account.autoApprove) {
+    return {
+      enabled: true,
+      approveAll: true,
+      warned: false,
+      trustedSites: [],
+      trustedCategories: [],
+      trustedChats: [],
+    };
+  }
+  // Old snapshots without the field are ALL mode, like the
+  // backend's serde default.
+  return {
+    ...account.autoApprove,
+    approveAll: account.autoApprove.approveAll ?? true,
+  };
+}
+
+function categoryLabel(category: string | null | undefined): string {
+  switch (category) {
+    case "open-site": return t("catOpenSite");
+    case "send-email": return t("catSendEmail");
+    case "send-message": return t("catSendMessage");
+    case "post": return t("catPost");
+    case "download": return t("catDownload");
+    case "upload": return t("catUpload");
+    case "connector": return t("catConnector");
+    case "connector-read": return t("catConnectorRead");
+    case "device": return t("catDevice");
+    default: return category ?? "";
+  }
+}
+
+function pendingCards(snap: Snapshot): PendingAutoApproveCard[] {
+  return snap.pendingAutoApprove ?? [];
+}
+
+/** Badge count: pending auto-approve cards plus decision
+ *  accounts not already represented by a pending card. */
+function decisionBadgeCount(snap: Snapshot): number {
+  const pending = pendingCards(snap);
+  const covered = new Set(pending.map((card) => card.accountId));
+  const rest = decisionAccounts(snap).filter(
+    (d) => !covered.has(d.account.id),
+  ).length;
+  return pending.length + rest;
+}
+
+async function setAutoApprove(account: Account, enabled: boolean) {
+  const config = autoApproveOf(account);
+  if (enabled && !config.warned) {
+    // First enable: honest warning before anything can click.
+    showModal({
+      title: t("autoApproveWarningTitle", { name: account.name }),
+      bodyHtml: t("autoApproveWarningBody")
+        .split("\n\n")
+        .map((para) => `<p>${escapeHtml(para)}</p>`)
+        .join(""),
+      okLabel: t("autoApproveWarningConfirm"),
+      cancelLabel: t("cancel"),
+      onOk: async () => {
+        await invoke("set_auto_approve", {
+          accountId: account.id,
+          enabled: true,
+          acknowledgeWarning: true,
+        });
+        toast(t("autoApproveEnabled", { name: account.name }));
+      },
+    });
+    return;
+  }
+  await invoke("set_auto_approve", {
+    accountId: account.id,
+    enabled,
+    acknowledgeWarning: false,
+  });
+  toast(
+    enabled
+      ? t("autoApproveEnabled", { name: account.name })
+      : t("autoApproveDisabled", { name: account.name }),
+  );
+}
+
+async function trustAutoApprove(
+  accountId: string,
+  kind: string,
+  value: string,
+  label: string,
+) {
+  await invoke("trust_auto_approve", { accountId, kind, value });
+  toast(t("trustSaved", { value: label }));
 }
 
 // Activity log: small local ring buffer (names + event kinds only,
@@ -462,9 +681,7 @@ function backendActivity(snap: Snapshot): ActivityEntry[] {
                       ? "activityUpdateFound"
                       : obj.kind === "download-done"
                         ? "activityDownloadDone"
-                        : obj.kind === "auto-approved"
-                          ? "activityAutoApproved"
-                          : null;
+                        : null;
       if (key) {
         out.push({ at, key, vars: { name, detail } });
         continue;
@@ -476,17 +693,62 @@ function backendActivity(snap: Snapshot): ActivityEntry[] {
   return out;
 }
 
+/** Backend warnings through the plain gate, deduped: two stored
+ *  files failing the same way are one plain warning, and the
+ *  status-strip count must match the list actually shown. The
+ *  keychain warning stays filtered here (its own banner covers
+ *  it), on the raw text, before gating. */
+function plainWarnings(snap: Snapshot): string[] {
+  return [...new Set(snap.warnings
+    .filter((w) => !w.includes("keychain"))
+    .map((w) => plainBackendText(w))
+    .filter(Boolean))];
+}
+
 function toast(text: string) {
   const el = $("toast");
   // Never stack the same message the route panel already shows.
-  if (snapshot?.message && text === snapshot.message) return;
-  el.textContent = text;
+  // Compare gated-to-gated: the panel shows plainBackendText(
+  // snap.message), and backend toast events / fail() arrive
+  // through the same gate, so one backend error dedupes however
+  // it reaches us. Comparing against the raw snapshot text let
+  // the identical plain sentence stack on top of itself.
+  if (snapshot?.message && text === plainBackendText(snapshot.message)) return;
+  $("toast-text").textContent = text;
+  $("toast-undo").classList.add("hidden");
+  el.classList.remove("has-undo");
   el.classList.remove("hidden");
   window.clearTimeout(toastTimer);
   // Long messages stay long enough to read; a repeat of the same
   // toast restarts the clock instead of expiring immediately.
   const duration = Math.min(9000, 3400 + text.length * 35);
   toastTimer = window.setTimeout(() => el.classList.add("hidden"), duration);
+}
+
+/** Toast with an Undo button (delete/move). The button is the
+ *  only clickable part; it stays inside the account column so
+ *  the native account webview never covers it. */
+function toastUndo(text: string, onUndo: () => Promise<void>) {
+  const el = $("toast");
+  $("toast-text").textContent = text;
+  const button = $<HTMLButtonElement>("toast-undo");
+  button.textContent = t("undo");
+  button.disabled = false;
+  button.classList.remove("hidden");
+  el.classList.add("has-undo");
+  el.classList.remove("hidden");
+  window.clearTimeout(toastTimer);
+  toastTimer = window.setTimeout(() => el.classList.add("hidden"), 9000);
+  button.onclick = async () => {
+    if (button.disabled) return;
+    button.disabled = true;
+    window.clearTimeout(toastTimer);
+    try {
+      await onUndo();
+    } catch (error) {
+      toast(t("undoFailed", { error: plainErrorText(error) }));
+    }
+  };
 }
 
 /**
@@ -499,9 +761,11 @@ function toast(text: string) {
 function syncOverlayInert() {
   const overlayOpen =
     modalOpen ||
+    announcementOpen ||
     sheetAccountId !== null ||
     inboxOpen ||
     tourIndex >= 0 ||
+    !$("find-bar").classList.contains("hidden") ||
     !$("language-picker").classList.contains("hidden") ||
     !$("lock-screen").classList.contains("hidden");
   const app = $("app") as HTMLElement & { inert?: boolean };
@@ -513,6 +777,7 @@ function syncOverlayInert() {
 function overlayBlockingShortcuts(): boolean {
   return (
     modalOpen ||
+    announcementOpen ||
     sheetAccountId !== null ||
     inboxOpen ||
     tourIndex >= 0 ||
@@ -521,8 +786,12 @@ function overlayBlockingShortcuts(): boolean {
   );
 }
 
+/** Every backend error reaches the user through here (or the
+ *  modal / lock equivalents): plainErrorText maps the English
+ *  backend sentence to a plain one in the UI language and drops
+ *  raw technical detail ({e} OS/reqwest text) from the toast. */
 function fail(error: unknown) {
-  toast(typeof error === "string" ? error : t("somethingWrong"));
+  toast(plainErrorText(error));
 }
 
 /**
@@ -564,6 +833,15 @@ interface ModalOptions {
 }
 
 let modalOpen = false;
+
+// Announcement board (v0.5.3, announcement.ts): forced on every
+// launch, no persisted seen flag — closing hides it only for this
+// session and the rail megaphone reopens it.
+let announcementOpen = false;
+let announcementRenderedLang: UiLanguage | null = null;
+let pendingAnnouncementAfterTour = false;
+let pendingWhatsNewTour = false;
+let announcementToastAfterClose = false;
 
 /**
  * Clamp the modal to the *measured* viewport in JS. CSS vh/dvh units
@@ -616,14 +894,16 @@ function sidebarVisible(): boolean {
  * closing a modal opened from the drawer cannot resurrect the page
  * over the still-open drawer.
  */
+document.addEventListener("musedeck-findbar", () => syncNativeViewsHidden());
 function syncNativeViewsHidden() {
   const hidden =
     modalOpen ||
+    announcementOpen ||
     sheetAccountId !== null ||
     inboxOpen ||
     tourIndex >= 0 ||
     !$("language-picker").classList.contains("hidden") ||
-    activePanel === "room" ||
+    isFullPagePanel(activePanel) ||
     (isNarrowWindow() && drawerOpen);
   if (hidden === lastNativeHidden) return;
   lastNativeHidden = hidden;
@@ -640,13 +920,14 @@ function syncDrawer() {
   const app = $("app");
   const narrow = isNarrowWindow();
   app.classList.toggle("sidebar-collapsed", !narrow && !sidebarOpenPref);
-  app.classList.toggle("drawer-open", narrow && drawerOpen && activePanel !== "room");
+  app.classList.toggle("drawer-open", narrow && drawerOpen && !isFullPagePanel(activePanel));
   app.classList.toggle("room-open", activePanel === "room");
-  $("drawer-scrim").classList.toggle("hidden", !(narrow && drawerOpen && activePanel !== "room"));
+  app.classList.toggle("projects-open", activePanel === "projects");
+  $("drawer-scrim").classList.toggle("hidden", !(narrow && drawerOpen && !isFullPagePanel(activePanel)));
   const toggle = $<HTMLButtonElement>("drawer-toggle");
   toggle.setAttribute("aria-expanded", String(sidebarVisible()));
   const sidebar = $("sidebar") as HTMLElement & { inert?: boolean };
-  const visible = sidebarVisible() && activePanel !== "room";
+  const visible = sidebarVisible() && !isFullPagePanel(activePanel);
   sidebar.inert = !visible;
   if (visible) sidebar.removeAttribute("inert");
   else sidebar.setAttribute("inert", "");
@@ -677,9 +958,9 @@ function persistSidebarPref() {
 
 function toggleSidebar() {
   closeAccountSheet();
-  // The room page replaces the column; ☰ from there goes back to
+  // A full page replaces the column; ☰ from there goes back to
   // the accounts column instead of toggling a hidden sidebar.
-  if (activePanel === "room") { showPanel("accounts"); return; }
+  if (isFullPagePanel(activePanel)) { showPanel("accounts"); return; }
   if (isNarrowWindow()) {
     drawerOpen = !drawerOpen;
     syncDrawer();
@@ -693,12 +974,12 @@ function toggleSidebar() {
 }
 
 /** Switch panels (rail icons). Accounts/route/privacy/settings
- *  live in the 200px column; Room & broadcast is a full page in
- *  the main pane, so it hides the column + native account view. */
+ *  live in the 200px column; Projects is a wider 340px sidebar
+ *  with the chat still visible; Room is the only full page. */
 function setPanel(panel: PanelId) {
   activePanel = panel;
-  if (panel === "room") drawerOpen = false;
-  for (const id of ["accounts", "route", "privacy", "settings", "room"] as PanelId[]) {
+  if (isFullPagePanel(panel)) drawerOpen = false;
+  for (const id of ["accounts", "projects", "route", "privacy", "settings", "room"] as PanelId[]) {
     $(`panel-${id}`).classList.toggle("hidden", id !== panel);
   }
   syncDrawer();
@@ -710,6 +991,7 @@ function setPanel(panel: PanelId) {
   // The virtual list measures its viewport; re-window after the
   // panel (and its height) becomes visible again.
   if (panel === "accounts") renderAccountWindow();
+  if (panel === "projects" && snapshot) renderProjectsPage(snapshot);
 }
 
 /** Make the column visible without toggling it shut: rail icons,
@@ -731,7 +1013,7 @@ function ensureColumnVisible() {
 
 function showPanel(panel: PanelId) {
   setPanel(panel);
-  if (panel !== "room") ensureColumnVisible();
+  if (!isFullPagePanel(panel)) ensureColumnVisible();
 }
 
 function wireRail() {
@@ -740,7 +1022,7 @@ function wireRail() {
       const panel = button.dataset.panel as PanelId;
       // Clicking the active panel's icon collapses the column
       // (wide) / closes the drawer (narrow), like the ☰ button.
-      if (panel === "room" && activePanel === "room") {
+      if (isFullPagePanel(panel) && panel === activePanel) {
         showPanel("accounts");
         return;
       }
@@ -770,7 +1052,7 @@ function wireDrawer() {
   $("drawer-scrim").addEventListener("click", () => closeDrawer(true));
   document.addEventListener("keydown", (event) => {
     if (event.key !== "Escape" || overlayBlockingShortcuts()) return;
-    if (activePanel === "room") { showPanel("accounts"); return; }
+    if (isFullPagePanel(activePanel)) { showPanel("accounts"); return; }
     if (isNarrowWindow() && drawerOpen) closeDrawer(true);
   });
   window.addEventListener("resize", () => {
@@ -982,7 +1264,7 @@ function showModal(options: ModalOptions) {
       if (generation !== modalGeneration) return;
       // Show the error inside the modal (visible, copyable) instead of
       // only a toast that the native account view could cover.
-      const text = typeof error === "string" ? error : t("somethingWrong");
+      const text = plainErrorText(error);
       let errorEl = document.getElementById("modal-error");
       if (!errorEl) {
         errorEl = document.createElement("p");
@@ -1118,7 +1400,7 @@ function renderStatusStrip(snap: Snapshot) {
           : "—",
       })
     : t("statusNoDownload");
-  const warnings = snap.warnings.filter((w) => !w.includes("keychain"));
+  const warnings = plainWarnings(snap);
   $("status-warnings-wrap").classList.toggle("hidden", warnings.length === 0);
   $("status-warnings").textContent = t("statusWarnings", { n: warnings.length });
 }
@@ -1138,6 +1420,12 @@ function render(snap: Snapshot, force = false) {
     staticI18nApplied = true;
     applyStaticI18n();
   }
+  // Board copy follows the app language even if it changes while
+  // the board is open; re-render only on an actual language flip
+  // so snapshot renders never reset the board's scroll position.
+  if (announcementOpen && announcementRenderedLang !== lang) {
+    renderAnnouncementContent();
+  }
   const langSelect = $<HTMLSelectElement>("set-ui-language");
   if (force || document.activeElement !== langSelect) langSelect.value = lang;
   applyTheme(snap.theme);
@@ -1156,6 +1444,22 @@ function render(snap: Snapshot, force = false) {
 
   const vpnDesired = snap.route.kind === "vpn";
   vpnSwitch.setAttribute("aria-checked", String(vpnDesired && snap.phase !== "failed"));
+
+  // No VPN/proxy mode (Accounts panel): derived from the snapshot
+  // route alone, so a route changed in the Internet route panel,
+  // by hotkey, or by backup import flips this switch too. Direct
+  // on a fresh install therefore shows as on, honestly.
+  const noVpnOn = snap.route.kind === "direct";
+  const noVpnSwitch = $<HTMLButtonElement>("no-vpn-switch");
+  noVpnSwitch.setAttribute("aria-checked", String(noVpnOn));
+  noVpnSwitch.disabled = snap.locked || noVpnBusy;
+  $("no-vpn-sub").textContent = !noVpnOn
+    ? t("noVpnSub")
+    : snap.canRestorePreviousRoute
+      ? t("noVpnSubOn")
+      : snap.noVpnOffConnectsVpnProfile
+        ? t("noVpnSubOnVpnFallback")
+        : t("noVpnSubOnNoRestore");
 
   banner.classList.add("hidden");
   banner.classList.remove("fail");
@@ -1180,7 +1484,10 @@ function render(snap: Snapshot, force = false) {
     connectingSince !== null &&
     Date.now() - connectingSince > 45000;
   message.classList.remove("fail");
-  message.textContent = snap.message ?? "";
+  // Backend message through the plain gate (English + raw detail
+  // never reach the panel); the raw text only drives the
+  // "Reconnecting" status check below.
+  message.textContent = snap.message ? plainBackendText(snap.message) : "";
 
   if (snap.phase === "off") {
     dot.className = "dot dot-off";
@@ -1292,8 +1599,7 @@ function render(snap: Snapshot, force = false) {
   ipChip.className = `ip-chip ip-chip-${snap.phase}`;
   renderStatusStrip(snap);
   $("crypto-warning").classList.toggle("hidden", snap.encryptionAvailable);
-  $("warnings").innerHTML = snap.warnings
-    .filter((w) => !w.includes("keychain"))
+  $("warnings").innerHTML = plainWarnings(snap)
     .map((w) => `<p class="note note-warn">${escapeHtml(w)}</p>`)
     .join("");
 
@@ -1317,7 +1623,7 @@ function render(snap: Snapshot, force = false) {
   for (const profile of snap.profiles) {
     const option = document.createElement("option");
     option.value = profile.id;
-    option.textContent = `${profile.name} · ${providerById(profile.provider).name}${profile.needsReimport ? t("needsReimportSuffix") : ""}`;
+    option.textContent = `${profile.name} · ${providerName(providerById(profile.provider), uiLanguage())}${profile.needsReimport ? t("needsReimportSuffix") : ""}`;
     option.selected = profile.id === snap.selectedProfileId;
     select.appendChild(option);
   }
@@ -1379,6 +1685,7 @@ function render(snap: Snapshot, force = false) {
   // Accounts: ultra-compact column (search/filter/sort, bulk
   // sleep/wake, virtual list, radar, activity log).
   renderAccountHub(snap);
+  renderProjectsPage(snap);
 
   const active = snap.accounts.find((a) => a.id === snap.activeAccountId);
   // "Preparing…" forever is a lie when there is nothing to prepare:
@@ -1413,8 +1720,8 @@ function render(snap: Snapshot, force = false) {
   setSelect("iso-lang-mode", iso.languageMode);
   setSelect("iso-lang-custom", iso.customLanguage);
   setSelect("iso-geo", iso.geolocation);
-  const webrtc = $<HTMLInputElement>("iso-webrtc");
-  if (force || document.activeElement !== webrtc) webrtc.checked = iso.blockWebrtc;
+  const voiceBlock = $<HTMLInputElement>("iso-voice-block");
+  if (force || document.activeElement !== voiceBlock) voiceBlock.checked = iso.blockVoiceCall;
   $("iso-tz-custom").classList.toggle("hidden", iso.timezoneMode !== "custom");
   $("iso-lang-custom").classList.toggle("hidden", iso.languageMode !== "custom");
   const effTz = eff.timezone ?? t("systemTimezone");
@@ -1424,7 +1731,7 @@ function render(snap: Snapshot, force = false) {
     tz: effTz,
     lang: effLang,
     geo: eff.geolocation,
-    webrtc: eff.blockWebrtc ? t("webrtcBlockedSuffix") : "",
+    webrtc: eff.blockVoiceCall ? t("voiceCallBlockedSuffix") : t("voiceTcpSuffix"),
     source: eff.source,
   });
   renderMediaPermissions(snap);
@@ -1437,6 +1744,13 @@ function render(snap: Snapshot, force = false) {
   };
   setChecked("set-check-updates", snap.checkUpdates);
   setChecked("set-close-tray", snap.closeToTray);
+  // Honest tray state: with no tray icon the toggle cannot
+  // hide the window (closing quits), so say that instead of
+  // promising keep-alive. Unknown (old backend) shows the
+  // normal keep-alive note.
+  const trayUnavailable = snap.trayAvailable === false;
+  $("close-tray-note").classList.toggle("hidden", trayUnavailable);
+  $("close-tray-unavailable").classList.toggle("hidden", !trayUnavailable);
   setSelect("set-hotkey", snap.hotkey);
   setSelect("set-auto-lock", String(snap.autoLockMinutes));
   document
@@ -1475,11 +1789,12 @@ function render(snap: Snapshot, force = false) {
 
   renderAltProfiles(snap);
   $("download-dir-note").textContent = snap.downloadDir ?? t("downloadFolderDefault");
-  sidebarOpenPref = snap.sidebarOpen;
+  // Tour forces the sidebar open locally; a snapshot must not
+  // slam it shut mid-tour (spotlight would point at nothing).
+  if (tourIndex < 0) sidebarOpenPref = snap.sidebarOpen;
   syncDrawer();
   setChecked("set-notifications", snap.notificationsEnabled);
   setChecked("set-notification-sound", snap.notificationSound);
-  setChecked("set-auto-approve", snap.autoApprove);
   const startupNote = $("startup-error-note");
   if (snap.startupErrorFile) {
     startupNote.textContent = t("startupErrorNote", { file: snap.startupErrorFile });
@@ -1521,6 +1836,32 @@ async function setRoute(pref: RoutePref) {
   }
 }
 
+/** Flip no-VPN mode through the backend, which owns the previous
+ *  route memory. Turning it on via this switch is confirmed by
+ *  the caller first (the VPN switch, Use Direct, and the hotkey
+ *  remain separate explicit paths to Direct); turning it off
+ *  restores that route, connects the selected VPN profile when
+ *  none is remembered, or honestly reports that there is
+ *  nothing to restore and stays Direct. */
+async function setNoVpnMode(enabled: boolean) {
+  if (noVpnBusy) return;
+  noVpnBusy = true;
+  if (snapshot) render(snapshot);
+  try {
+    const result = await invoke<{ snapshot: Snapshot; nothingToRestore: boolean }>(
+      "set_no_vpn_mode",
+      { enabled },
+    );
+    render(result.snapshot);
+    if (result.nothingToRestore) toast(t("noVpnNothingToRestore"));
+  } catch (error) {
+    fail(error);
+  } finally {
+    noVpnBusy = false;
+    if (snapshot) render(snapshot);
+  }
+}
+
 function providerGuideHtml(providerId: string): string {
   const provider = providerById(providerId);
   const badge =
@@ -1539,7 +1880,7 @@ function providerGuideHtml(providerId: string): string {
     uiLanguage() === "id" && provider.noteId ? provider.noteId : provider.note;
   const note = noteText ? `<p class="provider-note">${escapeHtml(noteText)}</p>` : "";
   const link = provider.guideUrl
-    ? `<p><a href="#" id="provider-guide-link">${t("openOfficialGuide", { name: escapeHtml(provider.name) })}</a></p>`
+    ? `<p><a href="#" id="provider-guide-link">${t("openOfficialGuide", { name: escapeHtml(providerName(provider, uiLanguage())) })}</a></p>`
     : "";
   // The step-by-step guide lives in a closed <details>: it is long, and
   // it must never decide the modal's height or push the footer buttons
@@ -1555,7 +1896,7 @@ function providerGuideHtml(providerId: string): string {
 function showImportFlow(target?: VpnProfileMeta) {
   const options = PROVIDERS.map(
     (p) =>
-      `<option value="${p.id}"${target && p.id === target.provider ? " selected" : ""}>${escapeHtml(p.name)}${p.status === "wireguard" ? "" : t("notSupportedYetSuffix")}</option>`,
+      `<option value="${p.id}"${target && p.id === target.provider ? " selected" : ""}>${escapeHtml(providerName(p, uiLanguage()))}${p.status === "wireguard" ? "" : t("notSupportedYetSuffix")}</option>`,
   ).join("");
   showModal({
     title: target ? t("reimportTitle", { name: target.name }) : t("importProfileTitle"),
@@ -1579,12 +1920,12 @@ function showImportFlow(target?: VpnProfileMeta) {
       const providerId = $<HTMLSelectElement>("import-provider").value;
       const provider = providerById(providerId);
       if (provider.status !== "wireguard") {
-        toast(t("cannotImportYet", { name: provider.name }));
+        toast(t("cannotImportYet", { name: providerName(provider, uiLanguage()) }));
         return false;
       }
       const name =
         $<HTMLInputElement>("import-name").value.trim() ||
-        t("profileSuffix", { name: provider.name });
+        t("profileSuffix", { name: providerName(provider, uiLanguage()) });
       const pasted = $<HTMLTextAreaElement>("import-paste").value.trim();
       if (pasted) {
         await invoke("import_profile_text", {
@@ -1651,11 +1992,13 @@ function showDiagnostics() {
     `Profiles needing re-import: ${snap?.profiles.filter((p) => p.needsReimport).length ?? 0}`,
     `Manual password needs re-entry: ${snap?.manualPasswordNeedsReentry ? "yes" : "no"}`,
     `Shell viewport: ${window.innerWidth}x${window.innerHeight} @${window.devicePixelRatio}x`,
-    `Isolation: tz=${snap?.effectiveIsolation.timezone ?? "system"} lang=${snap?.effectiveIsolation.language ?? "system"} geo=${snap?.effectiveIsolation.geolocation ?? "?"} webrtcBlocked=${snap?.effectiveIsolation.blockWebrtc ?? "?"} (${snap?.effectiveIsolation.source ?? "?"})`,
+    `Isolation: tz=${snap?.effectiveIsolation.timezone ?? "system"} lang=${snap?.effectiveIsolation.language ?? "system"} geo=${snap?.effectiveIsolation.geolocation ?? "?"} voiceCallBlocked=${snap?.effectiveIsolation.blockVoiceCall ?? "?"} (${snap?.effectiveIsolation.source ?? "?"})`,
     `Zoom: ${snap ? Math.round(snap.zoom * 100) : "?"}%`,
     `Public IP shown: ${snap?.publicIp ?? "unknown"}`,
-    `Last message: ${snap?.message ?? "none"}`,
-    ...(snap?.warnings.map((w) => `Warning: ${w}`) ?? []),
+    // Diagnostics claim "safe to share": gated text only, never
+    // a raw backend message/warning with a host or path in it.
+    `Last message: ${snap?.message ? plainBackendText(snap.message) : "none"}`,
+    ...(snap ? plainWarnings(snap).map((w) => `Warning: ${w}`) : []),
   ];
   showModal({
     title: t("diagnostics"),
@@ -1664,8 +2007,11 @@ function showDiagnostics() {
       <pre id="diagnostics-text" class="diagnostics">${escapeHtml(lines.join("\n"))}</pre>`,
     okLabel: t("copyDiagnostics"),
     onOk: async () => {
-      await navigator.clipboard.writeText(lines.join("\n"));
-      toast(t("diagnosticsCopied"));
+      const copied = await copyTextToClipboard(lines.join("\n"));
+      toast(t(copied ? "diagnosticsCopied" : "diagnosticsCopyFailed"));
+      // Keep the modal open on failure so the text stays visible
+      // for a manual copy instead of vanishing with a false toast.
+      return copied ? undefined : false;
     },
   });
 }
@@ -1802,10 +2148,10 @@ function showEmailModal(account: Account) {
 function rowHeightPx(): number {
   const root =
     Number.parseFloat(getComputedStyle(document.documentElement).fontSize) || 16;
-  // Single ultra-compact density: 34px rows at the default 16px
+  // Two text lines (name + usage) need 42px at the default 16px
   // root; rem-based so large system text grows rows instead of
-  // clipping them (CSS height is max(34px, 2.125rem)).
-  return Math.max(34, Math.round(2.125 * root));
+  // clipping/overlapping them (CSS max(42px, 2.625rem) matches).
+  return Math.max(42, Math.round(2.625 * root));
 }
 
 function filteredAccounts(snap: Snapshot): Account[] {
@@ -1817,7 +2163,8 @@ function filteredAccounts(snap: Snapshot): Account[] {
     if (
       query &&
       !account.name.toLowerCase().includes(query) &&
-      !(account.email ?? "").toLowerCase().includes(query)
+      !(account.email ?? "").toLowerCase().includes(query) &&
+      !(folderNameOf(snap, account) ?? "").toLowerCase().includes(query)
     ) {
       return false;
     }
@@ -1949,12 +2296,25 @@ async function runBulkSleeping(
 
 async function bulkSetSleeping(sleeping: boolean) {
   if (bulkBusy || !snapshot) return;
-  const targets = filteredAccounts(snapshot).filter(
+  let targets = filteredAccounts(snapshot).filter(
     (account) => account.sleeping !== sleeping,
   );
+  if (sleeping) {
+    // Never bulk-sleep an agent that is working or waiting on
+    // approval (room standby): that kills its turn silently.
+    const busy = targets.filter((account) => {
+      const kind = agentStatusFor(snapshot!, account)?.kind;
+      return kind === "working" || kind === "waiting-approval" ||
+        kind === "stuck";
+    });
+    if (busy.length > 0) {
+      targets = targets.filter((a) => !busy.includes(a));
+      toast(t("bulkSleepSkippedBusy", { n: busy.length }));
+    }
+  }
   if (targets.length === 0) return;
   // Waking many accounts at once loads many pages into RAM; make
-  // that a deliberate choice. Sleeping is always safe to bulk-do.
+  // that a deliberate choice.
   if (!sleeping && targets.length > 5) {
     showModal({
       title: t("bulkWakeConfirmTitle", { n: targets.length }),
@@ -2028,7 +2388,12 @@ function renderAccountHub(snap: Snapshot) {
     ? t("shownCount", { shown: list.length, total: snap.accounts.length })
     : "";
   shown.classList.toggle("hidden", !isFiltered);
-  $("account-empty").classList.toggle("hidden", list.length > 0);
+  $("account-summary").classList.toggle("hidden", isFiltered);
+  const orgRowsNow = buildOrgRows(snap);
+  const hasOrgContent = orgRowsNow.some(
+    (row) => row.kind === "account" || row.kind === "folder",
+  );
+  $("account-empty").classList.toggle("hidden", hasOrgContent);
   const sleepTargets = list.filter((a) => !a.sleeping).length;
   const wakeTargets = list.filter((a) => a.sleeping).length;
   $<HTMLButtonElement>("bulk-sleep").disabled = bulkBusy || sleepTargets === 0;
@@ -2042,27 +2407,33 @@ function renderAccountHub(snap: Snapshot) {
     accountFilter,
     accountSort,
     bulkBusy,
+    organizeBusy,
+    foldersOf(snap),
     snap.accounts.map((a) => {
       const info = agentStatusFor(snap, a);
       return [
         a.id, a.name, a.sleeping, a.sessionStatus, a.lastActiveAt,
-        a.email, isPinned(a), info?.kind ?? "", info?.since ?? 0,
+        a.email, a.folderId ?? "", isPinned(a), info?.kind ?? "", info?.since ?? 0,
+        a.weeklyUsedPct ?? null, a.additionalMillions ?? null,
       ];
     }),
   ]);
-  if (sig !== lastHubSig) {
+  // Never rebuild the rows mid-drag: replacing the drop target
+  // node kills the drag (radar snapshots arrive while
+  // dragging). The deferred render runs on release.
+  if (sig !== lastHubSig && !dragPayload) {
     lastHubSig = sig;
     renderAccountWindow();
   }
 
-  // Decision inbox bell.
-  const decisions = decisionAccounts(snap);
+  // Decision inbox bell (pending auto-approve cards included).
+  const decisionCount = decisionBadgeCount(snap);
   const badge = $("bell-badge");
-  badge.textContent = String(decisions.length);
-  badge.classList.toggle("hidden", decisions.length === 0);
+  badge.textContent = String(decisionCount);
+  badge.classList.toggle("hidden", decisionCount === 0);
   const bellLabel =
-    decisions.length > 0
-      ? t("decisionBellCount", { n: decisions.length })
+    decisionCount > 0
+      ? t("decisionBellCount", { n: decisionCount })
       : t("decisionInbox");
   $("decision-bell").setAttribute("aria-label", bellLabel);
   $("decision-bell").title = bellLabel;
@@ -2071,48 +2442,93 @@ function renderAccountHub(snap: Snapshot) {
   renderActivityLog();
 }
 
-/** Render only the visible slice of the filtered list (+ buffer). */
+/** Render only the visible slice of the organize rows (+ buffer).
+ *  Folder/project/chat rows share the account row height, so one
+ *  virtual window covers the whole grouped list. */
 function renderAccountWindow() {
   const snap = snapshot;
   if (!snap) return;
-  const list = filteredAccounts(snap);
+  const rows = buildOrgRows(snap);
   const viewport = $("account-viewport");
   const spacer = $("account-spacer");
   const ul = $("account-list");
   const rowHeight = rowHeightPx();
-  const totalHeight = list.length * rowHeight;
+  const totalHeight = rows.length * rowHeight;
   spacer.style.height = `${totalHeight}px`;
-  // The viewport flexes to the column height (accounts panel is a
-  // flex column); no fixed cap, so taller windows show more rows.
-  viewport.classList.toggle("hidden", list.length === 0);
-  if (list.length === 0) {
+  viewport.classList.toggle("hidden", rows.length === 0);
+  if (rows.length === 0) {
     ul.innerHTML = "";
     delete ul.dataset.windowKey;
-    renderAzRail(list);
+    renderAzRail([]);
     return;
   }
-  // Clamp after filtering shrank the list under a deep scroll.
   const maxScroll = Math.max(0, totalHeight - viewport.clientHeight);
   if (viewport.scrollTop > maxScroll) viewport.scrollTop = maxScroll;
   const buffer = 6;
   const visible = Math.ceil(viewport.clientHeight / rowHeight) || 10;
   const start = Math.max(0, Math.floor(viewport.scrollTop / rowHeight) - buffer);
-  const end = Math.min(list.length, start + visible + buffer * 2);
+  const end = Math.min(rows.length, start + visible + buffer * 2);
   const windowKey = `${start}:${end}:${lastHubSig}:${flashAccountId ?? ""}`;
   if (ul.dataset.windowKey === windowKey) {
-    renderAzRail(list);
+    maybeRenderAzRail(snap);
     return;
   }
   ul.dataset.windowKey = windowKey;
   ul.style.transform = `translateY(${start * rowHeight}px)`;
   ul.innerHTML = "";
   for (let index = start; index < end; index += 1) {
-    ul.appendChild(buildAccountRow(list[index], index));
+    ul.appendChild(buildOrgRow(rows[index], index));
   }
-  renderAzRail(list);
+  maybeRenderAzRail(snap);
 }
 
-function buildAccountRow(account: Account, index: number): HTMLLIElement {
+/** A–Z rail only for the plain ungrouped list: with folders the
+ *  letters would point at the wrong rows. (Projects live on
+ *  their own page now, never in this column.) */
+function maybeRenderAzRail(snap: Snapshot) {
+  if (foldersOf(snap).length > 0 || accountQuery) {
+    renderAzRail([]);
+    return;
+  }
+  renderAzRail(filteredAccounts(snap));
+}
+
+function usageLine(account: Account, full = false): string {
+  const parts: string[] = [];
+  const weekly = account.weeklyUsedPct;
+  const bonus = account.additionalMillions;
+  if (typeof weekly === "number") {
+    const left = 100 - weekly;
+    // The account-main column is ~81px in the 200px panel: the
+    // full "Mingguan sisa 97% · Bonus 1B" ellipsized to
+    // "Mingguan sisa …", clipping both numbers away. The row
+    // shows the compact form; the full wording stays in the
+    // title/aria-label (full = true).
+    if (full) parts.push(t("usageWeeklyLeft", { pct: left }));
+    else if (typeof bonus === "number") parts.push(`${left}%`);
+    else parts.push(t("usageWeeklyShort", { pct: left }));
+  }
+  if (typeof bonus === "number") {
+    // Short row form floors big balances to whole B ("+31B"):
+    // "100% · +31.5B" ellipsizes in the ~71px main column when
+    // the A–Z rail is up, clipping the number it exists to
+    // show. The full title keeps the tenth, also floored —
+    // the row must never claim more bonus than is left
+    // (1999M is "+1B" / "1.9B", never "2B" / "2.0B").
+    const amount = bonus >= 1000
+      ? full && bonus % 1000
+        ? `${(Math.floor(bonus / 100) / 10).toFixed(1)}B`
+        : `${Math.floor(bonus / 1000)}B`
+      : `${bonus}M`;
+    // "+250M" next to the weekly percent: "Bonus 250M" still
+    // clipped in the row; the full label is in the title.
+    if (!full && typeof weekly === "number") parts.push(`+${amount}`);
+    else parts.push(t("usageBonus", { amount }));
+  }
+  return parts.join(" · ");
+}
+
+function buildAccountRow(account: Account, index: number, inFolder = false): HTMLLIElement {
   const snap = snapshot as Snapshot;
   const li = document.createElement("li");
   const pinned = isPinned(account);
@@ -2121,13 +2537,14 @@ function buildAccountRow(account: Account, index: number): HTMLLIElement {
     account.id === snap.activeAccountId ? "active" : "",
     account.sleeping ? "sleeping" : "",
     account.id === flashAccountId ? "flash" : "",
+    inFolder ? "org-indent" : "",
   ]
     .filter(Boolean)
     .join(" ");
   li.dataset.accountId = account.id;
   li.dataset.index = String(index);
   li.tabIndex = 0;
-  // One 34px line: coloured avatar (radar dot on its corner),
+  // One 42px row: coloured avatar (radar dot on its corner),
   // name, route country code, pin, green toggle, … menu. Session
   // status lives in the title/aria-label and the account sheet;
   // sleeping uses the short label so it stays readable.
@@ -2136,8 +2553,17 @@ function buildAccountRow(account: Account, index: number): HTMLLIElement {
     : account.sleeping
       ? t("chipSleeping")
       : sessionLabel(account);
-  li.setAttribute("aria-label", `${account.name} — ${statusText}`);
-  li.title = `${account.name} — ${statusText}`;
+  const usageFull = usageLine(account, true);
+  // Never seen yet: the row itself must say how to reveal the
+  // numbers. A bare "—" with the hint hiding in a tooltip read
+  // as "broken" — the short form fits the column, the full
+  // instruction stays in title/aria-label.
+  const usageHint = uiLanguage() === "id" ? "Buka Usage" : "Open Usage";
+  li.setAttribute(
+    "aria-label",
+    `${account.name} — ${statusText} — ${usageFull || t("usageUnknown")}`,
+  );
+  li.title = `${account.name} — ${statusText} — ${usageFull || t("usageUnknown")}`;
   const initial = escapeHtml(account.name.trim().charAt(0).toUpperCase() || "A");
   const on = !account.sleeping;
   li.innerHTML = `
@@ -2148,6 +2574,7 @@ function buildAccountRow(account: Account, index: number): HTMLLIElement {
     </span>
     <span class="account-main">
       <span class="account-name">${escapeHtml(account.name)}</span>
+      <span class="account-usage" title="${escapeHtml(usageFull || t("usageUnknown"))}">${escapeHtml(usageLine(account) || usageHint)}</span>
     </span>
     <span class="country-code" aria-hidden="true">${escapeHtml(currentCountryCode || "—")}</span>
     <button class="pin-btn${pinned ? " pinned" : ""}" data-action="pin" type="button"
@@ -2176,7 +2603,7 @@ function buildAccountRow(account: Account, index: number): HTMLLIElement {
       void switchToAccount(account);
     } else if (event.key === "ArrowDown" || event.key === "ArrowUp") {
       event.preventDefault();
-      focusAccountRow(index + (event.key === "ArrowDown" ? 1 : -1));
+      focusOrgRow(index + (event.key === "ArrowDown" ? 1 : -1));
     }
   });
   li.querySelector('[data-action="sleep"]')?.addEventListener("click", () => {
@@ -2188,16 +2615,19 @@ function buildAccountRow(account: Account, index: number): HTMLLIElement {
   li.querySelector('[data-action="menu"]')?.addEventListener("click", (event) => {
     showAccountSheet(account, event.currentTarget as HTMLElement);
   });
+  // Drag onto a folder header (or the No folder header) to move;
+  // Move to folder in the account sheet is the accessible path.
+  wireDragSource(li, { type: "account", id: account.id });
   return li;
 }
 
-/** Keyboard walk through the virtual list: scroll the target into
- *  the rendered window first, then focus its row. */
-function focusAccountRow(index: number) {
+/** Keyboard walk through the virtual rows: scroll the target
+ *  into the rendered window first, then focus its row. */
+function focusOrgRow(index: number) {
   const snap = snapshot;
   if (!snap) return;
-  const list = filteredAccounts(snap);
-  if (index < 0 || index >= list.length) return;
+  const rows = buildOrgRows(snap);
+  if (index < 0 || index >= rows.length) return;
   const viewport = $("account-viewport");
   const rowHeight = rowHeightPx();
   const top = index * rowHeight;
@@ -2267,20 +2697,32 @@ function flashRow(accountId: string | null) {
 }
 
 /** Jump to an account from the decision inbox: reveal it in the
- *  list (clearing search/filter if they hide it), flash its row,
- *  and open it. This is navigation only — no approval is executed. */
+ *  list (clearing search/filter and expanding its folder if they
+ *  hide it), flash its row, and open it. Navigation only — no
+ *  approval is executed. */
 function jumpToAccount(accountId: string) {
   const snap = snapshot;
   if (!snap) return;
   showPanel("accounts");
-  let list = filteredAccounts(snap);
-  let index = list.findIndex((a) => a.id === accountId);
+  const account = snap.accounts.find((a) => a.id === accountId);
+  const folder = account?.folderId
+    ? foldersOf(snap).find((f) => f.id === account.folderId)
+    : undefined;
+  if (folder?.collapsed) {
+    void invoke("set_folder_collapsed", {
+      folderId: folder.id, collapsed: false,
+    }).catch(() => undefined);
+  }
+  const findIndex = () =>
+    buildOrgRows(snap).findIndex(
+      (row) => row.kind === "account" && row.account.id === accountId,
+    );
+  let index = findIndex();
   if (index < 0) {
     accountQuery = "";
     $<HTMLInputElement>("account-search").value = "";
     accountFilter = "all";
-    list = filteredAccounts(snap);
-    index = list.findIndex((a) => a.id === accountId);
+    index = findIndex();
   }
   renderAccountHub(snap);
   if (index >= 0) {
@@ -2288,7 +2730,6 @@ function jumpToAccount(accountId: string) {
     viewport.scrollTop = Math.max(0, index * rowHeightPx() - rowHeightPx() * 2);
     flashRow(accountId);
   }
-  const account = snap.accounts.find((a) => a.id === accountId);
   if (account) void switchToAccount(account);
 }
 
@@ -2334,24 +2775,1836 @@ function renderActivityLog() {
     .join("");
 }
 
+// ------------------------------------------------- organize
+// Folders group accounts (Discord-style); projects hold saved
+// side chats {title, muse.ai link, linked account}. The backend
+// (organize.rs) owns validation + persistence; the shell keeps
+// the previous organize state only to offer Undo after a
+// delete/move (restore_organize re-validates it like a backup).
+
+interface AccountFolder {
+  id: string;
+  name: string;
+  collapsed: boolean;
+}
+
+interface SavedChat {
+  id: string;
+  title: string;
+  url: string;
+  /** Empty = the linked account is gone; fix or delete, never open. */
+  accountId: string;
+  /** Free-form labels (cleaned backend-side); old data = none. */
+  tags?: string[];
+  /** Manual status "", "running", "done", "stuck"; old = "". */
+  status?: string;
+}
+
+interface DecisionNote {
+  id: string;
+  text: string;
+  /** Unix seconds, set by the backend. */
+  createdAt: number;
+  updatedAt: number;
+}
+
+interface Project {
+  id: string;
+  name: string;
+  collapsed: boolean;
+  chats: SavedChat[];
+  decisions?: DecisionNote[];
+}
+
+/** Rows of the Accounts column: folders + accounts only.
+ *  Projects have their own full page (renderProjectsPage). */
+type OrgRow =
+  | { kind: "folder"; folder: AccountFolder; count: number; agg: AgentStatusKind | null }
+  | { kind: "ungrouped" }
+  | { kind: "account"; account: Account; inFolder: boolean }
+  | { kind: "empty"; text: string; dropFolderId?: string | null };
+
+let organizeBusy = false;
+let dragPayload: { type: "account" | "folder" | "project" | "chat"; id: string; projectId?: string } | null = null;
+
+function foldersOf(snap: Snapshot): AccountFolder[] {
+  return snap.folders ?? [];
+}
+
+function projectsOf(snap: Snapshot): Project[] {
+  return snap.projects ?? [];
+}
+
+function folderNameOf(snap: Snapshot, account: Account): string | null {
+  if (!account.folderId) return null;
+  return foldersOf(snap).find((f) => f.id === account.folderId)?.name ?? null;
+}
+
+/** Folder badge: the most urgent radar state inside wins
+ *  (waiting > working > quiet > done; quiet is not urgent). */
+function folderAggregate(snap: Snapshot, folderId: string): AgentStatusKind | null {
+  const rank: Record<AgentStatusKind, number> = {
+    "waiting-approval": 0, working: 1, stuck: 2, done: 3,
+  };
+  let best: AgentStatusKind | null = null;
+  for (const account of snap.accounts) {
+    if (account.folderId !== folderId) continue;
+    const kind = agentStatusFor(snap, account)?.kind;
+    if (kind && (best === null || rank[kind] < rank[best])) best = kind;
+  }
+  return best;
+}
+
+function buildOrgRows(snap: Snapshot): OrgRow[] {
+  const q = accountQuery.trim().toLowerCase();
+  const searching = q.length > 0;
+  const shown = filteredAccounts(snap);
+  const shownIds = new Set(shown.map((a) => a.id));
+  const rows: OrgRow[] = [];
+  const folders = foldersOf(snap);
+
+  for (const folder of folders) {
+    const members = snap.accounts.filter((a) => a.folderId === folder.id);
+    const visible = shown.filter((a) => a.folderId === folder.id);
+    const folderMatches = searching && folder.name.toLowerCase().includes(q);
+    if (searching && !folderMatches && visible.length === 0) continue;
+    if (!searching && accountFilter !== "all" && visible.length === 0) continue;
+    rows.push({
+      kind: "folder",
+      folder,
+      count: members.length,
+      agg: folderAggregate(snap, folder.id),
+    });
+    if (folder.collapsed && !searching) continue;
+    for (const account of visible) rows.push({ kind: "account", account, inFolder: true });
+    if (visible.length === 0 && accountFilter === "all") {
+      rows.push({ kind: "empty", text: t("folderEmpty"), dropFolderId: folder.id });
+    }
+  }
+
+  const ungrouped = shown.filter(
+    (a) => !a.folderId || !folders.some((f) => f.id === a.folderId),
+  );
+  if (folders.length > 0 && (ungrouped.length > 0 || (!searching && accountFilter === "all"))) {
+    rows.push({ kind: "ungrouped" });
+  }
+  for (const account of ungrouped) {
+    if (shownIds.has(account.id)) rows.push({ kind: "account", account, inFolder: false });
+  }
+
+  return rows;
+}
+
+interface OrganizeCapture {
+  folders: AccountFolder[];
+  projects: Project[];
+  accountFolders: Array<[string, string | null]>;
+}
+
+function captureOrganize(snap: Snapshot): OrganizeCapture {
+  return {
+    folders: foldersOf(snap).map((f) => ({ ...f })),
+    projects: projectsOf(snap).map((p) => ({
+      ...p,
+      // Deep copies: Undo must restore tags/status/notes as
+      // they were, not share arrays the delete then mutates.
+      chats: p.chats.map((c) => ({ ...c, tags: [...(c.tags ?? [])] })),
+      decisions: (p.decisions ?? []).map((d) => ({ ...d })),
+    })),
+    accountFolders: snap.accounts.map((a) => [a.id, a.folderId ?? null]),
+  };
+}
+
+/** Run one organize command; on success offer Undo (restore the
+ *  captured state) in the toast. Errors surface honestly. */
+async function organizeAction(
+  before: OrganizeCapture | null,
+  undoText: string | null,
+  run: () => Promise<unknown>,
+): Promise<boolean> {
+  if (organizeBusy) return false;
+  organizeBusy = true;
+  if (snapshot) {
+    renderAccountHub(snapshot);
+    renderProjectsPage(snapshot);
+  }
+  try {
+    await run();
+    if (before && undoText) {
+      toastUndo(undoText, async () => {
+        await invoke("restore_organize", {
+          folders: before.folders,
+          projects: before.projects,
+          accountFolders: before.accountFolders,
+        });
+        toast(t("undone"));
+      });
+    }
+    return true;
+  } catch (error) {
+    fail(error);
+    return false;
+  } finally {
+    organizeBusy = false;
+    if (snapshot) {
+      renderAccountHub(snapshot);
+      renderProjectsPage(snapshot);
+    }
+  }
+}
+
+interface MenuItem {
+  label: string;
+  danger?: boolean;
+  disabled?: boolean;
+  run: () => void;
+}
+
+/** Accessible action menu as a modal list (keyboard + focus trap
+ *  come from showModal). Cancel is the safe default focus. */
+function actionMenu(title: string, items: MenuItem[]) {
+  showModal({
+    title,
+    bodyHtml: `<div class="org-menu">${items
+      .map(
+        (item, i) =>
+          `<button type="button" class="btn ${item.danger ? "btn-danger" : "btn-secondary"}" data-org-menu="${i}" ${item.disabled ? "disabled" : ""}>${escapeHtml(item.label)}</button>`,
+      )
+      .join("")}</div>`,
+    okLabel: t("cancel"),
+    cancelLabel: null,
+  });
+  document.querySelectorAll<HTMLButtonElement>("[data-org-menu]").forEach((button) => {
+    button.addEventListener("click", () => {
+      const item = items[Number(button.dataset.orgMenu)];
+      $("modal-ok").click();
+      item?.run();
+    });
+  });
+}
+
+function nameModal(
+  title: string,
+  placeholder: string,
+  initial: string,
+  onSave: (name: string) => Promise<void>,
+) {
+  showModal({
+    title,
+    input: { value: initial, placeholder },
+    okLabel: t("save"),
+    onOk: async (value) => {
+      if (!value.trim()) throw t("nameRequired");
+      await onSave(value.trim());
+    },
+  });
+}
+
+function clearAccountSearch() {
+  if (!accountQuery) return;
+  accountQuery = "";
+  $<HTMLInputElement>("account-search").value = "";
+}
+
+function createFolderModal() {
+  nameModal(t("newFolder"), t("folderName"), "", async (name) => {
+    await invoke("create_folder", { name });
+    clearAccountSearch();
+    toast(t("folderCreated", { name }));
+  });
+}
+
+function createProjectModal() {
+  nameModal(t("newProject"), t("projectName"), "", async (name) => {
+    await invoke("create_project", { name });
+    // Land on the Projects page with the new project visible:
+    // a search filter hiding it would read as "create failed".
+    projectQuery = "";
+    projectTagFilter = "";
+    projectStatusFilter = "";
+    const search = document.getElementById("projects-search") as HTMLInputElement | null;
+    if (search) search.value = "";
+    showPanel("projects");
+    toast(t("projectCreated", { name }));
+  });
+}
+
+function folderMenu(folder: AccountFolder, index: number, total: number) {
+  const snap = snapshot;
+  if (!snap) return;
+  const count = snap.accounts.filter((a) => a.folderId === folder.id).length;
+  actionMenu(folder.name, [
+    {
+      label: t("renameFolder"),
+      run: () =>
+        nameModal(t("renameFolder"), t("folderName"), folder.name, async (name) => {
+          await invoke("rename_folder", { folderId: folder.id, name });
+          toast(t("folderRenamed", { name }));
+        }),
+    },
+    {
+      label: t("moveEarlier"),
+      disabled: index <= 0,
+      run: () => void organizeAction(null, null, () =>
+        invoke("move_folder", { folderId: folder.id, toIndex: index - 1 })),
+    },
+    {
+      label: t("moveLater"),
+      disabled: index >= total - 1,
+      run: () => void organizeAction(null, null, () =>
+        invoke("move_folder", { folderId: folder.id, toIndex: index + 1 })),
+    },
+    {
+      label: t("deleteFolder"),
+      danger: true,
+      run: () => {
+        const before = snapshot ? captureOrganize(snapshot) : null;
+        showModal({
+          title: t("deleteFolderTitle", { name: folder.name }),
+          bodyHtml: `<p>${escapeHtml(t("deleteFolderBody", { n: count }))}</p>`,
+          okLabel: t("delete"),
+          onOk: async () => {
+            const ok = await organizeAction(
+              before,
+              t("folderDeleted", { name: folder.name }),
+              () => invoke("delete_folder", { folderId: folder.id }),
+            );
+            if (!ok) throw t("somethingWrong");
+          },
+        });
+      },
+    },
+  ]);
+}
+
+function projectMenu(project: Project, index: number, total: number) {
+  actionMenu(project.name, [
+    { label: t("newSideChat"), run: () => newSideChatModal(project) },
+    { label: t("saveCurrentChat"), run: () => saveCurrentChatModal(project) },
+    { label: t("addSideChat"), run: () => sideChatModal(project, null) },
+    { label: t("decisionAddTitle", { name: project.name }), run: () => decisionModal(project, null) },
+    {
+      label: t("renameProject"),
+      run: () =>
+        nameModal(t("renameProject"), t("projectName"), project.name, async (name) => {
+          await invoke("rename_project", { projectId: project.id, name });
+          toast(t("projectRenamed", { name }));
+        }),
+    },
+    {
+      label: t("moveEarlier"),
+      disabled: index <= 0,
+      run: () => void organizeAction(null, null, () =>
+        invoke("move_project", { projectId: project.id, toIndex: index - 1 })),
+    },
+    {
+      label: t("moveLater"),
+      disabled: index >= total - 1,
+      run: () => void organizeAction(null, null, () =>
+        invoke("move_project", { projectId: project.id, toIndex: index + 1 })),
+    },
+    {
+      label: t("deleteProject"),
+      danger: true,
+      run: () => {
+        const before = snapshot ? captureOrganize(snapshot) : null;
+        showModal({
+          title: t("deleteProjectTitle", { name: project.name }),
+          bodyHtml: `<p>${escapeHtml(t("deleteProjectBody", { n: project.chats.length }))}</p>`,
+          okLabel: t("delete"),
+          onOk: async () => {
+            const ok = await organizeAction(
+              before,
+              t("projectDeleted", { name: project.name }),
+              () => invoke("delete_project", { projectId: project.id }),
+            );
+            if (!ok) throw t("somethingWrong");
+          },
+        });
+      },
+    },
+  ]);
+}
+
+function saveCurrentChatModal(project: Project) {
+  const snap = snapshot;
+  const active = snap?.accounts.find((a) => a.id === snap.activeAccountId);
+  if (!snap || !active || active.sleeping || !active.lastUrl) {
+    toast(t("saveCurrentNoAccount"));
+    return;
+  }
+  showModal({
+    title: t("saveCurrentChatTitle", { name: project.name }),
+    bodyHtml: `<p>${escapeHtml(t("saveCurrentChatBody", { account: active.name }))}</p>`,
+    input: { value: "", placeholder: t("sideChatTitlePlaceholder") },
+    okLabel: t("save"),
+    onOk: async (value) => {
+      if (!value.trim()) throw t("sideChatTitleRequired");
+      await invoke("save_current_chat", {
+        projectId: project.id,
+        title: value.trim(),
+      });
+      toast(t("sideChatSaved", { title: value.trim() }));
+    },
+  });
+}
+
+/** Add (chat=null) or edit one saved side chat. The link rule is
+ *  checked here for a fast honest error and again in the backend. */
+function sideChatModal(project: Project, chat: SavedChat | null) {
+  const snap = snapshot;
+  if (!snap) return;
+  const options = snap.accounts
+    .map(
+      (a) =>
+        `<option value="${escapeHtml(a.id)}" ${chat?.accountId === a.id ? "selected" : ""}>${escapeHtml(a.name)}</option>`,
+    )
+    .join("");
+  showModal({
+    title: chat ? t("editSideChat") : t("addSideChat"),
+    bodyHtml: `
+      <label class="field-label" for="org-chat-title">${escapeHtml(t("sideChatTitle"))}</label>
+      <input id="org-chat-title" type="text" value="${escapeHtml(chat?.title ?? "")}" placeholder="${escapeHtml(t("sideChatTitlePlaceholder"))}" autocomplete="off">
+      <label class="field-label" for="org-chat-url">${escapeHtml(t("sideChatLink"))}</label>
+      <input id="org-chat-url" type="text" value="${escapeHtml(chat?.url ?? "")}" placeholder="${escapeHtml(t("sideChatLinkPlaceholder"))}" autocomplete="off" spellcheck="false">
+      <label class="field-label" for="org-chat-account">${escapeHtml(t("sideChatAccount"))}</label>
+      <select id="org-chat-account">${options}</select>`,
+    okLabel: t("save"),
+    onOk: async () => {
+      const title = $<HTMLInputElement>("org-chat-title").value.trim();
+      const url = $<HTMLInputElement>("org-chat-url").value.trim();
+      const accountId = $<HTMLSelectElement>("org-chat-account").value;
+      if (!title) throw t("sideChatTitleRequired");
+      let parsed: URL;
+      try {
+        parsed = new URL(url);
+      } catch {
+        throw t("sideChatLinkInvalid");
+      }
+      if (parsed.protocol !== "https:" || parsed.hostname.toLowerCase() !== "muse.ai") {
+        throw t("sideChatLinkInvalid");
+      }
+      if (!accountId) throw t("sideChatAccountRequired");
+      if (chat) {
+        await invoke("update_saved_chat", {
+          projectId: project.id, chatId: chat.id, title, url, accountId,
+        });
+        toast(t("sideChatUpdated", { title }));
+      } else {
+        await invoke("add_saved_chat", {
+          projectId: project.id, title, url, accountId,
+        });
+        toast(t("sideChatSaved", { title }));
+      }
+    },
+  });
+}
+
+// ------------------------------------------------- project meta
+// Tags + manual status per saved chat, decision notes per
+// project. Pure rules live in project-meta.ts; the backend
+// re-validates everything (organize.rs) and owns persistence,
+// timestamps, and caps. Undo rides captureOrganize/restore.
+
+function chatStatusLabel(status: ChatStatus): string {
+  return status === "running"
+    ? t("chatStatusRunning")
+    : status === "done"
+      ? t("chatStatusDone")
+      : status === "stuck"
+        ? t("chatStatusStuck")
+        : t("chatStatusNone");
+}
+
+function decisionDate(ts: number): string {
+  if (!ts) return "";
+  return new Intl.DateTimeFormat(
+    uiLanguage() === "id" ? "id-ID" : "en-GB",
+    { day: "numeric", month: "short", year: "numeric" },
+  ).format(new Date(ts * 1000));
+}
+
+function statusMenu(project: Project, chat: SavedChat) {
+  const snap = snapshot;
+  const current = normalizeChatStatus(chat.status);
+  const account = snap?.accounts.find((a) => a.id === chat.accountId);
+  const suggestion =
+    snap && account
+      ? radarSuggestion(agentStatusFor(snap, account)?.kind, current)
+      : null;
+  const item = (status: ChatStatus): MenuItem => ({
+    label:
+      `${chatStatusLabel(status)}${current === status ? ` ✓ ${t("currentMark")}` : ""}` +
+      (suggestion === status
+        ? ` — ${t("radarSuggest", { status: chatStatusLabel(status) })}`
+        : ""),
+    disabled: current === status,
+    run: () => {
+      const before = snapshot ? captureOrganize(snapshot) : null;
+      void organizeAction(
+        before,
+        status
+          ? t("chatStatusSet", {
+              title: chat.title,
+              status: chatStatusLabel(status),
+            })
+          : t("chatStatusCleared", { title: chat.title }),
+        () =>
+          invoke("set_chat_status", {
+            projectId: project.id,
+            chatId: chat.id,
+            status,
+          }),
+      );
+    },
+  });
+  actionMenu(t("chatStatusTitle", { title: chat.title }), [
+    item("running"),
+    item("done"),
+    item("stuck"),
+    item(""),
+  ]);
+}
+
+function addTagModal(project: Project, chat: SavedChat) {
+  showModal({
+    title: t("chatTagTitle", { title: chat.title }),
+    bodyHtml: `<p>${escapeHtml(
+      t("chatTagBody", { max: MAX_TAG_CHARS, per: MAX_TAGS_PER_CHAT }),
+    )}</p>`,
+    input: { value: "", placeholder: t("chatTagPlaceholder") },
+    okLabel: t("save"),
+    onOk: async (value) => {
+      const tag = cleanTagInput(value);
+      if (!tag) throw t("chatTagRequired", { max: MAX_TAG_CHARS });
+      if ((chat.tags ?? []).some((x) => tagKey(x) === tagKey(tag))) {
+        throw t("chatTagDuplicate");
+      }
+      await invoke("add_chat_tag", {
+        projectId: project.id,
+        chatId: chat.id,
+        tag,
+      });
+      toast(t("chatTagAdded", { tag, title: chat.title }));
+    },
+  });
+}
+
+function removeTagMenu(project: Project, chat: SavedChat) {
+  actionMenu(
+    t("chatTagRemove"),
+    (chat.tags ?? []).map((tag) => ({
+      label: `#${tag}`,
+      run: () => {
+        const before = snapshot ? captureOrganize(snapshot) : null;
+        void organizeAction(
+          before,
+          t("chatTagRemoved", { tag, title: chat.title }),
+          () =>
+            invoke("remove_chat_tag", {
+              projectId: project.id,
+              chatId: chat.id,
+              tag,
+            }),
+        );
+      },
+    })),
+  );
+}
+
+function decisionModal(project: Project, note: DecisionNote | null) {
+  showModal({
+    title: note
+      ? t("decisionEditTitle")
+      : t("decisionAddTitle", { name: project.name }),
+    bodyHtml: `
+      <p>${escapeHtml(t("decisionBody", { max: MAX_DECISION_CHARS }))}</p>
+      <textarea id="decision-text" rows="4"
+        placeholder="${escapeHtml(t("decisionPlaceholder"))}"></textarea>`,
+    okLabel: t("save"),
+    onOk: async () => {
+      const text = $<HTMLTextAreaElement>("decision-text").value.trim();
+      if (!text || [...text].length > MAX_DECISION_CHARS) {
+        throw t("decisionRequired", { max: MAX_DECISION_CHARS });
+      }
+      if (note) {
+        await invoke("update_decision_note", {
+          projectId: project.id,
+          noteId: note.id,
+          text,
+        });
+        toast(t("decisionUpdated"));
+      } else {
+        await invoke("add_decision_note", {
+          projectId: project.id,
+          text,
+        });
+        toast(t("decisionSaved"));
+      }
+    },
+  });
+  // Set via value, not innerHTML: note text is user data and
+  // must never be parsed as markup.
+  $<HTMLTextAreaElement>("decision-text").value = note?.text ?? "";
+}
+
+function decisionMenu(project: Project, note: DecisionNote) {
+  actionMenu(decisionSummary(note.text, 60), [
+    { label: t("decisionEdit"), run: () => decisionModal(project, note) },
+    {
+      label: t("decisionDelete"),
+      danger: true,
+      run: () => {
+        const before = snapshot ? captureOrganize(snapshot) : null;
+        showModal({
+          title: t("decisionDeleteTitle"),
+          bodyHtml: `<p>${escapeHtml(decisionSummary(note.text, 200))}</p>`,
+          okLabel: t("delete"),
+          onOk: async () => {
+            const ok = await organizeAction(
+              before,
+              t("decisionDeleted"),
+              () =>
+                invoke("delete_decision_note", {
+                  projectId: project.id,
+                  noteId: note.id,
+                }),
+            );
+            if (!ok) throw t("somethingWrong");
+          },
+        });
+      },
+    },
+  ]);
+}
+
+function chatMenu(project: Project, chat: SavedChat, index: number) {
+  const snap = snapshot;
+  if (!snap) return;
+  const items: MenuItem[] = [
+    { label: t("editSideChat"), run: () => sideChatModal(project, chat) },
+    { label: t("chatStatusMenu"), run: () => statusMenu(project, chat) },
+    { label: t("chatTagAdd"), run: () => addTagModal(project, chat) },
+    ...((chat.tags ?? []).length > 0
+      ? [{ label: t("chatTagRemove"), run: () => removeTagMenu(project, chat) }]
+      : []),
+    {
+      label: t("moveEarlier"),
+      disabled: index <= 0,
+      run: () => void organizeAction(null, null, () =>
+        invoke("move_saved_chat", {
+          fromProjectId: project.id, chatId: chat.id,
+          toProjectId: project.id, toIndex: index - 1,
+        })),
+    },
+    {
+      label: t("moveLater"),
+      disabled: index >= project.chats.length - 1,
+      run: () => void organizeAction(null, null, () =>
+        invoke("move_saved_chat", {
+          fromProjectId: project.id, chatId: chat.id,
+          toProjectId: project.id, toIndex: index + 1,
+        })),
+    },
+  ];
+  if (projectsOf(snap).length > 1) {
+    items.push({
+      label: t("moveSideChatToProject"),
+      run: () => {
+        const before = snapshot ? captureOrganize(snapshot) : null;
+        actionMenu(
+          t("moveSideChatTitle", { title: chat.title }),
+          projectsOf(snap)
+            .filter((p) => p.id !== project.id)
+            .map((target) => ({
+              label: target.name,
+              run: () => void organizeAction(
+                before,
+                t("sideChatMoved", { title: chat.title, project: target.name }),
+                () => invoke("move_saved_chat", {
+                  fromProjectId: project.id, chatId: chat.id,
+                  toProjectId: target.id, toIndex: target.chats.length,
+                }),
+              ),
+            })),
+        );
+      },
+    });
+  }
+  items.push({
+    label: t("deleteSideChat"),
+    danger: true,
+    run: () => {
+      const before = snapshot ? captureOrganize(snapshot) : null;
+      showModal({
+        title: t("deleteSideChatTitle", { title: chat.title }),
+        bodyHtml: `<p>${escapeHtml(t("deleteSideChatBody"))}</p>`,
+        okLabel: t("delete"),
+        onOk: async () => {
+          const ok = await organizeAction(
+            before,
+            t("sideChatDeleted", { title: chat.title }),
+            () => invoke("delete_saved_chat", {
+              projectId: project.id, chatId: chat.id,
+            }),
+          );
+          if (!ok) throw t("somethingWrong");
+        },
+      });
+    },
+  });
+  actionMenu(chat.title, items);
+}
+
+async function openSavedChat(project: Project, chat: SavedChat) {
+  const snap = snapshot;
+  if (!snap) return;
+  const account = snap.accounts.find((a) => a.id === chat.accountId);
+  if (!account) {
+    // Honest dead end with the two real choices: fix or delete.
+    showModal({
+      title: t("sideChatMissingTitle"),
+      bodyHtml: `<p>${escapeHtml(t("sideChatMissingBody", { title: chat.title }))}</p>`,
+      okLabel: t("editSideChat"),
+      extraLabel: t("deleteSideChat"),
+      onOk: () => sideChatModal(project, chat),
+      onExtra: () => {
+        const before = snapshot ? captureOrganize(snapshot) : null;
+        void organizeAction(
+          before,
+          t("sideChatDeleted", { title: chat.title }),
+          () => invoke("delete_saved_chat", {
+            projectId: project.id, chatId: chat.id,
+          }),
+        );
+      },
+    });
+    return;
+  }
+  closeDrawer();
+  const ok = await organizeAction(null, null, () =>
+    invoke("open_saved_chat", { projectId: project.id, chatId: chat.id }));
+  // The chat loads beside the Projects sidebar (wide), so
+  // stay put; only the narrow drawer closes to reveal it.
+  if (ok && isNarrowWindow()) closeDrawer();
+}
+
+/**
+ * Open a room side-chat marker link ([musedeck-sidechat
+ * account="Alpha" url="https://muse.ai/thread/<id>" ...]) in
+ * the account it names. The marker carries a name, not an id, so
+ * resolve it against this device's accounts by exact name
+ * (case-insensitive): no match or several matches returns the
+ * honest reason as a string, which the room toasts with its
+ * Copy-link hint — never guess an account, never fall back to
+ * the system browser. Exactly one match leaves the room page for
+ * the account view (room-back pattern) and lets Rust re-validate
+ * the link, wake/switch that account, and navigate its webview;
+ * a Rust refusal likewise returns its plain reason.
+ */
+async function openRoomSideChat(
+  accountName: string, url: string,
+): Promise<boolean | string> {
+  const wanted = accountName.trim().toLowerCase();
+  const matches = wanted
+    ? (snapshot?.accounts ?? []).filter(
+        (a) => a.name.trim().toLowerCase() === wanted)
+    : [];
+  const shown = accountName.trim()
+    || (uiLanguage() === "id" ? "tanpa nama" : "unnamed");
+  if (matches.length === 0) {
+    return uiLanguage() === "id"
+      ? `Akun "${shown}" tidak ada di perangkat ini, jadi side chat itu tidak bisa dibuka di sini.`
+      : `The account "${shown}" is not on this device, so that side chat cannot be opened here.`;
+  }
+  if (matches.length > 1) {
+    return uiLanguage() === "id"
+      ? `Ada ${matches.length} akun bernama "${shown}" di perangkat ini, jadi side chat itu tidak dibuka agar tidak salah akun. Ganti nama salah satunya dulu.`
+      : `There are ${matches.length} accounts named "${shown}" on this device, so that side chat was not opened to avoid the wrong account. Rename one of them first.`;
+  }
+  // Invoke first, leave the room only on success: on failure the
+  // user stays on the card, where the room's Copy-link hint
+  // still points at a visible button.
+  try {
+    render(await invoke<Snapshot>("open_account_thread", {
+      accountId: matches[0].id, url,
+    }));
+  } catch (error) {
+    return plainErrorText(error);
+  }
+  showPanel("accounts");
+  closeDrawer();
+  return true;
+}
+
+function moveAccountMenu(account: Account) {
+  const snap = snapshot;
+  if (!snap) return;
+  const before = captureOrganize(snap);
+  const items: MenuItem[] = [
+    {
+      label: `${t("noFolder")}${!account.folderId ? ` ✓ ${t("currentMark")}` : ""}`,
+      disabled: !account.folderId,
+      run: () => void organizeAction(
+        before,
+        t("accountMovedNoFolder", { name: account.name }),
+        () => invoke("move_account_to_folder", {
+          accountId: account.id, folderId: null,
+        }),
+      ),
+    },
+    ...foldersOf(snap).map((folder) => ({
+      label: `${folder.name}${account.folderId === folder.id ? ` ✓ ${t("currentMark")}` : ""}`,
+      disabled: account.folderId === folder.id,
+      run: () => void organizeAction(
+        before,
+        t("accountMovedToFolder", { name: account.name, folder: folder.name }),
+        () => invoke("move_account_to_folder", {
+          accountId: account.id, folderId: folder.id,
+        }),
+      ),
+    })),
+  ];
+  actionMenu(t("moveAccountToFolderTitle", { name: account.name }), items);
+}
+
+async function dropAccountOnFolder(accountId: string, folderId: string | null) {
+  const snap = snapshot;
+  if (!snap) return;
+  const account = snap.accounts.find((a) => a.id === accountId);
+  if (!account || (account.folderId ?? null) === folderId) return;
+  const before = captureOrganize(snap);
+  const folder = folderId ? foldersOf(snap).find((f) => f.id === folderId) : null;
+  await organizeAction(
+    before,
+    folder
+      ? t("accountMovedToFolder", { name: account.name, folder: folder.name })
+      : t("accountMovedNoFolder", { name: account.name }),
+    () => invoke("move_account_to_folder", { accountId, folderId }),
+  );
+}
+
+/** Pointer drag source/target wiring shared by org rows.
+ *  HTML5 drag-and-drop proved unreliable in the Linux webview
+ *  (drag ghost shows, drop never fires), so dragging is plain
+ *  pointer tracking: press, move past a threshold, release over
+ *  a highlighted target. Mouse/pen only — touch keeps native
+ *  list scrolling, and the menu paths remain the accessible
+ *  equivalent of every drag. */
+interface DropTarget {
+  accepts: (payload: NonNullable<typeof dragPayload>) => boolean;
+  onDrop: (payload: NonNullable<typeof dragPayload>) => void;
+}
+const dropTargets = new Map<HTMLElement, DropTarget>();
+let suppressNextClick = false;
+
+function wireDragSource(li: HTMLElement, payload: NonNullable<typeof dragPayload>) {
+  li.addEventListener("pointerdown", (event) => {
+    if (event.pointerType === "touch" || event.button !== 0) return;
+    if ((event.target as HTMLElement).closest("button")) return;
+    const startX = event.clientX;
+    const startY = event.clientY;
+    let dragging = false;
+    let hovered: HTMLElement | null = null;
+    const onMove = (move: PointerEvent) => {
+      if (!dragging) {
+        if (Math.hypot(move.clientX - startX, move.clientY - startY) < 7) return;
+        dragging = true;
+        dragPayload = payload;
+        li.classList.add("dragging");
+      }
+      const under = document
+        .elementFromPoint(move.clientX, move.clientY)
+        ?.closest<HTMLElement>("[data-org-drop]");
+      const target = under && under !== li ? dropTargets.get(under) : undefined;
+      const next = target && dragPayload && target.accepts(dragPayload)
+        ? under
+        : null;
+      if (hovered && hovered !== next) hovered.classList.remove("drop-target");
+      hovered = next ?? null;
+      hovered?.classList.add("drop-target");
+    };
+    const onUp = () => {
+      document.removeEventListener("pointermove", onMove);
+      document.removeEventListener("pointerup", onUp);
+      document.removeEventListener("pointercancel", onUp);
+      li.classList.remove("dragging");
+      if (!dragging) return;
+      suppressNextClick = true;
+      window.setTimeout(() => { suppressNextClick = false; }, 250);
+      const targetEl = hovered;
+      hovered?.classList.remove("drop-target");
+      const dropped = dragPayload;
+      dragPayload = null;
+      if (targetEl && dropped) {
+        dropTargets.get(targetEl)?.onDrop(dropped);
+      }
+      if (snapshot) {
+      renderAccountHub(snapshot);
+      renderProjectsPage(snapshot);
+    }
+    };
+    document.addEventListener("pointermove", onMove);
+    document.addEventListener("pointerup", onUp);
+    document.addEventListener("pointercancel", onUp);
+  });
+  // A drag release must not also click the row underneath.
+  li.addEventListener("click", (event) => {
+    if (suppressNextClick) {
+      event.stopPropagation();
+      event.preventDefault();
+    }
+  }, true);
+}
+
+function wireDropTarget(
+  li: HTMLElement,
+  accepts: DropTarget["accepts"],
+  onDrop: DropTarget["onDrop"],
+) {
+  li.dataset.orgDrop = "1";
+  // Rows are rebuilt on render; prune dead targets so the map
+  // cannot grow without bound.
+  if (dropTargets.size > 400) {
+    for (const el of [...dropTargets.keys()]) {
+      if (!el.isConnected) dropTargets.delete(el);
+    }
+  }
+  dropTargets.set(li, { accepts, onDrop });
+}
+
+function orgRowKeys(li: HTMLLIElement, index: number, activate: () => void) {
+  li.tabIndex = 0;
+  li.addEventListener("keydown", (event) => {
+    if (event.target !== li) return;
+    if (event.key === "Enter" || event.key === " ") {
+      event.preventDefault();
+      activate();
+    } else if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+      event.preventDefault();
+      focusOrgRow(index + (event.key === "ArrowDown" ? 1 : -1));
+    }
+  });
+}
+
+function buildFolderRow(
+  row: Extract<OrgRow, { kind: "folder" }>,
+  index: number,
+): HTMLLIElement {
+  const snap = snapshot as Snapshot;
+  const { folder, count, agg } = row;
+  const folderIndex = foldersOf(snap).findIndex((f) => f.id === folder.id);
+  const li = document.createElement("li");
+  li.className = "org-head";
+  li.dataset.index = String(index);
+  const statusText = agg ? agentStatusLabel(agg) : t("folderAccounts", { n: count });
+  li.setAttribute("aria-label", t("folderStatus", {
+    name: folder.name, count: t("folderAccounts", { n: count }), status: statusText,
+  }));
+  li.innerHTML = `
+    <button class="org-chevron" type="button" aria-expanded="${!folder.collapsed}"
+      aria-label="${escapeHtml(folder.collapsed ? t("expandFolder", { name: folder.name }) : t("collapseFolder", { name: folder.name }))}"
+      title="${escapeHtml(folder.collapsed ? t("expandFolder", { name: folder.name }) : t("collapseFolder", { name: folder.name }))}">${folder.collapsed ? "›" : "⌄"}</button>
+    <span class="org-icon" aria-hidden="true">📁</span>
+    <span class="org-name">${escapeHtml(folder.name)}</span>
+    ${agg ? `<span class="radar-dot org-radar radar-${agg}" title="${escapeHtml(agentStatusLabel(agg))}" aria-hidden="true"></span>` : ""}
+    <span class="org-count" aria-hidden="true">${count}</span>
+    <button class="account-menu-btn" type="button" aria-haspopup="dialog"
+      aria-label="${escapeHtml(t("folderMenu"))}" title="${escapeHtml(t("folderMenu"))}" ${organizeBusy ? "disabled" : ""}>…</button>`;
+  const toggle = () => void organizeAction(null, null, () =>
+    invoke("set_folder_collapsed", { folderId: folder.id, collapsed: !folder.collapsed }));
+  li.querySelector(".org-chevron")?.addEventListener("click", (e) => {
+    e.stopPropagation();
+    toggle();
+  });
+  li.querySelector(".account-menu-btn")?.addEventListener("click", (e) => {
+    e.stopPropagation();
+    folderMenu(folder, folderIndex, foldersOf(snap).length);
+  });
+  li.addEventListener("click", (event) => {
+    if ((event.target as HTMLElement).closest("button")) return;
+    toggle();
+  });
+  orgRowKeys(li, index, toggle);
+  wireDragSource(li, { type: "folder", id: folder.id });
+  wireDropTarget(
+    li,
+    (p) => p.type === "account" || (p.type === "folder" && p.id !== folder.id),
+    (p) => {
+      if (p.type === "account") void dropAccountOnFolder(p.id, folder.id);
+      else void organizeAction(null, null, () =>
+        invoke("move_folder", { folderId: p.id, toIndex: folderIndex }));
+    },
+  );
+  return li;
+}
+
+function buildOrgRow(row: OrgRow, index: number): HTMLLIElement {
+  const li = document.createElement("li");
+  li.dataset.index = String(index);
+  switch (row.kind) {
+    case "folder":
+      return buildFolderRow(row, index);
+    case "account":
+      return buildAccountRow(row.account, index, row.inFolder);
+    case "ungrouped": {
+      li.className = "org-head";
+      li.innerHTML = `<span class="org-icon" aria-hidden="true">👥</span>
+        <span class="org-name">${escapeHtml(t("noFolder"))}</span>`;
+      li.setAttribute("aria-label", t("noFolder"));
+      wireDropTarget(li, (p) => p.type === "account",
+        (p) => void dropAccountOnFolder(p.id, null));
+      return li;
+    }
+    case "empty": {
+      li.className = "org-empty";
+      li.textContent = row.text;
+      if (row.dropFolderId !== undefined) {
+        wireDropTarget(li, (p) => p.type === "account",
+          (p) => void dropAccountOnFolder(p.id, row.dropFolderId ?? null));
+      }
+      return li;
+    }
+  }
+}
+
+
+// ------------------------------------------------- projects page
+// Projects have their own rail icon and a wider sidebar
+// (340px, chat stays visible); account folders stay in
+// Accounts. Narrow windows get it as a drawer.
+// The page skeleton is built here once; renderProjectsPage
+// rebuilds only the card list when what it shows changed, so
+// the search box never loses focus mid-typing.
+
+interface NewChatTracking {
+  projectId: string;
+  accountId: string;
+  title: string;
+  projectName: string;
+  accountName: string;
+  /** Unix seconds when tracking times out. */
+  expiresAt: number;
+}
+
+interface NewChatEvent {
+  status: "captured" | "already-saved" | "timeout" | "error";
+  projectId: string;
+  chatId: string | null;
+  title: string;
+  projectName: string;
+  accountName: string;
+  /** Machine code for status=error; wording lives in i18n. */
+  message: string | null;
+}
+
+let projectQuery = "";
+/** Active tag filter (tagKey) / status filter; "" = all. */
+let projectTagFilter = "";
+let projectStatusFilter: ChatStatus = "";
+/** Projects whose decision notes are fully expanded. */
+const expandedDecisions = new Set<string>();
+let lastProjectsSig = "";
+
+function initProjectsUi() {
+  if (document.getElementById("panel-projects")) return;
+  // Rail icon right under Accounts: projects are the other
+  // everyday place, before route/privacy/settings.
+  const railButton = document.createElement("button");
+  railButton.id = "rail-projects";
+  railButton.className = "rail-btn";
+  railButton.type = "button";
+  railButton.dataset.panel = "projects";
+  railButton.innerHTML =
+    '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3.5" y="4" width="7" height="16" rx="1.6"/><rect x="13.5" y="4" width="7" height="10" rx="1.6"/><path d="M13.5 17.5h7"/></svg>';
+  $("rail-accounts").after(railButton);
+  // Projects no longer live in the Accounts column: its
+  // "+ Project" shortcut goes away with them (folders stay).
+  document.getElementById("add-project")?.remove();
+
+  const main = $("main");
+  const viewHost = $("view-host");
+  // Tracking banner sits above the account page (the native
+  // webview shrinks to the remaining view-host rect), so the
+  // wait state + Cancel stay visible while the user writes the
+  // first message. It also shows above the Projects page.
+  const banner = document.createElement("div");
+  banner.id = "tracking-banner";
+  banner.className = "tracking-banner hidden";
+  banner.setAttribute("role", "status");
+  banner.innerHTML = `
+    <span class="tracking-dot" aria-hidden="true"></span>
+    <span id="tracking-text" class="tracking-text"></span>
+    <button id="tracking-cancel" class="btn btn-secondary" type="button"></button>`;
+  main.insertBefore(banner, viewHost);
+  $("tracking-cancel").addEventListener("click", () => void cancelTracking());
+
+  const page = document.createElement("section");
+  page.id = "panel-projects";
+  page.className = "projects-page hidden";
+  page.innerHTML = `
+    <header class="projects-head">
+      <button id="projects-back" class="btn btn-secondary" type="button"></button>
+      <div class="projects-head-main">
+        <h2 id="projects-title"></h2>
+        <p id="projects-subtitle" class="note projects-subtitle"></p>
+      </div>
+      <button id="projects-new" class="btn btn-primary" type="button"></button>
+      <button id="projects-tour" class="btn btn-secondary" type="button"></button>
+    </header>
+    <div class="projects-toolbar">
+      <input id="projects-search" class="projects-search" type="search"
+        autocomplete="off" spellcheck="false">
+      <div id="projects-filters" class="proj-filters"></div>
+    </div>
+    <div id="projects-list" class="projects-list"></div>`;
+  $("sidebar").appendChild(page);
+  $("projects-back").addEventListener("click", () => showPanel("accounts"));
+  $("projects-new").addEventListener("click", createProjectModal);
+  $("projects-tour").addEventListener("click", () => startTourTopic("projects"));
+  $<HTMLInputElement>("projects-search").addEventListener("input", (event) => {
+    projectQuery = (event.target as HTMLInputElement).value;
+    if (snapshot) renderProjectsPage(snapshot);
+  });
+  // The countdown ticks without a backend snapshot each second.
+  window.setInterval(() => {
+    const el = document.getElementById("tracking-time");
+    if (el && snapshot?.newChatTracking) {
+      el.textContent = trackingRemainingText(snapshot.newChatTracking);
+    }
+  }, 1000);
+}
+
+function trackingRemainingText(tracking: NewChatTracking): string {
+  const left = Math.max(0, tracking.expiresAt - Math.floor(Date.now() / 1000));
+  const minutes = Math.floor(left / 60);
+  const seconds = String(left % 60).padStart(2, "0");
+  return `${minutes}:${seconds}`;
+}
+
+function renderTrackingBanner(snap: Snapshot) {
+  const banner = document.getElementById("tracking-banner");
+  if (!banner) return;
+  const tracking = snap.newChatTracking ?? null;
+  banner.classList.toggle("hidden", !tracking);
+  if (!tracking) return;
+  // Keep the countdown span stable across renders; only the
+  // surrounding sentence is rebuilt (language/names can change).
+  $("tracking-text").innerHTML = escapeHtml(
+    t("trackingBanner", {
+      account: tracking.accountName,
+      project: tracking.projectName,
+      time: "\u0001",
+    }),
+  ).replace("\u0001", `<span id="tracking-time">${trackingRemainingText(tracking)}</span>`);
+  $("tracking-cancel").textContent = t("trackingCancel");
+}
+
+async function cancelTracking() {
+  try {
+    render(await invoke<Snapshot>("cancel_new_side_chat"));
+    toast(t("trackingCancelled"));
+  } catch (error) {
+    fail(error);
+  }
+}
+
+/** Pick account (+ optional title), open its new-chat page, and
+ *  let the backend file the created chat when its URL appears.
+ *  Paste-link stays available on every card as the fallback. */
+function newSideChatModal(project: Project) {
+  const snap = snapshot;
+  if (!snap) return;
+  if (snap.newChatTracking) {
+    toast(t("newSideChatBusy"));
+    return;
+  }
+  if (snap.accounts.length === 0) {
+    showModal({
+      title: t("newSideChatTitle", { name: project.name }),
+      bodyHtml: `<p>${escapeHtml(t("newSideChatNoAccounts"))}</p>`,
+      okLabel: t("accounts"),
+      onOk: () => showPanel("accounts"),
+    });
+    return;
+  }
+  const defaultAccount =
+    snap.accounts.find((a) => a.id === snap.activeAccountId) ??
+    snap.accounts.find((a) => !a.sleeping) ??
+    snap.accounts[0];
+  const options = snap.accounts
+    .map(
+      (a) =>
+        `<option value="${escapeHtml(a.id)}" ${a.id === defaultAccount.id ? "selected" : ""}>${escapeHtml(a.name)}${a.sleeping ? ` (${escapeHtml(t("chipSleeping"))})` : ""}</option>`,
+    )
+    .join("");
+  showModal({
+    title: t("newSideChatTitle", { name: project.name }),
+    bodyHtml: `
+      <p>${escapeHtml(t("newSideChatBody"))}</p>
+      <label class="field-label" for="new-chat-account">${escapeHtml(t("newSideChatAccount"))}</label>
+      <select id="new-chat-account">${options}</select>
+      <label class="field-label" for="new-chat-title">${escapeHtml(t("newSideChatTitleLabel"))}</label>
+      <input id="new-chat-title" type="text" value="" placeholder="${escapeHtml(t("sideChatTitlePlaceholder"))}" autocomplete="off">`,
+    okLabel: t("newSideChatStart"),
+    onOk: async () => {
+      const accountId = $<HTMLSelectElement>("new-chat-account").value;
+      if (!accountId) throw t("sideChatAccountRequired");
+      const account = snap.accounts.find((a) => a.id === accountId);
+      const typed = $<HTMLInputElement>("new-chat-title").value.trim();
+      const date = new Intl.DateTimeFormat(
+        uiLanguage() === "id" ? "id-ID" : "en-GB",
+        { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" },
+      ).format(new Date());
+      const title = typed || t("newSideChatDefaultTitle", { date });
+      render(
+        await invoke<Snapshot>("start_new_side_chat", {
+          projectId: project.id,
+          accountId,
+          title,
+        }),
+      );
+      // The account page is where the first message gets
+      // written; the banner there carries the wait + Cancel.
+      showPanel("accounts");
+      toast(
+        t("trackingStarted", {
+          account: account?.name ?? "",
+          project: project.name,
+        }),
+      );
+    },
+  });
+}
+
+/** Backend capture outcome -> honest toast in the UI language.
+ *  A captured chat offers Undo (deletes just the shortcut). */
+function handleNewChatEvent(event: NewChatEvent) {
+  if (event.status === "captured" && event.chatId) {
+    const chatId = event.chatId;
+    toastUndo(
+      t("trackingCaptured", { title: event.title, project: event.projectName }),
+      async () => {
+        await invoke("delete_saved_chat", {
+          projectId: event.projectId,
+          chatId,
+        });
+        toast(t("undone"));
+      },
+    );
+  } else if (event.status === "already-saved") {
+    toast(t("trackingAlreadySaved", { project: event.projectName }));
+  } else if (event.status === "timeout") {
+    toast(t("trackingTimeout"));
+  } else {
+    const key =
+      event.message === "account-gone"
+        ? "trackingErrorAccountGone"
+        : event.message === "project-gone"
+          ? "trackingErrorProjectGone"
+          : event.message === "account-sleeping"
+            ? "trackingErrorSleeping"
+            : event.message === "project-full"
+              ? "trackingErrorFull"
+              : "trackingErrorGeneric";
+    toast(t(key));
+  }
+}
+
+function buildProjectChatRow(project: Project, chat: SavedChat): HTMLDivElement {
+  const snap = snapshot as Snapshot;
+  const account = snap.accounts.find((a) => a.id === chat.accountId);
+  const chatIndex = project.chats.findIndex((c) => c.id === chat.id);
+  const row = document.createElement("div");
+  row.className = `proj-chat${account ? "" : " missing-account"}`;
+  row.tabIndex = 0;
+  row.setAttribute("role", "button");
+  const accountLabel = account ? account.name : t("sideChatMissingAccount");
+  row.setAttribute(
+    "aria-label",
+    t("openSideChat", { title: chat.title, account: accountLabel }),
+  );
+  row.title = `${chat.title} — ${accountLabel}\n${chat.url}`;
+  const status = normalizeChatStatus(chat.status);
+  const tags = (chat.tags ?? [])
+    .map((tag) => cleanTagInput(tag))
+    .filter((tag): tag is string => tag !== null);
+  // Radar is an account-level signal: it may suggest a status
+  // for this chat, labelled as a suggestion, only while the
+  // user has not set one. Tapping applies it as their choice.
+  const suggestion = account
+    ? radarSuggestion(agentStatusFor(snap, account)?.kind, status)
+    : null;
+  const meta =
+    status || tags.length > 0 || suggestion
+      ? `<span class="proj-chat-meta">${
+          status
+            ? `<button class="proj-status proj-status-${status}" type="button"
+                title="${escapeHtml(t("chatStatusMenu"))}">${escapeHtml(chatStatusLabel(status))}</button>`
+            : ""
+        }${tags
+          .map(
+            (tag) =>
+              `<button class="proj-tag${projectTagFilter === tagKey(tag) ? " active" : ""}" type="button"
+                style="--tag-hue:${tagHue(tag)}"
+                title="${escapeHtml(t("chatTagFilter", { tag }))}">#${escapeHtml(tag)}</button>`,
+          )
+          .join("")}${
+          suggestion
+            ? `<button class="proj-suggest" type="button">${escapeHtml(
+                t("radarSuggest", { status: chatStatusLabel(suggestion) }),
+              )} <strong>${escapeHtml(
+                t("radarSuggestApply", { status: chatStatusLabel(suggestion) }),
+              )}</strong></button>`
+            : ""
+        }</span>`
+      : "";
+  row.innerHTML = `
+    <span class="org-icon" aria-hidden="true">💬</span>
+    <span class="proj-chat-main">
+      <span class="proj-chat-title">${escapeHtml(chat.title)}</span>
+      ${meta}
+    </span>
+    <span class="proj-chat-account">${escapeHtml(accountLabel)}</span>
+    <button class="proj-menu-btn" type="button" aria-haspopup="dialog"
+      aria-label="${escapeHtml(t("sideChatMenu"))}" title="${escapeHtml(t("sideChatMenu"))}"
+      ${organizeBusy ? "disabled" : ""}>…</button>`;
+  row.querySelector(".proj-status")?.addEventListener("click", (event) => {
+    event.stopPropagation();
+    statusMenu(project, chat);
+  });
+  row.querySelectorAll<HTMLButtonElement>(".proj-tag").forEach((chip, i) => {
+    chip.addEventListener("click", (event) => {
+      event.stopPropagation();
+      const key = tagKey(tags[i]);
+      projectTagFilter = projectTagFilter === key ? "" : key;
+      if (snapshot) renderProjectsPage(snapshot);
+    });
+  });
+  row.querySelector(".proj-suggest")?.addEventListener("click", (event) => {
+    event.stopPropagation();
+    if (!suggestion) return;
+    const before = snapshot ? captureOrganize(snapshot) : null;
+    void organizeAction(
+      before,
+      t("chatStatusSet", {
+        title: chat.title,
+        status: chatStatusLabel(suggestion),
+      }),
+      () =>
+        invoke("set_chat_status", {
+          projectId: project.id,
+          chatId: chat.id,
+          status: suggestion,
+        }),
+    );
+  });
+  row.addEventListener("click", (event) => {
+    if ((event.target as HTMLElement).closest("button")) return;
+    void openSavedChat(project, chat);
+  });
+  row.addEventListener("keydown", (event) => {
+    if (event.target !== row) return;
+    if (event.key === "Enter" || event.key === " ") {
+      event.preventDefault();
+      void openSavedChat(project, chat);
+    }
+  });
+  row.querySelector(".proj-menu-btn")?.addEventListener("click", (event) => {
+    event.stopPropagation();
+    chatMenu(project, chat, chatIndex);
+  });
+  wireDragSource(row, { type: "chat", id: chat.id, projectId: project.id });
+  wireDropTarget(
+    row,
+    (p) => p.type === "chat" && p.id !== chat.id,
+    (p) => {
+      if (!p.projectId) return;
+      const before = snapshot ? captureOrganize(snapshot) : null;
+      void organizeAction(
+        before,
+        p.projectId === project.id
+          ? null
+          : t("sideChatMoved", {
+              title:
+                projectsOf(snap)
+                  .find((x) => x.id === p.projectId)
+                  ?.chats.find((c) => c.id === p.id)?.title ?? "",
+              project: project.name,
+            }),
+        () =>
+          invoke("move_saved_chat", {
+            fromProjectId: p.projectId,
+            chatId: p.id,
+            toProjectId: project.id,
+            toIndex: chatIndex,
+          }),
+      );
+    },
+  );
+  return row;
+}
+
+/** Decision notes on the project card: header + add button
+ *  always visible (empty state explains itself), newest first,
+ *  three shown until expanded. A note is a compact summary;
+ *  tapping it (or its menu) edits the full text. */
+function buildDecisionsSection(project: Project, box: HTMLElement) {
+  const notes = [...(project.decisions ?? [])].reverse();
+  const expanded = expandedDecisions.has(project.id);
+  const q = projectQuery.trim().toLowerCase();
+  const matching = q
+    ? notes.filter((d) => d.text.toLowerCase().includes(q))
+    : [];
+  // Searching: show the notes that actually match, even when
+  // they are older than the newest three.
+  const shown = matching.length > 0
+    ? matching
+    : expanded ? notes : notes.slice(0, 3);
+  box.innerHTML = `
+    <div class="proj-decisions-head">
+      <span class="proj-decisions-title">📌 ${escapeHtml(t("decisionsTitle"))}${
+        notes.length ? ` (${notes.length})` : ""
+      }</span>
+      <button class="btn btn-secondary proj-decision-add" type="button"
+        ${organizeBusy ? "disabled" : ""}>${escapeHtml(t("decisionAdd"))}</button>
+    </div>
+    ${
+      notes.length === 0
+        ? `<p class="note proj-empty">${escapeHtml(t("decisionsEmpty"))}</p>`
+        : shown
+            .map((note) => {
+              const date = decisionDate(note.createdAt);
+              const edited =
+                note.updatedAt > note.createdAt
+                  ? ` · ${t("decisionEdited", { date: decisionDate(note.updatedAt) })}`
+                  : "";
+              return `<div class="proj-decision" data-note="${escapeHtml(note.id)}">
+                <span class="proj-decision-main">
+                  <span class="proj-decision-text">${escapeHtml(decisionSummary(note.text))}</span>
+                  ${date ? `<span class="proj-decision-date">${escapeHtml(date + edited)}</span>` : ""}
+                </span>
+                <button class="proj-menu-btn" type="button" aria-haspopup="dialog"
+                  aria-label="${escapeHtml(t("decisionMenu"))}" title="${escapeHtml(t("decisionMenu"))}"
+                  ${organizeBusy ? "disabled" : ""}>…</button>
+              </div>`;
+            })
+            .join("")
+    }
+    ${
+      notes.length > 3 && matching.length === 0
+        ? `<button class="proj-decisions-toggle" type="button">${escapeHtml(
+            expanded
+              ? t("decisionsShowLess")
+              : t("decisionsShowAll", { n: notes.length }),
+          )}</button>`
+        : ""
+    }`;
+  box
+    .querySelector(".proj-decision-add")
+    ?.addEventListener("click", () => decisionModal(project, null));
+  box.querySelectorAll<HTMLElement>(".proj-decision").forEach((row, i) => {
+    const note = shown[i];
+    row.addEventListener("click", (event) => {
+      if ((event.target as HTMLElement).closest("button")) return;
+      decisionModal(project, note);
+    });
+    row
+      .querySelector(".proj-menu-btn")
+      ?.addEventListener("click", (event) => {
+        event.stopPropagation();
+        decisionMenu(project, note);
+      });
+  });
+  box
+    .querySelector(".proj-decisions-toggle")
+    ?.addEventListener("click", () => {
+      if (expanded) expandedDecisions.delete(project.id);
+      else expandedDecisions.add(project.id);
+      if (snapshot) renderProjectsPage(snapshot);
+    });
+}
+
+function buildProjectCard(
+  project: Project,
+  index: number,
+  total: number,
+  visibleChats: SavedChat[],
+  filtering = false,
+): HTMLElement {
+  const snap = snapshot as Snapshot;
+  const card = document.createElement("section");
+  card.className = "proj-card";
+  card.setAttribute(
+    "aria-label",
+    `${project.name} — ${t("projectChats", { n: project.chats.length })}`,
+  );
+  const tracking = snap.newChatTracking ?? null;
+  const noAccounts = snap.accounts.length === 0;
+  const newDisabled = organizeBusy || noAccounts || tracking !== null;
+  const hint = noAccounts
+    ? t("newSideChatNoAccounts")
+    : tracking
+      ? t("newSideChatBusy")
+      : "";
+  card.innerHTML = `
+    <div class="proj-head">
+      <button class="org-chevron proj-chevron" type="button" aria-expanded="${!project.collapsed}"
+        aria-label="${escapeHtml(project.collapsed ? t("expandProject", { name: project.name }) : t("collapseProject", { name: project.name }))}
+        title="${escapeHtml(project.collapsed ? t("expandProject", { name: project.name }) : t("collapseProject", { name: project.name }))}">${project.collapsed ? "›" : "⌄"}</button>
+      <span class="org-icon" aria-hidden="true">🗂</span>
+      <h3 class="proj-name">${escapeHtml(project.name)}</h3>
+      <span class="org-count" aria-hidden="true">${project.chats.length}</span>
+      ${(() => {
+        const counts = statusCounts(project.chats);
+        const parts = (["running", "done", "stuck"] as const)
+          .filter((k) => counts[k] > 0)
+          .map((k) => `${counts[k]} ${chatStatusLabel(k)}`);
+        return parts.length
+          ? `<span class="proj-status-counts">${escapeHtml(parts.join(" · "))}</span>`
+          : "";
+      })()}
+      <button class="proj-menu-btn" type="button" aria-haspopup="dialog"
+        aria-label="${escapeHtml(t("projectMenu"))}" title="${escapeHtml(t("projectMenu"))}"
+        ${organizeBusy ? "disabled" : ""}>…</button>
+    </div>
+    <div class="proj-actions">
+      <button class="btn btn-primary proj-new-chat" type="button" ${newDisabled ? "disabled" : ""}>${escapeHtml(t("newSideChat"))}</button>
+      <button class="btn btn-secondary proj-paste" type="button" ${organizeBusy || noAccounts ? "disabled" : ""}>${escapeHtml(t("pasteLink"))}</button>
+      ${hint ? `<span class="proj-hint">${escapeHtml(hint)}</span>` : ""}
+    </div>
+    <div class="proj-decisions"></div>
+    <div class="proj-chats"></div>`;
+  const toggle = () =>
+    void organizeAction(null, null, () =>
+      invoke("set_project_collapsed", {
+        projectId: project.id,
+        collapsed: !project.collapsed,
+      }),
+    );
+  const head = card.querySelector<HTMLElement>(".proj-head") as HTMLElement;
+  head.addEventListener("click", (event) => {
+    if ((event.target as HTMLElement).closest("button")) return;
+    toggle();
+  });
+  card.querySelector(".proj-chevron")?.addEventListener("click", toggle);
+  card.querySelector(".proj-head .proj-menu-btn")?.addEventListener("click", () => {
+    projectMenu(project, index, total);
+  });
+  card.querySelector(".proj-new-chat")?.addEventListener("click", () => {
+    newSideChatModal(project);
+  });
+  card.querySelector(".proj-paste")?.addEventListener("click", () => {
+    sideChatModal(project, null);
+  });
+  const decisionsBox = card.querySelector<HTMLElement>(
+    ".proj-decisions",
+  ) as HTMLElement;
+  const chatsBox = card.querySelector<HTMLElement>(".proj-chats") as HTMLElement;
+  if (project.collapsed && !filtering) {
+    decisionsBox.classList.add("hidden");
+    chatsBox.classList.add("hidden");
+  } else {
+    buildDecisionsSection(project, decisionsBox);
+    if (visibleChats.length === 0) {
+      const empty = document.createElement("p");
+      empty.className = "note proj-empty";
+      empty.textContent =
+        project.chats.length === 0 ? t("projectEmpty") : t("projectNoChatMatch");
+      chatsBox.appendChild(empty);
+    } else {
+      for (const chat of visibleChats) {
+        chatsBox.appendChild(buildProjectChatRow(project, chat));
+      }
+    }
+  }
+  wireDragSource(head, { type: "project", id: project.id });
+  wireDropTarget(
+    card,
+    (p) => p.type === "chat" || (p.type === "project" && p.id !== project.id),
+    (p) => {
+      if (p.type === "chat" && p.projectId) {
+        const before = snapshot ? captureOrganize(snapshot) : null;
+        void organizeAction(
+          before,
+          t("sideChatMoved", {
+            title:
+              projectsOf(snap)
+                .find((x) => x.id === p.projectId)
+                ?.chats.find((c) => c.id === p.id)?.title ?? "",
+            project: project.name,
+          }),
+          () =>
+            invoke("move_saved_chat", {
+              fromProjectId: p.projectId,
+              chatId: p.id,
+              toProjectId: project.id,
+              toIndex: project.chats.length,
+            }),
+        );
+      } else {
+        void organizeAction(null, null, () =>
+          invoke("move_project", { projectId: p.id, toIndex: index }),
+        );
+      }
+    },
+  );
+  return card;
+}
+
+/** Status + label filter chips under the Projects search.
+ *  Status chips always show (the three states are the point);
+ *  label chips show the most-used labels, tapping toggles. */
+function renderProjectFilters(snap: Snapshot) {
+  const box = document.getElementById("projects-filters");
+  if (!box) return;
+  const tags = collectTags(projectsOf(snap)).slice(0, 24);
+  const statusChip = (status: ChatStatus, label: string) =>
+    `<button class="proj-filter-chip${projectStatusFilter === status ? " active" : ""}"
+      type="button" data-status="${status}">${escapeHtml(label)}</button>`;
+  box.innerHTML =
+    statusChip("", t("chatStatusFilterAll")) +
+    statusChip("running", chatStatusLabel("running")) +
+    statusChip("done", chatStatusLabel("done")) +
+    statusChip("stuck", chatStatusLabel("stuck")) +
+    tags
+      .map(
+        ({ tag, key, count }) =>
+          `<button class="proj-tag${projectTagFilter === key ? " active" : ""}" type="button"
+            style="--tag-hue:${tagHue(tag)}" data-tag="${escapeHtml(key)}"
+            title="${escapeHtml(t("chatTagFilter", { tag }))}">#${escapeHtml(tag)} ${count}</button>`,
+      )
+      .join("");
+  box.querySelectorAll<HTMLButtonElement>("[data-status]").forEach((chip) => {
+    chip.addEventListener("click", () => {
+      projectStatusFilter = normalizeChatStatus(chip.dataset.status);
+      if (snapshot) renderProjectsPage(snapshot);
+    });
+  });
+  box.querySelectorAll<HTMLButtonElement>("[data-tag]").forEach((chip) => {
+    chip.addEventListener("click", () => {
+      const key = chip.dataset.tag ?? "";
+      projectTagFilter = projectTagFilter === key ? "" : key;
+      if (snapshot) renderProjectsPage(snapshot);
+    });
+  });
+}
+
+function renderProjectsPage(snap: Snapshot) {
+  renderTrackingBanner(snap);
+  const page = document.getElementById("panel-projects");
+  if (!page) return;
+  page.setAttribute("aria-label", t("projectsPageTitle"));
+  const railButton = document.getElementById("rail-projects");
+  railButton?.setAttribute("aria-label", t("projectsPageTitle"));
+  railButton?.setAttribute("title", t("projectsPageTitle"));
+  $("projects-back").textContent = t("projectsBack");
+  $("projects-title").textContent = t("projectsPageTitle");
+  $("projects-subtitle").textContent = t("projectsSubtitle");
+  $("projects-new").textContent = t("addProject");
+  $("projects-tour").textContent = t("takeTourProjects");
+  const search = $<HTMLInputElement>("projects-search");
+  search.placeholder = t("projectsSearch");
+  search.setAttribute("aria-label", t("projectsSearch"));
+
+  // A tag filter whose label was deleted everywhere must not
+  // strand the list empty with no chip left to untap.
+  if (
+    projectTagFilter &&
+    !collectTags(projectsOf(snap)).some((t) => t.key === projectTagFilter)
+  ) {
+    projectTagFilter = "";
+  }
+  const sig = JSON.stringify([
+    uiLanguage(),
+    projectQuery,
+    projectTagFilter,
+    projectStatusFilter,
+    [...expandedDecisions].sort(),
+    organizeBusy,
+    snap.newChatTracking?.projectId ?? null,
+    projectsOf(snap),
+    // Radar kinds ride the signature: a fresh suggestion chip
+    // appears/disappears without waiting for another change.
+    snap.accounts.map((a) => [
+      a.id,
+      a.name,
+      a.sleeping,
+      agentStatusFor(snap, a)?.kind ?? null,
+    ]),
+  ]);
+  // Never rebuild mid-drag: replacing the drop target node
+  // kills the drag (same rule as the account list).
+  if (sig === lastProjectsSig || dragPayload) return;
+  lastProjectsSig = sig;
+
+  const list = $("projects-list");
+  list.innerHTML = "";
+  const projects = projectsOf(snap);
+  renderProjectFilters(snap);
+  const q = projectQuery.trim().toLowerCase();
+  const filtering =
+    q.length > 0 || projectTagFilter !== "" || projectStatusFilter !== "";
+  if (projects.length === 0) {
+    const empty = document.createElement("div");
+    empty.className = "proj-empty-page";
+    empty.innerHTML = `
+      <p class="proj-empty-title">${escapeHtml(t("projectsEmpty"))}</p>
+      <button class="btn btn-primary" type="button">${escapeHtml(t("newProject"))}</button>`;
+    empty.querySelector("button")?.addEventListener("click", createProjectModal);
+    list.appendChild(empty);
+    return;
+  }
+  const accountName = (id: string) =>
+    snap.accounts.find((a) => a.id === id)?.name ?? "";
+  let shown = 0;
+  projects.forEach((project, index) => {
+    const nameMatches = q.length > 0 && project.name.toLowerCase().includes(q);
+    const decisionMatches =
+      q.length > 0 &&
+      (project.decisions ?? []).some((d) =>
+        d.text.toLowerCase().includes(q),
+      );
+    const chats = project.chats.filter((chat) =>
+      chatMatchesFilter(
+        chat,
+        accountName(chat.accountId),
+        chatStatusLabel(normalizeChatStatus(chat.status)),
+        {
+          query: projectQuery,
+          tagKey: projectTagFilter,
+          status: projectStatusFilter,
+        },
+        nameMatches,
+      ),
+    );
+    // A decision-text match keeps the project visible for a
+    // plain search, but must not bypass an active tag/status
+    // chat filter.
+    const decisionKeepsVisible = decisionMatches &&
+      projectTagFilter === "" && projectStatusFilter === "";
+    if (filtering && chats.length === 0 && !decisionKeepsVisible) return;
+    shown += 1;
+    list.appendChild(
+      buildProjectCard(project, index, projects.length, chats, filtering),
+    );
+  });
+  if (shown === 0) {
+    const empty = document.createElement("div");
+    empty.className = "proj-empty-page";
+    empty.innerHTML = `
+      <p class="proj-empty-title">${escapeHtml(t("projectsNoMatch", { query: projectQuery.trim() }))}</p>
+      <button class="btn btn-secondary" type="button">${escapeHtml(t("projectsClearSearch"))}</button>`;
+    empty.querySelector("button")?.addEventListener("click", () => {
+      projectQuery = "";
+      projectTagFilter = "";
+      projectStatusFilter = "";
+      search.value = "";
+      search.focus();
+      if (snapshot) renderProjectsPage(snapshot);
+    });
+    list.appendChild(empty);
+  }
+}
+
 // ------------------------------------------------- decision inbox
-// Lists accounts waiting for approval / possibly stuck. Tapping
+// Lists accounts waiting for approval. Tapping
 // one opens that account; approvals are NEVER executed here.
 
 let lastInboxSig = "";
 function renderInbox() {
   const snap = snapshot;
   if (!snap) return;
-  const decisions = decisionAccounts(snap);
+  const pending = pendingCards(snap);
+  const covered = new Set(pending.map((card) => card.accountId));
+  const decisions = decisionAccounts(snap).filter(
+    (d) => !covered.has(d.account.id),
+  );
   const sig = JSON.stringify([
     uiLanguage(),
+    pending.map((c) => [
+      c.accountId, c.fingerprint, c.site, c.category, c.chat,
+      c.summary, c.checkout,
+    ]),
     decisions.map((d) => [d.account.id, d.account.name, d.info.kind, d.info.since]),
+    snap.accounts.map((a) => [a.id, a.name]),
   ]);
   if (sig === lastInboxSig) return;
   lastInboxSig = sig;
-  $("inbox-empty").classList.toggle("hidden", decisions.length > 0);
+  $("inbox-empty").classList.toggle(
+    "hidden",
+    pending.length + decisions.length > 0,
+  );
   const list = $("inbox-list");
   list.innerHTML = "";
+  // Auto-approve cards that were not clicked: auto-approve off
+  // for that account, a gate closed, unrecognised, or a legacy
+  // pending card. In approve-ALL mode recognised cards click
+  // themselves and never land here.
+  for (const card of pending) {
+    const account = snap.accounts.find((a) => a.id === card.accountId);
+    if (!account) continue;
+    const item = document.createElement("div");
+    item.className = "inbox-card";
+    const meta = [
+      card.site,
+      card.category ? categoryLabel(card.category) : "",
+      card.chat,
+    ]
+      .filter(Boolean)
+      .join(" · ");
+    item.innerHTML = `
+      <div class="inbox-card-head">
+        <span class="avatar" style="background:${avatarColor(account)}">${escapeHtml(account.name.trim().charAt(0).toUpperCase() || "A")}</span>
+        <span class="account-main">
+          <span class="account-name">${escapeHtml(t("pendingCardTitle", { name: account.name }))}</span>
+          <span class="account-sub">${escapeHtml(meta)}</span>
+        </span>
+      </div>
+      <p class="inbox-card-summary">${escapeHtml(card.summary)}</p>
+      <p class="note inbox-card-note">${escapeHtml((card.checkout || card.destructive) ? t("pendingCardCheckout") : t("pendingCardUnknown"))}</p>
+      <div class="inbox-card-actions"></div>`;
+    const actions = item.querySelector(".inbox-card-actions") as HTMLElement;
+    const addAction = (label: string, handler: () => void, primary = false) => {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = primary ? "btn btn-primary" : "btn btn-secondary";
+      button.textContent = label;
+      button.addEventListener("click", handler);
+      actions.appendChild(button);
+    };
+    if (!card.checkout && !card.destructive) {
+      if (card.site) {
+        addAction(t("trustThisSite"), () =>
+          void trustAutoApprove(card.accountId, "site", card.site, card.site),
+        );
+      }
+      if (card.category) {
+        addAction(t("trustThisCategory"), () =>
+          void trustAutoApprove(
+            card.accountId,
+            "category",
+            card.category as string,
+            categoryLabel(card.category),
+          ),
+        );
+      }
+      if (card.chat) {
+        addAction(t("trustThisChat"), () =>
+          void trustAutoApprove(card.accountId, "chat", card.chat, card.chat),
+        );
+      }
+    }
+    addAction(
+      t("openAccount"),
+      () => {
+        closeInbox();
+        jumpToAccount(account.id);
+      },
+      true,
+    );
+    list.appendChild(item);
+  }
   for (const { account, info } of decisions) {
     const button = document.createElement("button");
     button.type = "button";
@@ -2420,6 +4673,41 @@ function closeAccountSheet() {
   sheetReturnFocus = null;
 }
 
+function approveLogHtml(entries: AutoApproveLogEntry[]): string {
+  if (!entries.length) {
+    return `<p class="note sheet-approve-note">${escapeHtml(t("autoApproveLogEmpty"))}</p>`;
+  }
+  // Newest first, latest 20 in the sheet; the stored log is capped.
+  return [...entries]
+    .reverse()
+    .slice(0, 20)
+    .map((entry) => {
+      const time = new Date(entry.ts * 1000).toLocaleString(undefined, {
+        day: "numeric",
+        month: "short",
+        hour: "2-digit",
+        minute: "2-digit",
+      });
+      const matched =
+        entry.matchedBy === "all"
+          ? t("matchedAll")
+          : entry.matchedBy === "smart"
+            ? t("matchedSmart")
+            : entry.matchedBy === "site"
+              ? t("matchedSite", { value: entry.site })
+              : entry.matchedBy === "category"
+                ? t("matchedCategory", { value: categoryLabel(entry.category) })
+                : t("matchedChat");
+      const line = t("autoApproveLogLine", {
+        time,
+        matched,
+        summary: entry.summary,
+      });
+      return `<p class="sheet-log-line">${escapeHtml(line)}</p>`;
+    })
+    .join("");
+}
+
 function renderAccountSheet() {
   const snap = snapshot;
   if (!snap || sheetAccountId === null) return;
@@ -2430,10 +4718,18 @@ function renderAccountSheet() {
   }
   const info = agentStatusFor(snap, account);
   const pinned = isPinned(account);
+  const approve = autoApproveOf(account);
+  const approveLog = (snap.autoApproveLog ?? []).filter(
+    (entry) => entry.accountId === account.id,
+  );
   const sig = JSON.stringify([
     uiLanguage(), account.id, account.name, account.sleeping,
+    account.folderId ?? "", foldersOf(snap).map((f) => [f.id, f.name]),
     account.sessionStatus, account.lastActiveAt, account.email,
     pinned, info?.kind ?? "",
+    approve.enabled, approve.warned, approve.approveAll,
+    approveLog.length,
+    approveLog.length ? approveLog[approveLog.length - 1].ts : 0,
   ]);
   if (sig === lastSheetSig) return;
   lastSheetSig = sig;
@@ -2466,11 +4762,23 @@ function renderAccountSheet() {
       ${detailRow(t("lastActiveLabel"), lastActive)}
       ${detailRow(t("accountEmail"), account.email ?? "—")}
       ${detailRow(t("pinnedLabel"), pinned ? t("filterPinned") : "—")}
+      ${detailRow(t("folderLabel"), folderNameOf(snap, account) ?? t("noFolder"))}
     </div>
     <div class="sheet-group">
       ${actionRow("open", t("openAccount"), "sheet-action-primary")}
       ${actionRow("pin", pinned ? t("unpinAccount") : t("pinAccount"))}
       ${actionRow("sleep", account.sleeping ? t("wakeAccount") : t("sleepAccount"))}
+      ${actionRow("move-folder", t("moveToFolder"))}
+    </div>
+    <div class="sheet-group">
+      ${detailRow(t("autoApprove"), !approve.enabled ? t("autoApproveOff") : approve.approveAll === false ? t("autoApproveOnLegacy") : t("autoApproveOn"))}
+      <p class="note sheet-approve-note">${escapeHtml(t(approve.enabled && approve.approveAll === false ? "autoApproveNoteLegacy" : "autoApproveNote"))}</p>
+      ${actionRow("auto-approve", approve.enabled ? t("autoApproveTurnOff") : t("autoApproveTurnOn"), "sheet-action-primary")}
+    </div>
+    <div class="sheet-group">
+      ${detailRow(t("autoApproveLog"), String(approveLog.length))}
+      ${approveLogHtml(approveLog)}
+      ${approveLog.length ? actionRow("auto-approve-log-clear", t("autoApproveLogClear")) : ""}
     </div>
     <div class="sheet-group">
       ${actionRow("email", t("accountEmail"))}
@@ -2492,7 +4800,28 @@ function renderAccountSheet() {
     void switchToAccount(target);
   });
   on("pin", () => void setPinned(fresh(), !isPinned(fresh())));
+  on("move-folder", () => {
+    const target = fresh();
+    closeAccountSheet();
+    moveAccountMenu(target);
+  });
   on("sleep", () => void toggleAccountSleeping(fresh()));
+  on("auto-approve", () => {
+    const target = fresh();
+    void setAutoApprove(target, !autoApproveOf(target).enabled);
+  });
+  on("auto-approve-log-clear", () => {
+    closeAccountSheet();
+    showModal({
+      title: t("autoApproveLogClearTitle"),
+      bodyHtml: `<p>${escapeHtml(t("autoApproveLogClearBody"))}</p>`,
+      okLabel: t("autoApproveLogClear"),
+      onOk: async () => {
+        await invoke("clear_auto_approve_log", { accountId: account.id });
+        toast(t("autoApproveLogCleared"));
+      },
+    });
+  });
   on("email", () => {
     const target = fresh();
     closeAccountSheet();
@@ -2566,6 +4895,7 @@ function wireAccountHub() {
     $("account-viewport").scrollTop = 0;
     if (snapshot) renderAccountHub(snapshot);
   });
+  $("add-folder").addEventListener("click", createFolderModal);
   $("bulk-sleep").addEventListener("click", () => void bulkSetSleeping(true));
   $("bulk-wake").addEventListener("click", () => void bulkSetSleeping(false));
   $("sleep-idle").addEventListener("click", () => void sleepIdleAccounts());
@@ -2717,6 +5047,44 @@ function showTidyModal() {
 
 function wireEvents() {
   document
+    .querySelector<HTMLLabelElement>('label[for="no-vpn-switch"]')
+    ?.addEventListener("click", () => $("no-vpn-switch").click());
+  $<HTMLButtonElement>("no-vpn-switch").addEventListener("click", () => {
+    if (!snapshot || snapshot.locked || noVpnBusy || modalOpen) return;
+    const turningOn = snapshot.route.kind !== "direct";
+    // One physical double-click (or label + button both firing)
+    // in the same direction is one toggle. An intentional
+    // opposite flip a moment later — including escaping a
+    // connecting restored route — is never debounced away.
+    if (
+      lastNoVpnAction &&
+      lastNoVpnAction.enabled === turningOn &&
+      Date.now() - lastNoVpnAction.at < 400
+    ) {
+      return;
+    }
+    if (!turningOn) {
+      // Turning off restores the previous route (or connects
+      // the selected VPN profile); no warning needed for
+      // returning to the safer state.
+      lastNoVpnAction = { enabled: false, at: Date.now() };
+      void setNoVpnMode(false);
+      return;
+    }
+    // Turning on exposes the real IP: honest warning first, and
+    // Cancel (the modal's safe default focus) changes nothing —
+    // the switch was never flipped optimistically.
+    showModal({
+      title: t("noVpnConfirmTitle"),
+      bodyHtml: `<p>${t("noVpnConfirmBody")}</p>`,
+      okLabel: t("noVpnConfirmOk"),
+      onOk: async () => {
+        lastNoVpnAction = { enabled: true, at: Date.now() };
+        await setNoVpnMode(true);
+      },
+    });
+  });
+  document
     .querySelector<HTMLLabelElement>('label[for="vpn-switch"]')
     ?.addEventListener("click", () => $("vpn-switch").click());
   $<HTMLButtonElement>("vpn-switch").addEventListener("click", async () => {
@@ -2786,6 +5154,8 @@ function wireEvents() {
       !host ||
       host.length > 253 ||
       !/^[A-Za-z0-9._:\[\]-]+$/.test(host) ||
+      new TextEncoder().encode(username).length > 255 ||
+      (manualType === "socks5" && new TextEncoder().encode(password).length > 255) ||
       !Number.isInteger(port) ||
       port < 1 ||
       port > 65535
@@ -2972,7 +5342,7 @@ function wireEvents() {
       languageMode: $<HTMLSelectElement>("iso-lang-mode").value,
       customLanguage: langCustom.value,
       geolocation: $<HTMLSelectElement>("iso-geo").value,
-      blockWebrtc: $<HTMLInputElement>("iso-webrtc").checked,
+      blockVoiceCall: $<HTMLInputElement>("iso-voice-block").checked,
     };
     // Show/hide custom pickers immediately, before the round-trip.
     tzCustom.classList.toggle("hidden", settings.timezoneMode !== "custom");
@@ -2987,7 +5357,7 @@ function wireEvents() {
       if (snapshot) render(snapshot, true);
     }
   });
-  for (const id of ["iso-tz-mode", "iso-tz-custom", "iso-lang-mode", "iso-lang-custom", "iso-geo", "iso-webrtc"]) {
+  for (const id of ["iso-tz-mode", "iso-tz-custom", "iso-lang-mode", "iso-lang-custom", "iso-geo", "iso-voice-block"]) {
     $(id).addEventListener("change", applyIsolation);
   }
 
@@ -3117,35 +5487,6 @@ function wireEvents() {
   });
   $("set-notifications").addEventListener("change", applyNotificationSettings);
   $("set-notification-sound").addEventListener("change", applyNotificationSettings);
-
-  // Auto-approve is consent-clicking: turning it on goes through an
-  // explicit confirmation, turning it off is immediate.
-  const applyAutoApprove = (enabled: boolean) => serializeSettings(async () => {
-    try {
-      await invoke("set_auto_approve", { enabled });
-      toast(enabled ? t("autoApproveOnToast") : t("autoApproveOffToast"));
-    } catch (error) {
-      fail(error);
-      if (snapshot) render(snapshot, true);
-    }
-  });
-  $("set-auto-approve").addEventListener("change", () => {
-    const box = $<HTMLInputElement>("set-auto-approve");
-    if (!box.checked) {
-      void applyAutoApprove(false);
-      return;
-    }
-    // Stay off unless the user confirms in the dialog.
-    box.checked = false;
-    showModal({
-      title: t("autoApproveTitle"),
-      bodyHtml: `<p>${t("autoApproveWarning")}</p>`,
-      okLabel: t("autoApproveTurnOn"),
-      onOk: async () => {
-        await applyAutoApprove(true);
-      },
-    });
-  });
 
   busyClick("clean-up", async () => {
     try {
@@ -3358,7 +5699,7 @@ function wireEvents() {
       $("lock-error").classList.add("hidden");
     } catch (error) {
       const el = $("lock-error");
-      el.textContent = typeof error === "string" ? error : t("wrongPassword");
+      el.textContent = plainErrorText(error);
       el.classList.remove("hidden");
       $<HTMLInputElement>("lock-password").select();
     } finally {
@@ -3448,9 +5789,22 @@ function renderMediaPermissions(snap: Snapshot) {
     button.onclick = async () => {
       const [accountId, host, kind] = (button.dataset.revoke ?? "").split("|");
       button.disabled = true;
+      const previous = snapshot?.mediaPermissions.find(
+        (perm) => perm.accountId === accountId && perm.host === host && perm.kind === kind,
+      );
       try {
         render(await invoke<Snapshot>("revoke_media_permission", { accountId, host, kind }));
-        toast(t("permissionRevoked"));
+        if (previous) {
+          toastUndo(t("permissionRevoked"), async () => {
+            render(await invoke<Snapshot>("set_media_permission", {
+              accountId, host, kind,
+              decision: previous.decision === "allow" ? "always" : "block",
+            }));
+            toast(t("undone"));
+          });
+        } else {
+          toast(t("permissionRevoked"));
+        }
       } catch {
         button.disabled = false;
         toast(t("revokeFailed"));
@@ -3530,17 +5884,69 @@ function promptMediaPermission(request: MediaPermissionRequest) {
 
 interface TourStep {
   target: string | null;
+  /** Shown instead when target is absent/invisible (e.g. the
+   *  usage line before any account exists). */
+  fallbackTarget?: string;
   titleKey: string;
   bodyKey: string;
   openDetails?: string;
   /** Panel the column must show for this step's target. */
   panel?: PanelId;
+  /** Topic slice this step belongs to for menu replay. Topic
+   *  tours are ranges of this one table, never a second tour. */
+  topic?: "usage" | "projects" | "room";
 }
 
 const TOUR_STEPS: TourStep[] = [
   { target: null, titleKey: "tourWelcomeTitle", bodyKey: "tourWelcomeBody" },
   { target: "#rail", titleKey: "drawerStepTitle", bodyKey: "drawerStepBody", panel: "accounts" },
   { target: ".accounts", titleKey: "tourAccountsTitle", bodyKey: "tourAccountsBody", panel: "accounts" },
+  { target: "#no-vpn-row", titleKey: "tourNoVpnTitle", bodyKey: "tourNoVpnBody", panel: "accounts" },
+  {
+    target: "#decision-bell",
+    fallbackTarget: ".accounts",
+    titleKey: "tourApproveAllTitle",
+    bodyKey: "tourApproveAllBody",
+    panel: "accounts",
+  },
+  {
+    target: ".account-usage",
+    fallbackTarget: "#add-account",
+    titleKey: "tourUsageTitle",
+    bodyKey: "tourUsageBody",
+    panel: "accounts",
+    topic: "usage",
+  },
+  { target: "#rail-projects", titleKey: "tourProjectsTitle", bodyKey: "tourProjectsBody", panel: "projects", topic: "projects" },
+  { target: "#projects-new", titleKey: "tourProjectNewTitle", bodyKey: "tourProjectNewBody", panel: "projects", topic: "projects" },
+  { target: "#projects-search", titleKey: "tourProjectFindTitle", bodyKey: "tourProjectFindBody", panel: "projects", topic: "projects" },
+  { target: "#rail-room", titleKey: "tourRoomTitle", bodyKey: "tourRoomBody", panel: "room", topic: "room" },
+  {
+    target: "#room-setup",
+    titleKey: "tourRoomSupabaseTitle",
+    bodyKey: "tourRoomSupabaseBody",
+    openDetails: "room-setup",
+    panel: "room",
+    topic: "room",
+  },
+  { target: "#room-create", titleKey: "tourRoomCreateTitle", bodyKey: "tourRoomCreateBody", panel: "room", topic: "room" },
+  {
+    target: "#room-bridge-accounts",
+    fallbackTarget: "#room-members-heading",
+    titleKey: "tourRoomMembersTitle",
+    bodyKey: "tourRoomMembersBody",
+    panel: "room",
+    topic: "room",
+  },
+  {
+    target: "#room-invite-member",
+    titleKey: "tourRoomInviteTitle",
+    bodyKey: "tourRoomInviteBody",
+    openDetails: "room-advanced",
+    panel: "room",
+    topic: "room",
+  },
+  { target: "#room-attach", titleKey: "tourRoomAttachTitle", bodyKey: "tourRoomAttachBody", panel: "room", topic: "room" },
   { target: "#import-profile", titleKey: "tourImportTitle", bodyKey: "tourImportBody", panel: "route" },
   { target: "#vpn-switch", titleKey: "tourVpnTitle", bodyKey: "tourVpnBody", panel: "route" },
   {
@@ -3558,9 +5964,27 @@ const TOUR_STEPS: TourStep[] = [
     panel: "privacy",
   },
   {
+    target: "#iso-voice-block",
+    fallbackTarget: "#privacy-box",
+    titleKey: "tourVoiceTitle",
+    bodyKey: "tourVoiceBody",
+    openDetails: "privacy-box",
+    panel: "privacy",
+  },
+  {
     target: "#app-box",
     titleKey: "tourAppTitle",
     bodyKey: "tourAppBody",
+    openDetails: "app-box",
+    panel: "settings",
+  },
+  {
+    // Keep-alive: point at the real toggle so the opt-in (and
+    // its RAM/battery cost + tray Quit) is findable, not buried.
+    target: "#set-close-tray",
+    fallbackTarget: "#app-box",
+    titleKey: "tourTrayTitle",
+    bodyKey: "tourTrayBody",
     openDetails: "app-box",
     panel: "settings",
   },
@@ -3568,15 +5992,19 @@ const TOUR_STEPS: TourStep[] = [
 ];
 
 // Existing users updating see this once (see whatsnew.ts); new
-// users get the regular tour instead. v0.4.0 adds the
-// ultra-compact account column, agent radar and decision inbox
-// on top of the
-// stability/privacy audit, so the steps point at all of it.
+// users get the regular tour instead. It points at the compact
+// account column, radar/inbox, weekly tokens, Projects and Room
+// (setup included) on top of the stability/privacy audit —
+// updating users must meet Room/Project/token here, not only
+// first-run users in the regular tour. Topic steps reuse the
+// regular tour's copy and targets.
 const WHATS_NEW_STEPS: TourStep[] = [
   { target: null, titleKey: "whatsNewTitle", bodyKey: "whatsNewBody" },
   { target: "#rail", titleKey: "drawerStepTitle", bodyKey: "drawerStepBody", panel: "accounts" },
   { target: ".accounts", titleKey: "whatsNewHubTitle", bodyKey: "whatsNewHubBody", panel: "accounts" },
+  { target: "#no-vpn-row", titleKey: "whatsNewNoVpnTitle", bodyKey: "whatsNewNoVpnBody", panel: "accounts" },
   { target: "#decision-bell", titleKey: "whatsNewInboxTitle", bodyKey: "whatsNewInboxBody", panel: "accounts" },
+  { target: "#decision-bell", titleKey: "whatsNewApproveAllTitle", bodyKey: "whatsNewApproveAllBody", panel: "accounts" },
   {
     target: "#privacy-box",
     titleKey: "whatsNewPrivacyTitle",
@@ -3585,9 +6013,46 @@ const WHATS_NEW_STEPS: TourStep[] = [
     panel: "privacy",
   },
   {
+    target: "#iso-voice-block",
+    fallbackTarget: "#privacy-box",
+    titleKey: "whatsNewVoiceTitle",
+    bodyKey: "whatsNewVoiceBody",
+    openDetails: "privacy-box",
+    panel: "privacy",
+  },
+  {
     target: "#app-box",
     titleKey: "whatsNewStabilityTitle",
     bodyKey: "whatsNewStabilityBody",
+    openDetails: "app-box",
+    panel: "settings",
+  },
+  {
+    target: ".account-usage",
+    fallbackTarget: "#add-account",
+    titleKey: "tourUsageTitle",
+    bodyKey: "tourUsageBody",
+    panel: "accounts",
+    topic: "usage",
+  },
+  { target: "#rail-projects", titleKey: "tourProjectsTitle", bodyKey: "tourProjectsBody", panel: "projects", topic: "projects" },
+  { target: "#projects-new", titleKey: "tourProjectNewTitle", bodyKey: "tourProjectNewBody", panel: "projects", topic: "projects" },
+  { target: "#rail-room", titleKey: "tourRoomTitle", bodyKey: "tourRoomBody", panel: "room", topic: "room" },
+  {
+    target: "#room-setup",
+    titleKey: "tourRoomSupabaseTitle",
+    bodyKey: "tourRoomSupabaseBody",
+    openDetails: "room-setup",
+    panel: "room",
+    topic: "room",
+  },
+  { target: "#rail-room", titleKey: "whatsNewRoomTitle", bodyKey: "whatsNewRoomBody", panel: "accounts" },
+  { target: "#rail-room", titleKey: "whatsNewNotifyTitle", bodyKey: "whatsNewNotifyBody", panel: "accounts" },
+  {
+    target: "#set-close-tray",
+    fallbackTarget: "#app-box",
+    titleKey: "tourTrayTitle",
+    bodyKey: "tourTrayBody",
     openDetails: "app-box",
     panel: "settings",
   },
@@ -3600,85 +6065,151 @@ function activeTourSteps(): TourStep[] {
 }
 
 let tourIndex = -1;
+// Active slice of the step table: the full tour, or one topic
+// (usage/projects/room) replayed from a menu. Progress, Back and
+// Done all respect the slice, so a topic tour never drags the
+// user through the rest of the table.
+let tourStartIndex = 0;
+let tourEndIndex = 0;
 // Details sections the tour opened, with their pre-tour state, so
 // finishing the tour does not leave the sidebar fully expanded.
 let tourOpenedDetails: Array<[string, boolean]> = [];
 let tourPrevSidebar: { pref: boolean; drawer: boolean } | null = null;
 let tourPrevPanel: PanelId | null = null;
+let tourReturnFocus: HTMLElement | null = null;
+
+/** The element a step can honestly point at: its target when it
+ *  is really on screen, else its fallback, else null (centred
+ *  card). A 0x0/hidden target — no account rows yet, an empty
+ *  member list — must never get a spotlight in the corner. */
+function visibleTourTarget(step: TourStep): HTMLElement | null {
+  for (const selector of [step.target, step.fallbackTarget]) {
+    if (!selector) continue;
+    const el = document.querySelector<HTMLElement>(selector);
+    if (!el) continue;
+    const rect = el.getBoundingClientRect();
+    if (el.getClientRects().length > 0 && rect.width > 0 && rect.height > 0) {
+      return el;
+    }
+  }
+  return null;
+}
+
+/** Place the card beside the spotlight: right, left, below,
+ *  above — first side that fits. Room targets are wide/full-page
+ *  and Projects is a 340px column, so right-or-bottom (the old
+ *  rule) covered the very button being explained. When nothing
+ *  fits (narrow window), bottom-centre, clamped on screen. */
+function placeTourCard(card: HTMLElement, rect: DOMRect | null) {
+  const margin = 16;
+  const gap = 18;
+  const cardW = card.offsetWidth || Math.min(360, window.innerWidth - 32);
+  const cardH = card.offsetHeight;
+  const clampX = (x: number) =>
+    Math.max(margin, Math.min(x, window.innerWidth - cardW - margin));
+  const clampY = (y: number) =>
+    Math.max(margin, Math.min(y, window.innerHeight - cardH - margin));
+  if (!rect) {
+    card.style.left = `${clampX((window.innerWidth - cardW) / 2)}px`;
+    card.style.top = `${clampY((window.innerHeight - cardH) / 2)}px`;
+    return;
+  }
+  const placements: Array<{ fits: boolean; x: number; y: number }> = [
+    { fits: rect.right + gap + cardW <= window.innerWidth - margin, x: rect.right + gap, y: clampY(rect.top) },
+    { fits: rect.left - gap - cardW >= margin, x: rect.left - gap - cardW, y: clampY(rect.top) },
+    { fits: rect.bottom + gap + cardH <= window.innerHeight - margin, x: clampX(rect.left), y: rect.bottom + gap },
+    { fits: rect.top - gap - cardH >= margin, x: clampX(rect.left), y: rect.top - gap - cardH },
+  ];
+  const placement = placements.find((p) => p.fits) ?? {
+    x: clampX((window.innerWidth - cardW) / 2),
+    y: clampY(window.innerHeight - cardH - margin),
+  };
+  card.style.left = `${placement.x}px`;
+  card.style.top = `${placement.y}px`;
+}
 
 function renderTourStep() {
   const steps = activeTourSteps();
   const step = steps[tourIndex];
+  if (!step) return;
   const spotlight = $("tour-spotlight");
   const card = $("tour-card");
+  const sliceTotal = Math.max(1, tourEndIndex - tourStartIndex);
+  const sliceN = tourIndex - tourStartIndex + 1;
   $("tour-title").textContent = t(step.titleKey);
   $("tour-body").textContent = t(step.bodyKey);
   $("tour-progress").textContent = t("tourStepOf", {
-    n: tourIndex + 1,
-    total: steps.length,
+    n: sliceN,
+    total: sliceTotal,
   });
-  $("tour-bar-fill").style.width = `${((tourIndex + 1) / steps.length) * 100}%`;
+  $("tour-bar-fill").style.width = `${(sliceN / sliceTotal) * 100}%`;
   $("tour-skip").textContent = t(tourMode === "whatsnew" ? "whatsNewSkip" : "tourSkip");
   $("tour-back").textContent = t("tourBack");
-  $("tour-back").classList.toggle("hidden", tourIndex === 0);
+  $("tour-back").classList.toggle("hidden", tourIndex <= tourStartIndex);
   $("tour-next").textContent =
-    tourIndex === steps.length - 1 ? t("tourDone") : t("tourNext");
+    tourIndex >= tourEndIndex - 1 ? t("tourDone") : t("tourNext");
 
   if (step.panel) setPanel(step.panel);
   if (step.openDetails) {
-    const details = $<HTMLDetailsElement>(step.openDetails);
-    if (!tourOpenedDetails.some(([id]) => id === step.openDetails)) {
-      tourOpenedDetails.push([step.openDetails, details.open]);
+    const details = document.getElementById(step.openDetails) as HTMLDetailsElement | null;
+    if (details) {
+      if (!tourOpenedDetails.some(([id]) => id === step.openDetails)) {
+        tourOpenedDetails.push([step.openDetails, details.open]);
+      }
+      details.open = true;
     }
-    details.open = true;
   }
-  const target = step.target
-    ? document.querySelector<HTMLElement>(step.target)
-    : null;
+  const target = visibleTourTarget(step);
   if (target) {
     // Instant scroll: smooth scrolling a long sidebar took longer
     // than the positioning timer, so the spotlight landed on the
     // wrong place.
     target.scrollIntoView({ block: "center", behavior: "auto" });
   }
-  // Spotlight hugs the sidebar target (all tour targets live in the
-  // shell sidebar, never under the native account webview, which is
-  // hidden during the tour anyway).
+  const scheduledIndex = tourIndex;
   window.setTimeout(() => {
-    if (tourIndex < 0) return;
-    if (target) {
-      const rect = target.getBoundingClientRect();
+    // A fast Next/Back (or Skip) must not let this step's timer
+    // reposition the card for a step that is no longer showing.
+    if (tourIndex !== scheduledIndex) return;
+    // Re-query: a snapshot render may have rebuilt the row/card
+    // the step points at while the timer was pending.
+    const current = visibleTourTarget(step);
+    if (current) {
+      const rect = current.getBoundingClientRect();
       const pad = 6;
+      // Clamp to the viewport: a target taller/wider than the
+      // window (opened Supabase setup, member list) keeps a
+      // visible outline instead of running off every edge.
+      const left = Math.max(4, rect.left - pad);
+      const top = Math.max(4, rect.top - pad);
       spotlight.style.display = "block";
-      spotlight.style.left = `${rect.left - pad}px`;
-      spotlight.style.top = `${rect.top - pad}px`;
-      spotlight.style.width = `${rect.width + pad * 2}px`;
-      spotlight.style.height = `${rect.height + pad * 2}px`;
-      const cardWidth = Math.min(380, window.innerWidth - 32);
-      if (rect.right + 24 + cardWidth <= window.innerWidth - 16) {
-        card.style.left = `${rect.right + 24}px`;
-        card.style.top = `${Math.max(16, Math.min(rect.top, window.innerHeight - card.offsetHeight - 16))}px`;
-      } else {
-        // Narrow window: card centered at the bottom, never pushed
-        // off the right edge or over the spotlight target.
-        card.style.left = `${Math.max(16, (window.innerWidth - cardWidth) / 2)}px`;
-        card.style.top = `${Math.max(16, window.innerHeight - card.offsetHeight - 16)}px`;
-      }
+      spotlight.style.left = `${left}px`;
+      spotlight.style.top = `${top}px`;
+      spotlight.style.width = `${Math.max(0, Math.min(rect.width + pad * 2, window.innerWidth - left - 4))}px`;
+      spotlight.style.height = `${Math.max(0, Math.min(rect.height + pad * 2, window.innerHeight - top - 4))}px`;
+      placeTourCard(card, rect);
     } else {
       spotlight.style.display = "none";
-      card.style.left = `${Math.max(16, (window.innerWidth - card.offsetWidth) / 2)}px`;
-      card.style.top = `${Math.max(16, (window.innerHeight - card.offsetHeight) / 2)}px`;
+      placeTourCard(card, null);
     }
   }, 50);
 }
 
 async function endTour() {
+  const mode = tourMode;
+  // Only a full-range regular tour settles first-run onboarding /
+  // what's-new. Replaying one topic from a menu must not mark
+  // either as seen for a user who never took the whole tour.
+  const fullRange =
+    mode === "whatsnew" ||
+    (tourStartIndex === 0 && tourEndIndex >= TOUR_STEPS.length);
   tourIndex = -1;
   $("tour").classList.add("hidden");
   document.removeEventListener("keydown", tourKeys);
   window.removeEventListener("resize", tourResize);
   for (const [id, wasOpen] of tourOpenedDetails) {
-    $<HTMLDetailsElement>(id).open = wasOpen;
+    const details = document.getElementById(id) as HTMLDetailsElement | null;
+    if (details) details.open = wasOpen;
   }
   tourOpenedDetails = [];
   if (tourPrevSidebar) {
@@ -3692,10 +6223,20 @@ async function endTour() {
   }
   syncDrawer();
   syncOverlayInert();
+  // Hand focus back to the menu/button that launched the tour.
+  const returnFocus = tourReturnFocus;
+  tourReturnFocus = null;
+  if (returnFocus?.isConnected && returnFocus.getClientRects().length > 0) {
+    returnFocus.focus();
+  }
   await setNativeViewsHiddenForModal(false);
   flushPendingMedia();
+  if (!fullRange) {
+    tourMode = "regular";
+    return;
+  }
   try {
-    if (tourMode === "whatsnew") {
+    if (mode === "whatsnew") {
       // Skip and Done both land here: mark seen so it never shows
       // again for this version. localStorage is a belt-and-braces
       // copy in case the store write ever fails.
@@ -3720,6 +6261,13 @@ async function endTour() {
     // Tour state is best-effort; never trap the user in the tour.
   }
   tourMode = "regular";
+  // First launch: language picker -> tour -> announcement board,
+  // so the board is read in the chosen language and never stacks
+  // over the tour. Later launches show it straight away (main()).
+  if (pendingAnnouncementAfterTour) {
+    pendingAnnouncementAfterTour = false;
+    scheduleAnnouncementBoard();
+  }
 }
 
 function tourKeys(event: KeyboardEvent) {
@@ -3727,6 +6275,20 @@ function tourKeys(event: KeyboardEvent) {
   if (event.key === "Escape") void endTour();
   if (event.key === "ArrowRight") $("tour-next").click();
   if (event.key === "ArrowLeft") $("tour-back").click();
+  if (event.key === "Tab") {
+    // Keep Tab inside the card: the app behind is inert, so an
+    // untrapped Tab walks into browser chrome and gets lost.
+    const buttons = ["tour-skip", "tour-back", "tour-next"]
+      .map((id) => $(id))
+      .filter((el) => !el.classList.contains("hidden"));
+    if (!buttons.length) return;
+    const current = buttons.indexOf(document.activeElement as HTMLElement);
+    const next = event.shiftKey
+      ? buttons[(current <= 0 ? buttons.length : current) - 1]
+      : buttons[(current + 1) % buttons.length];
+    event.preventDefault();
+    next.focus();
+  }
 }
 
 function tourResize() {
@@ -3734,20 +6296,31 @@ function tourResize() {
   if (tourIndex >= 0) renderTourStep();
 }
 
-function startTour(mode: "regular" | "whatsnew" = "regular") {
-  if (modalOpen || tourIndex >= 0) return;
+function startTour(
+  mode: "regular" | "whatsnew" = "regular",
+  range?: { start: number; end: number },
+) {
+  if (modalOpen || announcementOpen || tourIndex >= 0) return;
   if (!$("language-picker").classList.contains("hidden")) return;
   if (!$("lock-screen").classList.contains("hidden")) return;
-  // Tour targets live in the sidebar: open it first (drawer in
-  // narrow windows, un-collapse in wide without persisting, so the
-  // remembered preference survives the tour).
+  // Tour targets live in the sidebar or a full page: open the
+  // column first (drawer in narrow windows, un-collapse in wide
+  // without persisting, so the remembered preference survives).
   tourPrevSidebar = { pref: sidebarOpenPref, drawer: drawerOpen };
   tourPrevPanel = activePanel;
+  tourReturnFocus =
+    document.activeElement instanceof HTMLElement ? document.activeElement : null;
   if (isNarrowWindow()) drawerOpen = true;
   else sidebarOpenPref = true;
   syncDrawer();
   tourMode = mode;
-  tourIndex = 0;
+  const steps = activeTourSteps();
+  tourStartIndex = Math.max(0, Math.min(range?.start ?? 0, steps.length - 1));
+  tourEndIndex = Math.max(
+    tourStartIndex + 1,
+    Math.min(range?.end ?? steps.length, steps.length),
+  );
+  tourIndex = tourStartIndex;
   tourOpenedDetails = [];
   $("tour").classList.remove("hidden");
   void setNativeViewsHiddenForModal(true);
@@ -3758,9 +6331,188 @@ function startTour(mode: "regular" | "whatsnew" = "regular") {
   $("tour-next").focus();
 }
 
+/** Replay one topic (Room/Supabase, Project, weekly tokens) from
+ *  a menu: a slice of the same TOUR_STEPS table, so copy/targets
+ *  can never drift from the full tour. */
+function startTourTopic(topic: NonNullable<TourStep["topic"]>) {
+  const indices = TOUR_STEPS
+    .map((step, i) => (step.topic === topic ? i : -1))
+    .filter((i) => i >= 0);
+  if (!indices.length) return;
+  startTour("regular", {
+    start: Math.min(...indices),
+    end: Math.max(...indices) + 1,
+  });
+}
+
+// ------------------------------------------------- announcement board
+// v0.5.3 board (announcement.ts): forced on every launch. There is
+// no persisted "seen" marker anywhere — hideAnnouncementBoard only
+// hides it until the next launch, and the rail megaphone reopens it.
+
+function renderAnnouncementContent() {
+  const body = $("announcement-body");
+  body.innerHTML = "";
+  for (const section of ANNOUNCEMENT_SECTIONS) {
+    const wrap = document.createElement("section");
+    wrap.className = "announcement-section";
+    const heading = document.createElement("h3");
+    heading.textContent = t(section.titleKey);
+    wrap.append(heading);
+    for (const entry of section.items) {
+      const card = document.createElement("div");
+      card.className = "announcement-item";
+      const title = document.createElement("h4");
+      title.textContent = t(entry.titleKey);
+      const text = document.createElement("p");
+      text.textContent = t(entry.bodyKey);
+      card.append(title, text);
+      wrap.append(card);
+    }
+    body.append(wrap);
+  }
+  announcementRenderedLang = uiLanguage();
+}
+
+/** Same measured-viewport clamp as fitModal(): CSS vh/dvh alone
+ *  clipped dialog footers in the Windows webview. */
+function fitAnnouncement() {
+  const card = $("announcement-card");
+  card.style.maxHeight = `${Math.max(160, window.innerHeight - 32)}px`;
+  card.style.maxWidth = `${Math.max(260, window.innerWidth - 32)}px`;
+}
+
+function announcementKeys(event: KeyboardEvent) {
+  if (!announcementOpen) return;
+  if (event.key === "Escape") {
+    event.preventDefault();
+    hideAnnouncementBoard();
+  }
+  if (event.key === "Tab") {
+    // Keep Tab inside the board: the app behind is inert, so an
+    // untrapped Tab walks into browser chrome and gets lost.
+    const focusables = [
+      $("announcement-body"),
+      $("announcement-join"),
+      $("announcement-close"),
+      $("announcement-close-x"),
+    ];
+    const current = focusables.indexOf(document.activeElement as HTMLElement);
+    const next = event.shiftKey
+      ? focusables[(current <= 0 ? focusables.length : current) - 1]
+      : focusables[(current + 1) % focusables.length];
+    event.preventDefault();
+    next.focus();
+  }
+}
+
+/** Show the board unless another overlay owns the screen right
+ *  now (lock, language picker, modal, tour). Returns whether it
+ *  showed, so the launch scheduler can wait instead of stacking. */
+function showAnnouncementBoard(): boolean {
+  if (announcementOpen) return true;
+  if (
+    modalOpen ||
+    sheetAccountId !== null ||
+    inboxOpen ||
+    tourIndex >= 0 ||
+    !$("language-picker").classList.contains("hidden") ||
+    !$("lock-screen").classList.contains("hidden") ||
+    !$("room-modal-backdrop").classList.contains("hidden") ||
+    !$("find-bar").classList.contains("hidden")
+  ) {
+    return false;
+  }
+  if (announcementRenderedLang !== uiLanguage()) {
+    renderAnnouncementContent();
+  }
+  announcementOpen = true;
+  $("announcement").classList.remove("hidden");
+  $("announcement-body").scrollTop = 0;
+  fitAnnouncement();
+  window.addEventListener("resize", fitAnnouncement);
+  document.addEventListener("keydown", announcementKeys);
+  syncOverlayInert();
+  syncNativeViewsHidden();
+  $("announcement-close").focus();
+  return true;
+}
+
+/** Force the board on this launch: poll until the lock screen /
+ *  modal / tour clears instead of ever stacking over them. */
+function scheduleAnnouncementBoard() {
+  const tryShow = () => {
+    if (!showAnnouncementBoard()) window.setTimeout(tryShow, 700);
+  };
+  window.setTimeout(tryShow, 500);
+}
+
+function hideAnnouncementBoard() {
+  if (!announcementOpen) return;
+  announcementOpen = false;
+  $("announcement").classList.add("hidden");
+  window.removeEventListener("resize", fitAnnouncement);
+  document.removeEventListener("keydown", announcementKeys);
+  syncOverlayInert();
+  syncNativeViewsHidden();
+  // Hand focus to the small reopen button, so keyboard users land
+  // exactly where the board can be brought back.
+  $("announcement-open").focus();
+  // A mic/camera prompt queued behind the board gets its turn.
+  flushPendingMedia();
+  if (pendingWhatsNewTour) {
+    // The once-only What's-new tour waits behind the board, never
+    // stacked under it.
+    pendingWhatsNewTour = false;
+    window.setTimeout(tryShowWhatsNewTour, 400);
+  } else if (announcementToastAfterClose) {
+    announcementToastAfterClose = false;
+    window.setTimeout(() => toast(t("tourOfferToast")), 400);
+  }
+}
+
+/** Once-only What's-new tour, waiting out lock/modal/board. */
+function tryShowWhatsNewTour() {
+  if (tourIndex >= 0) return;
+  if (
+    announcementOpen ||
+    modalOpen ||
+    !$("lock-screen").classList.contains("hidden")
+  ) {
+    window.setTimeout(tryShowWhatsNewTour, 1000);
+    return;
+  }
+  startTour("whatsnew");
+}
+
+function wireAnnouncement() {
+  $("announcement-open").addEventListener("click", () => {
+    if (!showAnnouncementBoard()) scheduleAnnouncementBoard();
+  });
+  $("announcement-close").addEventListener("click", hideAnnouncementBoard);
+  $("announcement-close-x").addEventListener("click", hideAnnouncementBoard);
+  $("announcement").addEventListener("click", (event) => {
+    if (event.target === $("announcement")) hideAnnouncementBoard();
+  });
+  $("announcement-join").addEventListener("click", async () => {
+    const button = $<HTMLButtonElement>("announcement-join");
+    if (button.disabled) return;
+    button.disabled = true;
+    try {
+      // System browser, never an account webview (open_external
+      // only accepts https). The board stays open behind it.
+      await invoke("open_external", { url: ANNOUNCEMENT_JOIN_URL });
+    } catch (error) {
+      fail(error);
+    } finally {
+      button.disabled = false;
+    }
+  });
+}
+
 function wireOnboarding() {
   $("tour-next").addEventListener("click", () => {
-    if (tourIndex >= activeTourSteps().length - 1) {
+    if (tourIndex >= tourEndIndex - 1) {
       void endTour();
     } else {
       tourIndex += 1;
@@ -3768,13 +6520,17 @@ function wireOnboarding() {
     }
   });
   $("tour-back").addEventListener("click", () => {
-    if (tourIndex > 0) {
+    if (tourIndex > tourStartIndex) {
       tourIndex -= 1;
       renderTourStep();
     }
   });
   $("tour-skip").addEventListener("click", () => void endTour());
   $("take-tour").addEventListener("click", () => startTour("regular"));
+  $("take-tour-room").addEventListener("click", () => startTourTopic("room"));
+  $("take-tour-projects").addEventListener("click", () => startTourTopic("projects"));
+  $("take-tour-usage").addEventListener("click", () => startTourTopic("usage"));
+  $("room-tour").addEventListener("click", () => startTourTopic("room"));
 
   const choose = async (language: UiLanguage) => {
     setUiLanguage(language);
@@ -3828,48 +6584,66 @@ async function main() {
       error: String(event.message ?? "unknown error").slice(0, 500),
     }).catch(() => {});
   });
+  initProjectsUi();
   wireEvents();
   wireAccountHub();
   wireDrawer();
   wireRail();
-  initRoomchat(() => snapshot?.accounts ?? [], toast);
+  initRoomchat(
+    () => (snapshot?.accounts ?? []).map((a) => ({ ...a, active: a.id === snapshot?.activeAccountId })),
+    toast,
+    openRoomSideChat,
+  );
   setPanel("accounts");
   wireOnboarding();
+  wireAnnouncement();
   await listen<Snapshot>("state-changed", (event) => render(event.payload));
-  await listen<string>("toast", (event) => toast(event.payload));
+  // Backend toast events are English, sometimes with a path or
+  // raw detail attached: same plain gate as snap.message, so
+  // they localize and dedupe against the route panel.
+  await listen<string>("toast", (event) =>
+    toast(plainBackendText(event.payload)));
+  await listen<NewChatEvent>("new-side-chat", (event) =>
+    handleNewChatEvent(event.payload),
+  );
   await listen<MediaPermissionRequest>("media-permission-request", (event) =>
     promptMediaPermission(event.payload),
   );
   await listen("notification-sound", () => {
-    // Short two-tone chime, generated locally; no audio asset and
-    // nothing about chat content.
-    try {
-      const ctx = new AudioContext();
-      [880, 1320].forEach((freq, i) => {
-        const osc = ctx.createOscillator();
-        const gain = ctx.createGain();
-        osc.frequency.value = freq;
-        gain.gain.setValueAtTime(0.08, ctx.currentTime + i * 0.12);
-        gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + i * 0.12 + 0.18);
-        osc.connect(gain).connect(ctx.destination);
-        osc.start(ctx.currentTime + i * 0.12);
-        osc.stop(ctx.currentTime + i * 0.12 + 0.2);
-      });
-    } catch {
-      // Sound is optional decoration; never break the app for it.
-    }
+    // Premium chime (harmonic partials, soft attack, ringing decay),
+    // generated locally; no audio asset and nothing about chat
+    // content. Rust only emits this when notifications + sound are
+    // both on, and the room page's mute choices gate room messages
+    // before they ever reach Rust.
+    playChime(chimeChoiceFromStorage());
+  });
+  // Clicking a room notification: Rust focused the window and
+  // emitted the room key; show the room page and let roomchat open
+  // exactly that room.
+  await listen<string>("room-notification-open", (event) => {
+    showPanel("room");
+    document.dispatchEvent(
+      new CustomEvent("musedeck-open-room", { detail: event.payload }));
   });
   const initial = await invoke<Snapshot>("get_snapshot");
   render(initial);
   if (initial.needsOnboarding) {
     // First run ever: language first (big, clear), then the tour in
-    // that language. Existing users updating never see this.
+    // that language, then the announcement board (endTour). The
+    // board is forced on this launch too, just never stacked.
+    pendingAnnouncementAfterTour = true;
     $("language-picker").classList.remove("hidden");
     syncNativeViewsHidden();
     syncOverlayInert();
     (uiLanguage() === "id" ? $("pick-id") : $("pick-en")).focus();
-  } else if (
-    shouldShowWhatsNew({
+  } else {
+    // Announcement board: forced on EVERY launch of v0.5.3, with
+    // no seen marker — closing it only hides it until next launch
+    // and the rail megaphone reopens it. The once-only What's-new
+    // tour (existing users updating) waits behind the board; the
+    // polite tour pointer for pre-language users fires after the
+    // board closes instead of expiring unseen behind it.
+    pendingWhatsNewTour = shouldShowWhatsNew({
       needsOnboarding: initial.needsOnboarding,
       seenVersion:
         initial.whatsNewSeenVersion ??
@@ -3880,24 +6654,10 @@ async function main() {
             return null;
           }
         })(),
-    })
-  ) {
-    // Existing user updating to a release with new features: the
-    // What's-new tour, once. Wait out the lock screen / any modal
-    // instead of stacking overlays; Skip marks it seen forever.
-    const tryShow = () => {
-      if (tourIndex >= 0) return;
-      if (!$("lock-screen").classList.contains("hidden") || modalOpen) {
-        window.setTimeout(tryShow, 1000);
-        return;
-      }
-      startTour("whatsnew");
-    };
-    window.setTimeout(tryShow, 800);
-  } else if (!initial.uiLanguage && !initial.tourDone) {
-    // Existing user, first launch with these features: one polite
-    // pointer, no forced picker or tour.
-    window.setTimeout(() => toast(t("tourOfferToast")), 1200);
+    });
+    announcementToastAfterClose =
+      !pendingWhatsNewTour && !initial.uiLanguage && !initial.tourDone;
+    scheduleAnnouncementBoard();
   }
 }
 

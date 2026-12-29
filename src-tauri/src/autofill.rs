@@ -57,7 +57,13 @@ pub fn init_script(email: Option<&str>, enabled: bool, allow_loopback: bool) -> 
   // pages (Google/Facebook/Apple/Microsoft) in the same profile,
   // and the stored e-mail must never be seeded into those origins'
   // localStorage, where their scripts could read it.
+  // Top frame + https only: on Windows init scripts run in
+  // every subframe, and a Muse Space (same-origin host frame +
+  // blob: document) must never be navigated by our signals or
+  // scanned as the account page.
+  if (window.top !== window.self) return;
   var host = location.hostname;
+  if (location.protocol !== 'https:' && !host.match(/^(127\.0\.0\.1|localhost)$/)) return;
   if (!(host === 'muse.ai' || host.endsWith('.muse.ai'){loopback_check})) return;
   // The baked-in value can be stale (the webview outlives e-mail
   // changes): localStorage, updated live by update_script, wins.

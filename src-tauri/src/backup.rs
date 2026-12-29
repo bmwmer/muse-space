@@ -95,12 +95,21 @@ pub fn validate_payload(payload: &mut BackupPayload) -> Result<(), String> {
         );
     }
     let mut ids: HashSet<&str> = HashSet::new();
+    let mut profile_ids: HashSet<&str> = HashSet::new();
     for account in &mut state.accounts {
         if crate::store::safe_id_component(&account.id) != account.id
             || !ids.insert(account.id.as_str())
         {
             return Err(
                 "That backup contains a duplicate or invalid account. Nothing was changed.".into(),
+            );
+        }
+        // Two accounts with one profile_id share one browser
+        // profile/session — the isolation the app exists for.
+        if !profile_ids.insert(account.profile_id.as_str()) {
+            return Err(
+                "That backup contains accounts sharing one browser profile. Nothing was changed."
+                    .into(),
             );
         }
         if uuid::Uuid::parse_str(&account.profile_id).is_err() {
@@ -172,13 +181,21 @@ pub fn validate_payload(payload: &mut BackupPayload) -> Result<(), String> {
         state.auto_lock_minutes = 0;
     }
     match &state.route {
-        RoutePref::Manual { host, port, .. } => {
+        RoutePref::Manual {
+            proxy_type,
+            host,
+            port,
+            ..
+        } => {
             let host_ok = !host.is_empty()
                 && host.len() <= 253
                 && host
                     .chars()
                     .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ':'));
-            if !host_ok || *port == 0 {
+            // An unknown type used to fall through to SOCKS5 at
+            // apply time; a backup claiming "https" must not
+            // silently become a different protocol.
+            if !host_ok || *port == 0 || !matches!(proxy_type.as_str(), "socks5" | "http") {
                 return Err(
                     "That backup contains an invalid manual proxy route. Nothing was changed."
                         .into(),
@@ -194,7 +211,9 @@ pub fn validate_payload(payload: &mut BackupPayload) -> Result<(), String> {
                 .iter()
                 .any(|p| &p.id == profile_id && p.kind != "ssh") =>
         {
-            state.route = RoutePref::Direct;
+            return Err(
+                "That backup route points at a missing profile. Nothing was changed.".into(),
+            );
         }
         RoutePref::Ssh { profile_id }
             if !state
@@ -202,7 +221,9 @@ pub fn validate_payload(payload: &mut BackupPayload) -> Result<(), String> {
                 .iter()
                 .any(|p| &p.id == profile_id && p.kind == "ssh") =>
         {
-            state.route = RoutePref::Direct;
+            return Err(
+                "That backup route points at a missing profile. Nothing was changed.".into(),
+            );
         }
         _ => {}
     }
@@ -230,6 +251,12 @@ pub fn validate_payload(payload: &mut BackupPayload) -> Result<(), String> {
         }
         return Err("That backup contains an unknown stored item. Nothing was changed.".into());
     }
+    // The remembered previous route (for turning no-VPN mode off)
+    // is soft state: a dangling or crafted entry is dropped, not
+    // restored and not a reason to reject the whole backup. A
+    // valid manual/Xray/SSH/VPN memory rides along so the toggle
+    // restores the same route on the importing machine.
+    state.sanitize_previous_route();
     // Soft settings: sanitize instead of trusting.
     state.isolation = state.isolation.clone().sanitized();
     if !state.zoom.is_finite() {
@@ -266,13 +293,35 @@ pub fn validate_payload(payload: &mut BackupPayload) -> Result<(), String> {
     // Machine-specific: never import another machine's download
     // folder (it could point at a Startup folder or shared drive).
     state.download_dir = None;
-    // Media grants are per-machine consent; keep only well-formed
-    // entries for accounts in this backup.
+    // Media grants are per-machine consent (see the retain at
+    // the end: only "block" imports).
+    // Auto-approve is per-machine consent to click approval
+    // cards: a backup never arrives switched on, whatever it
+    // claims. Trust lists are sanitized and stay inert until
+    // the user enables the feature and accepts the warning.
+    for account in &mut state.accounts {
+        account.auto_approve = std::mem::take(&mut account.auto_approve).sanitized(true);
+    }
+    state.auto_approve_log =
+        crate::autoapprove::sanitize_log(std::mem::take(&mut state.auto_approve_log));
+    // Folders/projects/saved chats: strict structural validation
+    // (duplicate ids, non-muse.ai chat links reject the backup),
+    // then reference repair like the load path — a chat whose
+    // account is not in this backup stays, marked account-gone.
+    crate::organize::validate_strict(&state.folders, &state.projects)?;
+    state.sanitize_organize();
     let account_ids: HashSet<&str> = state.accounts.iter().map(|a| a.id.as_str()).collect();
+    state
+        .auto_approve_log
+        .retain(|entry| account_ids.contains(entry.account_id.as_str()));
+    // Only "block" carries over: an "allow" is per-machine
+    // consent to capture, and a backup (maybe someone else's)
+    // must not pre-grant the microphone/camera here. The user
+    // is simply prompted once again after import.
     state.media_permissions.retain(|perm| {
         account_ids.contains(perm.account_id.as_str())
             && crate::media::valid_kind(&perm.kind)
-            && matches!(perm.decision.as_str(), "allow" | "block")
+            && perm.decision == "block"
             && crate::media::host_may_prompt(&perm.host)
             && crate::media::sanitize_host(&perm.host).as_deref() == Some(perm.host.as_str())
     });
@@ -328,6 +377,10 @@ mod tests {
             last_active_at: None,
             sleeping: false,
             pinned: false,
+            auto_approve: crate::autoapprove::AutoApproveConfig::default(),
+            folder_id: None,
+            weekly_used_pct: None,
+            additional_millions: None,
         });
         state.profiles.push(VpnProfileMeta {
             id: "p1".into(),
@@ -408,10 +461,44 @@ mod tests {
         assert_eq!(soft.state.zoom, 1.5);
         assert_eq!(soft.state.hotkey, "ctrl+alt+v");
         assert!(soft.state.media_permissions.is_empty());
-        // Missing active/selected fall back to real entries, a bogus
-        // auto-lock interval resets, and a route kind pointing at the
-        // wrong profile kind falls back to Direct instead of failing
-        // later with a misleading damaged-login error.
+        // A media "allow" is per-machine consent: a backup must not
+        // pre-grant the microphone on the importing machine. A
+        // "block" is safe to carry over.
+        let mut soft = payload();
+        for decision in ["allow", "block"] {
+            soft.state
+                .media_permissions
+                .push(crate::media::MediaPermission {
+                    account_id: "a1".into(),
+                    host: "muse.ai".into(),
+                    kind: "microphone".into(),
+                    decision: decision.into(),
+                });
+        }
+        validate_payload(&mut soft).unwrap();
+        assert_eq!(soft.state.media_permissions.len(), 1);
+        assert_eq!(soft.state.media_permissions[0].decision, "block");
+        // Two accounts sharing one profile_id would share one
+        // browser session; reject like duplicate account ids.
+        let mut bad = payload();
+        let mut twin = bad.state.accounts[0].clone();
+        twin.id = "a2".into();
+        bad.state.accounts.push(twin);
+        assert!(validate_payload(&mut bad).is_err());
+        // An unknown manual proxy type must not silently become
+        // SOCKS5 at apply time.
+        let mut bad = payload();
+        bad.state.route = crate::route::RoutePref::Manual {
+            proxy_type: "https".into(),
+            host: "proxy.example".into(),
+            port: 8080,
+            username: String::new(),
+        };
+        assert!(validate_payload(&mut bad).is_err());
+        // Missing active/selected fall back to real entries and a
+        // bogus auto-lock interval resets. A route kind pointing at
+        // the wrong profile kind must reject the backup: silently
+        // landing on Direct would load pages on the real IP.
         let mut soft = payload();
         soft.state.active_account_id = None;
         soft.state.selected_profile_id = None;
@@ -430,11 +517,137 @@ mod tests {
         soft.state.route = crate::route::RoutePref::Xray {
             profile_id: "alt1".into(),
         };
+        assert!(validate_payload(&mut soft).is_err());
+        soft.state.route = crate::route::RoutePref::Direct;
         validate_payload(&mut soft).unwrap();
         assert_eq!(soft.state.active_account_id.as_deref(), Some("a1"));
         assert_eq!(soft.state.selected_profile_id.as_deref(), Some("p1"));
         assert_eq!(soft.state.auto_lock_minutes, 0);
-        assert!(matches!(soft.state.route, crate::route::RoutePref::Direct));
+    }
+
+    #[test]
+    fn previous_route_rides_backup_but_dangling_memory_drops() {
+        use crate::route::RoutePref;
+        // Direct now, manual proxy remembered: both ride along so
+        // turning no-VPN mode off after import restores the proxy.
+        let mut p = payload();
+        p.state.route = RoutePref::Direct;
+        p.state.previous_non_direct_route = Some(RoutePref::Manual {
+            proxy_type: "socks5".into(),
+            host: "proxy.example".into(),
+            port: 1080,
+            username: "user".into(),
+        });
+        let text = encrypt_backup(&p, "correct horse battery").unwrap();
+        let mut back = decrypt_backup(&text, "correct horse battery").unwrap();
+        validate_payload(&mut back).unwrap();
+        assert!(matches!(
+            back.state.previous_non_direct_route,
+            Some(RoutePref::Manual { .. })
+        ));
+        assert!(matches!(
+            back.state.restorable_previous_route(),
+            Some(RoutePref::Manual { .. })
+        ));
+        // Dangling alt memory (profile not in the backup): dropped,
+        // import still succeeds, VPN fallback remains available.
+        let mut dangling = payload();
+        dangling.state.previous_non_direct_route = Some(RoutePref::Xray {
+            profile_id: "gone".into(),
+        });
+        validate_payload(&mut dangling).unwrap();
+        assert_eq!(dangling.state.previous_non_direct_route, None);
+        assert_eq!(
+            dangling.state.restorable_previous_route(),
+            Some(RoutePref::Vpn)
+        );
+        // Crafted manual memory (unknown proxy type): dropped the
+        // same way, never silently turned into SOCKS5.
+        let mut crafted = payload();
+        crafted.state.previous_non_direct_route = Some(RoutePref::Manual {
+            proxy_type: "https".into(),
+            host: "proxy.example".into(),
+            port: 8080,
+            username: String::new(),
+        });
+        validate_payload(&mut crafted).unwrap();
+        assert_eq!(crafted.state.previous_non_direct_route, None);
+        // Old backups without the field import with no memory.
+        let mut old = payload();
+        old.state.previous_non_direct_route = None;
+        assert!(!serde_json::to_string(&old.state)
+            .unwrap()
+            .contains("previousNonDirectRoute"));
+        let text = encrypt_backup(&old, "correct horse battery").unwrap();
+        let mut back = decrypt_backup(&text, "correct horse battery").unwrap();
+        validate_payload(&mut back).unwrap();
+        assert_eq!(back.state.previous_non_direct_route, None);
+    }
+
+    #[test]
+    fn folders_and_projects_roundtrip_and_validate() {
+        let mut p = payload();
+        p.state.folders.push(crate::organize::AccountFolder {
+            id: "f1".into(),
+            name: "Work".into(),
+            collapsed: true,
+        });
+        p.state.accounts[0].folder_id = Some("f1".into());
+        p.state.projects.push(crate::organize::Project {
+            id: "p1".into(),
+            name: "Launch".into(),
+            collapsed: false,
+            chats: vec![crate::organize::SavedChat {
+                id: "c1".into(),
+                title: "Plan".into(),
+                url: "https://muse.ai/chat/abc".into(),
+                account_id: "a1".into(),
+                tags: vec!["penting".into()],
+                status: "running".into(),
+            }],
+            decisions: vec![crate::organize::DecisionNote {
+                id: "d1".into(),
+                text: "Pakai harga X.".into(),
+                created_at: 100,
+                updated_at: 100,
+            }],
+        });
+        let text = encrypt_backup(&p, "correct horse battery").unwrap();
+        let mut back = decrypt_backup(&text, "correct horse battery").unwrap();
+        validate_payload(&mut back).unwrap();
+        assert_eq!(back.state.folders[0].name, "Work");
+        assert!(back.state.folders[0].collapsed);
+        assert_eq!(back.state.accounts[0].folder_id.as_deref(), Some("f1"));
+        assert_eq!(back.state.projects[0].chats[0].title, "Plan");
+        // Labels, manual status, and decision notes ride along.
+        assert_eq!(back.state.projects[0].chats[0].tags, ["penting"]);
+        assert_eq!(back.state.projects[0].chats[0].status, "running");
+        assert_eq!(back.state.projects[0].decisions[0].text, "Pakai harga X.");
+        // An invented status rejects the whole backup.
+        let mut crafted = back.clone();
+        crafted.state.projects[0].chats[0].status = "paused-ish".into();
+        assert!(validate_payload(&mut crafted).is_err());
+        // A crafted non-muse.ai saved chat rejects the backup.
+        back.state.projects[0].chats[0].url = "https://evil.example/".into();
+        assert!(validate_payload(&mut back).is_err());
+        // A chat whose account is missing stays, marked gone.
+        let mut orphan = payload();
+        orphan.state.projects.push(crate::organize::Project {
+            id: "p1".into(),
+            name: "Launch".into(),
+            collapsed: false,
+            chats: vec![crate::organize::SavedChat {
+                id: "c1".into(),
+                title: "Plan".into(),
+                url: "https://muse.ai/chat/abc".into(),
+                account_id: "gone".into(),
+                tags: Vec::new(),
+                status: String::new(),
+            }],
+            decisions: Vec::new(),
+        });
+        validate_payload(&mut orphan).unwrap();
+        assert_eq!(orphan.state.projects[0].chats[0].account_id, "");
     }
 
     #[test]

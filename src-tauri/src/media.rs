@@ -11,9 +11,11 @@
 //! `lib.rs` and is never written to disk.
 //!
 //! This does not weaken isolation: geolocation stays blocked by
-//! default, and `RTCPeerConnection` stays blocked in the isolation
-//! script even when the microphone is granted, so `getUserMedia`
-//! audio cannot become a WebRTC IP leak around the route.
+//! default, and the isolation script constrains
+//! `RTCPeerConnection` to ICE-TCP (UDP candidates/STUN stripped,
+//! full-block opt-out in Privacy) even when the microphone is
+//! granted, so `getUserMedia` audio cannot become a UDP IP leak
+//! around the route. Dictation and voice call share this gate.
 
 use serde::{Deserialize, Serialize};
 
@@ -37,11 +39,15 @@ pub fn valid_kind(kind: &str) -> bool {
 /// be able to ask.
 pub fn host_may_prompt(host: &str) -> bool {
     let host = host.to_ascii_lowercase();
+    let host = host.strip_suffix('.').unwrap_or(&host);
     host == "muse.ai" || host.ends_with(".muse.ai")
 }
 
 pub fn sanitize_host(host: &str) -> Option<String> {
     let host = host.trim().to_ascii_lowercase();
+    // muse.ai. is the same host; normalize the trailing dot so
+    // stored decisions match however the engine spells it.
+    let host = host.strip_suffix('.').unwrap_or(&host).to_string();
     if host.is_empty()
         || host.len() > 253
         || !host
@@ -66,13 +72,16 @@ pub fn lookup<'a>(
     host: &str,
     kind: &str,
 ) -> Option<&'a str> {
+    // Normalize like upsert does, so a decision recorded for
+    // muse.ai answers a request spelled MUSE.AI. too.
+    let host = sanitize_host(host)?;
     let find = |wanted_host: &str| {
         permissions
             .iter()
             .find(|p| p.account_id == account_id && p.host == wanted_host && p.kind == kind)
             .map(|p| p.decision.as_str())
     };
-    find(host).or_else(|| {
+    find(&host).or_else(|| {
         if host != "muse.ai" && host.ends_with(".muse.ai") {
             find("muse.ai")
         } else {
@@ -112,6 +121,9 @@ pub fn remove(
     host: &str,
     kind: &str,
 ) -> bool {
+    let Some(host) = sanitize_host(host) else {
+        return false;
+    };
     let before = permissions.len();
     permissions.retain(|p| !(p.account_id == account_id && p.host == host && p.kind == kind));
     permissions.len() != before
@@ -202,6 +214,15 @@ mod tests {
         assert!(!upsert(&mut perms, "", "muse.ai", "microphone", "allow"));
         assert!(remove(&mut perms, "a1", "muse.ai", "microphone"));
         assert!(!remove(&mut perms, "a1", "muse.ai", "microphone"));
+        // Revoke/lookup normalize like upsert: case, padding and a
+        // trailing dot must not silently miss the stored decision.
+        assert!(upsert(&mut perms, "a1", "muse.ai", "microphone", "allow"));
+        assert_eq!(
+            lookup(&perms, "a1", "MUSE.AI.", "microphone"),
+            Some("allow")
+        );
+        assert!(remove(&mut perms, "a1", " Muse.AI ", "microphone"));
+        assert_eq!(sanitize_host("muse.ai.").as_deref(), Some("muse.ai"));
     }
 
     #[test]

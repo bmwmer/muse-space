@@ -22,8 +22,10 @@
 //! `*.corrupt-<timestamp>` and the app starts from defaults instead of
 //! crashing.
 
+use crate::autoapprove::{AutoApproveConfig, LogEntry as AutoApproveLogEntry};
 use crate::isolation::IsolationSettings;
 use crate::media::MediaPermission;
+use crate::organize::{AccountFolder, Project};
 use crate::route::RoutePref;
 use base64::Engine;
 use serde::{Deserialize, Serialize};
@@ -66,6 +68,27 @@ pub struct Account {
     /// Absent in older state files: unpinned.
     #[serde(default)]
     pub pinned: bool,
+    /// Auto-approve for muse.ai approval cards. On by default
+    /// in approve-ALL mode (DWYOR); absent in older state files
+    /// = the ALL default, and a stored enabled=false from
+    /// before the migration marker migrates ON once on load
+    /// (see `autoapprove.rs`).
+    #[serde(default)]
+    pub auto_approve: AutoApproveConfig,
+    /// Folder this account is grouped under, or None for the
+    /// ungrouped list. Deleting the folder clears this; the
+    /// account itself is never deleted with its folder.
+    #[serde(default)]
+    pub folder_id: Option<String>,
+    /// Last usage read off this account's own Muse Usage screen
+    /// (weekly percent used + additional/referral millions left).
+    /// Persisted: sleeping or restarting must not make the token
+    /// line vanish. Null until that screen has been seen; never
+    /// estimated.
+    #[serde(default)]
+    pub weekly_used_pct: Option<u8>,
+    #[serde(default)]
+    pub additional_millions: Option<u64>,
 }
 
 /// Metadata for an optional alternative-route profile (VLESS/VMess
@@ -118,6 +141,15 @@ pub struct State {
     pub profiles: Vec<VpnProfileMeta>,
     pub selected_profile_id: Option<String>,
     pub route: RoutePref,
+    /// Last non-direct route, remembered so turning "no VPN/proxy
+    /// mode" off (Accounts panel) restores exactly what was in use
+    /// before Direct — VPN, manual proxy, Xray or SSH — across
+    /// restarts. Absent in older state files/backups: the restore
+    /// then falls back to the VPN when a profile exists. Never a
+    /// secret: a manual entry carries host/port/username only, the
+    /// password stays in the vault like the live route's does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_non_direct_route: Option<RoutePref>,
     pub theme: String, // "auto" | "light" | "dark"
     /// Privacy isolation (timezone/language/geolocation/WebRTC).
     /// Absent in older state files: defaults apply.
@@ -129,8 +161,10 @@ pub struct State {
     /// Check GitHub Releases for a newer version on startup.
     #[serde(default = "default_true")]
     pub check_updates: bool,
-    /// Close button hides to tray instead of quitting (opt-in;
-    /// default off so closing the window behaves as expected).
+    /// Close button hides to tray instead of quitting, keeping
+    /// auto-approve/agents running (opt-in; default off so
+    /// closing the window behaves as expected and nobody pays
+    /// the RAM/battery cost unasked).
     #[serde(default)]
     pub close_to_tray: bool,
     /// Global hotkey that toggles the VPN: "ctrl+alt+v" |
@@ -193,11 +227,6 @@ pub struct State {
     /// explicit choice in an existing state file always wins).
     #[serde(default = "default_true")]
     pub notification_sound: bool,
-    /// Opt-in auto-approve of Muse approval prompts in account pages
-    /// (off by default). The page script never clicks deny and skips
-    /// microphone/camera/location cards.
-    #[serde(default)]
-    pub auto_approve: bool,
     /// Wide-window sidebar column shown (the ☰ toggle). Narrow
     /// windows always start with the drawer closed regardless; this
     /// preference is what a wide window returns to.
@@ -209,6 +238,18 @@ pub struct State {
     /// e-mails, file names/paths, hosts, IPs, or chat content.
     #[serde(default)]
     pub activity: Vec<ActivityEntry>,
+    /// Auto-approve click log, oldest first, capped. Unlike the
+    /// activity log this one carries the card summary the user
+    /// asked to be able to review; it never leaves the device.
+    #[serde(default)]
+    pub auto_approve_log: Vec<AutoApproveLogEntry>,
+    /// Account folders (sidebar groups), in display order.
+    /// Absent in older state files: no folders.
+    #[serde(default)]
+    pub folders: Vec<AccountFolder>,
+    /// Projects with saved side chats, in display order.
+    #[serde(default)]
+    pub projects: Vec<Project>,
 }
 
 /// One activity-log entry. `ts` is unix seconds; `account_id` is
@@ -239,16 +280,142 @@ pub const ACTIVITY_KINDS: &[&str] = &[
     "profile-import",
     "update-found",
     "download-done",
-    "auto-approved",
 ];
 
 impl State {
+    /// Record a desired route and keep the remembered previous
+    /// non-direct route current, whatever panel/command asked for
+    /// the change: picking a non-direct route remembers it, going
+    /// Direct remembers what was left, and re-applying Direct (or
+    /// a restart restoring it) keeps the memory intact. This is
+    /// the single transition every route request passes through,
+    /// so the Accounts-panel toggle always derives from the same
+    /// truth as the Internet route panel.
+    pub fn apply_route_preference(&mut self, pref: RoutePref) {
+        if !pref.is_direct() {
+            self.previous_non_direct_route = Some(pref.clone());
+        } else if !self.route.is_direct() {
+            self.previous_non_direct_route = Some(self.route.clone());
+        }
+        self.route = pref;
+    }
+
+    fn alt_kind(&self, profile_id: &str) -> Option<&str> {
+        self.alt_profiles
+            .iter()
+            .find(|profile| profile.id == profile_id)
+            .map(|profile| profile.kind.as_str())
+    }
+
+    /// Drop a remembered previous route that no longer points at
+    /// anything real (deleted profile, hand-edited state, backup
+    /// from another machine). The live route is deliberately not
+    /// touched: a missing profile there must fail closed, never
+    /// fall to Direct.
+    pub fn sanitize_previous_route(&mut self) {
+        self.previous_non_direct_route = crate::route::sanitized_previous_route(
+            self.previous_non_direct_route.as_ref(),
+            !self.profiles.is_empty(),
+            |id| self.alt_kind(id),
+        );
+    }
+
+    /// What turning "no VPN/proxy mode" off restores right now:
+    /// the remembered route, else the VPN when a profile exists,
+    /// else None (stay Direct, tell the user).
+    pub fn restorable_previous_route(&self) -> Option<RoutePref> {
+        crate::route::restorable_previous_route(
+            self.previous_non_direct_route.as_ref(),
+            !self.profiles.is_empty(),
+            |id| self.alt_kind(id),
+        )
+    }
+
+    /// Whether turning the mode off would restore a remembered
+    /// previous route specifically — as opposed to the VPN-profile
+    /// fallback in `restorable_previous_route`, which connects the
+    /// selected profile without restoring anything. The shell
+    /// words the two cases differently, so it needs them apart.
+    pub fn has_restorable_previous_route(&self) -> bool {
+        crate::route::sanitized_previous_route(
+            self.previous_non_direct_route.as_ref(),
+            !self.profiles.is_empty(),
+            |id| self.alt_kind(id),
+        )
+        .is_some()
+    }
+
+    /// Whether turning the mode off would fall back to connecting
+    /// the selected VPN profile because no previous route is
+    /// remembered (kept deliberately: it is what users expect
+    /// from the switch, as long as the copy says so).
+    pub fn no_vpn_off_falls_back_to_vpn(&self) -> bool {
+        !self.has_restorable_previous_route() && self.restorable_previous_route().is_some()
+    }
+
+    /// An alternative-route profile was deleted: a remembered
+    /// route pointing at it must not be restored later.
+    pub fn forget_deleted_alt_profile(&mut self, profile_id: &str) {
+        if self
+            .previous_non_direct_route
+            .as_ref()
+            .and_then(|route| route.alt_profile_id())
+            == Some(profile_id)
+        {
+            self.previous_non_direct_route = None;
+        }
+    }
+
+    /// The last VPN profile was deleted: a remembered VPN route
+    /// has nothing left to restore through.
+    pub fn forget_deleted_vpn_profiles(&mut self) {
+        if self.profiles.is_empty()
+            && matches!(self.previous_non_direct_route, Some(RoutePref::Vpn))
+        {
+            self.previous_non_direct_route = None;
+        }
+    }
+
     pub fn set_account_pinned(&mut self, account_id: &str, pinned: bool) -> Result<(), String> {
         let Some(account) = self.accounts.iter_mut().find(|a| a.id == account_id) else {
             return Err("That account no longer exists.".to_string());
         };
         account.pinned = pinned;
         Ok(())
+    }
+
+    /// Repair folder/project data + references (load, backup,
+    /// undo-restore). See organize::sanitize.
+    pub fn sanitize_organize(&mut self) {
+        let account_ids: std::collections::HashSet<String> =
+            self.accounts.iter().map(|a| a.id.clone()).collect();
+        let mut membership: Vec<(String, Option<String>)> = self
+            .accounts
+            .iter()
+            .map(|a| (a.id.clone(), a.folder_id.clone()))
+            .collect();
+        crate::organize::sanitize(
+            &mut self.folders,
+            &mut self.projects,
+            &account_ids,
+            &mut membership,
+        );
+        for (account, (_, folder_id)) in self.accounts.iter_mut().zip(membership) {
+            account.folder_id = folder_id;
+        }
+    }
+
+    /// An account is gone: clear every organize reference to it.
+    /// Saved chats stay (marked account-gone) so the user can fix
+    /// or delete them; nothing keeps pointing at a dead id.
+    pub fn forget_account_references(&mut self, account_id: &str) {
+        for project in &mut self.projects {
+            for chat in &mut project.chats {
+                if chat.account_id == account_id {
+                    chat.account_id = String::new();
+                }
+            }
+        }
     }
 
     /// Append one event, dropping the oldest beyond the cap.
@@ -322,6 +489,7 @@ impl Default for State {
             profiles: Vec::new(),
             selected_profile_id: None,
             route: RoutePref::Direct,
+            previous_non_direct_route: None,
             theme: "auto".to_string(),
             isolation: IsolationSettings::default(),
             zoom: 1.0,
@@ -341,9 +509,11 @@ impl Default for State {
             download_dir: None,
             notifications_enabled: true,
             notification_sound: true,
-            auto_approve: false,
             sidebar_open: true,
             activity: Vec::new(),
+            auto_approve_log: Vec::new(),
+            folders: Vec::new(),
+            projects: Vec::new(),
         }
     }
 }
@@ -409,6 +579,11 @@ pub struct Store {
     pub fresh_install: bool,
     vault: VaultFile,
     vault_key: Option<[u8; 32]>,
+    /// Cached vault_entry_status per key, keyed by a SHA-256
+    /// fingerprint of the stored entry (see vault_entry_status).
+    /// Interior mutability because status is read through &self
+    /// on every snapshot; the Store itself sits behind a Mutex.
+    vault_status_cache: std::sync::Mutex<BTreeMap<String, ([u8; 32], VaultEntryStatus)>>,
     pub warnings: Vec<String>,
 }
 
@@ -607,7 +782,7 @@ fn seal(key: &[u8; 32], plaintext: &str) -> Result<String, String> {
     Ok(base64::engine::general_purpose::STANDARD.encode(blob))
 }
 
-fn unseal(key: &[u8; 32], encoded: &str) -> Result<String, String> {
+fn unseal_bytes(key: &[u8; 32], encoded: &str) -> Result<Vec<u8>, String> {
     use aes_gcm::aead::{Aead, KeyInit};
     let blob = base64::engine::general_purpose::STANDARD
         .decode(encoded)
@@ -616,10 +791,14 @@ fn unseal(key: &[u8; 32], encoded: &str) -> Result<String, String> {
         return Err("Stored profile is corrupt.".to_string());
     }
     let cipher = aes_gcm::Aes256Gcm::new_from_slice(key).map_err(|e| e.to_string())?;
-    let plaintext = cipher
+    cipher
         .decrypt(aes_gcm::Nonce::from_slice(&blob[..12]), &blob[12..])
-        .map_err(|_| "Could not decrypt the stored profile (keychain key changed?).".to_string())?;
-    String::from_utf8(plaintext).map_err(|_| "Stored profile is corrupt.".to_string())
+        .map_err(|_| "Could not decrypt the stored profile (keychain key changed?).".to_string())
+}
+
+fn unseal(key: &[u8; 32], encoded: &str) -> Result<String, String> {
+    String::from_utf8(unseal_bytes(key, encoded)?)
+        .map_err(|_| "Stored profile is corrupt.".to_string())
 }
 
 impl Store {
@@ -651,6 +830,7 @@ impl Store {
             fresh_install,
             vault,
             vault_key,
+            vault_status_cache: std::sync::Mutex::new(BTreeMap::new()),
             warnings,
         }
     }
@@ -729,12 +909,71 @@ impl Store {
         Ok(Some(self.decode_entry(stored)?))
     }
 
+    /// Health of one entry without materializing its plaintext
+    /// as a String. Encrypted entries still get a real AES-GCM
+    /// tag verification on a cache miss — a structural check
+    /// (prefix/base64/length) would call a wrong-key or tampered
+    /// entry Ok and silently break the re-import recovery UX.
+    /// The verified status is cached against a SHA-256
+    /// fingerprint of the stored bytes (+ the legacy file-level
+    /// flag), so the per-snapshot calls for every account and
+    /// profile stop re-decrypting cookie JSON / .conf texts just
+    /// to answer a boolean. Any write to the entry changes the
+    /// fingerprint and re-verifies; the vault key itself never
+    /// changes for the life of a Store, so it needs no place in
+    /// the fingerprint.
     pub fn vault_entry_status(&self, key: &str) -> VaultEntryStatus {
-        match self.vault.entries.get(key) {
-            None => VaultEntryStatus::Missing,
-            Some(stored) => match self.decode_entry(stored) {
-                Ok(_) => VaultEntryStatus::Ok,
-                Err(_) => VaultEntryStatus::Undecryptable,
+        use sha2::Digest;
+        let Some(stored) = self.vault.entries.get(key) else {
+            self.vault_status_cache.lock().unwrap().remove(key);
+            return VaultEntryStatus::Missing;
+        };
+        let mut hasher = sha2::Sha256::new();
+        hasher.update([u8::from(self.vault.encrypted)]);
+        hasher.update(stored.as_bytes());
+        let fingerprint: [u8; 32] = hasher.finalize().into();
+        {
+            let cache = self.vault_status_cache.lock().unwrap();
+            if let Some((cached_fingerprint, status)) = cache.get(key) {
+                if *cached_fingerprint == fingerprint {
+                    return *status;
+                }
+            }
+        }
+        let status = self.entry_status(stored);
+        let mut cache = self.vault_status_cache.lock().unwrap();
+        // Bound the cache: keys for deleted accounts/profiles
+        // must not accumulate for the life of the process.
+        if cache.len() > self.vault.entries.len() + 8 {
+            cache.retain(|k, _| self.vault.entries.contains_key(k));
+        }
+        cache.insert(key.to_string(), (fingerprint, status));
+        status
+    }
+
+    fn entry_status(&self, stored: &str) -> VaultEntryStatus {
+        let sealed = if let Some(sealed) = stored.strip_prefix(ENC_PREFIX) {
+            Some(sealed)
+        } else if stored.starts_with(PLAIN_PREFIX) {
+            None
+        } else if self.vault.encrypted {
+            // Legacy entry (v0.1.4 and earlier): file-level flag rules.
+            Some(stored)
+        } else {
+            None
+        };
+        match sealed {
+            // Plaintext entry: readable by construction, and no
+            // copy of the secret is made to prove it.
+            None => VaultEntryStatus::Ok,
+            Some(sealed) => match &self.vault_key {
+                None => VaultEntryStatus::Undecryptable,
+                Some(k) => match unseal_bytes(k, sealed) {
+                    // Same verdict as a full decode: tag must
+                    // verify and plaintext must be UTF-8.
+                    Ok(bytes) if std::str::from_utf8(&bytes).is_ok() => VaultEntryStatus::Ok,
+                    _ => VaultEntryStatus::Undecryptable,
+                },
             },
         }
     }
@@ -1101,6 +1340,47 @@ mod tests {
     }
 
     #[test]
+    fn vault_entry_status_cache_never_serves_stale_verdict() {
+        // Snapshot calls this per account/profile; the cached
+        // verdict must track the stored bytes exactly — a
+        // tampered or replaced entry re-verifies, a removed one
+        // is Missing, never a remembered Ok.
+        let dir = temp_dir();
+        let keychain = FakeKeyStore::working();
+        let mut store = Store::load_with_key_store(dir.clone(), &keychain);
+        assert_eq!(store.vault_entry_status("p1"), VaultEntryStatus::Missing);
+        store
+            .vault_put("p1", "[Interface]\nPrivateKey = secret")
+            .unwrap();
+        assert_eq!(store.vault_entry_status("p1"), VaultEntryStatus::Ok);
+        // Second call is the cached path; same verdict.
+        assert_eq!(store.vault_entry_status("p1"), VaultEntryStatus::Ok);
+        // Tamper with the stored bytes behind the cache's back.
+        store
+            .vault
+            .entries
+            .insert("p1".to_string(), format!("{ENC_PREFIX}not-base64!!"));
+        assert_eq!(
+            store.vault_entry_status("p1"),
+            VaultEntryStatus::Undecryptable
+        );
+        // A healthy re-import heals it again.
+        store
+            .vault_put("p1", "[Interface]\nPrivateKey = new")
+            .unwrap();
+        assert_eq!(store.vault_entry_status("p1"), VaultEntryStatus::Ok);
+        store.vault_remove("p1").unwrap();
+        assert_eq!(store.vault_entry_status("p1"), VaultEntryStatus::Missing);
+        // Plaintext fallback entries are Ok without a key.
+        store
+            .vault
+            .entries
+            .insert("plain".to_string(), format!("{PLAIN_PREFIX}value"));
+        assert_eq!(store.vault_entry_status("plain"), VaultEntryStatus::Ok);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn mixed_encrypted_and_plain_entries_decode_independently() {
         // Keychain appears/disappears between runs: writing one entry
         // must never change how another entry decodes.
@@ -1204,12 +1484,103 @@ mod tests {
             last_active_at: None,
             sleeping: false,
             pinned: false,
+            auto_approve: AutoApproveConfig::default(),
+            folder_id: None,
+            weekly_used_pct: None,
+            additional_millions: None,
         });
         state.route = RoutePref::Vpn;
         let text = serde_json::to_string(&state).unwrap();
         let back: State = serde_json::from_str(&text).unwrap();
         assert_eq!(back.accounts[0].name, "Work");
         assert_eq!(back.route, RoutePref::Vpn);
+    }
+
+    #[test]
+    fn previous_route_remembered_across_transitions_and_restart() {
+        // Fresh install: Direct, nothing remembered, nothing to
+        // restore (the toggle reflects Direct, it does not invent
+        // a VPN).
+        let mut state = State::default();
+        assert!(state.route.is_direct());
+        assert_eq!(state.restorable_previous_route(), None);
+
+        // Picking a manual proxy remembers it; going Direct keeps
+        // it; re-applying Direct (restart restore) keeps it too.
+        let manual = RoutePref::Manual {
+            proxy_type: "socks5".to_string(),
+            host: "proxy.example".to_string(),
+            port: 1080,
+            username: "user".to_string(),
+        };
+        state.apply_route_preference(manual.clone());
+        assert_eq!(state.previous_non_direct_route, Some(manual.clone()));
+        state.apply_route_preference(RoutePref::Direct);
+        assert!(state.route.is_direct());
+        assert_eq!(state.restorable_previous_route(), Some(manual.clone()));
+        state.apply_route_preference(RoutePref::Direct);
+        assert_eq!(state.restorable_previous_route(), Some(manual.clone()));
+
+        // Route changed elsewhere (route panel picks Xray, then
+        // Direct): the memory follows the newest non-direct route.
+        state.alt_profiles.push(AltProfileMeta {
+            id: "x1".into(),
+            name: "x".into(),
+            kind: "vless".into(),
+            host: "example.com".into(),
+            port: 443,
+            summary: String::new(),
+            config_hash: None,
+            username: None,
+            host_key_fingerprint: None,
+        });
+        let xray = RoutePref::Xray {
+            profile_id: "x1".to_string(),
+        };
+        state.apply_route_preference(xray.clone());
+        state.apply_route_preference(RoutePref::Direct);
+        assert_eq!(state.restorable_previous_route(), Some(xray));
+
+        // Restart persistence: the memory survives serialization.
+        let back: State = serde_json::from_str(&serde_json::to_string(&state).unwrap()).unwrap();
+        assert!(back.route.is_direct());
+        assert_eq!(
+            back.restorable_previous_route(),
+            Some(RoutePref::Xray {
+                profile_id: "x1".to_string()
+            })
+        );
+
+        // Deleting the remembered alt profile forgets it; with no
+        // VPN profile either, nothing is restorable.
+        let mut state = back;
+        state.alt_profiles.clear();
+        state.forget_deleted_alt_profile("x1");
+        assert_eq!(state.previous_non_direct_route, None);
+        assert_eq!(state.restorable_previous_route(), None);
+
+        // Old state files have no memory field: Direct + an
+        // existing VPN profile restores the VPN.
+        let mut old: State = serde_json::from_str(
+            r#"{"route":{"kind":"direct"},"profiles":[{"id":"p1","name":"SG","provider":"proton","endpointHost":"example.invalid","endpointPort":51820}]}"#,
+        )
+        .unwrap();
+        assert_eq!(old.previous_non_direct_route, None);
+        assert_eq!(old.restorable_previous_route(), Some(RoutePref::Vpn));
+        // Deleting the last VPN profile forgets a remembered VPN.
+        old.apply_route_preference(RoutePref::Vpn);
+        old.apply_route_preference(RoutePref::Direct);
+        old.profiles.clear();
+        old.forget_deleted_vpn_profiles();
+        assert_eq!(old.previous_non_direct_route, None);
+        assert_eq!(old.restorable_previous_route(), None);
+        // A dangling remembered route in a loaded file sanitizes
+        // away instead of being restored.
+        old.previous_non_direct_route = Some(RoutePref::Ssh {
+            profile_id: "gone".to_string(),
+        });
+        old.sanitize_previous_route();
+        assert_eq!(old.previous_non_direct_route, None);
     }
 
     fn account(id: &str) -> Account {
@@ -1223,6 +1594,10 @@ mod tests {
             last_active_at: None,
             sleeping: false,
             pinned: false,
+            auto_approve: AutoApproveConfig::default(),
+            folder_id: None,
+            weekly_used_pct: None,
+            additional_millions: None,
         }
     }
 
@@ -1304,19 +1679,5 @@ mod tests {
         // User who explicitly turned it off keeps it off.
         let off: State = serde_json::from_str(r#"{"notificationSound":false}"#).unwrap();
         assert!(!off.notification_sound);
-    }
-
-    #[test]
-    fn auto_approve_off_by_default_but_explicit_choice_wins() {
-        assert!(!State::default().auto_approve);
-        // State file from before the field existed: stays off.
-        let old: State = serde_json::from_str("{}").unwrap();
-        assert!(!old.auto_approve);
-        // An explicit choice (also from a backup) survives.
-        let on: State = serde_json::from_str(r#"{"autoApprove":true}"#).unwrap();
-        assert!(on.auto_approve);
-        // The audit kind is whitelisted for the activity log.
-        let mut state = State::default();
-        assert!(state.record_activity("auto-approved", Some("a1"), "", 1));
     }
 }

@@ -1,336 +1,1274 @@
 package com.musedeck.app
 
 /**
- * Auto-approve prompt persetujuan Muse di halaman akun.
+ * Auto-approve per akun untuk kartu persetujuan muse.ai.
  *
- * Script dijalankan berkala oleh MainActivity lewat evaluateJavascript
- * pada WebView akun yang bangun. Aturan amannya sama dengan versi
- * desktop (src-tauri/src/autoapprove.js):
- * - hanya host muse.ai,
- * - hanya tombol setujui yang sekartu dengan tombol tolak dan kartunya
- *   menyebut approval,
- * - tidak pernah mengeklik tolak,
- * - melewati prompt mikrofon/kamera/lokasi/notifikasi,
- * - maksimal [MAX_CLICKS_PER_SCAN] klik per pemindaian, jeda 3 detik
- *   per tombol supaya prompt yang terus dirender ulang tidak jadi loop.
+ * DWYOR — keputusan pemilik: NYALA secara bawaan untuk setiap
+ * akun dan approve ALL, tanpa pengecualian. Setiap kartu
+ * persetujuan yang terdeteksi — pasangan tombol Allow + Deny
+ * yang terlihat dalam satu kontainer kartu — diklik Allow-nya,
+ * termasuk kirim/posting/unggah, tulisan konektor, hapus/
+ * destruktif, pembayaran/checkout/order/harga, dan
+ * Always allow (rank 3). Tidak ada gerbang checkout,
+ * destruktif, kategori, atau daftar percaya di mode ALL.
+ * Pengguna bisa mematikannya kapan saja di dialog
+ * auto-approve akun; opt-out sesudah migrasi sekali
+ * ALL-default tetap mati, akun lama tersimpan mati dari era
+ * sebelum ALL-default dimigrasi nyala sekali, dan impor
+ * backup tetap memaksanya mati (forceOff).
  *
- * Mengembalikan jumlah tombol yang diklik (0..[MAX_CLICKS_PER_SCAN]).
+ * Mode lama (approveAll = false, hanya dari data tersimpan
+ * lama) tetap utuh: hanya situs/kategori/chat dipercaya atau
+ * smart risiko-rendah yang diklik, kartu uang/destruktif dan
+ * Always allow menunggu di panel keputusan.
+ *
+ * Keputusan hidup di Kotlin, tidak pernah di halaman: script
+ * halaman hanya mendeteksi kartu dan melaporkannya lewat
+ * bridge per-akun (akun terikat objek WebView-nya). Satu-
+ * satunya config yang didorong ke halaman adalah bendera
+ * nyala/mati; halaman yang memalsukan bendera/laporan tidak
+ * mendapat apa-apa, karena Kotlin memeriksa ulang
+ * enabled/route/tidur dan script klik yang dievaluasi balik
+ * mencari kartu persisnya lewat fingerprint, memverifikasi
+ * ulang pasangan tombol + teks laporan, lalu mengklik Allow
+ * tepat sekali. Di mode lama script klik juga memeriksa
+ * ulang guard checkout/destruktif/rank/baca-saja.
+ *
+ * Deteksi bersifat heuristik — muse.ai tidak menyediakan API
+ * persetujuan dan DOM kartu aslinya belum terverifikasi terhadap
+ * script ini. Kartu yang tidak cocok aturan pasangan/kontainer/
+ * konteks dibiarkan untuk pengguna.
+ *
+ * Cermin desktop `src-tauri/src/autoapprove.rs`: kategori, kata
+ * kunci, dan inti script halaman harus tetap sama (tes kontrak
+ * membandingkannya).
  */
-object AutoApprove {
-    const val MAX_CLICKS_PER_SCAN = 3
-    /** Batas approval otomatis per akun dalam jendela bergulir. */
-    const val HOURLY_CAP = 20
-    const val WINDOW_MS = 60L * 60 * 1000
 
+const val AUTO_APPROVE_TRUST_CAP = 100
+const val AUTO_APPROVE_LOG_CAP = 200
+const val AUTO_APPROVE_PENDING_CAP = 20
+const val AUTO_APPROVE_SUMMARY_CAP = 4000
+const val AUTO_APPROVE_LOG_SUMMARY_CAP = 600
+
+/**
+ * JSON laporan bridge terbesar yang diterima, dicek sebelum
+ * parse. Ringkasan utuh 4000 karakter yang di-escape JSON
+ * (paling buruk \uXXXX per karakter) jauh melewati cap lama
+ * 4096 — kartu panjang justru yang diam-diam dibuang. 64 KiB
+ * pasti muat semua laporan script halaman dan tetap membatasi
+ * laporan palsu. Cap query signal desktop angka yang sama.
+ */
+const val AUTO_APPROVE_REPORT_JSON_CAP = 65536
+
+/** Kategori aksi tetap; urutan aturan = prioritas. */
+val AUTO_APPROVE_CATEGORIES = listOf(
+    "open-site", "send-email", "send-message", "post",
+    "download", "upload", "connector", "connector-read", "device"
+)
+
+private val CATEGORY_RULES: List<Pair<String, List<String>>> = listOf(
+    "send-email" to listOf(
+        "send email", "send an email", "sending email", "send e-mail",
+        "reply to email", "kirim email", "mengirim email", "balas email",
+        "kirim surel", "mengirim surel", "balas surel"
+    ),
+    "send-message" to listOf(
+        "send a message", "send message", "kirim pesan",
+        "mengirim pesan", "whatsapp", "telegram", "sms",
+        "direct message", "pesan langsung"
+    ),
+    "post" to listOf(
+        "post", "publish", "posting", "publikasikan",
+        "unggah postingan", "memposting"
+    ),
+    "upload" to listOf(
+        "upload", "unggah", "mengunggah", "attach", "lampirkan",
+        "lampiran"
+    ),
+    "connector" to listOf(
+        "connector", "konektor", "integration", "integrasi", "mcp",
+        "plugin"
+    ),
+    "device" to listOf(
+        "device", "perangkat", "phone", "ponsel", "telepon genggam"
+    ),
+    "download" to listOf(
+        "download", "unduh", "mengunduh", "save the file",
+        "simpan file", "simpan berkas"
+    ),
+    "open-site" to listOf(
+        "open", "visit", "browse", "buka", "membuka", "kunjungi",
+        "website", "situs", "web page", "halaman web"
+    )
+)
+
+/** Kata uang EN/ID: gerbang mode lama saja; mode ALL mengkliknya. */
+val AUTO_APPROVE_CHECKOUT_KEYWORDS = listOf(
+    "checkout", "buy", "buying", "purchase", "purchasing", "pay",
+    "paying", "payment", "paid", "order", "ordering", "price",
+    "pricing", "cart", "billing", "invoice", "refund", "subscribe",
+    "subscription", "credit card", "debit card", "bank transfer",
+    "charge", "charged", "top up", "total due", "amount due",
+    "beli", "membeli", "pembelian", "bayar", "membayar",
+    "pembayaran", "harga", "keranjang", "tagihan", "langganan",
+    "pesan sekarang", "kasir", "transaksi", "transfer uang",
+    "transfer dana", "kartu kredit", "kartu debit",
+    "transfer funds", "donate", "donation", "donating", "withdraw", "withdrawal", "deposit", "send money", "wire transfer", "donasi", "sumbangan", "tarik tunai", "setor tunai", "kirim uang",
+    "berlangganan", "berbayar"
+)
+
+data class AutoApproveConfig(
+    /** Nyala secara bawaan (DWYOR); mati hanya atas pilihan pengguna / impor backup. */
+    val enabled: Boolean = true,
+    /** Approve ALL tanpa pengecualian; false = mode lama percaya/smart. */
+    val approveAll: Boolean = true,
+    /** Mode lama: smart risiko-rendah, destruktif/uang menunggu. */
+    val smart: Boolean = false,
+    val warned: Boolean = false,
     /**
-     * Jendela bergulir approval otomatis per akun (memori saja).
-     * Event yang lebih tua dari [WINDOW_MS] dipangkas, jadi fitur
-     * menyala lagi sendiri tanpa restart atau reload.
+     * Penanda migrasi sekali ALL-default. Akun baru lahir
+     * dengan penanda ini; data lama tanpa field ini dibaca
+     * false dan migrasi di [sanitized] menyalakan enabled=false
+     * lama sekali. Opt-out sesudah migrasi tersimpan bersama
+     * penanda dan tetap mati; impor backup juga berpenanda
+     * supaya tidak pernah ikut termigrasi nyala.
      */
-    class ApprovalWindow {
-        private val events = mutableListOf<Long>()
-
-        /** Masih boleh klik sekarang? Event lama dipangkas dulu. */
-        fun allowed(nowMs: Long): Boolean {
-            prune(nowMs)
-            return events.size < HOURLY_CAP
+    val allDefaultMigrated: Boolean = true,
+    val trustedSites: List<String> = emptyList(),
+    val trustedCategories: List<String> = emptyList(),
+    val trustedChats: List<String> = emptyList()
+) {
+    /**
+     * Perbaiki config termuat: entri valid saja, dedupe, cap.
+     * forceOff (impor backup) mematikan enabled/smart/warned;
+     * approveAll kembali ke bawaan mode (true, inert saat
+     * mati), jadi menyalakan lagi sesudah impor = approve ALL.
+     *
+     * Muat biasa juga menjalankan migrasi sekali ALL-default:
+     * config tersimpan sebelum penanda ada dengan enabled=false
+     * ditulis build yang bawaannya mati — bukan opt-out —
+     * jadi dinyalakan ALL sekali. Akun yang sudah nyala
+     * mempertahankan mode tersimpannya (approveAll=false lama
+     * tidak diperluas). Penanda selalu dipasang sesudahnya,
+     * jadi opt-out mulai sekarang tersimpan bersama penanda
+     * dan tidak pernah termigrasi nyala lagi. Impor backup
+     * juga berpenanda: mati hasil impor adalah keputusan
+     * mesin ini, bukan bawaan pra-migrasi.
+     */
+    fun sanitized(forceOff: Boolean = false): AutoApproveConfig = copy(
+        enabled = when {
+            forceOff -> false
+            !allDefaultMigrated && !enabled && !warned -> true
+            else -> enabled
+        },
+        approveAll = when {
+            forceOff -> true
+            !allDefaultMigrated && !enabled && !warned -> true
+            else -> approveAll
+        },
+        smart = if (forceOff || (!allDefaultMigrated && !enabled && !warned)) {
+            false
+        } else {
+            smart
+        },
+        warned = if (forceOff) false else warned,
+        allDefaultMigrated = true,
+        trustedSites = sanitizeTrustList(trustedSites) {
+            sanitizeTrustSite(it)
+        },
+        trustedCategories = sanitizeTrustList(trustedCategories) {
+            sanitizeTrustValue("category", it)
+        },
+        trustedChats = sanitizeTrustList(trustedChats) {
+            sanitizeTrustChat(it)
         }
+    )
 
-        /** Catat [count] klik; true bila batas tercapai (jeda). */
-        fun record(nowMs: Long, count: Int): Boolean {
-            repeat(count) { events.add(nowMs) }
-            prune(nowMs)
-            return events.size >= HOURLY_CAP
-        }
-
-        /** Salinan timestamp (dipangkas dulu bila [nowMs] diisi). */
-        fun timestamps(nowMs: Long? = null): List<Long> {
-            if (nowMs != null) prune(nowMs)
-            return events.toList()
-        }
-
-        private fun prune(nowMs: Long) {
-            // Half-open window [t, t+WINDOW): an event at t expires
-            // exactly at t+WINDOW, same rule as the desktop version.
-            events.removeAll { it + WINDOW_MS <= nowMs }
-        }
-
-        companion object {
-            /** Pulihkan dari simpanan; event kedaluwarsa langsung dibuang. */
-            fun fromTimestamps(stamps: List<Long>, nowMs: Long): ApprovalWindow =
-                ApprovalWindow().apply {
-                    events.addAll(stamps.filter { it + WINDOW_MS > nowMs })
-                }
-        }
+    fun trustList(kind: String): List<String> = when (kind) {
+        "site" -> trustedSites
+        "category" -> trustedCategories
+        "chat" -> trustedChats
+        else -> emptyList()
     }
 
+    fun withTrustList(kind: String, values: List<String>): AutoApproveConfig =
+        when (kind) {
+            "site" -> copy(trustedSites = values)
+            "category" -> copy(trustedCategories = values)
+            "chat" -> copy(trustedChats = values)
+            else -> this
+        }
+}
+
+/**
+ * Config dari data tersimpan: field yang hilang (data lama)
+ * memakai bawaan baru — enabled/approveAll nyala, smart/
+ * warned mati. enabled=true lama meluas ke ALL karena
+ * approveAll yang hilang = true. enabled=false lama tanpa
+ * penanda migrasi adalah bawaan era pra-ALL dan dimigrasi
+ * nyala sekali oleh [AutoApproveConfig.sanitized];
+ * enabled=false berpenanda adalah opt-out dan tetap mati.
+ */
+fun autoApproveConfigFromStored(
+    enabled: Boolean?,
+    approveAll: Boolean?,
+    smart: Boolean?,
+    warned: Boolean?,
+    trustedSites: List<String>,
+    trustedCategories: List<String>,
+    trustedChats: List<String>,
+    allDefaultMigrated: Boolean? = null
+): AutoApproveConfig = AutoApproveConfig(
+    enabled = enabled ?: true,
+    approveAll = approveAll ?: true,
+    smart = smart ?: false,
+    warned = warned ?: false,
+    allDefaultMigrated = allDefaultMigrated ?: false,
+    trustedSites = trustedSites,
+    trustedCategories = trustedCategories,
+    trustedChats = trustedChats
+).sanitized()
+
+private fun sanitizeTrustList(
+    raw: List<String>,
+    clean: (String) -> String?
+): List<String> {
+    val out = mutableListOf<String>()
+    for (entry in raw) {
+        val value = clean(entry) ?: continue
+        if (value !in out) out.add(value)
+        if (out.size >= AUTO_APPROVE_TRUST_CAP) break
+    }
+    return out
+}
+
+/**
+ * Situs yang bisa dipercaya: host telanjang huruf kecil bertitik,
+ * tanpa skema/port/path, tidak pernah muse.ai sendiri.
+ */
+fun sanitizeTrustSite(raw: String): String? {
+    val host = raw.trim().trimEnd('.').lowercase()
+    if (host.isEmpty() || host.length > 253 || '.' !in host) return null
+    if (host == "muse.ai" || host.endsWith(".muse.ai")) return null
+    val labels = host.split('.')
+    if (labels.size < 2) return null
+    for (label in labels) {
+        if (label.isEmpty() || label.length > 63 ||
+            label.startsWith('-') || label.endsWith('-') ||
+            !label.all { it.isLetterOrDigit() && it.code < 128 || it == '-' }
+        ) {
+            return null
+        }
+    }
+    val tld = labels.last()
+    if (tld.length < 2 || !tld.all { it.isLetter() && it.code < 128 } ||
+        tld in setOf(
+            "png", "jpg", "jpeg", "gif", "webp", "svg", "pdf", "txt",
+            "md", "zip", "mp4", "mp3", "json", "html"
+        )
+    ) {
+        return null
+    }
+    return host
+}
+
+/** Chat yang bisa dipercaya: path muse.ai satu chat, bukan "/". */
+fun sanitizeTrustChat(raw: String): String? {
+    val path = raw.trim()
+    if (path.length < 2 || path.length > 200 ||
+        !path.startsWith('/')
+    ) {
+        return null
+    }
+    if (path.any { it.isISOControl() || it.isWhitespace() || it == '?' || it == '#' }) {
+        return null
+    }
+    return path
+}
+
+fun sanitizeTrustValue(kind: String, raw: String): String? = when (kind) {
+    "site" -> sanitizeTrustSite(raw)
+    "category" -> raw.trim().lowercase()
+        .takeIf { it in AUTO_APPROVE_CATEGORIES }
+    "chat" -> sanitizeTrustChat(raw)
+    else -> null
+}
+
+/** Satu kartu persetujuan seperti dilaporkan script halaman. */
+data class ApprovalCard(
+    val fingerprint: String,
+    val site: String,
+    val summary: String,
+    /** 3 = Always allow (standing grant); mode ALL tetap mengkliknya, mode lama tidak. */
+    val rank: Int = 3
+) {
     /**
-     * Daftar id akun yang auto-approve-nya dimatikan per profil
-     * (disimpan sebagai teks dipisah koma/baris/titik koma).
+     * Bersihkan laporan halaman: ringkasan terbatas tanpa kontrol;
+     * situs yang tidak valid atau tidak benar-benar disebut teks
+     * kartu dibuang (laporan palsu tidak bisa mengklaim situs
+     * dipercaya yang tidak disebut kartu).
      */
-    fun parseOffAccounts(raw: String?): Set<String> =
-        raw.orEmpty().split(',', '\n', ';')
-            .map { it.trim() }
+    fun sanitized(): ApprovalCard? {
+        if (fingerprint.isEmpty() || fingerprint.length > 32 ||
+            !fingerprint.all { it.isLetterOrDigit() && it.code < 128 || it == '-' }
+        ) {
+            return null
+        }
+        val cleanSummary = summary
+            .map { if (it.isISOControl()) ' ' else it }
+            .joinToString("")
+            .split(Regex("\\s+"))
             .filter { it.isNotEmpty() }
-            .toSet()
-
-    /**
-     * Boleh auto-approve untuk akun ini? Master di Setelan harus nyala
-     * dan profil akun tidak ada di daftar mati.
-     */
-    fun allowedFor(
-        master: Boolean,
-        offAccounts: Set<String>,
-        accountId: String
-    ): Boolean = master && accountId !in offAccounts
-
-    /**
-     * Format simpan ringkas: `akunId|ts,ts;akunId2|ts`. Id akun adalah
-     * UUID (tanpa `|`/`;`), jadi pemisah ini aman dan bisa diuji murni.
-     */
-    fun encodeWindows(
-        windows: Map<String, ApprovalWindow>,
-        nowMs: Long
-    ): String = windows.entries
-        .mapNotNull { (id, window) ->
-            val stamps = window.timestamps(nowMs)
-            if (stamps.isEmpty()) null else id + "|" + stamps.joinToString(",")
-        }
-        .joinToString(";")
-
-    fun decodeWindows(
-        raw: String?,
-        nowMs: Long
-    ): MutableMap<String, ApprovalWindow> {
-        val out = mutableMapOf<String, ApprovalWindow>()
-        if (raw.isNullOrBlank()) return out
-        for (part in raw.split(";")) {
-            val sep = part.indexOf('|')
-            if (sep <= 0) continue
-            val id = part.substring(0, sep)
-            val stamps = part.substring(sep + 1)
-                .split(",")
-                .mapNotNull { it.toLongOrNull() }
-            if (stamps.isEmpty()) continue
-            out[id] = ApprovalWindow.fromTimestamps(stamps, nowMs)
-        }
-        return out
+            .joinToString(" ")
+            .take(AUTO_APPROVE_SUMMARY_CAP)
+        if (cleanSummary.isEmpty()) return null
+        val cleanSite = sanitizeTrustSite(site)
+            ?.takeIf { cleanSummary.lowercase().contains(it) }
+            ?: ""
+        return copy(site = cleanSite, summary = cleanSummary)
     }
 
-    fun scanScript(): String = """
-        (function(){try{
-          var host=location.hostname.toLowerCase();
-          if(!(host==='muse.ai'||host.endsWith('.muse.ai')))return 0;
-          var BTN='button, [role="button"], input[type="button"], input[type="submit"]';
-          var PANEL='[data-testid="hatch-status-panel-sliding-surface"]';
-          var CARD='[data-testid="hatch-inline-approval-card"], [data-hatch-approval-surface]';
-          var DLG='[role="dialog"], [role="alertdialog"], [aria-modal="true"]';
-          var ALLOW_ALL=/^(allow all|always allow|allow always|allow everything|allow for all|allow for this chat|allow all (sites|actions|requests)|yes,? allow all|izinkan semua|setujui semua)\b/;
-          var ALLOW=/^(allow|allow once|allow this time|allow access|yes,? allow|approve|approve once|accept|setujui|izinkan|terima)\b/;
-          var DENY=/^(deny|don'?t allow|do not allow|block|reject|decline|not now|no thanks|cancel|tolak|batalkan|jangan izinkan)\b/;
-          var APPROVAL=/(approv|permission|persetujuan|perizinan|proceed|confirm|run anyway|command|tool call|needs? review|tinjauan)/i;
-          var UNSAFE=/(microphone|camera|location|geolocation|notification|clipboard|mikrofon|kamera|lokasi|notifikasi|papan klip)/i;
-          var CONSENT=/(cookie|consent|privacy policy|gdpr|kuki|persetujuan privasi)/i;
-          var now=Date.now();
-          var clicked=0;
-          var opened=0;
-          var lastKind='';
-          var lastLabel='';
-          var panels=document.querySelectorAll(PANEL);
-          function norm(s){return String(s||'').replace(/[\u2018\u2019]/g,"'").replace(/\s+/g,' ').trim().toLowerCase();}
-          // Label seperti muse-multi: aria-label/title, teks sr-only, judul
-          // SVG, data-testid, baru innerText.
-          function labelOf(el){
-            var label=(el.getAttribute&&(el.getAttribute('aria-label')||el.title))||'';
-            if(!label&&el.querySelector){var sr=el.querySelector('.sr-only, [class*="sr-only"]');if(sr)label=sr.textContent||'';}
-            if(!label&&el.querySelector){var st=el.querySelector('svg title');if(st)label=st.textContent||'';}
-            if(!label&&el.getAttribute){var tid=el.getAttribute('data-testid');if(tid)label=String(tid).replace(/[-_]+/g,' ');}
-            if(!label)label=el.innerText||el.textContent||el.value||'';
-            return norm(label);
-          }
-          // Tolak hanya diklasifikasi, tidak pernah menjadi target klik.
-          function classify(l){if(DENY.test(l))return 'deny';if(ALLOW_ALL.test(l))return 'all';if(ALLOW.test(l))return 'once';return null;}
-          function visible(el,allowZero){
-            if(!el.isConnected)return false;
-            if(el.disabled||(el.getAttribute&&el.getAttribute('aria-disabled')==='true'))return false;
-            if(!allowZero){var r=el.getBoundingClientRect();if(r.width<2||r.height<2)return false;}
-            var cs=getComputedStyle(el);
-            return cs.visibility!=='hidden'&&cs.display!=='none'&&cs.pointerEvents!=='none'&&Number(cs.opacity)>0.05;
-          }
-          function allButtons(root,out){
-            var list=root.querySelectorAll(BTN);
-            for(var i=0;i<list.length;i++)out.push(list[i]);
-            var nodes=root.querySelectorAll('*');
-            for(var n=0;n<nodes.length&&n<4000&&out.length<400;n++){
-              if(nodes[n].shadowRoot)allButtons(nodes[n].shadowRoot,out);
+    fun category(): String? =
+        autoApproveCategoryFor(summary, site.isNotEmpty())
+
+    fun isCheckout(): Boolean = isCheckoutText(summary)
+}
+
+/**
+ * Aksi konektor baca-saja (cek kalender, baca email, daftar
+ * issue) adalah tier konektor risiko rendah: mode smart lama boleh
+ * auto-approve, tulisan konektor tetap butuh kepercayaan. Kartu
+ * hanya dihitung baca bila menyebut layanan/konektor + kata
+ * baca, dan tidak ada kata tulis di mana pun. Cermin Rust.
+ */
+private val READ_VERBS = listOf(
+    "read", "search", "list", "view", "check", "fetch",
+    "show", "see", "look up", "find", "baca", "membaca", "cari",
+    "mencari", "lihat", "melihat", "cek", "periksa", "memeriksa",
+    "tampilkan", "menampilkan"
+)
+private val WRITE_VERBS = listOf(
+    "send", "post", "publish", "upload",
+    "share", "create", "update", "edit",
+    "delete", "remove", "reply", "comment",
+    "invite", "add", "move", "rename",
+    "archive", "mark", "star", "follow",
+    "join", "connect", "grant", "authorize",
+    "save", "write", "compose", "download",
+    "kirim", "mengirim", "posting", "memposting",
+    "unggah", "mengunggah", "bagikan", "membagikan",
+    "buat", "membuat", "ubah", "mengubah",
+    "hapus", "menghapus", "balas", "membalas",
+    "komentar", "undang", "mengundang", "tambah",
+    "menambah", "pindah", "memindahkan", "simpan",
+    "menyimpan", "tulis", "menulis", "hubungkan",
+    "menghubungkan", "ikuti", "mengikuti", "gabung",
+    "bergabung", "tandai", "menandai", "arsipkan",
+    "mengarsipkan", "unduh", "mengunduh", "sending",
+    "uploading", "sharing", "creating", "updating",
+    "editing", "replying", "commenting", "inviting",
+    "adding", "moving", "renaming", "archiving",
+    "marking", "following", "joining", "connecting",
+    "granting", "authorizing", "saving", "writing",
+    "composing", "downloading", "book", "booking",
+    "schedule", "scheduling", "forward", "forwarding",
+    "merge", "merging", "enable", "enabling",
+    "change", "changing", "cancel", "canceling",
+    "cancelling", "transfer", "transferring", "run",
+    "running", "execute", "executing", "charge",
+    "charging", "authorize access", "grant access", "jadwalkan",
+    "menjadwalkan", "teruskan", "meneruskan", "gabungkan",
+    "mengaktifkan", "aktifkan", "batalkan", "membatalkan",
+    "jalankan", "menjalankan", "eksekusi", "mengakses akun",
+    "accept", "accepting", "close", "closing", "label", "labeling", "organise", "organising", "organize", "organizing", "submit", "submitting", "install", "installing", "respond", "responding", "react", "reacting", "pin", "pinning", "unpin", "mute", "muting", "unmute", "block", "blocking", "unblock", "report", "reporting", "vote", "voting", "assign", "assigning", "rsvp", "terima", "menerima", "tutup", "menutup", "rapikan", "merapikan", "ajukan", "mengajukan", "pasang", "memasang", "beri label", "keluarkan", "blokir", "memblokir", "laporkan", "melaporkan", "tetapkan", "menetapkan",
+    "disable", "disabling", "export", "exporting", "unsubscribe", "unfollow", "sign in", "log in", "login", "modify", "modifying", "reserve", "reserving", "clear", "kirimkan", "tambahkan", "perbarui", "memperbarui", "matikan", "ganti", "mengganti"
+)
+private val SERVICE_NOUNS = listOf(
+    "connector", "konektor", "integration", "integrasi", "mcp",
+    "plugin", "gmail", "outlook", "email", "e-mail", "surel",
+    "calendar", "kalender", "drive", "docs", "sheets", "github",
+    "gitlab", "notion", "slack", "discord", "whatsapp",
+    "telegram", "threads", "instagram", "facebook", "spotify",
+    "youtube", "maps", "contacts", "kontak"
+)
+
+private fun isConnectorRead(lower: String): Boolean =
+    READ_VERBS.any { containsWord(lower, it) } &&
+        SERVICE_NOUNS.any { containsWord(lower, it) } &&
+        WRITE_VERBS.none { containsWord(lower, it) }
+
+/** Turunkan kategori tetap dari teks kartu; null = tak dikenal. */
+fun autoApproveCategoryFor(text: String, namesSite: Boolean): String? {
+    val lower = text.lowercase()
+    if (isConnectorRead(lower)) return "connector-read"
+    for ((category, keywords) in CATEGORY_RULES) {
+        if (keywords.any { containsWord(lower, it) }) return category
+    }
+    if (SERVICE_NOUNS.any { containsWord(lower, it) }) {
+        if (listOf("open", "buka", "membuka")
+                .any { containsWord(lower, it) } &&
+            WRITE_VERBS.none { containsWord(lower, it) }
+        ) {
+            return "connector-read"
+        }
+        return "connector"
+    }
+    if (namesSite && WRITE_VERBS.none { containsWord(lower, it) }) {
+        return "open-site"
+    }
+    return null
+}
+
+/**
+ * Guard kartu uang mode lama: kata checkout/pembelian/
+ * pembayaran/order/harga EN/ID atau nominal mata uang.
+ * Mode ALL tidak memeriksanya.
+ */
+fun isCheckoutText(text: String): Boolean {
+    val lower = text.lowercase()
+        .replace("in order to", " ")
+        .replace("pay attention", " ")
+    if (AUTO_APPROVE_CHECKOUT_KEYWORDS.any { containsWord(lower, it) }) {
+        return true
+    }
+    return hasCurrencyAmount(lower)
+}
+
+private fun hasCurrencyAmount(lower: String): Boolean {
+    for (marker in listOf("rp", "idr", "usd", "eur", "sgd", "\u0024", "€", "£")) {
+        var from = 0
+        while (true) {
+            val pos = lower.indexOf(marker, from)
+            if (pos < 0) break
+            val beforeOk = pos == 0 ||
+                !lower[pos - 1].isLetterOrDigit()
+            val rest = lower.substring(pos + marker.length).trimStart()
+            if (beforeOk && rest.firstOrNull()?.isDigit() == true) {
+                return true
             }
-            return out;
-          }
-          function hasDeny(card){
-            var bs=allButtons(card,[]);
-            if(bs.length>14)return false;
-            for(var i=0;i<bs.length;i++){
-              if(classify(labelOf(bs[i]))==='deny')return true;
+            from = pos + marker.length
+        }
+    }
+    for (unit in listOf("ribu", "juta", "dollar", "dollars", "dolar")) {
+        var from = 0
+        while (true) {
+            val pos = lower.indexOf(unit, from)
+            if (pos < 0) break
+            val before = lower.substring(0, pos).trimEnd()
+            if (before.lastOrNull()?.isDigit() == true &&
+                containsWord(lower, unit)
+            ) {
+                return true
             }
-            return false;
+            from = pos + unit.length
+        }
+    }
+    return false
+}
+
+/** Cek substring batas-kata pada teks yang sudah huruf kecil. */
+private fun containsWord(lower: String, needle: String): Boolean {
+    var from = 0
+    while (true) {
+        val pos = lower.indexOf(needle, from)
+        if (pos < 0) return false
+        val end = pos + needle.length
+        val beforeOk = pos == 0 || !lower[pos - 1].isLetterOrDigit()
+        val afterOk = end >= lower.length ||
+            !lower[end].isLetterOrDigit()
+        if (beforeOk && afterOk) return true
+        from = pos + 1
+    }
+}
+
+private val DESTRUCTIVE_WORDS = listOf(
+    "delete", "deleting", "remove all", "erase", "remove permanently", "destroy", "format",
+    "uninstall", "revoke", "wipe", "drop table", "terminate",
+    "disconnect", "unlink", "password", "credential",
+    "secret key", "api key", "hapus", "hapus permanen", "menghapus",
+    "hapus semua", "cabut akses", "putuskan koneksi", "hapus akun",
+    "kata sandi", "kredensial", "kunci rahasia",
+    "remove", "removing", "kick", "ban", "purge", "clear all", "empty trash", "keluarkan", "blokir", "memblokir"
+)
+
+fun isDestructiveText(text: String): Boolean {
+    val lower = text.lowercase()
+    return DESTRUCTIVE_WORDS.any { containsWord(lower, it) }
+}
+
+enum class AutoApproveMatchedBy(val wire: String) {
+    ALL("all"), SITE("site"), CATEGORY("category"),
+    CHAT("chat"), SMART("smart")
+}
+
+sealed interface AutoApproveDecision {
+    data class Click(val matchedBy: AutoApproveMatchedBy) :
+        AutoApproveDecision
+    data class Pending(val checkout: Boolean) : AutoApproveDecision
+    data object Ignore : AutoApproveDecision
+}
+
+/**
+ * Seluruh keputusan percaya, murni dan teruji unit. [gatesOpen]
+ * dihitung pemanggil dari keadaan aplikasi hidup (akun bangun,
+ * route tidak terblokir).
+ */
+fun autoApproveDecide(
+    config: AutoApproveConfig,
+    gatesOpen: Boolean,
+    card: ApprovalCard,
+    chatPath: String
+): AutoApproveDecision {
+    if (!config.enabled || !gatesOpen) return AutoApproveDecision.Ignore
+    // DWYOR approve ALL: tanpa gerbang checkout/destruktif/
+    // rank/kategori/percaya. Mode lama di bawah tidak berubah.
+    if (config.approveAll) {
+        return AutoApproveDecision.Click(AutoApproveMatchedBy.ALL)
+    }
+    if (card.isCheckout() || isDestructiveText(card.summary)) {
+        return AutoApproveDecision.Pending(checkout = card.isCheckout())
+    }
+    // Rank 3 persis = Always allow (hibah tetap), gerbang mode
+    // lama. Rank 4 = label navigasi (View/Read/Open/Check) di
+    // bawah Always allow, bukan hibah tetap.
+    if (card.rank == 3) {
+        return AutoApproveDecision.Pending(checkout = false)
+    }
+    if (card.site.isNotEmpty() && card.site in config.trustedSites &&
+        card.category() in setOf("open-site", "download")) {
+        return AutoApproveDecision.Click(AutoApproveMatchedBy.SITE)
+    }
+    val category = card.category()
+    // Percaya "connector" (entri lama yang lebih luas) juga
+    // mencakup tier baca; "connector-read" tidak pernah
+    // mencakup tulisan konektor.
+    if (category != null && config.trustedCategories.any {
+            it == category ||
+                (category == "connector-read" && it == "connector")
+        }
+    ) {
+        return AutoApproveDecision.Click(AutoApproveMatchedBy.CATEGORY)
+    }
+    if (chatPath.isNotEmpty() && chatPath in config.trustedChats) {
+        return AutoApproveDecision.Click(AutoApproveMatchedBy.CHAT)
+    }
+    val summaryLower = card.summary.lowercase()
+    val smartWriteVeto = WRITE_VERBS
+        .filter { it !in setOf("download", "downloading", "unduh", "mengunduh") }
+        .any { containsWord(summaryLower, it) } ||
+        // "Download and open it" runs what it fetched.
+        (category == "download" &&
+            listOf("open", "buka", "membuka")
+                .any { containsWord(summaryLower, it) })
+    if (config.smart && !smartWriteVeto &&
+        category in listOf("open-site", "download", "connector-read")
+    ) {
+        return AutoApproveDecision.Click(AutoApproveMatchedBy.SMART)
+    }
+    return AutoApproveDecision.Pending(checkout = false)
+}
+
+/** Kartu tak dikenal/uang yang menunggu di panel keputusan. */
+data class PendingApprovalCard(
+    val accountId: String,
+    val fingerprint: String,
+    val site: String,
+    val category: String?,
+    val chat: String,
+    val summary: String,
+    val checkout: Boolean,
+    val destructive: Boolean = false,
+    /** Rank tombol Allow laporan asli; evaluasi ulang memakainya. */
+    val rank: Int = 3,
+    val firstSeenMs: Long
+)
+
+/** Satu auto-klik, dicatat sesudah halaman mengonfirmasi klik. */
+data class AutoApproveLogEntry(
+    val tsMs: Long,
+    val accountId: String,
+    val site: String,
+    val category: String?,
+    val chat: String,
+    val summary: String,
+    val matchedBy: String
+) {
+    fun sanitized(): AutoApproveLogEntry? {
+        if (accountId.isEmpty() || accountId.length > 128) return null
+        return copy(
+            site = sanitizeTrustSite(site) ?: "",
+            category = category?.takeIf { it in AUTO_APPROVE_CATEGORIES },
+            chat = sanitizeTrustChat(chat) ?: "",
+            summary = summary
+                .map { if (it.isISOControl()) ' ' else it }
+                .joinToString("")
+                .take(AUTO_APPROVE_LOG_SUMMARY_CAP),
+            matchedBy = matchedBy.takeIf {
+                it in setOf("all", "site", "category", "chat", "smart")
+            } ?: ""
+        )
+    }
+}
+
+fun pushAutoApproveLog(
+    log: MutableList<AutoApproveLogEntry>,
+    entry: AutoApproveLogEntry
+) {
+    log.add(entry)
+    while (log.size > AUTO_APPROVE_LOG_CAP) log.removeAt(0)
+}
+
+fun sanitizeAutoApproveLog(
+    raw: List<AutoApproveLogEntry>
+): MutableList<AutoApproveLogEntry> {
+    val out = raw.mapNotNull { it.sanitized() }.toMutableList()
+    while (out.size > AUTO_APPROVE_LOG_CAP) out.removeAt(0)
+    return out
+}
+
+// ---------------- script halaman ----------------
+// Inti pencari kartu sama persis dengan desktop; hanya transport
+// `send` yang berbeda (bridge per-akun di sini, navigasi
+// terintersep di desktop).
+
+private val PAGE_CORE = """
+  var ALLOW_ONCE = /^(allow once|approve once|izinkan sekali|setujui sekali)\b/;
+  var ALLOW = /^(allow|approve|accept|izinkan|setujui|terima)\b/;
+  var ALLOW_ALWAYS = /^(always allow|always approve|allow always|approve always|allow for all chats|selalu izinkan|selalu setujui|izinkan selalu)\b/;
+  var ACTION_ALLOW = /^(send|post|publish|share|reply|comment|create|update|edit|add|invite|join|follow|connect|grant|authorize|read|search|check|view|list|fetch|find|open|download|delete|remove|pay|buy|checkout|confirm|proceed|yes|run|execute|upload|transfer|subscribe|order|book|schedule|kirim|posting|publikasikan|bagikan|balas|komentar|buat|ubah|tambah|undang|gabung|ikuti|hubungkan|baca|cari|cek|lihat|tampilkan|buka|unduh|periksa|hapus|bayar|beli|konfirmasi|lanjut|ya|jalankan|unggah|berlangganan|pesan)\b/;
+  var NAV_ACTION = /^(view|read|open|check|see|show|buka|lihat|baca|cek|periksa|tampilkan)\b/;
+  var DENY = /^(deny|reject|decline|cancel|not now|skip|dismiss|no|don't|do not|keep|tolak|batalkan|batal|lewati|nanti saja|tidak|jangan|pertahankan)\b/;
+  var CONTEXT = /(allow|approve|permission|izinkan|setujui|persetujuan)/;
+  var STRONG_CONTEXT = /(needs? (your )?approval|approval required|waiting for (your )?approval|permission|membutuhkan persetujuan|perlu persetujuan|menunggu persetujuan|meminta izin|izin untuk)/;
+  var MARKER = '[data-testid="hatch-inline-approval-card"]';
+  var CHECKOUT = /(^|[^a-z0-9])(checkout|buy|buying|purchase|purchasing|pay|paying|payment|paid|order|ordering|price|pricing|cart|billing|invoice|refund|subscribe|subscription|credit card|debit card|bank transfer|charge|charged|top up|total due|amount due|beli|membeli|pembelian|bayar|membayar|pembayaran|harga|keranjang|tagihan|langganan|pesan sekarang|kasir|transaksi|transfer uang|transfer dana|kartu kredit|kartu debit|transfer funds|donate|donation|donating|withdraw|withdrawal|deposit|send money|wire transfer|donasi|sumbangan|tarik tunai|setor tunai|kirim uang|berlangganan|berbayar)([^a-z0-9]|\u0024)/;
+  var CURRENCY = /(^|[^a-z0-9])(rp|idr|usd|eur|sgd|\\u0024|€|£)\s?[0-9]|[0-9]\s?(ribu|juta|dollars?|dolar)([^a-z0-9]|\u0024)/;
+
+  // Per-scan memo: one findCards() pass must not pay
+  // getComputedStyle / innerText / querySelectorAll repeatedly
+  // for the same element (a combined card re-checked every
+  // button in its root; sibling candidates re-walked the same
+  // ancestors). The memo lives for exactly one synchronous
+  // pass -- the DOM cannot change under it -- and is dropped
+  // afterwards, so the next scan always sees fresh
+  // labels/visibility. Null outside findCards (no caching).
+  var scanMemo = null;
+
+  function visible(el) {
+    if (scanMemo && scanMemo.visible.has(el)) {
+      return scanMemo.visible.get(el);
+    }
+    var result = visibleNow(el);
+    if (scanMemo) scanMemo.visible.set(el, result);
+    return result;
+  }
+
+  function visibleNow(el) {
+    if (!el || el.disabled) return false;
+    if (el.getAttribute && el.getAttribute('aria-disabled') === 'true') return false;
+    if (!el.getClientRects || !el.getClientRects().length) return false;
+    var rect = el.getBoundingClientRect();
+    if (rect.width < 8 || rect.height < 8) return false;
+    var style = getComputedStyle(el);
+    return style.display !== 'none' && style.visibility !== 'hidden' &&
+      Number(style.opacity) !== 0;
+  }
+
+  function label(el) {
+    if (scanMemo && scanMemo.label.has(el)) return scanMemo.label.get(el);
+    var raw = el.innerText || el.textContent ||
+      (el.getAttribute && (el.getAttribute('aria-label') ||
+      el.getAttribute('title'))) || '';
+    var result = raw.trim().toLowerCase().replace(/\s+/g, ' ');
+    if (scanMemo) scanMemo.label.set(el, result);
+    return result;
+  }
+
+  function buttonsIn(node) {
+    if (scanMemo && scanMemo.buttons.has(node)) {
+      return scanMemo.buttons.get(node);
+    }
+    var result = node.querySelectorAll('button, [role="button"]');
+    if (scanMemo) scanMemo.buttons.set(node, result);
+    return result;
+  }
+
+  function textOf(node) {
+    if (scanMemo && scanMemo.text.has(node)) return scanMemo.text.get(node);
+    var result = normalize(node.innerText || node.textContent || '');
+    if (scanMemo) scanMemo.text.set(node, result);
+    return result;
+  }
+
+  function normalize(text) {
+    return (text || '').replace(/\s+/g, ' ').trim();
+  }
+
+  function isCheckout(text) {
+    var lower = (' ' + text.toLowerCase() + ' ')
+      .replace(/in order to/g, ' ')
+      .replace(/pay attention/g, ' ');
+    return CHECKOUT.test(lower) || CURRENCY.test(lower);
+  }
+
+  function fingerprint(text) {
+    var h1 = 0x811c9dc5, h2 = 0x01000193;
+    // Mask only clock times. Every other number is meaning,
+    // short or long: a combined card going from 3 items to 2,
+    // or a repeat card for order 123457 after order 123456,
+    // must not share the clicked fingerprint and stall forever.
+    var s = text.toLowerCase()
+      .replace(/[0-9]{1,2}:[0-9]{2}(:[0-9]{2})?/g, '#time')
+      + '|' + location.pathname;
+    for (var i = 0; i < s.length; i++) {
+      var c = s.charCodeAt(i);
+      h1 = Math.imul(h1 ^ c, 0x01000193);
+      h2 = Math.imul(h2 ^ (c + i), 0x85ebca6b);
+    }
+    function hex(n) {
+      var out = (n >>> 0).toString(16);
+      while (out.length < 8) out = '0' + out;
+      return out;
+    }
+    return hex(h1) + hex(h2);
+  }
+
+  // Per-element instance id: two identical cards alive at
+  // once (agent asks the same thing twice in a room) must not
+  // share one fingerprint, or the second stalls forever
+  // behind the first card's clicked state. The id lives on
+  // the container element, so scan and click re-find agree.
+  var instanceSeq = Math.floor(Math.random() * 1000000);
+  function instanceId(el) {
+    try {
+      if (!el.__museDeckAaInstance) {
+        instanceSeq++;
+        el.__museDeckAaInstance = instanceSeq;
+      }
+      return el.__museDeckAaInstance;
+    } catch (e) { return 0; }
+  }
+
+  function siteIn(text) {
+    var lower = text.toLowerCase();
+    var re = /([a-z0-9-]+(?:\.[a-z0-9-]+)+)/g;
+    var match;
+    while ((match = re.exec(lower)) !== null) {
+      var host = match[1].replace(/\.+\u0024/, '');
+      var labels = host.split('.');
+      var tld = labels[labels.length - 1];
+      if (labels.length < 2 || tld.length < 2) continue;
+      if (!/^[a-z]+\u0024/.test(tld)) continue;
+      if (host === 'muse.ai' || host.endsWith('.muse.ai')) continue;
+      if (/^(png|jpg|jpeg|gif|webp|svg|pdf|txt|md|zip|mp4|mp3|json|html)\u0024/.test(tld)) continue;
+      var bad = false;
+      for (var i = 0; i < labels.length; i++) {
+        if (!labels[i] || labels[i].charAt(0) === '-' ||
+            labels[i].charAt(labels[i].length - 1) === '-') bad = true;
+      }
+      if (!bad) return host;
+    }
+    return '';
+  }
+
+  // Least privilege first: Allow once beats plain Allow, which
+  // beats an action label (Send, Post, Delete, Pay, ...), which
+  // beats Always allow (a standing grant, only when nothing
+  // narrower is offered). Navigation-ish verbs (View, Read,
+  // Open, Check, ...) rank BELOW Always allow: they are often
+  // just "look at it" buttons sitting next to the real grant,
+  // and clicking View details instead of Always allow approves
+  // nothing and stalls the card. A pure details/more label is
+  // never an approval button. Send/Post keep rank 2.
+  // -1 = not an approval button at all.
+  function allowRank(text) {
+    if (!text || text.length > 40) return -1;
+    if (ALLOW_ONCE.test(text)) return 0;
+    // Always-allow synonyms before plain Allow: "allow always"
+    // and "allow for all chats" start with the Allow word but
+    // are standing grants (rank 3), never the narrow rank 1.
+    if (ALLOW_ALWAYS.test(text)) return 3;
+    if (ALLOW.test(text)) return 1;
+    if (/^(details?|more|learn more|detail|selengkapnya)\b/.test(text)) {
+      return -1;
+    }
+    if (/^(view|see|show|open|read|check|lihat|buka|baca|cek|periksa|tampilkan)\s+(details?|more|detail|selengkapnya|all|semua)\b/.test(text)) {
+      return -1;
+    }
+    if (NAV_ACTION.test(text)) return 4;
+    if (ACTION_ALLOW.test(text)) return 2;
+    return -1;
+  }
+
+  // Card text with one occurrence of each button label removed
+  // (the button's own occurrence, normally the last). Approval
+  // context must come from prose outside the buttons: a fake
+  // widget whose only "allow" is its Allow button label is not
+  // an approval card, while "Allow Muse to ...? Allow Deny"
+  // keeps its prose context.
+  function contextText(cardText, buttons) {
+    var lower = cardText.toLowerCase();
+    for (var i = 0; i < buttons.length; i++) {
+      var lbl = label(buttons[i]);
+      if (!lbl) continue;
+      var at = lower.lastIndexOf(lbl);
+      if (at >= 0) lower = lower.slice(0, at) + ' ' + lower.slice(at + lbl.length);
+    }
+    return lower;
+  }
+
+  // Find approval cards. Connector/action cards often label the
+  // buttons with the action itself (Send / Don't send) and sit
+  // inline in the chat transcript, so: a card Muse marks with
+  // the approval testid is trusted as a card wherever it sits;
+  // an unmarked action-labelled pair, or any pair inside the
+  // transcript, needs explicit approval wording in the card
+  // text. A marked card may be combined (several items, several
+  // Deny/action buttons): the lowest-rank Allow in it wins.
+  // Unmarked containers stay strict: exactly one Deny.
+  function findCards() {
+    var prevMemo = scanMemo;
+    scanMemo = (typeof WeakMap === 'function') ? {
+      visible: new WeakMap(), label: new WeakMap(),
+      buttons: new WeakMap(), text: new WeakMap()
+    } : null;
+    try {
+      return findCardsInner();
+    } finally {
+      scanMemo = prevMemo;
+    }
+  }
+
+  function findCardsInner() {
+    var allButtons = document.querySelectorAll('button, [role="button"]');
+    var cards = [];
+    // Scan window: approval cards sit at the END of a long
+    // standby transcript, so the 600-button cap takes the
+    // last 600, not the first. Marked roots are always
+    // included wherever they sit (connector cards are the
+    // real ones), capped at 20 roots.
+    var buttons = [];
+    var seenBtn = (typeof Set === 'function') ? new Set() : null;
+    function pushBtn(b) {
+      if (!b) return;
+      if (seenBtn) { if (seenBtn.has(b)) return; seenBtn.add(b); }
+      else if (buttons.indexOf(b) >= 0) return;
+      buttons.push(b);
+    }
+    try {
+      var roots = allButtons.length > 600
+        ? document.querySelectorAll(MARKER) : [];
+      for (var r = 0; r < roots.length && r < 20; r++) {
+        var rb = buttonsIn(roots[r]);
+        for (var q = 0; q < rb.length; q++) pushBtn(rb[q]);
+      }
+    } catch (e) {}
+    var startAt = Math.max(0, allButtons.length - 600);
+    for (var c = startAt; c < allButtons.length; c++) {
+      pushBtn(allButtons[c]);
+    }
+    var capped = seenBtn;
+    var doneRoots = (typeof Set === 'function') ? new Set() : null;
+    var doneRootList = [];
+    function rootDone(root) {
+      if (doneRoots) return doneRoots.has(root);
+      return doneRootList.indexOf(root) >= 0;
+    }
+    function markRootDone(root) {
+      if (doneRoots) doneRoots.add(root);
+      else doneRootList.push(root);
+    }
+    for (var i = 0; i < buttons.length; i++) {
+      var allowBtn = buttons[i];
+      // Cheap checks first: no layout/style/text reads for a
+      // disabled button, a button in an already-processed
+      // marked root, or an unmarked transcript button (which
+      // the inLog rule below would reject after an expensive
+      // ancestor climb -- most buttons on a chat page).
+      if (!allowBtn || allowBtn.disabled) continue;
+      if (allowBtn.getAttribute &&
+          allowBtn.getAttribute('aria-disabled') === 'true') continue;
+      var markedRoot = allowBtn.closest ? allowBtn.closest(MARKER) : null;
+      if (markedRoot && rootDone(markedRoot)) continue;
+      if (!markedRoot && allowBtn.closest &&
+          allowBtn.closest('[role="log"]')) continue;
+      var rank = allowRank(label(allowBtn));
+      if (rank < 0) continue;
+      if (!visible(allowBtn)) continue;
+      if (markedRoot) {
+        // Process the whole root once, here at its first
+        // visible candidate (same report order as scanning
+        // button by button): lowest-rank visible Allow wins,
+        // ties keep document order, Deny buttons are counted
+        // for the fingerprint. Later buttons in this root are
+        // skipped by the doneRoots check above.
+        markRootDone(markedRoot);
+        var rootButtons = buttonsIn(markedRoot);
+        if (rootButtons.length > 32) continue;
+        var bestBtn = null;
+        var bestRank = 99;
+        var denyBtns = [];
+        for (var d = 0; d < rootButtons.length; d++) {
+          var rootBtn = rootButtons[d];
+          if (!rootBtn || rootBtn.disabled) continue;
+          var rootLabel = label(rootBtn);
+          if (!rootLabel || rootLabel.length > 40) continue;
+          if (DENY.test(rootLabel) && visible(rootBtn)) {
+            denyBtns.push(rootBtn);
           }
-          function contextOf(b){
-            return {
-              card:b.closest?b.closest(CARD):null,
-              dlg:b.closest?b.closest(DLG):null,
-              panel:b.closest?b.closest(PANEL):null
-            };
-          }
-          function click(el){
-            var o={bubbles:true,cancelable:true,composed:true,view:window};
-            try{
-              el.dispatchEvent(new PointerEvent('pointerdown',o));
-              el.dispatchEvent(new MouseEvent('mousedown',o));
-              el.dispatchEvent(new PointerEvent('pointerup',o));
-              el.dispatchEvent(new MouseEvent('mouseup',o));
-            }catch(e){}
-            el.click();
-          }
-          function tryClick(b,allowZero,want){
-            if(clicked>=10)return;
-            var l=labelOf(b);
-            var k=classify(l);
-            // Hanya allow/approve yang boleh diklik; tolak & netral lewati.
-            if(k!=='all'&&k!=='once')return;
-            // Satu sapuan hanya satu jenis: 'all' dulu, 'once' sebagai cadangan.
-            if(k!==want)return;
-            if(!visible(b,allowZero))return;
-            if(b.__museAutoClickedAt&&now-b.__museAutoClickedAt<3000)return;
-            var ctx=contextOf(b);
-            // Bukti konteks: kartu inline approval, dialog, panel status Muse,
-            // atau 5 leluhur (termasuk aria-label) yang menyebut approval.
-            var anc=null;
-            var node=b.parentElement;
-            for(var d=0;node&&d<5;d++,node=node.parentElement){
-              var t=(node.innerText||node.textContent||'')+' '+((node.getAttribute&&node.getAttribute('aria-label'))||'');
-              if(t.length<1400&&APPROVAL.test(t))anc=node;
-            }
-            var card=ctx.card||anc||ctx.dlg||ctx.panel;
-            if(!card)return;
-            var text=(card.innerText||card.textContent||'')+' '+((card.getAttribute&&card.getAttribute('aria-label'))||'');
-            if(UNSAFE.test(text)||UNSAFE.test(l))return;
-            if(CONSENT.test(text))return;
-            // 'all' (always allow) boleh tanpa kata approval; 'once' butuh
-            // bukti: kartu inline approval Muse, pasangan tombol tolak, atau
-            // dialog/panel yang menyebut approval.
-            var dlgText=ctx.dlg?(ctx.dlg.innerText||ctx.dlg.textContent||''):'';
-            var panelText=ctx.panel?(ctx.panel.innerText||ctx.panel.textContent||''):'';
-            var proven=!!ctx.card||hasDeny(card)||(dlgText&&APPROVAL.test(dlgText))||(panelText&&APPROVAL.test(panelText));
-            if(k!=='all'&&!proven)return;
-            b.__museAutoClickedAt=now;
-            click(b);
-            clicked++;
-            lastKind=k;
-            lastLabel=l.slice(0,80);
-          }
-          function sweep(want){
-            // 1) Panel status geser Muse: tombol boleh berukuran nol
-            //    sebelum animasi selesai.
-            for(var p=0;p<panels.length&&clicked<${MAX_CLICKS_PER_SCAN};p++){
-              var pb=allButtons(panels[p],[]);
-              for(var i=0;i<pb.length&&clicked<${MAX_CLICKS_PER_SCAN};i++)tryClick(pb[i],true,want);
-            }
-            // 2) Seluruh halaman termasuk shadow DOM, kartu inline, dialog.
-            var btns=allButtons(document,[]);
-            for(var i=0;i<btns.length&&i<400&&clicked<${MAX_CLICKS_PER_SCAN};i++)tryClick(btns[i],false,want);
-          }
-          // "Always allow" dulu; "Allow once" hanya bila tidak ada yang permanen.
-          sweep('all');
-          if(clicked===0)sweep('once');
-          // 2b) Kartu approval ada tapi terlipat: tombol Allow/Deny
-          //     belum tampil sampai kartunya dibuka. Buka lipatannya
-          //     (kontrol aria-expanded=false, tombol Review/Details,
-          //     atau kartunya sendiri); ini bukan klik approval jadi
-          //     tidak dihitung. Scan berikutnya menekan Always allow.
-          if(clicked===0){
-            var cards=document.querySelectorAll(CARD);
-            for(var ci=0;ci<cards.length;ci++){
-              var card=cards[ci];
-              if(!visible(card,true))continue;
-              var cbs=allButtons(card,[]);
-              var hasVisible=false;
-              for(var cb=0;cb<cbs.length;cb++){
-                var ck=classify(labelOf(cbs[cb]));
-                if((ck==='all'||ck==='once')&&visible(cbs[cb],false)){hasVisible=true;break;}
-              }
-              if(hasVisible)continue;
-              if(card.__museAutoOpenedAt&&now-card.__museAutoOpenedAt<4000)continue;
-              card.__museAutoOpenedAt=now;
-              var opener=card.querySelector('[aria-expanded="false"]');
-              if(!opener){
-                for(var ck2=0;ck2<cbs.length;ck2++){
-                  var l2=labelOf(cbs[ck2]);
-                  if(/review|detail|show|expand|open|view|lihat|buka|tinjau/.test(l2)){opener=cbs[ck2];break;}
-                }
-              }
-              if(!opener)opener=card;
-              click(opener);
-              opened=1;
-              break;
-            }
-            // 2c) Varian lain: elemen berlabel approval yang terlipat
-            //     (aria-expanded=false) walau bukan CARD.
-            if(opened===0){
-              var trigs=document.querySelectorAll('[aria-label*="pproval" i][aria-expanded="false"],[aria-label*="ersetujuan" i][aria-expanded="false"],[data-testid*="approval" i][aria-expanded="false"]');
-              for(var ti=0;ti<trigs.length;ti++){
-                var tg=trigs[ti];
-                if(!visible(tg,false))continue;
-                if(tg.__museAutoOpenedAt&&now-tg.__museAutoOpenedAt<4000)continue;
-                tg.__museAutoOpenedAt=now;
-                click(tg);
-                opened=1;
-                break;
-              }
-            }
-            // 2d) Bar terlipat di atas komposer ("A task needs review  [
-            //     Review]"): klik kontrol Review-nya (bukan allow/deny).
-            //     Kartu/tombol persetujuan terbuka lalu scan berikutnya
-            //     menekan Always allow.
-            if(opened===0){
-              var revs=allButtons(document,[]);
-              var extra=document.querySelectorAll('a,[class*="cursor-pointer"]');
-              for(var ex=0;ex<extra.length&&ex<120;ex++)revs.push(extra[ex]);
-              for(var rv=0;rv<revs.length;rv++){
-                var rb=revs[rv];
-                var rl=labelOf(rb);
-                if(rl.length>90||!/review|tinjau|lihat/.test(rl))continue;
-                if(!visible(rb,false))continue;
-                if(rb.__museAutoOpenedAt&&now-rb.__museAutoOpenedAt<4000)continue;
-                var anc2=rb.parentElement,ctx2=(rb.innerText||rb.textContent||'');
-                for(var d2=0;anc2&&d2<6;d2++,anc2=anc2.parentElement){
-                  var t2=(anc2.innerText||anc2.textContent||'');
-                  if(t2.length<400)ctx2=t2;
-                }
-                if(!/needs? (review|approval)|approval (needed|required|pending)|pending review|perlu (ditinjau|persetujuan)|menunggu persetujuan/i.test(ctx2))continue;
-                rb.__museAutoOpenedAt=now;
-                click(rb);
-                opened=1;
-                break;
-              }
-            }
-          }
-          // 3) Belum ada tombol terlihat & panel approval terlipat: buka
-          //    satu baris (Detail / Show more); scan berikutnya (ticker
-          //    5 detik) yang mengeklik, supaya hitungan klik tetap jujur.
-          if(clicked===0){
-            for(var p=0;p<panels.length&&clicked===0;p++){
-              var rows=allButtons(panels[p],[]);
-              for(var r=0;r<rows.length;r++){
-                var row=rows[r];
-                if(row.getAttribute&&row.getAttribute('aria-expanded')!=='false')continue;
-                if(!/detail|show more|expand|lihat/i.test(labelOf(row)))continue;
-                row.click();
-                opened=1;
-                break;
-              }
-            }
-          }
-          return JSON.stringify({n:clicked,k:lastKind,b:lastLabel,o:opened,h:location.hostname});
-        }catch(e){return 0}})()
-    """.trimIndent()
+          var rootRank = allowRank(rootLabel);
+          if (rootRank < 0 || rootRank >= bestRank) continue;
+          if (capped && !capped.has(rootBtn)) continue;
+          if (!visible(rootBtn)) continue;
+          bestBtn = rootBtn;
+          bestRank = rootRank;
+        }
+        // A button cannot be its own Deny pair.
+        var rootDenies = 0;
+        for (var e = 0; e < denyBtns.length; e++) {
+          if (denyBtns[e] !== bestBtn) rootDenies++;
+        }
+        if (!bestBtn || rootDenies < 1) continue;
+        var rootDisabled = 0;
+        for (var dd = 0; dd < rootButtons.length; dd++) {
+          if (rootButtons[dd] && rootButtons[dd].disabled) rootDisabled++;
+        }
+        var rootText = textOf(markedRoot);
+        if (rootText.length < 10 || rootText.length > 4000) continue;
+        cards.push({
+          container: markedRoot,
+          allowBtn: bestBtn,
+          rank: bestRank,
+          text: rootText,
+          fingerprint: fingerprint(rootText + '|' + rootButtons.length + '|' + rootDenies + '|' + rootDisabled) + '-' + instanceId(markedRoot)
+        });
+        if (cards.length >= 10) break;
+        continue;
+      }
+      var node = allowBtn.parentElement;
+      var container = null;
+      var containerButtons = null;
+      var denyCount = 0;
+      for (var depth = 0; node && depth < 10; depth++) {
+        if (node === document.body || node === document.documentElement) break;
+        var inner = buttonsIn(node);
+        var markedNode = node.matches && node.matches(MARKER);
+        if (inner.length > 8 && !markedNode) break;
+        if (inner.length > (markedNode ? 32 : 16)) break;
+        var found = 0;
+        for (var j = 0; j < inner.length; j++) {
+          if (inner[j] === allowBtn) continue;
+          var denyText = label(inner[j]);
+          if (denyText && denyText.length <= 40 && DENY.test(denyText) &&
+              visible(inner[j])) found++;
+        }
+        if (found > 0) {
+          container = node;
+          containerButtons = inner;
+          denyCount = found;
+          break;
+        }
+        node = node.parentElement;
+      }
+      if (!container || denyCount !== 1) continue;
+      var cardText = textOf(container);
+      if (cardText.length < 10 || cardText.length > 1200) continue;
+      var marked = !!(allowBtn.closest && allowBtn.closest(MARKER));
+      var lower = contextText(cardText, containerButtons || []);
+      var strong = STRONG_CONTEXT.test(lower);
+      if (!marked && !strong && !CONTEXT.test(lower)) continue;
+      if (!marked && rank >= 2 && rank !== 3 && !strong) continue;
+      var inLog = !!(allowBtn.closest && allowBtn.closest('[role="log"]'));
+      if (inLog && !marked) continue;
+      var existing = -1;
+      for (var k = 0; k < cards.length; k++) {
+        if (cards[k].container === container) { existing = k; break; }
+      }
+      var entry = {
+        container: container,
+        allowBtn: allowBtn,
+        rank: rank,
+        text: cardText,
+        fingerprint: fingerprint(cardText + '|' + (containerButtons ? containerButtons.length : 0)) + '-' + instanceId(container)
+      };
+      if (existing >= 0) {
+        if (rank < cards[existing].rank) cards[existing] = entry;
+        continue;
+      }
+      cards.push(entry);
+      if (cards.length >= 10) break;
+    }
+    return cards;
+  }
+""".trimIndent()
+
+private val BRIDGE_SEND = """
+  function send(kind, payload) {
+    try {
+      MuseDeckApprove.report(kind, JSON.stringify(payload));
+    } catch (e) {}
+  }
+""".trimIndent()
+
+/**
+ * Script awal WebView akun (tidak pernah popup login). Seed
+ * bendera dibakar saat WebView dibuat; nilai hidup di
+ * localStorage dan ditulis paksa oleh [autoApproveUpdateScript]
+ * tiap toggle. Bendera hanya menggerbangi pemindaian/laporan —
+ * Kotlin memeriksa ulang setelan tersimpan sebelum klik apa pun.
+ */
+fun autoApproveInitScript(enabledSeed: Boolean): String = """
+(function () {
+  if (window.top !== window.self) return;
+  if (location.protocol !== 'https:') return;
+  var host = location.hostname.toLowerCase();
+  if (!(host === 'muse.ai' || host.endsWith('.muse.ai'))) return;
+  var seed = $enabledSeed;
+  try {
+    if (localStorage.getItem('__museDeckAutoApprove') === null) {
+      localStorage.setItem('__museDeckAutoApprove', seed ? '1' : '0');
+    }
+  } catch (e) {}
+  if (window.__museDeckAutoApproveInstalled) return;
+  window.__museDeckAutoApproveInstalled = true;
+  window.__museDeckAutoApproveClicked =
+    window.__museDeckAutoApproveClicked || {};
+$PAGE_CORE
+  function enabled() {
+    try {
+      return localStorage.getItem('__museDeckAutoApprove') === '1';
+    } catch (e) {
+      return false;
+    }
+  }
+$BRIDGE_SEND
+  var lastSentAt = {};
+  var present = {};
+  var lastScanAt = 0;
+  var lastFullScanAt = 0;
+  var domDirty = true;
+  var scanning = false;
+  var scanQueued = false;
+  var scheduledTimer = null;
+  var scheduledForce = false;
+  try {
+    new MutationObserver(function () { domDirty = true; })
+      .observe(document.documentElement, {
+        subtree: true, childList: true, characterData: true
+      });
+  } catch (e) {}
+
+  function scan(force) {
+    if (scanning) { scanQueued = true; return; }
+    if (!enabled()) {
+      // Opted out (or never on): forget clicked/throttle state
+      // too, so a card that disappears while off and returns
+      // after a later opt-in is reported and clicked afresh
+      // instead of stalling on the pre-toggle fingerprint.
+      present = {};
+      lastSentAt = {};
+      window.__museDeckAutoApproveClicked = {};
+      return;
+    }
+    if (document.readyState !== 'complete') return;
+    var now = Date.now();
+    if (!force) {
+      // A hidden awake account still owes approvals, just not
+      // at full cadence (rotation keeps many pages alive); a
+      // static page -- no DOM change since the last full scan
+      // -- only re-checks on the slow stale timer
+      // (attribute-only reveals, the 20s re-report) instead of
+      // walking every button every 1.5s in every account.
+      if (document.hidden && now - lastScanAt < 4000) return;
+      if (!domDirty &&
+          now - lastFullScanAt < (document.hidden ? 15000 : 6000)) return;
+    }
+    scanning = true;
+    try {
+    var cards;
+    try { cards = findCards(); } catch (e) { return; }
+    lastScanAt = now;
+    lastFullScanAt = now;
+    domDirty = false;
+    var stillPresent = {};
+    // Signals ride intercepted navigations: several assigns in
+    // one tick would replace each other and only the last card
+    // would arrive, so dispatch them staggered.
+    var queue = [];
+    for (var i = 0; i < cards.length; i++) {
+      var card = cards[i];
+      stillPresent[card.fingerprint] = true;
+      if (window.__museDeckAutoApproveClicked[card.fingerprint]) continue;
+      var last = lastSentAt[card.fingerprint] || 0;
+      // Re-report a card that is still waiting every 20s, so a
+      // trust change, unlock, or route restore takes effect
+      // without a page reload. Rust deduplicates.
+      if (now - last < 20000) continue;
+      lastSentAt[card.fingerprint] = now;
+      queue.push(['card', {
+        fingerprint: card.fingerprint,
+        site: siteIn(card.text),
+        rank: card.rank,
+        summary: card.text.slice(0, 4000)
+      }]);
+    }
+    for (var fp in present) {
+      if (!stillPresent[fp]) {
+        queue.push(['gone', { fingerprint: fp }]);
+        // Gone means that card instance ended: forget its
+        // clicked/throttle state so an identical repeat card
+        // later is reported and clicked again instead of
+        // stalling on the old fingerprint forever.
+        delete window.__museDeckAutoApproveClicked[fp];
+        delete lastSentAt[fp];
+      }
+    }
+    present = stillPresent;
+    queue.forEach(function (item, index) {
+      setTimeout(function () { send(item[0], item[1]); }, index * 350);
+    });
+    } finally {
+      scanning = false;
+      if (scanQueued) { scanQueued = false; scheduleScan(true); }
+    }
+  }
+
+  // Coalescing idle scheduler: interval ticks, toggle pushes
+  // and visibility returns collapse into one scan, run at
+  // idle so it never lands on the account-switch paint. The
+  // idle timeout caps approval latency on a busy (streaming)
+  // page where idle never comes.
+  function scheduleScan(force) {
+    if (scheduledTimer !== null) {
+      if (force) scheduledForce = true;
+      return;
+    }
+    scheduledForce = !!force;
+    var run = function () {
+      scheduledTimer = null;
+      var f = scheduledForce;
+      scheduledForce = false;
+      scan(f);
+    };
+    if (typeof requestIdleCallback === 'function') {
+      scheduledTimer = requestIdleCallback(run, {
+        timeout: force ? 300 : 800
+      });
+    } else {
+      scheduledTimer = setTimeout(run, force ? 0 : 50);
+    }
+  }
+
+  window.__museDeckAutoApproveScan = function () { scheduleScan(true); };
+  try {
+    document.addEventListener('visibilitychange', function () {
+      if (!document.hidden) { domDirty = true; scheduleScan(true); }
+    });
+  } catch (e) {}
+  setInterval(function () { scheduleScan(false); }, 1500);
+  setTimeout(function () { scheduleScan(true); }, 800);
+})();
+""".trimIndent()
+
+/**
+ * Dorong perubahan toggle/percaya tanpa membuat ulang WebView.
+ * Mematikan juga melupakan set clicked halaman (cermin forget
+ * native): kartu ulangan sesudah opt-in lagi tidak boleh macet
+ * di fingerprint yang diklik sebelum toggle. Menyalakan tidak
+ * pernah membersihkan — kartu yang masih di layar tetap
+ * memegang keadaan sekali-kliknya.
+ */
+fun autoApproveUpdateScript(enabled: Boolean): String {
+    val value = if (enabled) "1" else "0"
+    val forget = if (enabled) {
+        ""
+    } else {
+        "window.__museDeckAutoApproveClicked = {}; "
+    }
+    return "try { var h = location.hostname.toLowerCase(); " +
+        "if (h === 'muse.ai' || h.endsWith('.muse.ai')) { " +
+        "localStorage.setItem('__museDeckAutoApprove', '$value'); " +
+        forget +
+        "if (window.__museDeckAutoApproveScan) " +
+        "window.__museDeckAutoApproveScan(); " +
+        "} } catch (e) {}"
+}
+
+/**
+ * Script klik yang dievaluasi Kotlin sesudah keputusan.
+ * Mencari ulang kartu persisnya lewat fingerprint, memverifikasi
+ * pasangan Allow+Deny terlihat dan teks laporan benar bagian
+ * teks kartu, lalu mengklik Allow sekali dan mengonfirmasi
+ * balik. Mode lama juga memeriksa guard checkout/destruktif/
+ * rank/baca-saja pada teks kartu utuh; [approveAll] (DWYOR,
+ * hanya dari config tersimpan di Kotlin) melewati guard itu —
+ * fingerprint, probe, bendera nyala, dan sekali-klik tetap.
+ */
+fun autoApproveClickScript(
+    fingerprint: String,
+    summary: String,
+    readOnlyGuard: Boolean = false,
+    approveAll: Boolean = false
+): String {
+    val fpJson = jsonQuote(fingerprint)
+    val probeJson = jsonQuote(summary.take(120))
+    return """
+(function () {
+  var host = location.hostname.toLowerCase();
+  if (!(host === 'muse.ai' || host.endsWith('.muse.ai'))) return;
+  window.__museDeckAutoApproveClicked =
+    window.__museDeckAutoApproveClicked || {};
+$PAGE_CORE
+$BRIDGE_SEND
+  var DESTRUCTIVE = /(^|[^a-z0-9])(delete|deleting|remove all|erase|remove permanently|destroy|format|uninstall|revoke|wipe|drop table|terminate|disconnect|unlink|password|credential|secret key|api key|hapus|hapus permanen|menghapus|hapus semua|cabut akses|putuskan koneksi|hapus akun|kata sandi|kredensial|kunci rahasia|remove|removing|kick|ban|purge|clear all|empty trash|keluarkan|blokir|memblokir)([^a-z0-9]|\u0024)/;
+  function isDestructive(text) { return DESTRUCTIVE.test(text.toLowerCase()); }
+  var WRITE = /(^|[^a-z0-9])(send|post|publish|upload|share|create|update|edit|delete|remove|reply|comment|invite|add|move|rename|archive|mark|star|follow|join|connect|grant|authorize|save|write|compose|kirim|mengirim|posting|memposting|unggah|mengunggah|bagikan|membagikan|buat|membuat|ubah|mengubah|hapus|menghapus|balas|membalas|komentar|undang|mengundang|tambah|menambah|pindah|memindahkan|simpan|menyimpan|tulis|menulis|hubungkan|menghubungkan|ikuti|mengikuti|gabung|bergabung|tandai|menandai|arsipkan|mengarsipkan|sending|uploading|sharing|creating|updating|editing|replying|commenting|inviting|adding|moving|renaming|archiving|marking|following|joining|connecting|granting|authorizing|saving|writing|composing|book|booking|schedule|scheduling|forward|forwarding|merge|merging|enable|enabling|change|changing|cancel|canceling|cancelling|transfer|transferring|run|running|execute|executing|charge|charging|authorize access|grant access|jadwalkan|menjadwalkan|teruskan|meneruskan|gabungkan|mengaktifkan|aktifkan|batalkan|membatalkan|jalankan|menjalankan|eksekusi|mengakses akun|accept|accepting|close|closing|label|labeling|organise|organising|organize|organizing|submit|submitting|install|installing|respond|responding|react|reacting|pin|pinning|unpin|mute|muting|unmute|block|blocking|unblock|report|reporting|vote|voting|assign|assigning|rsvp|terima|menerima|tutup|menutup|rapikan|merapikan|ajukan|mengajukan|pasang|memasang|beri label|keluarkan|blokir|memblokir|laporkan|melaporkan|tetapkan|menetapkan|disable|disabling|export|exporting|unsubscribe|unfollow|sign in|log in|login|modify|modifying|reserve|reserving|clear|kirimkan|tambahkan|perbarui|memperbarui|matikan|ganti|mengganti)([^a-z0-9]|\u0024)/;
+  var readOnlyGuard = $readOnlyGuard;
+  var approveAll = $approveAll;
+  var target = $fpJson;
+  var probe = $probeJson;
+  if (window.__museDeckAutoApproveClicked[target]) return;
+  var cards;
+  try { cards = findCards(); } catch (e) { return; }
+  for (var i = 0; i < cards.length; i++) {
+    var card = cards[i];
+    if (card.fingerprint !== target) continue;
+    if (probe && card.text.indexOf(probe) < 0) break;
+    if (!approveAll && isCheckout(card.text)) break;
+    if (!approveAll && isDestructive(card.text)) break;
+    if (!approveAll && card.rank === 3) break;
+    if (!approveAll && readOnlyGuard && WRITE.test(card.text.toLowerCase())) break;
+    try {
+      if (localStorage.getItem('__museDeckAutoApprove') !== '1') break;
+    } catch (e) { break; }
+    window.__museDeckAutoApproveClicked[target] = true;
+    try { card.allowBtn.click(); } catch (e) {
+      window.__museDeckAutoApproveClicked[target] = false;
+      break;
+    }
+    send('clicked', { fingerprint: target });
+    return;
+  }
+  send('click-missed', { fingerprint: target });
+})();
+""".trimIndent()
+}
+
+/** Kutip string sebagai literal JSON/JS yang aman. */
+private fun jsonQuote(raw: String): String {
+    val out = StringBuilder("\"")
+    for (c in raw) {
+        when {
+            c == '"' -> out.append("\\\"")
+            c == '\\' -> out.append("\\\\")
+            c == '\n' -> out.append("\\n")
+            c == '\r' -> out.append("\\r")
+            c == '\t' -> out.append("\\t")
+            c.code < 0x20 -> out.append(
+                "\\u" + c.code.toString(16).padStart(4, '0')
+            )
+            else -> out.append(c)
+        }
+    }
+    return out.append('"').toString()
 }

@@ -21,7 +21,10 @@ on:
 jobs:
   emulator:
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    # Suite grew past 40 minutes on slow runners (room/auto-approve
+    # steps): attempt 2 of run 50831185497 was still passing steps
+    # at screenshot 83 when the 40-minute job timeout killed it.
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - name: Enable KVM

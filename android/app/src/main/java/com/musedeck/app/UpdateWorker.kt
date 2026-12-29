@@ -33,6 +33,14 @@ class UpdateWorker(context: Context, params: WorkerParameters) :
     override fun doWork(): Result {
         val store = Store(applicationContext)
         if (!store.updateNotifyEnabled) return Result.success()
+        // Same fail-closed gate as the room worker: while the
+        // VPN is desired but this app's tunnel is not proven up,
+        // the periodic check must not reveal the real IP (and
+        // app version) to the release host. Skipping keeps the
+        // daily schedule; the next run tries again.
+        if (RoomNotifyEngine.workerVpnBlocked(applicationContext, store)) {
+            return Result.success()
+        }
         val current = BuildConfig.VERSION_NAME
         val latest = try {
             fetchLatestAndroidRelease(current)

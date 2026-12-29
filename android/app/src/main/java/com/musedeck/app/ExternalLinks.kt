@@ -25,7 +25,8 @@ object ExternalLinks {
         "appleid.apple.com",
         "login.microsoftonline.com",
         "meta.com",
-        "instagram.com"
+        "instagram.com",
+        "metaaiusercontent.com"
     )
 
     fun isInAppHost(host: String?): Boolean {
@@ -46,8 +47,25 @@ object ExternalLinks {
         val scheme = uri.scheme?.lowercase()
         if (scheme != "http" && scheme != "https") return null
         if (isInAppHost(uri.host)) return null
-        if (uri.host == null) return null
+        val host = uri.host ?: return null
+        if (isPrivateOrLoopbackHost(host)) return null
         return raw
+    }
+
+    private fun isPrivateOrLoopbackHost(raw: String): Boolean {
+        val host = raw.lowercase().trimEnd('.').trim('[', ']')
+        if (host == "localhost" || host.endsWith(".local") ||
+            host.endsWith(".internal") || host == "::1"
+        ) return true
+        val parts = host.split(".").map { it.toIntOrNull() }
+        if (parts.size == 4 && parts.all { it != null && it in 0..255 }) {
+            val a = parts[0]!!; val b = parts[1]!!
+            return a == 10 || a == 127 || a == 0 ||
+                (a == 172 && b in 16..31) || (a == 192 && b == 168) ||
+                (a == 169 && b == 254) || (a == 100 && b in 64..127)
+        }
+        return host.startsWith("fe80:") || host.startsWith("fc") ||
+            host.startsWith("fd")
     }
 
     fun isSignalPath(path: String?): Boolean =
@@ -79,11 +97,12 @@ object ExternalLinks {
     /** Document-start interceptor, appended to the isolation script. */
     val initScript: String = """
 (function () {
+  if (window.top !== window.self) return;
   if (window.__museDeckExternalLinks) return;
   window.__museDeckExternalLinks = true;
   var IN_APP = ['muse.ai','accounts.google.com','www.google.com',
     'facebook.com','appleid.apple.com','login.microsoftonline.com',
-    'meta.com','instagram.com'];
+    'meta.com','instagram.com','metaaiusercontent.com'];
   function isExternal(raw) {
     try {
       var u = new URL(raw, location.href);
@@ -110,6 +129,7 @@ object ExternalLinks {
     if (!href) return;
     event.preventDefault();
     event.stopPropagation();
+    if (!event.isTrusted) return;
     signal(href);
   }, true);
   document.addEventListener('auxclick', function (event) {
@@ -121,13 +141,19 @@ object ExternalLinks {
     if (!href) return;
     event.preventDefault();
     event.stopPropagation();
+    if (!event.isTrusted) return;
     signal(href);
   }, true);
   var nativeOpen = window.open;
   window.open = function (url) {
     if (url) {
       var href = isExternal(String(url));
-      if (href) { signal(href); return null; }
+      if (href) {
+        if (navigator.userActivation && navigator.userActivation.isActive) {
+          signal(href);
+        }
+        return null;
+      }
     }
     return nativeOpen.apply(window, arguments);
   };

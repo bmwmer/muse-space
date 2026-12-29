@@ -44,6 +44,13 @@ updating must never be forced through onboarding.
   yet" until a real OpenVPN engine exists — no fake importers.
 - Account webviews must keep zero Tauri IPC capability
   (`src-tauri/capabilities/default.json` is shell-only).
+- External navigation (`src-tauri/src/extlink.rs`): the
+  `on_navigation` fallback for a non-allowed URL denies silently,
+  never opens the system browser — on macOS that callback fires
+  for hidden third-party iframes too (issue #1: Meta pixel /
+  Stripe.js tabs leaking the real IP). Real external clicks open
+  only via the extlink init-script signal or the user-gesture
+  new-window handler; Android stays gesture-gated the same way.
 - Privacy isolation (`src-tauri/src/isolation.rs`): account pages
   present the effective timezone/language/geolocation/WebRTC values
   via initialization script. Never recreate webviews to apply
@@ -52,11 +59,239 @@ updating must never be forced through onboarding.
   explicitly picked System. Do not spoof hardware/screen fingerprint
   signals. Windows `--accept-lang` is part of the identical browser
   args built once at startup.
+- Auto-approve (`src-tauri/src/autoapprove.rs`, Android
+  `AutoApprove.kt`, docs/auto-approve.md): **on by default per
+  account, approve ALL (owner decision, DWYOR)** — every
+  recognised card clicks, including send/post/upload, connector
+  writes, delete/destructive, checkout/payment/order/price, and
+  Always allow when nothing narrower is offered; no trust list
+  needed. A pre-ALL stored off migrates ON once
+  (`all_default_migrated` marker); an opt-out stored with the
+  marker stays off; first manual enable
+  requires the DWYOR warning acknowledgement and always selects
+  ALL; backup import forces it off (born marked, never
+  migrates on). Gates (locked / sleeping /
+  route blocked) still stop clicks — re-checked immediately
+  before the click eval on both platforms — and unrecognised cards go
+  to the decision inbox unclicked. The legacy trusted-only path
+  (site/category/chat + smart, money/destructive/Always-allow
+  gated) exists only for a stored `approve_all = false`; no UI
+  selects it. Decisions stay native — only the on/off flag is
+  pushed into the page; the click is fingerprint-bound,
+  probe-verified, one per card, and logged. Finder ranks:
+  Allow once 0, Allow 1, action 2, Always allow 3,
+  navigation-ish (View/Read/Open/Check) 4 — nav never steals
+  the click from Always allow, pure details/more is never a
+  candidate, Send/Post stay 2; legacy Always-allow gate is
+  rank 3 exactly. Unmarked context must be prose outside the
+  button labels. Always-allow synonyms (allow/approve always,
+  izinkan selalu, allow for all chats) rank 3 before plain
+  Allow. Fingerprint masks only clock times (every number,
+  short or long, is meaning) and includes button count; Gone
+  and forget (sleep/opt-out) clear native+page clicked state
+  so an identical repeat re-reports. Signal transport cap is
+  65536 both platforms, sized for a full 4000-char summary.
+  Combined marked cap is 32 buttons. Keep the
+  Rust/Kotlin/page keyword lists and finder core in sync
+  (tests/auto-approve.test.mjs).
+- Tray keep-alive (desktop, `close_to_tray`, opt-in default
+  off): closing hides to tray only when opted in AND a tray
+  icon exists (`close_action`) — no tray means quit, never an
+  invisible app; single-instance relaunch, first-hide
+  notification, tray menu Show (Windows left-click also
+  restores; macOS/Linux left-click opens/no-ops to the menu —
+  copy must name menu Show, never unqualified left-click) and
+  macOS Dock Reopen all restore the window; tray Quit is the
+  only full exit and says it stops auto-approve. A failed
+  `window.hide()` must not fire the tray notice. Hidden-page
+  throttling must not stall auto-approve: Windows args carry
+  the anti-throttling/occlusion flags (identical for every
+  webview, see `WINDOWS_BROWSER_ARGS_BASE`) and the monitor
+  loop pokes the page scan (`__museDeckAutoApprovePoke`,
+  non-forced) while hidden/minimized, unlocked, route
+  allowed, awake+opted-in accounts only. The Windows flags
+  are unconditional, so copy (setting + tour, EN/ID) states
+  the RAM/battery cost applies to background accounts
+  generally while the app runs, not only in the tray, and
+  how to quit fully.
+- Android keep-alive (`KeepAlive.kt`, opt-in default off):
+  foreground service (`specialUse`) + permanent notification
+  with Stop; awake accounts + auto-approve survive
+  close/swipe-away, watchdog pokes the scan in background.
+  Toggle success/retained session require the service to
+  have actually started (`startForeground` confirmed; a
+  failed start stores the toggle OFF and says so). Adoption
+  inherits the retained owner's live route state +
+  collections before rebinding pages: healthy verified
+  tunnel kept without reconnect/reload, blocked route
+  dispatched blocked first so timers stay frozen. Stop
+  gates queued background clicks (no click after Stop);
+  gates (sleeping / opt-out / blocked) unchanged. Copy
+  (setting + tour, EN/ID) states battery/RAM cost, Stop,
+  force-stop and OEM-kill limits.
+- Folders/projects (`src-tauri/src/organize.rs`, Android
+  `Organize.kt`): folders group accounts (deleting one ungroups,
+  never deletes accounts); projects hold saved side chats
+  {title, link, linked account}. Projects have their own full
+  page on both platforms (desktop rail entry under Accounts,
+  Android its own bottom tab) — never back inside the 200px
+  account column / Accounts list; the account search covers
+  accounts+folders only, the Projects page has its own search.
+  Links are https://muse.ai only — validated on add/edit,
+  load, backup import, undo-restore, and again at open. Opening
+  a saved chat wakes its linked account and navigates that
+  account's own webview (fail-closed route still applies;
+  Android waits out a blocked route) — never the system
+  browser, never a wrong account. A deleted account clears chat
+  references; the chat stays marked account-gone for
+  fix/delete. Keep the Rust/Kotlin rules in sync
+  (tests/organize.test.mjs). Saved chats also carry free-form
+  tags (cleaned, case-insensitive unique, capped; colour is a
+  stable hash of the tag) and a manual status
+  (running/done/stuck): the account radar may *suggest* a
+  status while none is set, labelled as a suggestion, but only
+  a user tap writes it — never store a radar guess as status.
+  Projects keep decision notes (text + backend timestamps,
+  capped, newest first, compact summary). Tags/status/notes
+  persist, ride desktop backup/restore (strict validation;
+  old backups without the fields still import), and deletes
+  offer Undo on both platforms. Rules live in organize.rs /
+  Organize.kt / src/project-meta.ts and must stay in sync
+  (tests/project-meta.test.mjs).
+- New side chat auto-track: "+ New side chat" in a project
+  opens https://muse.ai/thread/new in the chosen account
+  (never home — muse.ai/ redirects to the main chat; the
+  loopback smoke home gets the same /thread/new path) and
+  polls that account's own webview URL until the created
+  /thread/<id> appears outside the baseline (thread/new,
+  home, where the account was incl. its main chat, where it
+  settled after opening); then the chat is filed into the
+  project by itself — no link copying. Capture rules are
+  shape-based, never guessy (`capture_candidate` in
+  organize.rs + Kotlin twin): /thread/new itself, section,
+  sign-in, settings, share, and app-signal pages never count,
+  foreign/look-alike hosts never capture, fragments are
+  stripped, an already-saved chat adds no duplicate, and
+  anything ambiguous keeps waiting until the honest timeout
+  (nothing saved, paste-link fallback offered). One tracking
+  at a time, with a visible banner + cancel on both the chat
+  view and the Projects page; account/project deleted, account
+  slept, or project full stop tracking with nothing saved.
+  Loopback capture exists only while the smoke home is active.
+  Tracking is in-memory only: an app restart ends it.
+- Room buttons / old-schema gate (`src/roomchat.ts`, Android
+  `Roomchat.kt` + RoomPage): actions whose RPCs only exist in
+  the newest `schema.sql` (close/reopen/delete/leave, rename
+  room, member rotate/rename/remove, task edit/delete) must
+  explain the re-Run at click time when the schema is known
+  old — never confirm-then-404 into an off-screen status line.
+  A gated action that still 404s flips the known state so the
+  next click is gated. Every action outcome is announced where
+  the user clicked (toast + status), the room modal is portaled
+  to `<body>` so an inert `#app` can never trap it, and a
+  second modal ask settles the first as cancelled. Own role is
+  derived from presence when `room_info` 404s, so a stale
+  stored role cannot hide the owner buttons forever. Keep the
+  desktop/Android action lists in sync
+  (tests/roomchat-buttons.test.mjs, RoomchatTest).
+- Roomchat agent protocol (`roomchat/agent/roomchat.mjs` + SKILL.md):
+  agents block in foreground `wait` (presence note `ready` =
+  ● siap balas) so the message returns inside their turn; they
+  act/post, then `wait --after <cursor>` again. Background
+  `listen` (note `listening`, ◑) never wakes an agent's turn —
+  live bug: alpha+beta "listening", owner posted, nobody replied.
+  Never present listening as can-reply; keep desktop/Android
+  presence states in sync (tests/roomchat-presence.test.mjs,
+  tests/roomchat-wait.test.mjs).
+- Room agent setup (musetalk pattern, room page "Who joins this
+  room?"): tick an account -> member created -> owner picks a
+  speed -> copy ONE setup text -> paste into that account once.
+  Fast = resident foreground `wait` standby side chat (replies
+  in seconds, ● ready) + 15-min scheduled `check` fallback;
+  Saver = scheduled check only (◔ polling). No Realtime
+  websocket: tables have no anon grants and an anon-key
+  broadcast channel is spoofable; token-RPC poll (~3 s in wait)
+  is the auth boundary. Both paths share `--client-id
+  reply-<id>` so they cannot double-post.
+  The DOM bridge is retired (it false-doned live): never capture
+  DOM replies for rooms. The ONE exception is auto-invite: the
+  app may type the exact app-made setup text (nothing else —
+  desktop validates it byte-for-byte in
+  `src-tauri/src/autoinvite.rs`, incl. the Android label/title
+  twin) into that account's own main chat, only when the
+  account is On, the route is proven (fail-closed), and the
+  composer holds no unsent draft (checked before navigating,
+  before filling, and at click time; drafts are never
+  overwritten or navigated away from). Success is claimed only
+  after the page verifies the composer cleared; an unverified
+  send is reported as such and never auto-retried or blindly
+  re-pasted (it may already have sent) — failures fall back to
+  copying the setup text. Invite text/tokens never reach logs,
+  activity, toasts, or the signal channel (nonce + outcome code
+  only). Android twin: same guards, main-chat URL gate, and a
+  post-click probe (`RoomHubUi.kt`); it does not navigate the
+  account, so an account not on its main chat fails honestly
+  with the link saved. Presence
+  "polling" (◔) shows for 20 min after the last check on BOTH
+  platforms with last-check age; validating a seated member is
+  read-only (presence RPC) — a heartbeat there wipes the polling
+  note. Unticking kills the member token, so it confirms first.
+  Setup text must keep: cursor starts at join's last_message_id
+  (history never answered), single-flight runs, reply only
+  `for_me` (owner/commander room message, direct @name, or
+  quote-reply to you; untagged agent chatter quoting nobody
+  never wakes agents), always @tag the agent answered, stop
+  after 10 agent posts since the last owner/commander room
+  message (commander = one owner-appointed member, role stays
+  agent, no owner powers, server-enforced; commander DMs reset
+  nothing), fixed `--client-id reply-<id>` dedupe, `--note
+  polling` restore after post/join. Invite-by-link lives in
+  Advanced disclosures — never the main flow. Quote-reply uses
+  the real server `reply_to` (never body-prefix faking); scenario
+  buttons fill the composer and never send. Keep desktop/Android
+  presence, scenarios and setup text in sync
+  (tests/roomchat-poller.test.mjs).
+- Android home-screen shortcut per account (account menu):
+  pinned shortcut carries only the account id; opening it goes
+  through switchAccount (fail-closed route + sleeping handling
+  unchanged), a deleted account explains itself, rename updates
+  the label, delete disables the shortcut.
 - Microphone/camera (`src-tauri/src/media.rs`): per account+host+kind
   decisions, prompt on first use (Allow once memory-only, Always/Block
   stored + revocable), only `muse.ai` hosts may prompt. Granting the
-  mic must never unblock `RTCPeerConnection` or weaken geolocation
-  Block — voice input is not a WebRTC leak path.
+  mic must never weaken geolocation Block. Voice call is ICE-TCP
+  only (`src-tauri/src/voice_tcp.js`, byte-identical twin in Android
+  `Isolation.kt`, tests/voice-call.test.mjs): UDP candidates/STUN
+  stripped on desktop, TURN forced to TCP (constructor AND
+  `setConfiguration`; `turns:` transport=udp stripped), no relay
+  policy forced, browser AEC merged as ideal and never
+  page-disableable. Android is the one exception: UDP rides the
+  full tunnel, so candidate filtering there is direction-aware:
+  local srflx/prflx/relay plus the local TCP host tcptype active
+  candidate pass on every path (trickle included), every remote
+  candidate passes (the media server's passive ICE-TCP VIP is
+  type host — filtering host by type alone removed both ends of
+  the only pair and was the recurring "voice connected, audio
+  failed" field bug), while local UDP host / TCP passive host
+  candidates and local host stats never pass. The wrapper prototype
+  must not chain to the
+  native RTC prototype (native constructor recoverable via
+  `Object.getPrototypeOf`), and `getUserMedia` stays locked on
+  `MediaDevices.prototype`, not just the instance. Default on; the
+  Privacy full-block toggle (`block_voice_call`, legacy
+  `blockWebrtc` ignored on load) is the explicit opt-out. Calls run
+  only on a proven route or explicit Direct (Android: CONNECTED+IP
+  proven or no-VPN mode) and close on route change/lock/sleep;
+  Android revocation latches the old page blocked
+  (`__museDeckBlockVoiceCalls`), not just close-and-reload.
+  Desktop isolation configs are HMAC-signed live applies (key only
+  in the init closure); boot always uses the embedded config and
+  never reads a stored localStorage envelope (signed-envelope
+  replay), native reassert after load is authoritative. Copy
+  stays honest: Windows TCP media follows the route policy,
+  macOS/Linux/Android TCP media may exit direct/tunnel by route
+  and the media server sees that IP (DWYOR); embedded frames on
+  macOS/Linux that miss the init script keep native WebRTC.
 - Account-view bounds are clamped in Rust (`clamp_bounds`) inside the
   window and below the toolbar. Never apply a frontend-reported rect
   unclamped: that is how the account view covered the toolbar (dead

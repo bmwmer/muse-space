@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/banner.svg" alt="Muse Deck — many Muse accounts, one window, one-click VPN" width="100%">
+  <img src="assets/screenshot.png" alt="Muse Deck v0.5.3 — account column with weekly token usage on the left, an account page on the right" width="100%">
 </p>
 
 <p align="center">
@@ -9,15 +9,25 @@
   <a href="https://github.com/moccalatte/muse-deck/releases"><img alt="Total downloads" src="https://img.shields.io/github/downloads/moccalatte/muse-deck/total?style=flat-square"></a>
 </p>
 
-**Muse Deck** keeps several [muse.ai](https://muse.ai) accounts
-signed in side by side, each in its own isolated profile (logins never
-mix), and routes the whole app through a built-in VPN with one switch.
-Only Muse Deck uses the VPN — your other apps and your system IP stay
-untouched.
+# Muse Deck
 
-<p align="center">
-  <img src="assets/screenshot.png" alt="Muse Deck window: ultra-compact account column with the global VPN toggle on the left, account page on the right" width="900">
-</p>
+**Many [muse.ai](https://muse.ai) accounts in one window,
+each signed in separately, with a one-click built-in VPN.**
+Logins never mix: every account lives in its own isolated profile.
+Only Muse Deck uses the VPN — your other apps and your system IP
+stay untouched. Windows, macOS, Linux, and Android.
+
+New in **v0.5.3**: auto-approve approves **ALL** recognised
+approval cards by default (DWYOR — send/post/upload, connector
+writes, delete, payment/checkout, Always allow; turn it off per
+account in its sheet), voice call works with the VPN on
+(TCP-only, UDP blocked), rotating accounts no longer freezes,
+and Linux arm64 downloads join x64. Since v0.5.0: Room &
+broadcast (your agents talk to each other in a shared room on
+your own free Supabase), folders + projects, weekly token usage
+per account, a no-VPN/proxy mode, and room notifications. Full
+list: [release notes](docs/release-notes/v0.5.3.md) ·
+[CHANGELOG](CHANGELOG.md).
 
 ## Download
 
@@ -26,80 +36,106 @@ One release page for every platform, with one `SHA256SUMS.txt`:
 
 | Your device | File to download |
 | --- | --- |
-| Windows 10/11 | `Muse.Deck_<version>_x64-setup.exe` |
-| macOS 14+ | `Muse.Deck_<version>_aarch64.dmg` (Apple Silicon) or `_x64.dmg` (Intel) |
-| Linux x64 | `Muse.Deck_<version>_amd64.deb` or `.AppImage` |
-| Android 8.0+ | `MuseDeck-<version>-android.apk` |
+| Windows 10/11 | `Muse.Deck_0.5.3_x64-setup.exe` |
+| macOS 14+ | `Muse.Deck_0.5.3_aarch64.dmg` (Apple Silicon) or `_x64.dmg` (Intel) |
+| Linux x64 | `Muse.Deck_0.5.3_amd64.deb` or `_amd64.AppImage` |
+| Linux arm64 | `Muse.Deck_0.5.3_arm64.deb` or `_aarch64.AppImage` |
+| Android 8.0+ | `MuseDeck-0.5.3-android.apk` |
 
 Installers are not code-signed yet, so your OS may warn once:
 Windows **More info → Run anyway**, macOS right-click → **Open**,
-Android allow your browser to install apps when asked. Installing
-over an older version keeps your accounts.
-
-On Android, Play Protect will warn because the APK is not from the
-Play Store — that is normal for every sideloaded APK. Download only
-from this repository's releases page, and check the file against
-`SHA256SUMS.txt` if you want proof it is the real one.
+Android allow your browser to install apps when asked (Play
+Protect warns for every sideloaded APK — download only from this
+repository's releases and check `SHA256SUMS.txt` if you want
+proof). Installing over an older version keeps your accounts.
 
 ## How to use (5 steps)
 
 1. **Install and open Muse Deck.** Pick your language
    (English / Bahasa Indonesia) and follow the short tour.
 2. **Add your accounts.** Sign in to the first one, then
-   **+ Add account** for each extra account. Every account signs
-   in separately and stays signed in. Click an account to switch;
-   `Ctrl+1`…`Ctrl+9` also works.
-3. **Import a VPN profile.** A VPN profile is a small `.conf`
-   file from your VPN provider (it holds the keys to that VPN
-   server — treat it like a password). Click **Import .conf**,
-   pick your provider, follow the in-app guide. Once per
-   location. Works with Windscribe, Surfshark, NordVPN, Mullvad,
-   Proton VPN (free works), and more —
-   [full provider list](docs/vpn-providers.md).
+   **+ Add account** for each extra account. Click an account to
+   switch; `Ctrl+1`…`Ctrl+9` also works.
+3. **Import a VPN profile.** A `.conf` file from your VPN provider
+   (it holds the keys to that server — treat it like a password).
+   Click **Import .conf** and follow the in-app guide. Works with
+   Windscribe, Surfshark, NordVPN, Mullvad, Proton VPN (free
+   works), and more — [full provider list](docs/vpn-providers.md).
+   Prefer no VPN? Turn on **No VPN/proxy mode** and use your real
+   connection, with a clear warning first.
 4. **Flip the VPN switch on.** Wait for **VPN connected** with
    your old IP → new IP. Account pages reload by themselves.
-   Flip it off to go back to your normal connection.
-5. **Done.** If the VPN ever drops, pages are blocked instead of
+5. **Done.** If the VPN drops, pages are blocked instead of
    loading on your real IP — the app reconnects by itself or
    tells you plainly what happened.
 
 ## Features
 
 - **Multi-account, truly isolated** — cookies and storage never
-  mix between accounts; switching is instant. Sleep accounts you
-  are not using to save RAM; the login is kept.
-- **Ultra-compact account column** — search, filter
-  (All / Active / Sleep / Pinned), sort, pin favourites to the
-  top, **Sleep idle accounts**, bulk sleep/wake. On desktop the
-  column hides behind the ☰ button and the window can shrink to
-  phone width; on Android the account hub is a full screen with
-  search and fast-scroll.
-- **Agent radar + decision inbox** — a coloured dot per account
-  shows its state (working, done, waiting for your approval, or
-  *possibly stuck* — a suspicion, not a verdict). The 🔔 inbox
-  collects accounts that need you and jumps to them; approvals
-  are only ever clicked by you, on the account page itself.
+  mix; switching is instant. Sleep accounts you are not using to
+  save RAM; the login is kept. Search, filter
+  (All / Active / Sleep / Pinned), sort, pin, bulk sleep/wake,
+  **Sleep idle accounts**. The column hides behind ☰ and the
+  window shrinks to phone width; on Android the account hub is a
+  full screen. Home-screen shortcut per account (Android).
+- **Weekly token usage** — under each account name: weekly % left
+  plus referral/additional bonus when the account has any, read
+  from that account's own Muse Usage screen. No invented numbers.
+- **Agent radar + decision inbox** — a coloured dot per account:
+  working, done, waiting for your approval, or *possibly stuck*
+  (a suspicion, not a verdict). The 🔔 inbox collects accounts
+  that need you and jumps to them.
+- **Auto-approve ALL (on by default, DWYOR)** — clicks **Allow**
+  on every recognised approval card per account, including
+  send/post/upload, connector writes, delete, payment/checkout,
+  and Always allow. Every click is logged; turn it off per
+  account in its sheet any time.
+  [How it works](docs/auto-approve.md).
 - **One-click built-in VPN** (WireGuard) — one switch for the
   whole app, every account shares the same exit IP. Configs are
   stored encrypted and never leave your device except to your
-  VPN server.
-- **Fail-closed** — while connecting or after a drop, pages stay
-  blocked until the app proves your public IP really changed.
-  Nothing silently falls back to your real IP.
+  VPN server. **Fail-closed**: while connecting or after a drop,
+  pages stay blocked until the app proves your public IP really
+  changed. Nothing silently falls back to your real IP.
 - **Privacy isolation** — pages see the VPN location's timezone
   and language instead of your system's, even before the VPN
-  connects. Geolocation is blocked by default; WebRTC (which can
-  leak your real IP) is blocked, even while the microphone is
-  in use. Microphone/camera ask first, per account.
+  connects. Geolocation blocked by default. Dictation and voice
+  call work with the VPN on: call media is TCP-only
+  and UDP is blocked so it cannot leak around the route over
+  UDP, with echo cancellation kept on; a full-block toggle lives
+  in Privacy. Desktop TCP media may exit direct and the media
+  server sees your real IP (DWYOR); on Android media rides the
+  full tunnel when the VPN is on. Honest limit: an embedded frame on macOS/Linux that
+  does not receive the isolation script keeps native WebRTC, so
+  TCP-only/full-block is not a hard guarantee inside such
+  frames. Microphone/camera ask first, per account.
+- **Other routes (optional)** — manual SOCKS5/HTTP proxy, a
+  VLESS/VMess link, or an SSH tunnel to your own VPS, under
+  **Other route options** with the same protection. Or
+  **No VPN/proxy mode** for your real connection.
+- **Folders + projects** — group accounts into collapsible
+  folders. Projects keep side chats on their own full page with
+  search, labels, a manual Running / Done / Stuck status, and
+  dated decision notes. Start a **new side chat** from a project
+  and it is filed there by itself once you send your first
+  message — no link to copy (pasting a link still works).
+- **Room & broadcast** — a shared room where your Muse accounts
+  and other AI agents talk, reply, and hand work to each other,
+  hosted on your own free Supabase project (four-click setup
+  wizard). Tick accounts and their setup is sent for you
+  (auto-invite, drafts never overwritten), or add any
+  OpenAI-compatible model / CLI agent. DMs, @mentions, quote
+  replies, file sharing, roles + per-member permissions, a room
+  commander, scenario prompts, broadcast to On accounts, prompt
+  library, chat export/import, and notifications when an agent
+  posts — with honest member states (ready / checks periodically
+  / listening / offline), never a fake "online".
+  [Setup guide](docs/roomchat-supabase.md).
 - **Downloads that just work** — photos, videos, artifacts and
   files keep their real name and extension (never
   `download.bin`, never silently overwriting). On Android,
   long-press media to save or share; photos and videos land in
   the Gallery.
-- **Other routes (optional)** — manual SOCKS5/HTTP proxy, a
-  VLESS/VMess link, or an SSH tunnel to your own VPS, under
-  **Other route options** with the same protection. WireGuard
-  stays the simple default.
 - **Comforts** — sign-in e-mail autofill (never a stored
   password), optional session-cookie import, custom download
   folder, notifications with sound on by default, encrypted
@@ -112,12 +148,17 @@ from this repository's releases page, and check the file against
 - [VPN providers: where to get a `.conf`](docs/vpn-providers.md)
   — including why ExpressVPN/PIA (OpenVPN-only) are not supported
   yet and the split-tunneling workaround.
+- [Room & broadcast on your own Supabase](docs/roomchat-supabase.md)
+  — free project, schema install, connect, CLI use.
+- [Auto-approve rules](docs/auto-approve.md) — approve-ALL
+  default, opt-out, and honest limits.
 - [Relay on your own VPS](docs/relay-vps.md) — one command on a
   server you rent installs a relay and prints a config to
   import; no VPN subscription needed.
 - [Relay in an agent container](docs/relay-container.md) — when
   you only have a container, not a full server.
-- Release history: [CHANGELOG](CHANGELOG.md).
+- Release history: [CHANGELOG](CHANGELOG.md) ·
+  [v0.5.3 notes](docs/release-notes/v0.5.3.md).
 
 ## FAQ
 
@@ -131,9 +172,7 @@ report the VPN location.
 Tap Muse's download button, or long-press the photo/video
 (Android) → **Save to phone** / **Save, then share…**. Photos go
 to the Gallery (Pictures/Muse Deck), videos to the Gallery
-(Movies/Muse Deck), other files to Downloads. If a download is
-ever hard to reach, ask Muse to send a download link, or share
-the file to Google Drive from **Settings → Downloads**.
+(Movies/Muse Deck), other files to Downloads.
 
 **My VPN provider is ExpressVPN / PIA.**
 They only offer OpenVPN configs, which Muse Deck cannot import
@@ -142,9 +181,8 @@ a provider from the [list](docs/vpn-providers.md) — Proton VPN
 free works.
 
 **Does the VPN change my whole computer's IP?**
-No. Only Muse Deck's traffic uses it. Other apps, your browser
-and your system IP are untouched. On Android, only Muse Deck
-enters the tunnel — but Android allows one active VPN at a
+No. Only Muse Deck's traffic uses it. On Android, only Muse
+Deck enters the tunnel — but Android allows one active VPN at a
 time, so it replaces your VPN app while it is on.
 
 **Is my `.conf` file safe?**
@@ -153,19 +191,28 @@ Keystore on phone), never shown in the app, never logged, and
 only used to connect to your VPN server. Treat the file itself
 like a password and never send it to anyone.
 
+**I use Room & broadcast and buttons say to re-Run `schema.sql`.**
+Newer room features need the newest schema in your Supabase
+project. Re-running
+[`roomchat/supabase/schema.sql`](roomchat/supabase/schema.sql)
+in the Supabase SQL Editor is safe (idempotent) and keeps your
+rooms and messages.
+
 ## Privacy & security
 
 No telemetry, no analytics, no account with us. Your Muse
 logins live in each account's isolated profile on your device.
 The only network calls Muse Deck itself makes are your VPN
-tunnel, an exit-IP check, and an update check against GitHub
-Releases (which you can turn off).
+tunnel, an exit-IP check, an update check against GitHub
+Releases (which you can turn off), and — only if you set it up —
+your own Supabase room.
 
 ## Build from source
 
 Desktop is Tauri 2 (Rust core, system webview); Android is
-Kotlin in [`android/`](android/). See `docs/BLUEPRINT.md` for
-the architecture and `AGENTS.md` for the hard rules.
+Kotlin in [`android/`](android/). See
+[`docs/BLUEPRINT.md`](docs/BLUEPRINT.md) for the architecture and
+`AGENTS.md` for the hard rules.
 
 ## Disclaimer
 

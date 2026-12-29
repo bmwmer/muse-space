@@ -105,8 +105,9 @@ class AccountHubTest {
         assertEquals(1, summary.pinned)
         // Bekerja + diduga macet terhitung bekerja.
         assertEquals(2, summary.working)
-        // Menunggu persetujuan + diduga macet = perlu keputusan.
-        assertEquals(2, summary.needsDecision)
+        // Hanya menunggu persetujuan = perlu keputusan; senyap
+        // lama biasanya tugas panjang, bukan false alarm.
+        assertEquals(1, summary.needsDecision)
 
         fun ids(filter: HubFilter): Set<String> =
             filterHubAccounts(
@@ -117,7 +118,7 @@ class AccountHubTest {
         assertEquals(setOf("4"), ids(HubFilter.PINNED))
         assertEquals(setOf("1", "5"), ids(HubFilter.WORKING))
         assertEquals(
-            setOf("2", "5"), ids(HubFilter.NEEDS_DECISION)
+            setOf("2"), ids(HubFilter.NEEDS_DECISION)
         )
     }
 

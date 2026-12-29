@@ -40,7 +40,7 @@ Key modules (`src-tauri/src/`):
 - `lib.rs` — window/webview management, commands, route application,
   tunnel monitor, navigation/download/permission policy.
 - `isolation.rs` — privacy isolation: effective timezone/language/
-  geolocation/WebRTC presentation per route + selected profile, and
+  geolocation/voice-call presentation per route + selected profile, and
   the initialization script that applies it in account pages.
 
 ## Why a local forwarder (the 0x8007139F lesson)
@@ -68,6 +68,20 @@ options state cannot occur. Chromium implicitly bypasses the proxy for
 Off Windows the shell stays proxy-free: account data stores are
 separate (no shared-environment conflict) and WebKitGTK would
 otherwise route the local shell page itself through the forwarder.
+The Windows additional-browser-args proxy drop cannot recur there:
+those args are only set on Windows, and `proxy_url()` alone is
+applied by WKWebView (`proxyConfigurations` on the account's data
+store, macOS 14+ + `macos-proxy`) and by WebKitGTK
+(`NetworkProxySettings` Custom on the account's data manager,
+domains forwarded unresolved, no direct fallback when the
+forwarder refuses). Every webview creation validates the
+forwarder URL and fails closed instead of silently creating a
+direct webview. Two engine paths bypass those proxies and are
+handled in the isolation init script: WebTransport (direct QUIC)
+is blocked and `dns-prefetch` hints (system-resolver lookups) are
+stripped. WebKitGTK also proxies loopback, so the forwarder dials
+exactly the leak-test server's loopback port locally in
+non-Blocked modes; Blocked refuses it like everything else.
 
 ## Route change sequence (fail-closed)
 
@@ -111,16 +125,53 @@ fake = VPN city coordinates, system = real), `permissions.query`
 per-account decision, notifications denied), `getUserMedia`
 (rejected only when the stored decision is Block; otherwise the
 native permission handler decides), and
-`RTCPeerConnection` (blocked by default — granting the microphone
-never unblocks it, so voice input cannot leak IPs via WebRTC;
-Windows additionally
-disables non-proxied UDP via browser args). The script also handles
+`RTCPeerConnection` constrained to ICE-TCP for voice calls
+(`voice_tcp.js`, byte-identical in Android `Isolation.kt`): UDP
+candidates are stripped locally and remotely (events, SDP,
+`addIceCandidate`, `getStats`), STUN servers are dropped (their
+UDP binding requests would reveal the real IP), TURN urls are
+forced to `transport=tcp`, and no relay/`iceTransportPolicy` is
+forced — direct ICE-TCP active->passive carries the call.
+`getUserMedia`/audio `applyConstraints` merge
+`echoCancellation`/`noiseSuppression` as `ideal:true` (the browser
+AEC has the playout reference; `exact:false` is downgraded, other
+constraints preserved). Voice is on by default; Privacy carries
+an explicit full-block opt-out (`block_voice_call`; the legacy
+`blockWebrtc=true` default is ignored on load so upgrades do not
+keep calls blocked). Calls are blocked while the route is not
+proven or the app is locked (Android: only CONNECTED with IP
+change proven, or explicit Direct/no-VPN mode) and live peer
+connections close on route change/lock/sleep. Windows additionally
+disables non-proxied UDP via browser args, so TCP media follows
+the route policy there; on macOS/Linux/Android the TCP media may
+exit direct or via the tunnel depending on the route, and the
+media server sees the exit IP — the UI copy says so (DWYOR).
+The wrapper prototype does not chain to the native
+`RTCPeerConnection` prototype (native methods are copied as
+delegating wrappers, `setConfiguration` gets the constructor
+sanitiser, `getUserMedia` is locked on
+`MediaDevices.prototype`), so page script cannot recover the
+native constructor from an instance. Residual: an embedded
+frame on macOS/Linux that never receives the initialization
+script keeps native WebRTC — TCP-only and the full-block are
+not hard guarantees inside such frames, and the copy says so.
+Android latches the old page blocked (`__museDeckBlockVoiceCalls`)
+the moment voice permission is revoked, instead of only
+closing live calls and waiting for the reload.
+The script also handles
 Ctrl+R/F5/Alt+arrows inside the account page, where the shell never
 sees keystrokes.
 
 Settings/profile/route changes push the new config into loaded pages
-(`localStorage` + live object) and reload — webviews are never
-recreated for isolation either. On Windows the effective language
+and reload — webviews are never recreated for isolation either.
+The live config lives only in the init-script closure behind a
+locked getter; configs pushed by live eval are HMAC-SHA256-signed
+with a per-process key that exists only in that closure, so a
+page-planted config cannot weaken `blockVoiceCall`/geolocation.
+Boot always uses the embedded config — a stored `localStorage`
+envelope is never read, so replaying a captured signed pre-block
+envelope cannot win the boot window — and the native reassert
+after every load pushes the current config live, authoritatively. On Windows the effective language
 also becomes `--accept-lang` in the identical browser args built at
 startup, so the Accept-Language header matches; changing language
 needs a restart to update the header. macOS/Linux have no such
@@ -271,6 +322,41 @@ the provider config are always forwarded to wireproxy.
   `scripts/fetch-wireproxy.mjs`; the binary is gitignored and bundled as
   a Tauri sidecar (`externalBin`).
 - Names are sanitized against path traversal and control characters.
+
+## Projects page, side-chat tracking, room schema gate
+
+- Projects are a full page on both platforms (desktop: rail
+  entry, the account column hides like the Room page; Android:
+  its own bottom tab). Folders stay with the account list; the
+  account search no longer covers projects/chats — the Projects
+  page carries its own search, create button, and Undo bar.
+- New-side-chat tracking opens https://muse.ai/thread/new
+  in the chosen account (never home, which redirects to the
+  main chat; the loopback smoke home gets the same path) and
+  is a bounded poll of that account's own webview URL
+  (desktop: backend task in `src-tauri/src/lib.rs`; Android:
+  `NewChatTracking` in MainActivity). The capture decision is
+  pure and shared by shape (`capture_candidate` in
+  `organize.rs`, Kotlin twin in `Organize.kt`): baseline URLs
+  (thread/new, home, the account's last page incl. its main
+  chat, the settle landing), /thread/new itself, section/
+  sign-in/settings/share/app-signal pages, and non-muse.ai
+  hosts never capture; only the created /thread/<id> (or
+  another new chat-shaped URL) files the chat (fragment
+  stripped, duplicates suppressed). Timeout, cancel, deleted
+  account/project, slept account, or a full project all end
+  tracking with nothing saved and a plain-language reason.
+  State is in-memory only — a restart ends tracking, and the
+  paste-link path remains the durable fallback.
+- Room actions split by schema generation: create/join/
+  add-member/set-mode/post/check/task-create/task-update work
+  on the old schema; close/reopen/delete/leave, rename room,
+  member rotate/rename/remove, and task edit/delete need the
+  newest `schema.sql`. Both platforms retain the old-schema
+  verdict (`schemaOutdated` / `oldSchema`) and gate those
+  buttons at click time with the re-Run explanation; a surprise
+  404 flips the verdict. Presence supplies the user's own role
+  when `room_info` is the RPC that 404s.
 
 ## Build & release
 

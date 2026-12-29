@@ -56,7 +56,9 @@ fun sniffDownload(head: ByteArray): SniffedKind? {
         ascii(0, "OggS") -> SniffedKind("ogg", "audio/ogg", "audio")
         ascii(0, "fLaC") -> SniffedKind("flac", "audio/flac", "audio")
         ascii(0, "%PDF-") -> SniffedKind("pdf", "application/pdf", "document")
-        starts(0x50, 0x4B, 0x03, 0x04) ->
+        starts(0x50, 0x4B, 0x03, 0x04) ||
+            starts(0x50, 0x4B, 0x05, 0x06) ||
+            starts(0x50, 0x4B, 0x07, 0x08) ->
             SniffedKind("zip", "application/zip", "archive")
         starts(0x1F, 0x8B) -> SniffedKind("gz", "application/gzip", "archive")
         ascii(0, "Rar!") -> SniffedKind("rar", "application/vnd.rar", "archive")
@@ -213,8 +215,17 @@ fun finalDownloadName(
     head: ByteArray,
     timestamp: String
 ): String {
-    val kind = sniffDownload(head)
-    val meaningful = meaningfulDownloadName(suggested)
+    val sniffed = sniffDownload(head)
+    // Text sniffing is a guess: notes.txt starting "[TODO]" is
+    // not JSON, HTML in .txt must not become scriptable .html.
+    val meaningful0 = meaningfulDownloadName(suggested)
+    val kind = if (sniffed != null &&
+        sniffed.ext in setOf("json", "html", "svg") &&
+        meaningful0 != null &&
+        splitDownloadName(meaningful0).second
+            ?.let { it != "bin" } == true
+    ) null else sniffed
+    val meaningful = meaningful0
     val extFromMime = mimeToExt(mime)
     if (kind == null && meaningful != null) {
         val (stem, ext) = splitDownloadName(meaningful)
@@ -278,4 +289,52 @@ fun isRedirectDowngrade(fromUrl: String, toUrl: String): Boolean {
     val from = fromUrl.substringBefore(':').lowercase()
     val to = toUrl.substringBefore(':').lowercase()
     return from == "https" && to != "https"
+}
+
+/**
+ * Human label for a download before its final name is known:
+ * the meaningful suggested name, else a kind label derived from
+ * the MIME type. Never blank, so toasts/dialogs/notifications
+ * can always name the file the user asked for.
+ */
+fun downloadDisplayLabel(suggested: String?, mime: String?): String =
+    meaningfulDownloadName(suggested) ?: run {
+        val kind = when {
+            mime?.startsWith("image/") == true -> "image"
+            mime?.startsWith("video/") == true -> "video"
+            mime?.startsWith("audio/") == true -> "audio"
+            mime == "application/pdf" -> "document"
+            else -> "download"
+        }
+        "muse-$kind.${mimeToExt(mime) ?: "bin"}"
+    }
+
+/**
+ * One outcome sentence for toast, dialog, and notification:
+ * success and failure both name the file AND the location, so
+ * "saved" is findable and "failed" is never a mystery file.
+ * [location] is the actual folder on success and the intended
+ * folder on failure.
+ */
+fun downloadOutcomeMessage(
+    success: Boolean,
+    fileName: String,
+    location: String,
+    reason: String?,
+    indonesian: Boolean
+): String = when {
+    success && indonesian ->
+        "✓ Tersimpan: $fileName di $location. Lihat di Setelan > Unduhan & folder."
+    success ->
+        "✓ Saved: $fileName in $location. See it in Settings > Downloads & folder."
+    indonesian ->
+        "✗ $fileName gagal diunduh dan tidak tersimpan di " +
+            "$location" +
+            (if (!reason.isNullOrBlank()) " ($reason)" else "") +
+            ". Periksa koneksi/VPN, lalu coba lagi."
+    else ->
+        "✗ $fileName failed to download and was not saved in " +
+            "$location" +
+            (if (!reason.isNullOrBlank()) " ($reason)" else "") +
+            ". Check the connection/VPN, then try again."
 }

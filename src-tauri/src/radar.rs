@@ -17,7 +17,7 @@
 //!
 //! Detection is heuristic — muse.ai exposes no status API — so
 //! the shell labels it as an estimate. "Stuck" is derived in Rust:
-//! working with no page change for over 10 minutes. The script
+//! working with no page change for over 30 minutes. The script
 //! heartbeats once a minute while working, reporting whether the
 //! DOM changed since the previous heartbeat.
 
@@ -29,8 +29,12 @@ use tauri::Url;
 /// `on_navigation` and never actually loaded.
 pub const SIGNAL_PREFIX: &str = "/__muse-deck-agent/";
 
-/// Working with no page change for longer than this is "stuck".
-pub const STUCK_AFTER_SECS: u64 = 600;
+/// Working with no page change for longer than this is the
+/// quiet state (serialised "stuck" for contract compatibility,
+/// labelled "quiet — may be a long task" in the shell). Ten
+/// minutes false-alarmed on ordinary long tasks (subagent/tool
+/// runs are silent on the page); thirty is the honest floor.
+pub const STUCK_AFTER_SECS: u64 = 1800;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -43,11 +47,43 @@ pub enum AgentStatus {
     Unknown,
 }
 
+/// One half of a Usage scan. `Unknown` is a partial scan (that
+/// section was not parsed — still loading, wording changed, text
+/// truncated): it merges over the known value. `Absent` is a
+/// complete scan that proved the section is gone from the Usage
+/// screen: it clears the known value, so a bonus that expired or
+/// was removed does not ghost in the account row forever. The
+/// two must never collapse into one `None`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UsageHalf<T> {
+    Unknown,
+    Present(T),
+    Absent,
+}
+
+impl<T: Copy> UsageHalf<T> {
+    pub(crate) fn merge(self, prev: Option<T>) -> Option<T> {
+        match self {
+            UsageHalf::Unknown => prev,
+            UsageHalf::Present(value) => Some(value),
+            UsageHalf::Absent => None,
+        }
+    }
+}
+
 /// One whitelisted token from the page script. `WorkingQuiet` is
 /// the working heartbeat that saw no DOM change; it never moves
 /// the last-change clock, which is what lets stuck be derived.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PageSignal {
+    /// Usage screen values read off the page itself: weekly
+    /// percent used and additional (referral/bonus) tokens left
+    /// in millions. Either half may be unknown or proven absent;
+    /// never invented.
+    Usage {
+        weekly_used_pct: UsageHalf<u8>,
+        additional_millions: UsageHalf<u64>,
+    },
     Idle,
     Working,
     WorkingQuiet,
@@ -63,7 +99,38 @@ pub fn is_signal(url: &Url) -> bool {
 /// segments or unknown tokens are refused (the navigation is still
 /// denied by the caller).
 pub fn parse_signal(url: &Url) -> Option<PageSignal> {
-    match url.path().strip_prefix(SIGNAL_PREFIX)? {
+    let token = url.path().strip_prefix(SIGNAL_PREFIX)?;
+    if let Some(rest) = token.strip_prefix("usage-") {
+        // usage-w<0..100|x|n>-a<millions|x|n>, exact shape only.
+        // x = unknown (partial scan, merge), n = proven absent
+        // from a complete scan (clear that half).
+        let (w, a) = rest.split_once("-a")?;
+        let weekly = match w.strip_prefix('w')? {
+            "x" => UsageHalf::Unknown,
+            "n" => UsageHalf::Absent,
+            v => UsageHalf::Present(v.parse::<u8>().ok().filter(|n| *n <= 100)?),
+        };
+        let additional = match a {
+            "x" => UsageHalf::Unknown,
+            "n" => UsageHalf::Absent,
+            v => UsageHalf::Present(v.parse::<u64>().ok().filter(|n| *n <= 1_000_000)?),
+        };
+        // No anchor: a scan that parsed neither half, or claims
+        // both sections gone, never proved it was the Usage
+        // screen at all — the page script only sends `n` beside
+        // a parsed other half.
+        if matches!(
+            (weekly, additional),
+            (UsageHalf::Unknown, UsageHalf::Unknown) | (UsageHalf::Absent, UsageHalf::Absent)
+        ) {
+            return None;
+        }
+        return Some(PageSignal::Usage {
+            weekly_used_pct: weekly,
+            additional_millions: additional,
+        });
+    }
+    match token {
         "idle" => Some(PageSignal::Idle),
         "working" => Some(PageSignal::Working),
         "working-quiet" => Some(PageSignal::WorkingQuiet),
@@ -118,13 +185,37 @@ impl Entry {
 #[derive(Debug, Default)]
 pub struct Tracker {
     entries: HashMap<String, Entry>,
+    usage: HashMap<String, (Option<u8>, Option<u64>)>,
 }
 
 impl Tracker {
     /// Apply one page signal for an account Rust already validated.
     /// Returns true when the shell-visible status changed and a
     /// fresh snapshot should be emitted.
+    pub fn usage(&self, account_id: &str) -> (Option<u8>, Option<u64>) {
+        self.usage.get(account_id).copied().unwrap_or((None, None))
+    }
+
     pub fn apply(&mut self, account_id: &str, signal: PageSignal, now: u64) -> bool {
+        if let PageSignal::Usage {
+            weekly_used_pct,
+            additional_millions,
+        } = signal
+        {
+            // Partial scans merge, proven-absent halves clear:
+            // `Unknown` (section not parsed this tick) must not
+            // wipe the half already known, but `Absent` (a
+            // complete scan proved the section is gone) must,
+            // or an expired bonus ghosts forever.
+            let prev = self.usage(account_id);
+            let next = (
+                weekly_used_pct.merge(prev.0),
+                additional_millions.merge(prev.1),
+            );
+            let changed = prev != next;
+            self.usage.insert(account_id.to_string(), next);
+            return changed;
+        }
         let before = self.view(account_id, now);
         let entry = self.entries.entry(account_id.to_string()).or_insert(Entry {
             status: AgentStatus::Unknown,
@@ -133,6 +224,7 @@ impl Tracker {
             stuck_reported: false,
         });
         let next = match signal {
+            PageSignal::Usage { .. } => unreachable!("handled above"),
             PageSignal::Idle => AgentStatus::Idle,
             PageSignal::Working | PageSignal::WorkingQuiet => AgentStatus::Working,
             PageSignal::WaitingApproval => AgentStatus::WaitingApproval,
@@ -177,10 +269,12 @@ impl Tracker {
     /// a stale working entry must not resurrect as stuck on wake.
     pub fn forget(&mut self, account_id: &str) {
         self.entries.remove(account_id);
+        self.usage.remove(account_id);
     }
 
     pub fn clear(&mut self) {
         self.entries.clear();
+        self.usage.clear();
     }
 
     /// True once per account when it newly crosses into derived
@@ -219,6 +313,14 @@ impl Tracker {
 /// home) run the script at all; Rust re-checks the host anyway.
 pub fn init_script() -> &'static str {
     r#"(function () {
+  // Top frame + https only: on Windows init scripts run in
+  // every subframe, and a Muse Space (same-origin host frame +
+  // blob: document) must never be navigated by our signals or
+  // scanned as the account page.
+  if (window.top !== window.self) return;
+  if (location.protocol !== 'https:' &&
+      location.hostname !== '127.0.0.1' &&
+      location.hostname !== 'localhost') return;
   var host = location.hostname.toLowerCase();
   var onMuse = host === 'muse.ai' || host.endsWith('.muse.ai');
   var onLoopback = host === '127.0.0.1' || host === 'localhost';
@@ -237,14 +339,40 @@ pub fn init_script() -> &'static str {
   var pendingWorking = 0;
   var pendingNone = 0;
   var lastMutation = Date.now();
+  var lastScanAt = 0;
   var lastHeartbeat = 0;
   var mutationAtHeartbeat = 0;
 
+  var usageTimer = null;
   try {
-    new MutationObserver(function () { lastMutation = Date.now(); })
-      .observe(document.documentElement, {
-        subtree: true, childList: true, characterData: true
-      });
+    new MutationObserver(function (records) {
+      lastMutation = Date.now();
+      // The Usage screen is inserted into the page (settings
+      // overlay) and its numbers often fill in a beat later.
+      // A 2s interval alone misses an open-glance-close visit,
+      // so a mutation whose added text talks about usage
+      // schedules a prompt usage-only scan. The marker check
+      // keeps streaming chat mutations (the common case) from
+      // paying for a body-text scan.
+      if (usageTimer !== null || typeof setTimeout !== 'function') return;
+      for (var r = 0; r < records.length && r < 20; r++) {
+        var nodes = records[r].addedNodes || [];
+        for (var n = 0; n < nodes.length && n < 10; n++) {
+          var added = nodes[n].textContent || '';
+          if (added.length > 20000) added = added.slice(0, 20000);
+          if (/(weekly|mingguan|additional tokens|token tambahan|never expires)/i
+              .test(added)) {
+            usageTimer = setTimeout(function () {
+              usageTimer = null;
+              try { scanUsage(true); } catch (e) {}
+            }, 300);
+            return;
+          }
+        }
+      }
+    }).observe(document.documentElement, {
+      subtree: true, childList: true, characterData: true
+    });
   } catch (e) {}
 
   function visible(el) {
@@ -264,12 +392,21 @@ pub fn init_script() -> &'static str {
     var approve = false, deny = false, stop = false;
     var buttons = document.querySelectorAll('button, [role="button"]');
     for (var i = 0; i < buttons.length && i < 400; i++) {
-      if (!visible(buttons[i])) continue;
+      // Label first (cheap-ish text), layout/style only for a
+      // button whose label could matter; stop as soon as the
+      // approval pair is proven -- the rest of the transcript
+      // cannot change that verdict.
       var text = label(buttons[i]);
       if (!text || text.length > 40) continue;
-      if (APPROVE.test(text)) approve = true;
-      if (DENY.test(text)) deny = true;
-      if (STOP.test(text)) stop = true;
+      var isApprove = APPROVE.test(text);
+      var isDeny = DENY.test(text);
+      var isStop = STOP.test(text);
+      if (!isApprove && !isDeny && !isStop) continue;
+      if (!visible(buttons[i])) continue;
+      if (isApprove) approve = true;
+      if (isDeny) deny = true;
+      if (isStop) stop = true;
+      if (approve && deny) return 'waiting-approval';
     }
     if (approve && deny) return 'waiting-approval';
     var dialogs = document.querySelectorAll(
@@ -305,8 +442,271 @@ pub fn init_script() -> &'static str {
     location.assign('/__muse-deck-agent/' + token);
   }
 
+  var lastUsage = null;
+  var lastUsageSentAt = 0;
+  // Halves seen so far in this page session: a number, 'none'
+  // (a complete scan proved that section is gone), or null
+  // (never seen). A scan that parses only one section (the
+  // other still loading) sends the merged pair, so a partial
+  // read never erases the other half — but a proven-absent
+  // section clears it instead of ghosting forever.
+  var seenWeekly = null;
+  var seenAdditional = null;
+  // When each half was first proven absent in the current
+  // unbroken run of complete scans. Absence is only sent
+  // after it holds for 2s: a section that is merely still
+  // loading fills in within that window and cancels the proof
+  // instead of flickering the row to cleared and back.
+  var absentSince = [null, null];
+
+  function parseAmount(raw, unit) {
+    // "1,5B" (comma decimal) vs "1,000,000" / "1.000.000"
+    // (thousands groups). Indonesian units: miliar = B,
+    // juta = M, ribu = K. No unit = a raw token count.
+    var clean = /^\d{1,3}([.,]\d{3})+$/.test(raw)
+      ? raw.replace(/[.,]/g, '')
+      : raw.replace(',', '.');
+    var u = (unit || '').toLowerCase();
+    var mult = (u === 'b' || u === 'miliar') ? 1000
+      : (u === 'm' || u === 'juta') ? 1
+      : (u === 'k' || u === 'ribu') ? 0.001 : 0.000001;
+    // Floor, never round: the row must not claim more bonus
+    // than the screen showed (999.6M is not 1B).
+    var value = Math.floor(parseFloat(clean) * mult);
+    return value >= 0 && value <= 1000000 ? value : null;
+  }
+
+  // Parse one candidate text (a dialog, or the body). Returns
+  // [weeklyUsedPct, additionalMillions, weeklyAbsent,
+  // additionalAbsent]. A half is absent only when this
+  // candidate is the complete, untruncated text (`bounded`),
+  // the other half parsed (proving this really is the Usage
+  // screen), and this half's section is nowhere in the text.
+  // A label with an unparsed amount is partial, never absent.
+  // The real screen reads e.g. "Free plan / Weekly limit resets
+  // on Oct 30 / 3% used / Additional tokens / Never expires /
+  // 0% used (1B tokens left)"; Indonesian builds use mingguan /
+  // terpakai / token tambahan / sisa. Section slicing matters:
+  // the additional section has its own "% used", which a loose
+  // weekly regex happily steals when the weekly number is
+  // absent or further away than the search window.
+  function parseUsage(text, bounded) {
+    if (!text) return [null, null, false, false];
+    // Context gate: a chat merely mentioning "weekly limit …
+    // 50% used … additional tokens" must not persist as usage.
+    // The real screen always pairs its sections with a reset
+    // or never-expires line; require that shape.
+    var screenShape =
+      /(weekly limit resets|never expires|batas mingguan|tidak pernah kedaluwarsa)/i
+        .test(text) ||
+      (/(weekly|mingguan)/i.test(text) &&
+        /(additional tokens|token tambahan|referral bonus|bonus referral)/i
+          .test(text) &&
+        /(resets|diatur ulang|expires|kedaluwarsa)/i.test(text));
+    if (!screenShape) return [null, null, false, false];
+    var weekly = null, additional = null;
+    var addLabel = text.search(
+      /(additional tokens|token tambahan|referral(?: bonus)?|bonus (?:tokens|token|referral))/i);
+    var weekAt = text.search(/(weekly|mingguan)/i);
+    if (weekAt >= 0) {
+      var wEnd = addLabel > weekAt ? addLabel : text.length;
+      // Percent may sit just before the label ("3% used ·
+      // weekly limit"), so keep a short look-behind.
+      var slice = text.slice(Math.max(0, weekAt - 80),
+        Math.min(wEnd, weekAt + 240));
+      var used = slice.match(
+        /(\d{1,3}(?:[.,]\d+)?)\s*%\s*(used|terpakai|digunakan)/i) ||
+        slice.match(
+          /(?:used|terpakai|menggunakan)[\s\S]{0,30}?(\d{1,3}(?:[.,]\d+)?)\s*%/i);
+      var left = slice.match(
+        /(\d{1,3}(?:[.,]\d+)?)\s*%\s*(left|remaining|tersisa|sisa)/i) ||
+        slice.match(
+          /(?:sisa|tersisa)[\s\S]{0,20}?(\d{1,3}(?:[.,]\d+)?)\s*%/i);
+      var pct = used ? parseFloat(used[1].replace(',', '.'))
+        : left ? 100 - parseFloat(left[1].replace(',', '.')) : null;
+      if (pct !== null && pct >= 0 && pct <= 100) {
+        // Ceil the used percent (= floor the remaining the row
+        // shows): 97.6% left must display 97, never 98.
+        weekly = Math.ceil(pct);
+      }
+    }
+    if (addLabel >= 0) {
+      var aSlice = text.slice(addLabel, addLabel + 240);
+      // Amount inside the section, skipping its "% used": the
+      // amount must carry a unit, the word token(s), or a
+      // left/remaining marker, so a stray date digit or the
+      // percent itself never reads as a balance.
+      var am = aSlice.match(
+        /([\d][\d.,]*)\s*(miliar|juta|ribu|[BMK])\s*(?:tokens?|token)?\s*(?:left|remaining|tersisa)?/i) ||
+        aSlice.match(
+          /([\d][\d.,]*)\s*(?:tokens?|token)\s*(left|remaining|tersisa)/i) ||
+        aSlice.match(
+          /(?:sisa|tersisa|left|remaining)[\s\S]{0,20}?([\d][\d.,]*)\s*(miliar|juta|ribu|[BMK])?\s*(?:tokens?|token)/i);
+      if (am && !/^\d{1,3}%/.test(aSlice.slice(am.index))) {
+        additional = parseAmount(am[1],
+          /^(miliar|juta|ribu|[BMK])$/i.test(am[2] || '') ? am[2] : '');
+      }
+    }
+    if (additional === null) {
+      // Amount before its label: "6B additional tokens left",
+      // "sisa 1B token".
+      var bm = text.match(
+        /([\d][\d.,]*)\s*(miliar|juta|ribu|[BMK])\s*(?:additional|referral|bonus|tambahan)?\s*(?:tokens?|token)\s*(left|remaining|tersisa)/i) ||
+        text.match(
+          /(?:sisa|tersisa)\s*([\d][\d.,]*)\s*(miliar|juta|ribu|[BMK])?\s*(?:tokens?|token)/i);
+      if (bm) additional = parseAmount(bm[1], bm[2] || '');
+    }
+    return [weekly, additional,
+      !!(bounded && weekly === null && weekAt < 0 &&
+        additional !== null),
+      !!(bounded && additional === null && addLabel < 0 &&
+        weekly !== null &&
+        !/(additional|tambahan|referral|bonus)/i.test(text))];
+  }
+
+  function usageDialogCandidates() {
+    // The Usage screen is a dialog appended after the chat in
+    // the DOM: scanning only the body head misses it behind a
+    // long transcript. Every dialog is a candidate (an invite
+    // dialog mentioning referral must not shadow the real
+    // Usage dialog).
+    // Each candidate carries whether it is the complete text:
+    // a truncated candidate can find a section but can never
+    // prove one is gone (it may sit in the cut-out middle).
+    var out = [];
+    var dialogs = document.querySelectorAll(
+      '[role="dialog"], [role="alertdialog"]');
+    for (var d = 0; d < dialogs.length && d < 20; d++) {
+      var dt = dialogs[d].innerText || '';
+      if (dt) out.push([dt.slice(0, 20000), dt.length <= 20000]);
+    }
+    return out;
+  }
+
+  function usageBodyCandidate() {
+    // Whole-body innerText is the most expensive read on a
+    // long transcript, so it is only paid when the dialogs
+    // did not already yield both halves (see scanUsage).
+    var text = (document.body && document.body.innerText) || '';
+    if (!text) return null;
+    return text.length > 40000
+      ? [text.slice(0, 20000) + '\n' + text.slice(-20000), false]
+      : [text, true];
+  }
+
+  var lastUsageScanAt = 0;
+  function scanUsage(force) {
+    // Interval scans gate to 10s: usage numbers move slowly,
+    // and the body-text read below is the priciest thing the
+    // radar does. The mutation observer forces a prompt scan
+    // when usage wording is inserted, so an open-glance-close
+    // visit is still caught.
+    var gateNow = Date.now();
+    if (!force && gateNow - lastUsageScanAt < 10000) return false;
+    lastUsageScanAt = gateNow;
+    // Honest source: the account's own Usage screen text only.
+    // Absent text = no signal; the shell shows how to reveal
+    // it instead of inventing numbers. Returns true when it
+    // navigated: the caller must not send another signal in
+    // the same tick, because a second location.assign
+    // overwrites the first in the webview and lastUsage would
+    // then suppress every resend — the usage signal was lost
+    // forever when an account opened or woke directly on the
+    // Usage screen.
+    var best = [null, null];
+    var absent = [false, false];
+    var candidates = usageDialogCandidates();
+    var bodyTried = false;
+    for (var c = 0; c < candidates.length; c++) {
+      var parsed = parseUsage(candidates[c][0], candidates[c][1]);
+      if (parsed[0] !== null && parsed[1] !== null) {
+        best = [parsed[0], parsed[1]];
+        absent = [false, false];
+        break;
+      }
+      if (best[0] === null && parsed[0] !== null) best[0] = parsed[0];
+      if (best[1] === null && parsed[1] !== null) best[1] = parsed[1];
+      // A section found in any candidate beats an absence
+      // proof from another; the present check below enforces
+      // that, so proofs may simply accumulate here.
+      if (parsed[2]) absent[0] = true;
+      if (parsed[3]) absent[1] = true;
+      // Dialogs exhausted without both halves: pay for the
+      // body read once, as the last candidate.
+      if (c === candidates.length - 1 && !bodyTried &&
+          (best[0] === null || best[1] === null)) {
+        bodyTried = true;
+        var bodyCandidate = usageBodyCandidate();
+        if (bodyCandidate) candidates.push(bodyCandidate);
+      }
+    }
+    if (candidates.length === 0) {
+      var onlyBody = usageBodyCandidate();
+      if (onlyBody) {
+        var bodyParsed = parseUsage(onlyBody[0], onlyBody[1]);
+        best = [bodyParsed[0], bodyParsed[1]];
+        absent = [bodyParsed[2], bodyParsed[3]];
+      }
+    }
+    if (best[0] === null && best[1] === null) {
+      // Usage screen closed (or never opened): forget the last
+      // token so reopening Usage resends even the same values.
+      // One lost signal must not mute the account for the
+      // whole page session. An unconfirmed absence proof dies
+      // with the screen: it must be re-proven on reopen.
+      lastUsage = null;
+      absentSince = [null, null];
+      return false;
+    }
+    var now = Date.now();
+    for (var i = 0; i < 2; i++) {
+      if (best[i] !== null) {
+        absent[i] = false;
+        absentSince[i] = null;
+      } else if (absent[i]) {
+        if (absentSince[i] === null) absentSince[i] = now;
+        // Not yet sustained: still a partial scan, merge.
+        if (now - absentSince[i] < 2000) absent[i] = false;
+      } else {
+        // Screen up but this half neither parsed nor proven
+        // absent (label present, amount loading, truncated):
+        // any earlier proof run is broken.
+        absentSince[i] = null;
+      }
+    }
+    if (best[0] !== null) seenWeekly = best[0];
+    else if (absent[0]) seenWeekly = 'none';
+    if (best[1] !== null) seenAdditional = best[1];
+    else if (absent[1]) seenAdditional = 'none';
+    var token = 'usage-w' +
+      (seenWeekly === null ? 'x' : seenWeekly === 'none' ? 'n' : seenWeekly) +
+      '-a' +
+      (seenAdditional === null ? 'x'
+        : seenAdditional === 'none' ? 'n' : seenAdditional);
+    // Same values still on screen: resend at most every 30s,
+    // in case the first signal was dropped on the floor (the
+    // Rust side dedupes and only emits on a real change).
+    if (token === lastUsage && now - lastUsageSentAt < 30000) return false;
+    lastUsage = token;
+    lastUsageSentAt = now;
+    location.assign('/__muse-deck-agent/' + token);
+    return true;
+  }
+
   function scan() {
     if (document.readyState !== 'complete') return;
+    // Throttle, never skip outright: a hidden awake account
+    // still owes the shell its working/done/approval status,
+    // so it scans at most every 15s instead of paying the
+    // full classify() walk every 2s tick. The visible account
+    // keeps the 2s cadence (the interval itself).
+    var scanNow = Date.now();
+    var minScanGap = document.hidden ? 15000 : 0;
+    if (scanNow - lastScanAt < minScanGap) return;
+    lastScanAt = scanNow;
+    // One signal navigation per tick (see scanUsage): a usage
+    // send defers the status report to the next scan.
+    try { if (scanUsage()) return; } catch (e) {}
     var raw = null;
     try { raw = classify(); } catch (e) { return; }
     if (raw === 'waiting-approval') {
@@ -359,6 +759,123 @@ mod tests {
 
     fn url(raw: &str) -> Url {
         Url::parse(raw).unwrap()
+    }
+
+    #[test]
+    fn usage_signal_is_strictly_shaped() {
+        use UsageHalf::{Absent, Present, Unknown};
+        assert_eq!(
+            parse_signal(&url("https://muse.ai/__muse-deck-agent/usage-w3-a1000")),
+            Some(PageSignal::Usage {
+                weekly_used_pct: Present(3),
+                additional_millions: Present(1000)
+            })
+        );
+        assert_eq!(
+            parse_signal(&url("https://muse.ai/__muse-deck-agent/usage-wx-a250")),
+            Some(PageSignal::Usage {
+                weekly_used_pct: Unknown,
+                additional_millions: Present(250)
+            })
+        );
+        // n = a complete scan proved that section is gone.
+        assert_eq!(
+            parse_signal(&url("https://muse.ai/__muse-deck-agent/usage-w9-an")),
+            Some(PageSignal::Usage {
+                weekly_used_pct: Present(9),
+                additional_millions: Absent
+            })
+        );
+        assert_eq!(
+            parse_signal(&url("https://muse.ai/__muse-deck-agent/usage-wn-a250")),
+            Some(PageSignal::Usage {
+                weekly_used_pct: Absent,
+                additional_millions: Present(250)
+            })
+        );
+        for raw in [
+            "https://muse.ai/__muse-deck-agent/usage-w101-a1",
+            "https://muse.ai/__muse-deck-agent/usage-wx-ax",
+            // Both sections claimed gone: no parsed anchor, so
+            // the scan never proved it was the Usage screen.
+            "https://muse.ai/__muse-deck-agent/usage-wn-an",
+            "https://muse.ai/__muse-deck-agent/usage-3-1000",
+            "https://muse.ai/__muse-deck-agent/usage-w3-a99999999",
+        ] {
+            assert_eq!(parse_signal(&url(raw)), None, "{raw}");
+        }
+        let mut tracker = Tracker::default();
+        assert!(tracker.apply(
+            "a",
+            PageSignal::Usage {
+                weekly_used_pct: Present(3),
+                additional_millions: Present(1000)
+            },
+            10
+        ));
+        assert_eq!(tracker.usage("a"), (Some(3), Some(1000)));
+        assert_eq!(tracker.usage("b"), (None, None));
+        // A later partial scan (one section still loading)
+        // merges instead of erasing the half already known.
+        assert!(tracker.apply(
+            "a",
+            PageSignal::Usage {
+                weekly_used_pct: Present(9),
+                additional_millions: Unknown
+            },
+            20
+        ));
+        assert_eq!(tracker.usage("a"), (Some(9), Some(1000)));
+        assert!(!tracker.apply(
+            "a",
+            PageSignal::Usage {
+                weekly_used_pct: Unknown,
+                additional_millions: Present(1000)
+            },
+            30
+        ));
+        assert_eq!(tracker.usage("a"), (Some(9), Some(1000)));
+        // A complete scan proving the bonus section is gone
+        // clears only that half: no ghost bonus forever.
+        assert!(tracker.apply(
+            "a",
+            PageSignal::Usage {
+                weekly_used_pct: Present(9),
+                additional_millions: Absent
+            },
+            40
+        ));
+        assert_eq!(tracker.usage("a"), (Some(9), None));
+        // Repeating the proof is not a change; a partial scan
+        // afterwards must not resurrect the cleared half.
+        assert!(!tracker.apply(
+            "a",
+            PageSignal::Usage {
+                weekly_used_pct: Present(9),
+                additional_millions: Absent
+            },
+            50
+        ));
+        assert!(!tracker.apply(
+            "a",
+            PageSignal::Usage {
+                weekly_used_pct: Unknown,
+                additional_millions: Unknown
+            },
+            60
+        ));
+        assert_eq!(tracker.usage("a"), (Some(9), None));
+        // The weekly half clears the same way, and a bonus that
+        // comes back is picked up again.
+        assert!(tracker.apply(
+            "a",
+            PageSignal::Usage {
+                weekly_used_pct: Absent,
+                additional_millions: Present(250)
+            },
+            70
+        ));
+        assert_eq!(tracker.usage("a"), (None, Some(250)));
     }
 
     #[test]
@@ -443,31 +960,31 @@ mod tests {
     }
 
     #[test]
-    fn stuck_after_ten_quiet_minutes() {
+    fn quiet_after_thirty_quiet_minutes() {
         let mut tracker = Tracker::default();
         tracker.apply("a1", PageSignal::Working, 1_000);
         // Quiet heartbeats do not move the last-change clock.
-        tracker.apply("a1", PageSignal::WorkingQuiet, 1_300);
-        tracker.apply("a1", PageSignal::WorkingQuiet, 1_590);
+        tracker.apply("a1", PageSignal::WorkingQuiet, 2_000);
+        tracker.apply("a1", PageSignal::WorkingQuiet, 2_790);
         assert_eq!(
-            tracker.view("a1", 1_600).0,
+            tracker.view("a1", 2_800).0,
             AgentStatus::Working,
-            "exactly 10 minutes is not stuck yet"
+            "exactly 30 minutes is not quiet yet"
         );
-        assert_eq!(tracker.view("a1", 1_601), (AgentStatus::Stuck, Some(1_600)));
+        assert_eq!(tracker.view("a1", 2_801), (AgentStatus::Stuck, Some(2_800)));
         // The monitor pushes once at the crossing, not every tick.
-        assert!(tracker.take_newly_stuck(1_601));
-        assert!(!tracker.take_newly_stuck(1_700));
+        assert!(tracker.take_newly_stuck(2_801));
+        assert!(!tracker.take_newly_stuck(2_900));
         // Page changes again: back to working, since preserved.
-        assert!(tracker.apply("a1", PageSignal::Working, 1_800));
+        assert!(tracker.apply("a1", PageSignal::Working, 3_000));
         assert_eq!(
-            tracker.view("a1", 1_800),
+            tracker.view("a1", 3_000),
             (AgentStatus::Working, Some(1_000))
         );
         // A long streaming run with regular change never goes stuck.
-        for t in (2_400..=20_000).step_by(600) {
+        for t in (3_600..=30_000).step_by(1_800) {
             tracker.apply("a1", PageSignal::Working, t);
-            assert_eq!(tracker.view("a1", t + 599).0, AgentStatus::Working);
+            assert_eq!(tracker.view("a1", t + 1_799).0, AgentStatus::Working);
         }
     }
 
@@ -501,5 +1018,14 @@ mod tests {
         assert!(script.contains("working-quiet"));
         // Host gate inside the script too: auth pages stay silent.
         assert!(script.contains("muse.ai"));
+        // Proven-absent halves ride the same token as 'n'.
+        assert!(script.contains("'none'"));
+        // Hidden pages throttle to 15s, never skip forever:
+        // a background awake account must still report
+        // working/done/waiting-approval. Visible stays 2s.
+        assert!(script.contains("document.hidden ? 15000 : 0"));
+        assert!(script.contains("scanNow - lastScanAt < minScanGap"));
+        assert!(!script.contains("if (document.hidden) return;"));
+        assert!(script.contains("setInterval(scan, 2000)"));
     }
 }

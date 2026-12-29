@@ -111,6 +111,25 @@ fun ipChangeProven(ipBefore: String?, ipNow: String?): Boolean {
 fun isCurrent(state: VpnState, generation: Long): Boolean = state.generation == generation
 
 /**
+ * The traffic gate for WebView resource loads and service-worker
+ * fetches. [VpnState.blocked] alone is not enough: at process
+ * start (and while the first-run tour is up) the persisted
+ * desire can already say "VPN wanted" while the in-memory
+ * status is still its DIRECT default, because the startup
+ * ConnectStart has not been dispatched yet. A page or service
+ * worker fetching in that window would leave over the real IP
+ * even though the user never chose direct. So traffic is
+ * blocked whenever the VPN is desired but not proven
+ * CONNECTED, plus the CONNECTING/FAILED states themselves
+ * (which stay blocked even if the persisted flag was just
+ * cleared on the way to an explicit direct choice).
+ */
+fun trafficBlocked(status: VpnStatus, vpnDesiredOn: Boolean): Boolean =
+    status == VpnStatus.CONNECTING ||
+        status == VpnStatus.FAILED ||
+        (vpnDesiredOn && status != VpnStatus.CONNECTED)
+
+/**
  * "IP terverifikasi OK" hanya boleh diklaim UI bila tunnel
  * terhubung DAN perubahan IP dari baseline asli terbukti.
  * CONNECTED saja tidak cukup (mis. baseline hilang sesudah

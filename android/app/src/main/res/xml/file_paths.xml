@@ -1,6 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
 <paths>
     <cache-path name="updates" path="updates/" />
+    <!-- Media roomchat yang diunduh ke cache, dibuka viewer lewat FileProvider. -->
+    <cache-path name="roomchat-media" path="roomchat-media/" />
+    <!-- Invite .txt/.env + chat export files shared as attachments. -->
+    <cache-path name="roomchat-share" path="roomchat-share/" />
     <!-- Download legacy (Android 8/9) di folder eksternal aplikasi:
          dibagikan/dibuka lewat FileProvider, bukan file://. -->
     <external-files-path name="legacy-downloads" path="Download/" />

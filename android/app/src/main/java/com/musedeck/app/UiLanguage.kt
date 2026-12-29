@@ -67,11 +67,99 @@ fun onboardingStage(
     else -> OnboardingStage.TOUR
 }
 
-/** Jumlah langkah tour onboarding. */
-const val TOUR_STEP_COUNT = 6
+/** Jumlah langkah tour onboarding (termasuk Project, room/
+ *  Supabase, sisa token, dan keep-alive latar). */
+const val TOUR_STEP_COUNT = 11
 
-/** Versi tour "Yang baru" Android saat ini (paritas desktop). */
-const val WHATS_NEW_VERSION = "0.4.0"
+/** Jumlah langkah tour "Yang baru". */
+const val WHATS_NEW_STEP_COUNT = 11
+
+/**
+ * Elemen nyata yang ditunjuk tiap langkah tour. Pemetaan
+ * langkah -> target tinggal di sini (murni, teruji) supaya
+ * sorotan tidak pernah menunjuk layar yang salah dari teksnya
+ * (dulu langkah auto-approve menyorot Privasi).
+ */
+enum class TourTarget {
+    CHAT_ROUTE, CHAT_NO_VPN, ACCOUNTS_LIST, ADD_ACCOUNT,
+    DECISION_CHIPS, PROJECTS, ROOM, SETTINGS, PRIVACY_VPN,
+    PRIVACY_ROUTE, SETTINGS_KEEPALIVE
+}
+
+/** Target sorotan tour pertama per langkah (0-based). */
+fun firstRunTourTarget(step: Int): TourTarget = when (
+    step.coerceIn(0, TOUR_STEP_COUNT - 1)
+) {
+    0 -> TourTarget.CHAT_ROUTE
+    1 -> TourTarget.ACCOUNTS_LIST
+    2 -> TourTarget.ADD_ACCOUNT
+    3 -> TourTarget.DECISION_CHIPS
+    4 -> TourTarget.PROJECTS
+    // Room & broadcast: tab Room sendiri di nav bawah.
+    5 -> TourTarget.ROOM
+    // Sisa token: info akun ada di daftar Akun.
+    6 -> TourTarget.ACCOUNTS_LIST
+    7 -> TourTarget.PRIVACY_VPN
+    // Panggilan suara: kartu rute di tab Privasi.
+    8 -> TourTarget.PRIVACY_ROUTE
+    // Keep-alive: switch-nya sendiri di Setelan, bukan
+    // seluruh halaman Setelan.
+    9 -> TourTarget.SETTINGS_KEEPALIVE
+    else -> TourTarget.SETTINGS
+}
+
+/** Target sorotan tour "Yang baru" per langkah (0-based). */
+fun whatsNewTourTarget(step: Int): TourTarget = when (
+    step.coerceIn(0, WHATS_NEW_STEP_COUNT - 1)
+) {
+    0 -> TourTarget.CHAT_ROUTE
+    // Mode tanpa VPN/proxy: baris ringkas di Chat, di bawah
+    // chip rute (kartu kembarnya ada di Akun).
+    1 -> TourTarget.CHAT_NO_VPN
+    2 -> TourTarget.PROJECTS
+    3 -> TourTarget.DECISION_CHIPS
+    // Auto-approve diatur dari menu akun di daftar Akun.
+    4 -> TourTarget.ACCOUNTS_LIST
+    // Room & broadcast: tab Room sendiri di nav bawah.
+    5 -> TourTarget.ROOM
+    // Sisa token: info akun ada di daftar Akun.
+    6 -> TourTarget.ACCOUNTS_LIST
+    7 -> TourTarget.PRIVACY_ROUTE
+    // Panggilan suara: kartu rute di tab Privasi.
+    8 -> TourTarget.PRIVACY_ROUTE
+    9 -> TourTarget.ACCOUNTS_LIST
+    // Keep-alive: switch-nya sendiri di Setelan, bukan
+    // seluruh halaman Setelan.
+    else -> TourTarget.SETTINGS_KEEPALIVE
+}
+
+/**
+ * Topik tour yang bisa diulang sendiri dari Setelan (paritas
+ * desktop: Room/Project/Token adalah irisan tour yang sama,
+ * bukan tour tambahan).
+ */
+enum class TourTopic { ROOM, PROJECT, TOKEN }
+
+/**
+ * Indeks langkah tour pertama (0-based) untuk satu topik.
+ * Di Android tiap topik tepat satu langkah existing — Project
+ * langkah 5, Room langkah 6, sisa token langkah 7 — jadi
+ * replay per topik mengiris langkah itu saja. Indeks ASLI
+ * dipertahankan (bukan direnumber dari 0) supaya sorotan
+ * [firstRunTourTarget] tetap menunjuk layar yang disebut
+ * teks langkahnya.
+ */
+fun tourTopicStepIndices(topic: TourTopic): List<Int> = when (topic) {
+    TourTopic.PROJECT -> listOf(4)
+    TourTopic.ROOM -> listOf(5)
+    TourTopic.TOKEN -> listOf(6)
+}
+
+/** Versi tour "Yang baru" Android saat ini.
+ *  Naik ke 0.4.2: langkah mode tanpa VPN/proxy baru —
+ *  pengguna lama (termasuk yang sudah melihat 0.4.1)
+ *  melihatnya sekali lagi. */
+const val WHATS_NEW_VERSION = "0.5.3"
 
 /**
  * Tour "Yang baru" sekali tampil untuk pengguna lama hasil
@@ -97,13 +185,17 @@ fun tourStepAfter(current: Int, delta: Int, total: Int = TOUR_STEP_COUNT): Int =
     (current + delta).coerceIn(0, (total - 1).coerceAtLeast(0))
 
 /**
- * Terjemahkan pesan error teknis berbahasa Indonesia dari parser
- * config / crypto / tunnel ke English untuk ditampilkan.
+ * Pesan error yang aman ditampilkan, dalam bahasa UI.
  *
  * Parser ([WgConfParser]) adalah pintu keamanan config dan pesannya
  * tetap Bahasa Indonesia di sumbernya; terjemahan hanya di lapis
- * tampilan. Pola tidak dikenal dikembalikan apa adanya (lebih baik
- * detail jujur daripada pesan generik yang menyembunyikan sebab).
+ * tampilan. Pesan yang DIKENAL (parser/cookie di
+ * [ERROR_TRANSLATIONS], atau kalimat plain VPN di
+ * [KNOWN_PLAIN_MESSAGES] yang sudah dibuat dalam bahasa UI saat
+ * dispatch) ditampilkan/diterjemahkan utuh. Sisanya — e.message
+ * generik dari IOException dkk, yang teknis dan berbahasa Inggris —
+ * TIDAK PERNAH ditampilkan mentah: diganti kalimat plain generik
+ * dalam bahasa UI. Detail teknisnya milik log, bukan dialog.
  */
 fun localizeErrorMessage(message: String?, language: UiLanguage): String {
     val msg = message?.trim().orEmpty()
@@ -114,14 +206,157 @@ fun localizeErrorMessage(message: String?, language: UiLanguage): String {
             "Unknown reason."
         }
     }
-    if (language == UiLanguage.INDONESIAN) return msg
-    for ((pattern, replacement) in ERROR_TRANSLATIONS) {
-        if (pattern.containsMatchIn(msg)) {
-            return pattern.replace(msg, replacement)
+    // Kalimat plain yang sudah dikenal dua bahasa (termasuk pesan
+    // status VPN yang dilewatkan sini lagi saat render, dan yang
+    // bahasanya tertinggal sesudah pengguna ganti bahasa UI).
+    for (known in KNOWN_PLAIN_MESSAGES) {
+        val idMatch = known.idPattern.matchEntire(msg)
+        if (idMatch != null) {
+            return if (language == UiLanguage.INDONESIAN) {
+                msg
+            } else {
+                fillTemplate(known.enText, idMatch, language)
+            }
+        }
+        val enMatch = known.enPattern.matchEntire(msg)
+        if (enMatch != null) {
+            return if (language == UiLanguage.INDONESIAN) {
+                fillTemplate(known.idText, enMatch, language)
+            } else {
+                msg
+            }
         }
     }
-    return msg
+    // Dua pesan tunnel menyematkan e.message mentah di tengahnya;
+    // tampilkan versi bersihnya di kedua bahasa.
+    for ((pattern, idText, enText) in CLEANED_MESSAGES) {
+        if (pattern.containsMatchIn(msg)) {
+            return if (language == UiLanguage.INDONESIAN) idText else enText
+        }
+    }
+    for ((pattern, replacement) in ERROR_TRANSLATIONS) {
+        if (pattern.containsMatchIn(msg)) {
+            return if (language == UiLanguage.INDONESIAN) {
+                msg
+            } else {
+                pattern.replace(msg, replacement)
+            }
+        }
+    }
+    return if (language == UiLanguage.INDONESIAN) {
+        "Ada yang gagal. Coba lagi; kalau terus berulang, " +
+            "tutup lalu buka lagi aplikasinya."
+    } else {
+        "Something went wrong. Try again; if it keeps " +
+            "happening, close and reopen the app."
+    }
 }
+
+private fun fillTemplate(
+    template: String,
+    match: MatchResult,
+    language: UiLanguage
+): String {
+    var out = template
+    for (i in 1 until match.groupValues.size) {
+        val captured = match.groupValues[i]
+        // Sisipan kalimat (sebab gagal sambung) ikut diterjemahkan;
+        // sisipan IP (tanpa spasi) tidak boleh disentuh.
+        val value = if (captured.contains(' ')) {
+            localizeErrorMessage(captured, language)
+        } else {
+            captured
+        }
+        out = out.replace("\$$i", value)
+    }
+    return out
+}
+
+/** Kalimat plain dua bahasa; $1 = satu-satunya sisipan (IP). */
+private data class KnownPlainMessage(
+    val idPattern: Regex,
+    val enPattern: Regex,
+    val idText: String,
+    val enText: String
+)
+
+private fun knownPlain(idText: String, enText: String): KnownPlainMessage {
+    fun pattern(text: String) = Regex(
+        "^" + text.split("\$1")
+            .joinToString("(.+)") { Regex.escape(it) } + "$"
+    )
+    return KnownPlainMessage(pattern(idText), pattern(enText), idText, enText)
+}
+
+private val KNOWN_PLAIN_MESSAGES: List<KnownPlainMessage> = listOf(
+    knownPlain(
+        "Profil VPN terpilih tidak ditemukan. Trafik diblokir " +
+            "supaya IP asli tidak bocor. Impor profil .conf, " +
+            "atau matikan VPN.",
+        "The selected VPN profile was not found. Traffic is " +
+            "blocked so your real IP does not leak. Import a " +
+            ".conf profile, or turn the VPN off."
+    ),
+    knownPlain(
+        "Tunnel VPN putus. Trafik diblokir supaya IP asli " +
+            "tidak bocor. Klik Coba lagi, atau matikan VPN.",
+        "The VPN tunnel dropped. Traffic is blocked so your " +
+            "real IP does not leak. Tap Try again, or turn " +
+            "the VPN off."
+    ),
+    knownPlain(
+        "IP tidak berubah setelah tunnel naik (\$1). Trafik " +
+            "tetap diblokir. Periksa lokasi/port .conf, lalu " +
+            "Coba lagi atau matikan VPN.",
+        "The IP did not change after the tunnel came up " +
+            "(\$1). Traffic stays blocked. Check the .conf " +
+            "location/port, then Try again or turn the VPN off."
+    ),
+    knownPlain(
+        "Tunnel naik tapi IP publik tidak terverifikasi " +
+            "(jaringan mungkin memblokir UDP). Trafik tetap " +
+            "diblokir. Coba jaringan lain, Coba lagi, atau " +
+            "matikan VPN.",
+        "The tunnel came up but the public IP could not be " +
+            "verified (the network may block UDP). Traffic " +
+            "stays blocked. Try another network, Try again, " +
+            "or turn the VPN off."
+    ),
+    knownPlain(
+        "IP kembali ke IP asli (\$1) padahal VPN seharusnya " +
+            "nyala. Trafik diblokir. Klik Coba lagi, atau " +
+            "matikan VPN.",
+        "The IP returned to your real IP (\$1) even though " +
+            "the VPN should be on. Traffic is blocked. Tap " +
+            "Try again, or turn the VPN off."
+    ),
+    // Sebab di tengahnya sudah hasil localizeErrorMessage
+    // (plain/generik), bukan e.message mentah — lihat dispatch
+    // ConnectFail di MainActivity.
+    knownPlain(
+        "Gagal menyambung. \$1 Trafik tetap diblokir.",
+        "Failed to connect. \$1 Traffic stays blocked."
+    ),
+    knownPlain("Gagal menyambung.", "Failed to connect.")
+)
+
+/** Pesan dikenal yang menyematkan detail mentah: buang detailnya. */
+private val CLEANED_MESSAGES: List<Triple<Regex, String, String>> = listOf(
+    Triple(
+        Regex("""^Config ditolak mesin WireGuard: .*\. Import ulang file \.conf dari Config Generator\.$"""),
+        "Config ditolak mesin WireGuard. Import ulang file " +
+            ".conf dari Config Generator.",
+        "The WireGuard engine rejected the config. Import a " +
+            "fresh .conf file from the Config Generator."
+    ),
+    Triple(
+        Regex("""^Tunnel gagal dinyalakan: .*\. Coba lagi, atau periksa apakah VPN aplikasi lain sedang aktif\.$"""),
+        "Tunnel gagal dinyalakan. Coba lagi, atau periksa " +
+            "apakah VPN aplikasi lain sedang aktif.",
+        "The tunnel failed to start. Try again, or check " +
+            "whether another VPN app is currently active."
+    )
+)
 
 private val ERROR_TRANSLATIONS: List<Pair<Regex, String>> = listOf(
     Regex("""^File config kosong\.$""") to "The config file is empty.",
@@ -137,12 +372,6 @@ private val ERROR_TRANSLATIONS: List<Pair<Regex, String>> = listOf(
     Regex("""^Config tersimpan tidak bisa dibuka \(kunci perangkat berubah\?\)\. Hapus profil ini lalu import ulang file \.conf\.$""") to
         "The saved config cannot be opened (device key changed?). " +
         "Delete this profile, then import the .conf file again.",
-    Regex("""^Config ditolak mesin WireGuard: (.*)\. Import ulang file \.conf dari Config Generator\.$""") to
-        "The WireGuard engine rejected the config: $1. " +
-        "Import a fresh .conf file from the Config Generator.",
-    Regex("""^Tunnel gagal dinyalakan: (.*)\. Coba lagi, atau periksa apakah VPN aplikasi lain sedang aktif\.$""") to
-        "The tunnel failed to start: $1. Try again, or check whether " +
-        "another VPN app is currently active.",
     Regex("""^Bagian \[(.+)\] tidak dikenal\. Config WireGuard hanya \[Interface\] dan \[Peer\]\.$""") to
         "Unknown section [$1]. A WireGuard config only has [Interface] and [Peer].",
     Regex("""^Baris (\d+) tidak terbaca sebagai "Kunci = nilai" di dalam \[Interface\]/\[Peer\]\.$""") to

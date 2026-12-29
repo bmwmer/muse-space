@@ -66,6 +66,89 @@ class WgConfTest {
     }
 
     @Test
+    fun `runtime conf memaksa full tunnel dua keluarga`() {
+        // Split tunnel, v4-only, v6-only, and the two-halves
+        // spelling must all become both /0 routes: on Android
+        // anything outside AllowedIPs leaves over the real
+        // connection (GoBackend allowFamily), so the file does
+        // not get to choose the routing scope.
+        for (allowed in listOf(
+            "10.0.0.0/8",
+            "0.0.0.0/0",
+            "::/0",
+            "0.0.0.0/1, 128.0.0.0/1",
+            "192.168.1.0/24, fd00::/64"
+        )) {
+            val conf = WgConfParser.parse(
+                validConf().replace("0.0.0.0/0, ::/0", allowed)
+            )
+            val runtime = WgConfParser.buildRuntimeConf(
+                conf, "com.musedeck.app"
+            )
+            assertTrue(
+                "AllowedIPs $allowed harus jadi full tunnel",
+                runtime.contains("AllowedIPs = 0.0.0.0/0, ::/0")
+            )
+        }
+    }
+
+    @Test
+    fun `runtime conf dns harus resolver ip bukan hostname atau loopback`() {
+        // Provider DNS IP is preserved.
+        val kept = WgConfParser.buildRuntimeConf(
+            WgConfParser.parse(validConf()), "com.musedeck.app"
+        )
+        assertTrue(kept.contains("DNS = 10.64.0.1"))
+
+        // No DNS line, hostname-only (a search domain to the
+        // WireGuard parser, not a resolver), and loopback-only
+        // (addDnsServer throws) all fall back to an injected
+        // resolver instead of Android's default-network DNS.
+        for (dnsLine in listOf(
+            "",
+            "DNS = dns.example.com\n",
+            "DNS = 127.0.0.1\n",
+            "DNS = 0.0.0.0, ::1\n"
+        )) {
+            val text = validConf().replace("DNS = 10.64.0.1\n", dnsLine)
+            val runtime = WgConfParser.buildRuntimeConf(
+                WgConfParser.parse(text), "com.musedeck.app"
+            )
+            assertTrue(
+                "DNS '$dnsLine' harus diganti resolver suntikan",
+                runtime.contains("DNS = 1.1.1.1")
+            )
+        }
+
+        // Hostname beside a real resolver: hostname dropped,
+        // resolver kept.
+        val mixed = WgConfParser.buildRuntimeConf(
+            WgConfParser.parse(
+                validConf().replace(
+                    "DNS = 10.64.0.1", "DNS = example.com, 10.64.0.1"
+                )
+            ),
+            "com.musedeck.app"
+        )
+        assertTrue(mixed.contains("DNS = 10.64.0.1"))
+        assertFalse(mixed.contains("example.com"))
+
+        // IPv6-only interface gets an IPv6 fallback resolver.
+        val v6Only = WgConfParser.buildRuntimeConf(
+            WgConfParser.parse(
+                validConf()
+                    .replace(
+                        "Address = 10.64.0.2/32, fd00::2/128",
+                        "Address = fd00::2/128"
+                    )
+                    .replace("DNS = 10.64.0.1\n", "")
+            ),
+            "com.musedeck.app"
+        )
+        assertTrue(v6Only.contains("DNS = 2606:4700:4700::1111"))
+    }
+
+    @Test
     fun `atribut berbahaya ditolak`() {
         for (bad in listOf("PostUp = rm -rf /", "PreUp = echo hi", "Table = off", "SaveConfig = true")) {
             val e = assertThrows(WgConfException::class.java) {

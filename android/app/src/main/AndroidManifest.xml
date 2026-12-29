@@ -14,11 +14,28 @@
     -->
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <!--
+      Keep-alive opt-in (default OFF): foreground service supaya
+      proses + WebView akun + auto-approve tetap hidup sesudah
+      aplikasi ditutup/di-swipe dari Recents. Tipe specialUse:
+      tidak ada tipe bawaan Android 14/15 yang cocok (dataSync
+      dimatikan sistem sesudah ~6 jam/24 jam di Android 15);
+      subtype di deklarasi service menyatakan tujuan aslinya.
+    -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission
+        android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+    <!--
       Mikrofon/kamera hanya untuk voice input / kamera muse.ai, dan hanya
       setelah pengguna menyetujui dialog izin di dalam aplikasi (per akun)
       lalu dialog runtime Android. Tidak pernah diminta di awal.
     -->
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <!-- WebRTC audio path must set MODE_IN_COMMUNICATION / route
+         via AudioManager when capture starts; without this normal
+         (install-time, no prompt) permission getUserMedia rejects
+         NotReadableError ("microphone unavailable") even with
+         RECORD_AUDIO granted. -->
+    <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
     <uses-permission android:name="android.permission.CAMERA" />
     <uses-feature
         android:name="android.hardware.microphone"
@@ -50,6 +67,15 @@
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
+            <!-- Room invite links (musedeck://room?...) open the
+                 app with the join form prefilled; joining still
+                 needs the user's own tap, never auto-join. -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="musedeck" android:host="room" />
+            </intent-filter>
         </activity>
 
         <provider
@@ -61,6 +87,21 @@
                 android:name="android.support.FILE_PROVIDER_PATHS"
                 android:resource="@xml/file_paths" />
         </provider>
+
+        <!--
+          Keep-alive foreground service (opt-in). Notifikasi
+          permanen dengan aksi Stop; onTaskRemoved sengaja tidak
+          menghentikannya (swipe-away adalah yang harus dilewati).
+          Force-stop tetap membunuhnya, seperti semua aplikasi.
+        -->
+        <service
+            android:name=".KeepAliveService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Keep the user's own signed-in account pages and their opt-in auto-approve automation running in the background, at the user's explicit request, with a permanent notification and Stop action." />
+        </service>
 
         <!--
           WireGuard tunnel library service. The library merges its own

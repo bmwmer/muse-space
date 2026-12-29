@@ -11,6 +11,8 @@ export type ProviderStatus = "wireguard" | "openvpn-only" | "unverified";
 export interface Provider {
   id: string;
   name: string;
+  /** Indonesian display name when `name` is not a brand. */
+  nameId?: string;
   status: ProviderStatus;
   /** Official guide URL (verified, never guessed). */
   guideUrl: string | null;
@@ -270,6 +272,7 @@ export const PROVIDERS: Provider[] = [
   {
     id: "generic",
     name: "Any other WireGuard .conf",
+    nameId: "File .conf WireGuard lain",
     status: "wireguard",
     guideUrl: null,
     steps: [
@@ -313,10 +316,14 @@ export const PROVIDERS: Provider[] = [
     steps: [],
     note: "We could not verify from HMA's official pages whether manual WireGuard .conf downloads exist. If your HMA account offers one, import it via “Any other WireGuard .conf”. Otherwise use the HMA app with split tunneling, or pick a WireGuard provider above.",
     stepsId: [],
-    noteId: "Kami tidak bisa memastikan dari halaman resmi HMA apakah unduhan .conf WireGuard manual tersedia. Kalau akun HMA kamu menyediakannya, impor lewat “Any other WireGuard .conf”. Kalau tidak, pakai aplikasi HMA dengan split tunneling, atau pilih provider WireGuard di atas.",
+    noteId: "Kami tidak bisa memastikan dari halaman resmi HMA apakah unduhan .conf WireGuard manual tersedia. Kalau akun HMA kamu menyediakannya, impor lewat “File .conf WireGuard lain”. Kalau tidak, pakai aplikasi HMA dengan split tunneling, atau pilih provider WireGuard di atas.",
   },
 ];
 
 export function providerById(id: string): Provider {
   return PROVIDERS.find((p) => p.id === id) ?? PROVIDERS[PROVIDERS.length - 1];
+}
+
+export function providerName(p: Provider, lang: string): string {
+  return lang === "id" && p.nameId ? p.nameId : p.name;
 }

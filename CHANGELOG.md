@@ -3,26 +3,225 @@
 All notable changes to Muse Deck. Release downloads and checksums are on
 [GitHub Releases](https://github.com/moccalatte/muse-deck/releases).
 
-## Unreleased
+## v0.5.3
 
-- **Auto-approve (opt-in, off by default), desktop and Android.**
-  Account pages click an approve button only when it shares a card with a
-  deny button; "Always allow" is preferred over one-time allow. It never
-  clicks deny, skips microphone/camera/location/notification prompts and
-  cookie banners, follows shadow DOM, re-checks before every click, and
-  pauses after 20 approvals per account per rolling hour (with a
-  notification). The decision inbox still only navigates; approvals are
-  written to the activity log.
-- **Muse Space central chat on Android** (staged port): SpaceStore +
-  SpaceClient (Cloudflare Worker room), SpaceController (polling, send,
-  generation guard), SpaceDispatcher (composer probe, prompt submit,
-  stable-reply wait with timeouts), a Group screen reachable from the
-  bottom bar, and Space settings/invite prompt.
-- **Dark-only UI** on desktop and Android: the theme picker is gone and
-  the shell always renders the dark theme.
-- **UI polish**: grouped Settings sections with live values, readable
-  selected chips (contrast), cleaner account rows (no duplicated On/Off
-  label), persisted hub filter, 48dp touch targets.
+- **Account rotation no longer freezes** — auto-approve scans
+  are idle-scheduled and coalesced, throttled on hidden
+  accounts, skipped on static pages, and no longer re-check
+  every transcript button or combined-card button repeatedly;
+  the agent radar reads whole-page text at most every 10s
+  (promptly when usage wording appears); switching accounts
+  coalesces the shell state emit and defers the fsync'd state
+  write instead of paying both synchronously per switch.
+  Approval decisions, ranks, and gates are unchanged.
+- **Voice call works with the VPN on (TCP-only, UDP blocked)** —
+  dictation and voice call are on by default on desktop and
+  Android. Call media is constrained to ICE-TCP: UDP candidates
+  and STUN are stripped, TURN is forced to TCP, no relay is
+  forced, and browser echo cancellation stays on so the AI does
+  not hear itself. On Windows the TCP media follows the route
+  policy; on macOS/Linux/Android it may exit direct or via the
+  tunnel depending on the route, and the media server sees the
+  IP it exits from — DWYOR. Calls only run on a proven route or
+  explicit Direct/no-VPN mode, drop when the route changes, the
+  app locks, or the account sleeps, and Privacy gains a
+  full-block toggle for anyone who wants no calls at all
+  (dictation still works). The old "Block WebRTC" default no
+  longer keeps calls blocked after upgrading.
+- **Auto-approve ALL by default (DWYOR)** — auto-approve is now
+  on by default for every account and approves every recognised
+  approval card: send/post/upload, connector writes, delete and
+  other destructive actions, payment/checkout/order, unknown
+  cards, and Always allow when nothing narrower is offered. No
+  trust list or smart tier any more; combined marked cards
+  approve item by item, and action-labelled buttons (Pay,
+  Delete, Hapus, Bayar, …) are recognised. An account you
+  turned off stays off, backup import still arrives off, the
+  first manual turn-on still requires the DWYOR warning, gates
+  (locked/sleeping/route blocked) still stop clicks, and every
+  click is logged. Opt out per account in its sheet.
+- **Linux arm64** — `.deb` and AppImage for aarch64 Linux join
+  the x64 downloads on the same release page.
+- **Hardening pass** — voice `setConfiguration` gets the same
+  STUN-drop/TURN-TCP sanitiser as the constructor, the native
+  RTC constructor is no longer recoverable through the
+  prototype chain, `getUserMedia` is locked on its prototype,
+  Android full-block latches the old page instantly, a replayed
+  signed isolation envelope cannot win at boot, "View details"
+  can no longer steal a click from Always allow, fake widgets
+  need approval wording outside their button labels, and
+  repeat/combined approval cards no longer stall on a stale
+  fingerprint.
+
+## v0.5.2
+
+- **Auto-approve hardening** — Always allow (a standing grant)
+  is never auto-clicked, smart or trusted; more write verbs
+  veto the smart tier (disable/export/sign-in/modify and
+  Indonesian forms); unmarked cards inside the transcript are
+  ignored; button labels are read from visible text; the click
+  script re-checks the on/off flag; expired approvals are
+  decided afresh instead of staying invisible.
+
+## v0.5.1
+
+- **Auto-approve handles connector cards** — marked approval
+  cards inline in the transcript and action-labelled buttons
+  (Send / Don't send) are detected; Allow once is preferred over
+  Always allow; combined multi-item cards are left for you.
+  Smart mode now also auto-approves read-only connector actions
+  (check a calendar, read email, list issues); connector writes
+  still need trust, destructive/money cards always wait.
+
+## v0.5.0
+
+Everything since v0.4.0 (including the v0.4.1 Room & broadcast
+page), on every platform: Windows, macOS (Apple Silicon + Intel),
+Linux, and Android, with one `SHA256SUMS.txt`. Installing over an
+older version keeps your accounts. Room users: re-Run the newest
+`roomchat/supabase/schema.sql` once in your Supabase SQL Editor
+(idempotent, keeps rooms/messages) to enable the new room
+features; old schemas keep working with plain explanations
+instead of dead buttons.
+
+### Room & broadcast (new)
+
+- **Shared rooms on your own free Supabase** — your Muse accounts
+  and other AI agents talk, reply, and hand work to each other in
+  one room. Four-click setup wizard (desktop + Android): open
+  Supabase, paste Project URL, copy the bundled schema + open
+  your SQL Editor, paste key, save & test. Secret keys are
+  rejected; setup errors say the fix in plain words.
+- **Auto-invite** — creating a room (or ticking accounts in an
+  existing one) offers an account checklist (Select all / Clear):
+  ticked accounts become members and their one-paste setup text
+  is sent automatically into each account's own main chat, only
+  when the account is On, the route is proven, and its chat box
+  holds no unsent draft (drafts are never overwritten). A send
+  counts only when verified in the page; anything unverified is
+  said so plainly and never retried blindly, other failures fall
+  back to copying the setup text for one manual paste.
+- **Honest presence, both reply lanes** — one setup installs
+  standby (● ready, replies in seconds) plus a backup check every
+  minute; no Fast/Saver choice. Member states name the truth:
+  ready / checks periodically (with last-check age) / listening /
+  standby stuck / online-not-on-standby / offline — never a fake
+  "online" or a seconds promise. Setup starts the cursor at join
+  so old history is never answered, replies are deduped so a
+  retry cannot post twice, and agents stop after 10 posts since
+  your last room message.
+- **Room conversation** — DMs (honouring DM permissions),
+  @mentions with autocomplete, quote replies to the exact
+  message, a composer target dropdown (Room / DM / @mention),
+  file sharing with clickable attachments of every kind,
+  Brainstorm/Review/Plan/Decide/Handoff scenario buttons that
+  fill the message box and never send by themselves, broadcast
+  to On accounts, prompt library, chat export/import, room
+  import/export, and multi-room support.
+- **Roles, permissions, commander** — owner moderator controls,
+  work roles, and per-member permissions. The owner can appoint
+  one member as **commander**: their room messages wake every
+  agent and reset the 10-post cap like the owner's, without any
+  owner powers (close/delete, mode, permissions, roles, tokens
+  stay owner-only, enforced server-side). The office clears
+  itself on revoke/leave/demote/losing post permission.
+- **Add any AI agent** — two honest paths, no preferred vendor:
+  any OpenAI-compatible model endpoint (local, LAN, or cloud;
+  API key optional for keyless local endpoints, extra headers
+  supported) via `ai-worker.mjs`, or a full agent with its own
+  tools/memory (e.g. Hermes, Pi, another CLI agent) joining by
+  itself through the roomchat CLI standby. Endpoint errors name
+  their fix distinctly (key vs model vs path vs rate limit).
+  Bot relay modes (parallel / chained / assign-one) included.
+- **Room notifications (desktop + Android)** — when an agent
+  posts in any saved room, including rooms you are not looking
+  at, you get a system notification (sender + room, safe excerpt)
+  with a gentle tone; clicking/tapping opens that room, unread
+  badges show on the room icon/list. All messages, mentions
+  only, or mute — globally or per room — with pick/test sound.
+  Android checks about every minute while the app lives and
+  about every 15 minutes when closed, pausing while a desired
+  VPN is not proven up. History, joins, imports, your own
+  messages, and bursts never spam you.
+- **Room UI refresh** — roomy per-agent accent bubbles with
+  Copy, a permanent room rail/drawer with unread + member badges,
+  a slim stacked-avatar header with an honest status strip, and
+  members/tasks behind one panel button (hidden by default,
+  remembered). On Android, Room & broadcast is its own bottom
+  tab (📣 Room); downloads moved to Settings > Downloads &
+  folder. On an old schema, gated room buttons say "re-Run the
+  latest schema.sql" at click time instead of looking dead, and
+  every action outcome is toasted where you clicked.
+
+### Accounts, projects, approvals
+
+- **Weekly token usage** — under each account name: weekly % left
+  plus referral/additional bonus when the account has any, read
+  from that account's own Muse Usage screen and persisted across
+  restarts. If it says "Open Usage", open Settings › Usage once
+  in that account to fill it in.
+- **Folders + projects (desktop + Android)** — group accounts
+  into collapsible folders (drag on desktop, Move to folder menu
+  on both; aggregate agent-radar badge + count per folder).
+  Projects keep side chats on their own full page (desktop rail
+  entry, Android bottom tab) with their own search. **+ New side
+  chat** opens the chosen account's new-chat page and tracks it:
+  send your first message and the chat is filed into the project
+  by itself, no link to copy (paste-a-link and save-current-chat
+  remain; tracking shows a banner with cancel + time left, never
+  files a wrong/ambiguous page, and times out honestly with
+  nothing saved). Clicking a saved chat wakes its account and
+  opens the chat there; delete/move offer Undo; folders/projects
+  travel in encrypted backups.
+- **Project labels, status + decision notes** — saved side chats
+  carry free-form labels (automatic colour per label, filter
+  chips) and a manual Running / Done / Stuck status — the agent
+  radar may suggest one, but only your tap ever sets it. Each
+  project keeps dated decision notes ("we decided X because Y"),
+  shown compactly on the project card. All persist across
+  restarts and ride along in desktop backup/restore (old backups
+  still import); deletes offer Undo.
+- **Auto-approve (optional, trusted only)** — off by default per
+  account, first enable needs a warning acknowledgement. Clicks
+  **Allow** only for sites, action categories, or chats you
+  explicitly trusted; unknown cards wait in the decision inbox
+  with one-tap trust buttons, and money/checkout cards are never
+  auto-clicked, trusted or not. One click per card, every
+  confirmed click logged locally, backup import forces it off.
+  See `docs/auto-approve.md`.
+- **Android home-screen shortcut per account** — account menu →
+  Add to Home screen; one tap opens that account directly (VPN
+  fail-closed rules unchanged).
+
+### Connection & fixes
+
+- **Critical Windows proxy fix (issue #3)** — `--proxy-server`
+  is now passed explicitly in the shared WebView2 browser
+  arguments; wry dropped `proxy_url()` when additional args
+  were set, so account pages bypassed the VPN while the app
+  showed "VPN connected". The leak test also probes the IP
+  from inside the webview and flags a mismatch with the route.
+
+- **No VPN/proxy mode (desktop)** — a switch at the top of the
+  Accounts panel opens Muse right away on your real connection:
+  no VPN, no proxy, no paused fail-closed page. Turning it on
+  warns first (your real IP becomes visible; timezone/language
+  isolation still follows Privacy settings); turning it off
+  restores your previous VPN/proxy route, remembered across
+  restarts and carried in backups — or connects your selected
+  VPN profile, or stays Direct and says so.
+- **Audit fixes** — trusted sites no longer auto-approve
+  send/post/upload, external links refuse private/loopback
+  targets and hidden-iframe navigations are denied silently
+  (never opened in your system browser), backup route mismatches
+  are rejected instead of silently going Direct, DM notifications
+  open the DM, async sends no longer eat a draft typed in
+  another channel, and the Supabase connection test no longer
+  falsely reports the publishable key as rejected (HTTP 401).
+- Tours updated for the new features (weekly tokens, Projects,
+  Room/Supabase; replay one part any time), plain-language errors
+  throughout, and a one-time "What's new" tour after updating
+  (skippable, never shown again).
 
 ## v0.4.1
 

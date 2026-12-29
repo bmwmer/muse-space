@@ -53,8 +53,82 @@ fn reserve_destination(dir: &Path, name: &str) -> PathBuf {
     path
 }
 
+/// Can we actually write into this folder? Existence is not
+/// enough: a read-only custom folder must fall back loudly at
+/// download time, not fail every file silently.
+pub fn dir_writable(dir: &Path) -> bool {
+    let probe = dir.join(format!(".muse-deck-probe-{}", std::process::id()));
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)
+    {
+        Ok(_) => {
+            let _ = std::fs::remove_file(&probe);
+            true
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => true,
+        Err(_) => false,
+    }
+}
+
 pub fn release_destination(path: &Path) {
     reserved().lock().unwrap().remove(path);
+}
+
+/// Downloads the engine asked us to place, in request order.
+/// `Finished` cannot be trusted to carry the path: wry's WKWebView
+/// backend always reports `None` (macOS), and every backend
+/// reports `None` on failure — so finalize, partial cleanup and
+/// reservation release all key off this record instead. Linux
+/// registers the download handler on the shared WebContext, so
+/// one download can also fire `Requested`/`Finished` once per
+/// webview ever created on that context; duplicates are folded
+/// here (same URL re-requested within a blink reuses the first
+/// destination, extra `Finished` events find no record).
+struct RequestedDownload {
+    url: String,
+    destination: PathBuf,
+    at: std::time::Instant,
+}
+
+fn requested() -> &'static std::sync::Mutex<Vec<RequestedDownload>> {
+    static REQUESTED: std::sync::OnceLock<std::sync::Mutex<Vec<RequestedDownload>>> =
+        std::sync::OnceLock::new();
+    REQUESTED.get_or_init(|| std::sync::Mutex::new(Vec::new()))
+}
+
+/// Destination already chosen for this URL a moment ago (duplicate
+/// handler invocation), if any.
+pub fn recent_destination(url: &str) -> Option<PathBuf> {
+    let guard = requested().lock().unwrap();
+    guard
+        .iter()
+        .rev()
+        .find(|r| r.url == url && r.at.elapsed() < std::time::Duration::from_millis(750))
+        .map(|r| r.destination.clone())
+}
+
+pub fn note_requested(url: &str, destination: &Path) {
+    let mut guard = requested().lock().unwrap();
+    // Prune records whose Finished never arrived (webview closed
+    // mid-download) so names are not burned for the process life.
+    guard.retain(|r| r.at.elapsed() < std::time::Duration::from_secs(3600));
+    guard.push(RequestedDownload {
+        url: url.to_string(),
+        destination: destination.to_path_buf(),
+        at: std::time::Instant::now(),
+    });
+}
+
+/// Consume the oldest outstanding record for this URL (or the one
+/// matching `path` when the engine reports it).
+pub fn take_finished(url: &str, path: Option<&Path>) -> Option<PathBuf> {
+    let mut guard = requested().lock().unwrap();
+    let index = path
+        .and_then(|p| guard.iter().position(|r| r.destination == p))
+        .or_else(|| guard.iter().position(|r| r.url == url))?;
+    Some(guard.remove(index).destination)
 }
 
 /// Rename a finished download so its name matches its contents.
@@ -105,6 +179,16 @@ fn final_name(current: &str, kind: Option<Kind>, timestamp: &str) -> Option<Stri
     let stem_meaningful = meaningful(current).is_some();
     match kind {
         Some(kind) => {
+            // Text sniffing is a guess: notes.txt starting with
+            // "[TODO]" is not JSON, and a .txt holding HTML/SVG
+            // must not become scriptable .html/.svg. Only fill in
+            // a missing/generic extension for text kinds.
+            if matches!(kind.ext, "json" | "html" | "svg")
+                && stem_meaningful
+                && ext.as_deref().is_some_and(|e| e != "bin")
+            {
+                return None;
+            }
             let ext_ok = ext
                 .as_deref()
                 .is_some_and(|e| e == kind.ext || kind.aliases.contains(&e));
@@ -157,9 +241,17 @@ fn meaningful(raw: &str) -> Option<String> {
 
 fn is_generic_stem(stem: &str) -> bool {
     let lower = stem.to_ascii_lowercase();
-    // `download`, `download__1`, `download (2)`, `file-3`, …
-    let trimmed = lower
+    // `download`, `download__1`, `download (2)`, `file-3`, … but
+    // not `file2026`/`image1`: digits glued to the word are part
+    // of a real name; only separator-led counters are dedupe junk.
+    let base = lower
         .trim_end_matches(|c: char| c.is_ascii_digit() || matches!(c, '_' | '-' | ' ' | '(' | ')'));
+    let suffix = &lower[base.len()..];
+    let trimmed = if suffix.is_empty() || suffix.starts_with(['_', '-', ' ', '(']) {
+        base
+    } else {
+        lower.as_str()
+    };
     matches!(
         trimmed,
         "download"
@@ -238,7 +330,16 @@ fn sanitize(raw: &str) -> String {
     let cleaned: String = raw
         .chars()
         .map(|c| {
-            if c.is_control() || "/\\:*?\"<>|".contains(c) {
+            // Bidi/format controls (U+202E & friends, zero-width,
+            // BOM, soft hyphen) spoof the visible extension in
+            // Explorer and the download toast; a page-supplied
+            // name must not carry them.
+            if c.is_control()
+                || "/\\:*?\"<>|".contains(c)
+                || matches!(c,
+                    '\u{00ad}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
+                    | '\u{2060}'..='\u{2064}' | '\u{feff}')
+            {
                 '_'
             } else {
                 c
@@ -555,6 +656,86 @@ fn format_timestamp(secs: u64) -> String {
     )
 }
 
+/// Room attachment save-dialog flow: the frontend first asks for
+/// a native save dialog; the picked path is parked here under a
+/// one-time id, and only the write carrying that id may land
+/// there. The frontend never supplies a raw path to write to, a
+/// cancelled dialog parks nothing, and a parked path expires so
+/// an abandoned download cannot be written to later.
+fn pending_saves(
+) -> &'static std::sync::Mutex<std::collections::HashMap<String, (PathBuf, std::time::Instant)>> {
+    static PENDING: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, (PathBuf, std::time::Instant)>>,
+    > = std::sync::OnceLock::new();
+    PENDING.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+pub fn park_save_path(path: PathBuf) -> String {
+    let id = uuid::Uuid::new_v4().to_string();
+    let mut map = pending_saves().lock().unwrap();
+    let now = std::time::Instant::now();
+    map.retain(|_, (_, at)| now.duration_since(*at).as_secs() < 600);
+    while map.len() >= 32 {
+        if let Some(oldest) = map
+            .iter()
+            .min_by_key(|(_, (_, at))| *at)
+            .map(|(k, _)| k.clone())
+        {
+            map.remove(&oldest);
+        } else {
+            break;
+        }
+    }
+    map.insert(id.clone(), (path, now));
+    id
+}
+
+/// Write base64 bytes to the parked path for `id` (consumed even
+/// on failure, so a retry starts from a fresh dialog). Writes a
+/// temp sibling first, then renames: a failed write never leaves
+/// a half file at the name the user picked.
+pub fn write_parked_save(id: &str, data_b64: &str) -> Result<PathBuf, String> {
+    use base64::Engine as _;
+    let (path, parked_at) = pending_saves()
+        .lock()
+        .unwrap()
+        .remove(id)
+        .ok_or_else(|| "That save choice expired. Press Download again.".to_string())?;
+    if parked_at.elapsed().as_secs() >= 600 {
+        return Err("That save choice expired. Press Download again.".to_string());
+    }
+    // Room attachments cap at 25 MB; allow a little headroom and
+    // reject anything larger before decoding it into memory.
+    if data_b64.len() > 36 * 1024 * 1024 {
+        return Err("That file is too large to save.".to_string());
+    }
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(data_b64)
+        .map_err(|_| "The downloaded file was damaged. Press Download again.".to_string())?;
+    if bytes.is_empty() {
+        return Err("The downloaded file was empty. Press Download again.".to_string());
+    }
+    let dir = path
+        .parent()
+        .ok_or_else(|| "That save location cannot be used.".to_string())?;
+    let tmp = dir.join(format!(".muse-deck-save-{}.tmp", uuid::Uuid::new_v4()));
+    std::fs::write(&tmp, &bytes).map_err(|e| format!("Could not save the file there: {e}"))?;
+    if let Err(e) = std::fs::rename(&tmp, &path) {
+        // Windows rename refuses to replace an existing file,
+        // but the save dialog already asked the user about
+        // overwriting it: remove the confirmed target and retry
+        // once instead of failing a save the user approved.
+        let replaced = path.is_file()
+            && std::fs::remove_file(&path).is_ok()
+            && std::fs::rename(&tmp, &path).is_ok();
+        if !replaced {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("Could not save the file there: {e}"));
+        }
+    }
+    Ok(path)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -646,9 +827,31 @@ mod tests {
         ] {
             assert!(meaningful(name).is_none(), "{name} should be rejected");
         }
-        for name in ["IMG_20261218_074752.jpg", "my-report.pdf", "cat.png"] {
+        for name in [
+            "IMG_20261218_074752.jpg",
+            "my-report.pdf",
+            "cat.png",
+            "file2026.pdf",
+            "image1.png",
+            "Card final Kaggle",
+        ] {
             assert!(meaningful(name).is_some(), "{name} should be kept");
         }
+    }
+
+    #[test]
+    fn requested_tracking_survives_missing_finished_path() {
+        // macOS Finished always carries path=None and Linux can
+        // fire Requested/Finished repeatedly for one download:
+        // the record is the source of truth, consumed once.
+        let url = "https://muse.ai/blob-tracking-test";
+        let dest = PathBuf::from("/tmp/muse-deck-tracking/Card final Kaggle");
+        note_requested(url, &dest);
+        assert_eq!(recent_destination(url), Some(dest.clone()));
+        assert_eq!(take_finished(url, None), Some(dest));
+        // Duplicate Finished finds nothing and stays silent.
+        assert_eq!(take_finished(url, None), None);
+        assert_eq!(recent_destination(url), None);
     }
 
     #[test]
@@ -696,12 +899,28 @@ mod tests {
             final_name("holiday.jpg", png, "20261218-074752").unwrap(),
             "holiday.png"
         );
+        // Meaningful stem, no extension (field report "Card final
+        // Kaggle"): extension comes from the contents.
+        assert_eq!(
+            final_name("Card final Kaggle", png, "20261229-121437").unwrap(),
+            "Card final Kaggle.png"
+        );
         // Already right (including alias): keep.
         assert_eq!(final_name("holiday.png", png, "20261218-074752"), None);
         let jpg = sniff(&[0xFF, 0xD8, 0xFF]);
         assert_eq!(final_name("holiday.jpeg", jpg, "20261218-074752"), None);
         // Unknown contents: meaningful names stay, generic ones get dated.
         assert_eq!(final_name("notes.bin", None, "20261218-074752"), None);
+        // Text sniffing never renames a meaningful text file:
+        // "[TODO] beli ]" is not JSON, HTML in .txt stays .txt.
+        let json = sniff(b"[TODO] beli ]");
+        assert_eq!(final_name("notes.txt", json, "20261229-121437"), None);
+        let html = sniff(b"<!doctype html><html></html>");
+        assert_eq!(final_name("page.txt", html, "20261229-121437"), None);
+        assert_eq!(
+            final_name("download.bin", html, "20261229-121437").unwrap(),
+            "muse-document-20261229-121437.html"
+        );
         assert_eq!(
             final_name("download.bin", None, "20261218-074752").unwrap(),
             "muse-download-20261218-074752.bin"
@@ -793,6 +1012,13 @@ mod tests {
         // Trailing space/dot in the stem must not reach Windows.
         assert_eq!(meaningful("CON .png").unwrap(), "CON_.png");
         assert_eq!(meaningful("report .pdf").unwrap(), "report.pdf");
+        // Bidi/format controls spoof the visible extension in
+        // Explorer and the toast ("report\u{202e}txt.exe" renders
+        // as reportexe.txt); they must not survive sanitizing.
+        let spoof = meaningful("report\u{202e}txt.exe").unwrap();
+        assert!(!spoof.contains('\u{202e}'), "{spoof}");
+        let zw = meaningful("re\u{200b}port\u{feff}.pdf").unwrap();
+        assert!(!zw.contains(['\u{200b}', '\u{feff}']), "{zw}");
     }
 
     #[test]
@@ -813,5 +1039,29 @@ mod tests {
         assert_eq!(format_timestamp(0), "19700101-000000");
         assert_eq!(format_timestamp(1_700_000_000), "20231114-221320");
         assert_eq!(format_timestamp(1_796_000_000), "20261130-005320");
+    }
+
+    #[test]
+    fn parked_save_writes_once_to_picked_path() {
+        use base64::Engine as _;
+        let dir = std::env::temp_dir().join(format!("muse-deck-save-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("lampiran final.txt");
+        let id = park_save_path(target.clone());
+        let b64 = base64::engine::general_purpose::STANDARD.encode(b"isi file");
+        let written = write_parked_save(&id, &b64).unwrap();
+        assert_eq!(written, target);
+        assert_eq!(std::fs::read(&target).unwrap(), b"isi file");
+        // One-time: the same id can never write again, and an
+        // unknown (cancelled/never-parked) id writes nothing.
+        assert!(write_parked_save(&id, &b64).is_err());
+        assert!(write_parked_save("tidak-ada", &b64).is_err());
+        // Overwrite a file the user confirmed replacing in the
+        // dialog (Windows rename cannot replace by itself).
+        let id2 = park_save_path(target.clone());
+        let b64_new = base64::engine::general_purpose::STANDARD.encode(b"isi baru");
+        write_parked_save(&id2, &b64_new).unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"isi baru");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

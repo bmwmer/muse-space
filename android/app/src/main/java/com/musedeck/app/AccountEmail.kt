@@ -66,6 +66,8 @@ fun jsStringLiteral(value: String): String = buildString {
             '<' -> append("\\u003c")
             '>' -> append("\\u003e")
             '&' -> append("\\u0026")
+            '\u2028' -> append("\\u2028")
+            '\u2029' -> append("\\u2029")
             else -> {
                 if (c.isISOControl()) {
                     append("\\u%04x".format(c.code))

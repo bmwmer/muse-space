@@ -170,4 +170,29 @@ class DownloadFilesTest {
             )
         )
     }
+
+    @Test
+    fun outcomeMessageAlwaysNamesFileAndLocation() {
+        assertEquals(
+            "foto.png", downloadDisplayLabel("foto.png", "image/png")
+        )
+        // Generic names still get a recognisable label, never blank.
+        assertTrue(
+            downloadDisplayLabel("download.bin", "image/png")
+                .contains("image")
+        )
+        val okId = downloadOutcomeMessage(
+            true, "foto.png", "Galeri (Pictures/Muse Deck)", null, true
+        )
+        assertTrue(okId.contains("foto.png"))
+        assertTrue(okId.contains("Galeri"))
+        val failEn = downloadOutcomeMessage(
+            false, "laporan.pdf", "the Downloads folder",
+            "network failed", false
+        )
+        assertTrue(failEn.contains("laporan.pdf"))
+        assertTrue(failEn.contains("Downloads"))
+        assertTrue(failEn.contains("network failed"))
+        assertTrue(failEn.contains("not saved"))
+    }
 }

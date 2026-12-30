@@ -181,6 +181,7 @@ interface Snapshot {
   message: string | null;
   encryptionAvailable: boolean;
   manualPasswordNeedsReentry: boolean;
+  manualPasswordSaved: boolean;
   warnings: string[];
   theme: string;
   version: string;
@@ -1583,6 +1584,7 @@ function render(snap: Snapshot, force = false) {
     routeActions.classList.remove("hidden");
   }
   $("manual-password-note").classList.toggle("hidden", !snap.manualPasswordNeedsReentry);
+  $("manual-pass-delete").classList.toggle("hidden", !snap.manualPasswordSaved);
 
   // Any visible route error gets a working exit, whatever the phase.
   if (snap.message && snap.phase !== "connecting") {
@@ -5298,10 +5300,35 @@ function wireEvents() {
     }
     try {
       if (password) {
-        await invoke("set_manual_password", { password });
+        // The backend verifies this proxy with the typed
+        // password before overwriting the saved one (bound to
+        // this exact proxy setting), so a failed apply cannot
+        // destroy the previously saved password.
+        render(
+          await invoke<Snapshot>("apply_manual_proxy", {
+            password,
+            proxyType: manualType,
+            host,
+            port,
+            username,
+          }),
+        );
         $<HTMLInputElement>("manual-pass").value = "";
+      } else {
+        await setRoute({ kind: "manual", proxyType: manualType, host, port, username });
       }
-      await setRoute({ kind: "manual", proxyType: manualType, host, port, username });
+    } catch (error) {
+      fail(error);
+    }
+  });
+
+  $("manual-pass-delete").addEventListener("click", async () => {
+    if (!window.confirm(t("manualPasswordDeleteConfirm"))) return;
+    try {
+      // Empty password = delete the saved one (backend contract).
+      render(await invoke<Snapshot>("set_manual_password", { password: "" }));
+      $<HTMLInputElement>("manual-pass").value = "";
+      toast(t("manualPasswordDeleted"));
     } catch (error) {
       fail(error);
     }

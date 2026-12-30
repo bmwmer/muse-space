@@ -3,6 +3,77 @@
 All notable changes to Muse Deck. Release downloads and checksums are on
 [GitHub Releases](https://github.com/moccalatte/muse-deck/releases).
 
+## v0.5.5
+
+- **Android: session-file import works again.** It always
+  failed with "Import failed, rolled back" — the verified
+  cookie injection waited for a callback Android only
+  delivers on a Looper thread, and the import thread has
+  none. The injection now runs on the main thread while the
+  import waits, with the same per-cookie verification and
+  rollback on a real rejection.
+
+- **Android downloads are one tap now.** Tapping Download in
+  Muse's own media ⋮ menu, on a file card, or long-pressing a
+  photo/video/file saves straight to the Gallery/Downloads
+  (or your custom folder) — no location picker, no layered
+  Save/Share dialog. A banner names the saved file and folder
+  with **Open** / **Share** right there. Room attachments save
+  the same way. Desktop keeps its save dialog.
+
+- **Android: clean full-screen chat** — one slim header line
+  (menu, account, small route indicator, back/reload, decision
+  bell, ⋮ overflow) instead of a header plus route-chip row
+  plus no-VPN row; the 6-tab bottom bar auto-hides on scroll
+  and while typing, and returns via the header ☰ (present
+  on every tab, never floating over the composer), scrolling
+  up, or closing the keyboard. The
+  route indicator stays honest (green ● VPN only when the IP
+  is proven changed; ● Real IP / ● Blocked are clear
+  warnings) and tapping it opens route details plus the
+  no-VPN/proxy toggle, whose other home is now the Privacy
+  tab. Forward/home/downloads/what's-new moved into ⋮.
+  Accounts, Projects, Room, Privacy, and Settings are slimmed
+  the same way without losing any function. Desktop unchanged.
+- **Lighter on low-end Android** (Galaxy A50 class, even with
+  1 account): the 15s agent-radar probe no longer reads the
+  whole transcript with `innerText` or layout-checks every
+  button; auto-approve full scans cap at one per 3s while a
+  reply streams, but a newly appearing marked approval card
+  bypasses the cap immediately on both platforms; the nav
+  swipe observer
+  does no service lookup per touch move. Keep-alive stays
+  opt-in off by default and sleeping an account still
+  destroys its WebView.
+
+- **Download hardening (Android).** There is no
+  page-callable save bridge anymore: the long-press probe
+  returns only through the native callback bound to that
+  account's WebView, so a page script cannot steal a
+  long-press to save an arbitrary file. Long-pressing plain
+  text inside a container saves nothing (only the media,
+  anchor, or single-file button card under the finger
+  resolves), a double long-press saves once and says so
+  instead of silently dropping, and the saved banner moved
+  to a compact top overlay that never covers the composer,
+  the bottom nav, or the keyboard area — and survives a
+  shell rebuild (language/theme/font) with Open/Share
+  intact.
+- **Chrome + radar fixes (Android).** The floating reveal
+  button is gone (it duplicated the header ☰ present on
+  every tab and covered page content); the account name
+  stays readable at 320dp with font scale 2.0; and the
+  agent-radar label matching normalizes whitespace,
+  aria-label/title precedence, and hidden text like the
+  desktop radar, so hidden or mislabelled buttons no
+  longer fabricate a Stop/Allow/Deny state.
+- **Release plumbing.** The release workflow tag pattern
+  matches exact `vX.Y.Z` only (legacy `vX.Y.Z-android`
+  tags no longer trigger a unified release), and a
+  verify job fails the release before any build when the
+  tag disagrees with the package/Cargo/Tauri/Android
+  version or the release notes are missing.
+
 ## v0.5.4
 
 - **Downloads fixed: any file, .zip included** — saving a file

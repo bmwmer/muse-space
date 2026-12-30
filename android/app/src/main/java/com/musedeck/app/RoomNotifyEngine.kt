@@ -554,7 +554,11 @@ object RoomNotifyEngine {
         val enc = prefs.getString("rooms_json_enc", null)
         if (enc != null) {
             try {
-                return savedRoomsFromJson(store.decryptSecret(enc))
+                val decrypted = store.decryptSecret(enc)
+                // Corrupt JSON is not "no rooms": checking an
+                // empty list would prune real notify state.
+                if (savedRoomsJsonIsCorrupt(decrypted)) return null
+                return savedRoomsFromJson(decrypted)
             } catch (_: Exception) {
                 val plain = prefs.getString("rooms_json", null)
                     ?: return null

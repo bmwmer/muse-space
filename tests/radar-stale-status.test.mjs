@@ -30,10 +30,8 @@ assert.ok(
 // text, or the user discussing it) is not a live prompt: Android
 // must look in dialog/alert regions like desktop, never the
 // whole body transcript.
-const probe = mainKt.slice(
-  mainKt.indexOf("private fun probeAgentStatus"),
-  mainKt.indexOf("private fun handleAgentEvent"),
-);
+const probeAt = mainKt.indexOf("const val RADAR_PROBE_SCRIPT");
+const probe = mainKt.slice(probeAt, probeAt + 5200);
 assert.ok(
   !probe.includes("document.body.innerText||'')\n                  .slice(0,6000)"),
   "Android probe does not phrase-scan the whole body",

@@ -229,23 +229,77 @@ fn is_private_or_loopback_host(host: &str) -> bool {
             ip.is_loopback()
                 || ip.is_unspecified()
                 || match ip {
-                    std::net::IpAddr::V4(v4) => {
-                        v4.is_private() || v4.is_link_local() || v4.is_broadcast()
-                    }
+                    std::net::IpAddr::V4(v4) => v4_is_non_global(v4),
                     std::net::IpAddr::V6(v6) => {
                         v6.is_unique_local()
                             || v6.is_unicast_link_local()
+                            || v6.is_multicast()
+                            || v6_is_documentation(v6)
                             || v6.to_ipv4_mapped().is_some_and(|v4| {
-                                v4.is_loopback()
-                                    || v4.is_private()
-                                    || v4.is_link_local()
-                                    || v4.is_unspecified()
+                                v4.is_loopback() || v4.is_unspecified() || v4_is_non_global(v4)
+                            })
+                            // NAT64 (well-known 64:ff9b::/96 and
+                            // local-use 64:ff9b:1::/48) embeds an
+                            // IPv4 target: a non-global embedded
+                            // address is a LAN/metadata bounce in
+                            // IPv6 clothing.
+                            || nat64_embedded_v4(v6).is_some_and(|v4| {
+                                v4.is_loopback() || v4.is_unspecified() || v4_is_non_global(v4)
                             })
                     }
                 }
         }
         Err(_) => false,
     }
+}
+
+/// IPv4 ranges that are never a public website: private,
+/// link-local, broadcast, documentation, multicast, and the
+/// CGNAT shared address space 100.64.0.0/10 — `is_private()`
+/// does not cover CGNAT, so a page could bounce the system
+/// browser at the ISP/Tailscale 100.x address on the real IP.
+fn v4_is_non_global(v4: std::net::Ipv4Addr) -> bool {
+    let octets = v4.octets();
+    v4.is_private()
+        || v4.is_link_local()
+        || v4.is_broadcast()
+        || v4.is_documentation()
+        || v4.is_multicast()
+        // CGNAT shared address space 100.64.0.0/10.
+        || (octets[0] == 100 && (64..=127).contains(&octets[1]))
+        // Benchmarking 198.18.0.0/15.
+        || (octets[0] == 198 && (18..=19).contains(&octets[1]))
+}
+
+/// IPv6 documentation range 2001:db8::/32 — never a real site,
+/// same verdict as the IPv4 documentation ranges.
+fn v6_is_documentation(v6: std::net::Ipv6Addr) -> bool {
+    let segments = v6.segments();
+    segments[0] == 0x2001 && segments[1] == 0x0db8
+}
+
+/// The IPv4 address embedded in a NAT64 address (last 32 bits),
+/// for the well-known prefix 64:ff9b::/96 and the local-use
+/// prefix 64:ff9b:1::/48.
+fn nat64_embedded_v4(v6: std::net::Ipv6Addr) -> Option<std::net::Ipv4Addr> {
+    let segments = v6.segments();
+    let well_known = segments[..6] == [0x0064, 0xff9b, 0, 0, 0, 0];
+    let local_use = segments[..3] == [0x0064, 0xff9b, 0x0001];
+    if well_known || local_use {
+        Some(std::net::Ipv4Addr::new(
+            (segments[6] >> 8) as u8,
+            segments[6] as u8,
+            (segments[7] >> 8) as u8,
+            segments[7] as u8,
+        ))
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+fn is_cgnat_host(host: &str) -> bool {
+    is_private_or_loopback_host(host)
 }
 
 /// Parse the signal navigation back into the external URL to open.
@@ -433,6 +487,53 @@ mod tests {
             if let Ok(parsed) = Url::parse(raw) {
                 assert_eq!(external_target(&parsed), None, "{raw}");
             }
+        }
+    }
+
+    #[test]
+    fn cgnat_targets_never_leave_the_app() {
+        // 100.64.0.0/10 is CGNAT shared space (ISP NAT, Tailscale):
+        // is_private() misses it, so it used to open externally.
+        for raw in [
+            "http://100.64.0.1/",
+            "https://100.100.100.100/admin",
+            "http://100.127.255.255/",
+            "http://[::ffff:100.64.0.1]/",
+        ] {
+            assert_eq!(external_target(&url(raw)), None, "{raw}");
+            assert!(is_cgnat_host(url(raw).host_str().unwrap()), "{raw}");
+        }
+        // Just outside the /10 stays a normal public target.
+        for raw in ["https://100.63.0.1/", "https://100.128.0.1/"] {
+            assert_eq!(external_target(&url(raw)), Some(raw.to_string()), "{raw}");
+        }
+    }
+
+    #[test]
+    fn ipv6_non_global_targets_never_leave_the_app() {
+        // Documentation, multicast, and NAT64 embedding a
+        // non-global IPv4 are never a public website; the
+        // system browser must not be bounced at them.
+        for raw in [
+            "http://[2001:db8::1]/",
+            "https://[2001:0db8:85a3::8a2e:370:7334]/admin",
+            "http://[ff02::1]/",
+            "https://[ff05::1:3]/",
+            // NAT64 well-known prefix embedding private/CGNAT v4.
+            "http://[64:ff9b::a9fe:a9fe]/", // 169.254.169.254
+            "http://[64:ff9b::c0a8:101]/",  // 192.168.1.1
+            "http://[64:ff9b::6440:101]/",  // 100.64.1.1
+            "http://[64:ff9b:1::a00:1]/",   // local-use NAT64, 10.0.0.1
+        ] {
+            assert_eq!(external_target(&url(raw)), None, "{raw}");
+        }
+        // NAT64 embedding a public v4 and a normal public v6
+        // stay ordinary external targets.
+        for raw in [
+            "https://[64:ff9b::808:808]/",
+            "https://[2606:4700:4700::1111]/",
+        ] {
+            assert_eq!(external_target(&url(raw)), Some(raw.to_string()), "{raw}");
         }
     }
 

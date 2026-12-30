@@ -255,7 +255,7 @@ pub struct State {
 /// One activity-log entry. `ts` is unix seconds; `account_id` is
 /// the account the event belongs to (kept after deletion so the
 /// log stays truthful) or None for app-wide events.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ActivityEntry {
     pub ts: u64,
@@ -568,12 +568,186 @@ pub enum VaultEntryStatus {
 }
 
 pub const MANUAL_PASSWORD_KEY: &str = "__manual_proxy_password";
+
+/// The manual-proxy password is bound to the exact proxy it was
+/// entered for (type + host + port + username). It used to be a
+/// bare vault string sent to whatever host the form later named:
+/// changing the host and leaving the password field empty
+/// ("keep the saved one") handed the old proxy's password to a
+/// different server. Stored as a JSON envelope in the vault;
+/// a legacy bare string is unbound and must be re-entered (or
+/// migrated once at startup to the then-current manual route).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ManualPasswordBinding {
+    pub proxy_type: String,
+    pub host: String,
+    pub port: u16,
+    pub username: String,
+    pub password: String,
+}
+
+fn normalize_proxy_host(host: &str) -> String {
+    host.trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase()
+}
+
+impl ManualPasswordBinding {
+    pub fn new(proxy_type: &str, host: &str, port: u16, username: &str, password: &str) -> Self {
+        ManualPasswordBinding {
+            proxy_type: proxy_type.trim().to_ascii_lowercase(),
+            host: normalize_proxy_host(host),
+            port,
+            username: username.trim().to_string(),
+            password: password.to_string(),
+        }
+    }
+
+    pub fn matches(&self, proxy_type: &str, host: &str, port: u16, username: &str) -> bool {
+        self.proxy_type == proxy_type.trim().to_ascii_lowercase()
+            && self.host == normalize_proxy_host(host)
+            && self.port == port
+            && self.username == username.trim()
+    }
+
+    pub fn encode(&self) -> Result<String, String> {
+        serde_json::to_string(self).map_err(|e| e.to_string())
+    }
+
+    /// Decode a stored vault value. `None` = legacy bare
+    /// password (unbound) or damaged envelope: either way it
+    /// must never be sent to a proxy.
+    pub fn decode(stored: &str) -> Option<Self> {
+        let binding: ManualPasswordBinding = serde_json::from_str(stored).ok()?;
+        if binding.password.is_empty()
+            || binding.host.is_empty()
+            || binding.port == 0
+            || !matches!(binding.proxy_type.as_str(), "socks5" | "http")
+        {
+            return None;
+        }
+        Some(binding)
+    }
+}
+
+/// Whether a stored value has the shape of a binding envelope
+/// (a JSON object carrying the envelope fields), as opposed to
+/// a legacy bare password that merely starts with '{'. Backup
+/// import rejects a damaged envelope but must accept the
+/// legacy password (unbound, never sent).
+pub fn manual_password_looks_like_envelope(stored: &str) -> bool {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(stored.trim()) else {
+        return false;
+    };
+    let Some(object) = value.as_object() else {
+        return false;
+    };
+    ["proxyType", "host", "password"]
+        .iter()
+        .all(|key| object.contains_key(*key))
+}
+
+/// The password to send to this exact proxy, if the saved one
+/// is bound to it. `Err` = a saved password exists but belongs
+/// to a different proxy (or is a legacy unbound one): the
+/// caller must fail closed and ask for re-entry/deletion
+/// instead of sending it to the wrong server.
+pub fn manual_password_for(
+    stored: Option<&str>,
+    proxy_type: &str,
+    host: &str,
+    port: u16,
+    username: &str,
+    lang: &str,
+) -> Result<String, String> {
+    let Some(stored) = stored else {
+        return Ok(String::new());
+    };
+    match ManualPasswordBinding::decode(stored) {
+        Some(binding) if binding.matches(proxy_type, host, port, username) => Ok(binding.password),
+        _ => Err(if lang == "id" {
+            "Password proxy yang tersimpan untuk pengaturan proxy lain, jadi tidak dikirim. Ketik password untuk proxy ini lalu terapkan, atau hapus password tersimpan."
+                .to_string()
+        } else {
+            "The saved proxy password belongs to a different proxy setting, so it was not sent. Enter the password for this proxy and apply, or delete the saved password."
+                .to_string()
+        }),
+    }
+}
 const KEYRING_SERVICE: &str = "muse-deck";
 const KEYRING_USER: &str = "vault-key";
+
+/// Live best-effort session values whose write failed: the
+/// desired route, the activity log, and per-account last URLs.
+/// They stay truthful in memory (see `save_state_best_effort`),
+/// so a strict save's rollback must re-apply them instead of
+/// wiping the live session back to the last persisted snapshot.
+/// Captured on each failed best-effort write, cleared by any
+/// successful state write (which persists them too).
+#[derive(Debug, Clone)]
+struct LiveBestEffort {
+    route: RoutePref,
+    previous_non_direct_route: Option<RoutePref>,
+    activity: Vec<ActivityEntry>,
+    last_urls: BTreeMap<String, Option<String>>,
+}
+
+impl LiveBestEffort {
+    fn capture(state: &State) -> Self {
+        LiveBestEffort {
+            route: state.route.clone(),
+            previous_non_direct_route: state.previous_non_direct_route.clone(),
+            activity: state.activity.clone(),
+            last_urls: state
+                .accounts
+                .iter()
+                .map(|a| (a.id.clone(), a.last_url.clone()))
+                .collect(),
+        }
+    }
+
+    /// Re-apply onto a rolled-back state, field by field, only
+    /// where the pre-rollback live value still equals the
+    /// captured one: a strict caller that itself changed the
+    /// route/activity/last_url since the capture keeps its
+    /// rollback, untouched fields keep their live value.
+    fn reapply(&self, live_before_rollback: &State, rolled_back: &mut State) {
+        if live_before_rollback.route == self.route {
+            rolled_back.route = self.route.clone();
+        }
+        if live_before_rollback.previous_non_direct_route == self.previous_non_direct_route {
+            rolled_back.previous_non_direct_route = self.previous_non_direct_route.clone();
+        }
+        if live_before_rollback.activity == self.activity {
+            rolled_back.activity = self.activity.clone();
+        }
+        for account in &mut rolled_back.accounts {
+            if let Some(captured) = self.last_urls.get(&account.id) {
+                let live = live_before_rollback
+                    .accounts
+                    .iter()
+                    .find(|a| a.id == account.id)
+                    .map(|a| &a.last_url);
+                if live == Some(captured) {
+                    account.last_url = captured.clone();
+                }
+            }
+        }
+    }
+}
 
 pub struct Store {
     dir: PathBuf,
     pub state: State,
+    /// The state as last successfully written to disk (or loaded
+    /// from it). `save_state` rolls `state` back to this on a
+    /// write failure, so a change the caller was told failed can
+    /// never ride along on a later unrelated save.
+    last_persisted_state: State,
+    live_best_effort: Option<LiveBestEffort>,
     /// True when no state.json existed at load: a fresh install,
     /// the only case that gets the language picker + tour.
     pub fresh_install: bool,
@@ -638,15 +812,28 @@ fn atomic_write(path: &Path, contents: &str) -> std::io::Result<()> {
         Ok(()) => Ok(()),
         Err(first) => {
             // Some Windows/filesystem combinations refuse to rename
-            // over an existing file. Remove the destination and retry
-            // once instead of silently keeping the old state.
-            if path.exists() {
-                let _ = std::fs::remove_file(path);
-                let result = std::fs::rename(&tmp, path);
-                if result.is_err() {
+            // over an existing file. Move the destination aside
+            // (never delete it first), retry, and restore it if
+            // the retry fails: deleting first left no state/vault
+            // file at all when the second rename also failed.
+            if path.is_file() {
+                let backup = dir.join(format!(".{stem}.{}.bak", uuid::Uuid::new_v4().simple()));
+                if std::fs::rename(path, &backup).is_err() {
                     let _ = std::fs::remove_file(&tmp);
+                    return Err(first);
                 }
-                result
+                match std::fs::rename(&tmp, path) {
+                    Ok(()) => {
+                        let _ = std::fs::remove_file(&backup);
+                        Ok(())
+                    }
+                    Err(second) => {
+                        let _ = std::fs::remove_file(&tmp);
+                        // Roll the original back into place.
+                        let _ = std::fs::rename(&backup, path);
+                        Err(second)
+                    }
+                }
             } else {
                 let _ = std::fs::remove_file(&tmp);
                 Err(first)
@@ -824,14 +1011,78 @@ impl Store {
                     .to_string(),
             );
         }
-        Store {
+        let last_persisted_state = state.clone();
+        let mut store = Store {
             dir,
             state,
+            last_persisted_state,
+            live_best_effort: None,
             fresh_install,
             vault,
             vault_key,
             vault_status_cache: std::sync::Mutex::new(BTreeMap::new()),
             warnings,
+        };
+        // A keychain that is available now must not leave entries
+        // sealed as plaintext by an earlier keychain-less run (or
+        // a legacy unprefixed file) sitting readable on disk
+        // forever: re-seal them on load.
+        if let Err(e) = store.migrate_plaintext_vault_entries() {
+            store.warnings.push(format!(
+                "Stored VPN configs could not be encrypted yet ({e}). They stay readable in the app data folder until the next successful save; keep that folder private."
+            ));
+        }
+        store
+    }
+
+    /// Re-seal every plaintext vault entry (`plain1:` or legacy
+    /// unprefixed with the file flag off) with the current
+    /// keychain key, and prefix legacy unprefixed ciphertext
+    /// (file flag on) with `enc1:` so clearing the flag cannot
+    /// flip it to plaintext decoding. No-op without a key. On a
+    /// save failure the in-memory entries roll back to the
+    /// forms that are still on disk, so memory and disk never
+    /// disagree about how an entry decodes.
+    fn migrate_plaintext_vault_entries(&mut self) -> Result<(), String> {
+        let Some(key) = self.vault_key else {
+            return Ok(());
+        };
+        let mut migrated: BTreeMap<String, String> = BTreeMap::new();
+        for (name, stored) in &self.vault.entries {
+            if stored.starts_with(ENC_PREFIX) {
+                continue;
+            }
+            if let Some(plain) = stored.strip_prefix(PLAIN_PREFIX) {
+                migrated.insert(name.clone(), format!("{ENC_PREFIX}{}", seal(&key, plain)?));
+            } else if self.vault.encrypted {
+                // Legacy ciphertext: the bytes are already sealed,
+                // only the per-entry prefix is missing. Prefixing
+                // (not re-sealing) keeps it readable after the
+                // file-level flag is cleared below.
+                migrated.insert(name.clone(), format!("{ENC_PREFIX}{stored}"));
+            } else {
+                migrated.insert(name.clone(), format!("{ENC_PREFIX}{}", seal(&key, stored)?));
+            }
+        }
+        if migrated.is_empty() {
+            return Ok(());
+        }
+        let previous = self.vault.entries.clone();
+        let previous_version = self.vault.version;
+        let previous_encrypted = self.vault.encrypted;
+        for (name, sealed) in migrated {
+            self.vault.entries.insert(name, sealed);
+        }
+        self.vault.version = 2;
+        self.vault.encrypted = false;
+        match self.save_vault() {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                self.vault.entries = previous;
+                self.vault.version = previous_version;
+                self.vault.encrypted = previous_encrypted;
+                Err(e)
+            }
         }
     }
 
@@ -839,7 +1090,54 @@ impl Store {
         self.vault_key.is_some()
     }
 
-    pub fn save_state(&self) -> Result<(), String> {
+    /// Persist state, rolling the in-memory copy back to the
+    /// last persisted snapshot on failure (same contract as
+    /// `vault_put`): the caller reports the error, and the
+    /// failed change must not silently persist on the next
+    /// unrelated save or diverge from what a restart would load.
+    pub fn save_state(&mut self) -> Result<(), String> {
+        match self.write_state_file() {
+            Ok(()) => {
+                self.last_persisted_state = self.state.clone();
+                // The write persisted any pending best-effort
+                // session values along with the strict change.
+                self.live_best_effort = None;
+                Ok(())
+            }
+            Err(e) => {
+                let live = std::mem::replace(&mut self.state, self.last_persisted_state.clone());
+                // Roll back the strict change only: live
+                // best-effort session values (route, activity,
+                // last_url) the strict caller did not touch
+                // stay truthful in memory.
+                if let Some(pending) = &self.live_best_effort {
+                    pending.reapply(&live, &mut self.state);
+                }
+                Err(e)
+            }
+        }
+    }
+
+    /// Persist state but keep the in-memory change on failure.
+    /// Only for best-effort session state whose loss on restart
+    /// is acceptable and whose in-memory value must stay truthful
+    /// for the running app (desired route, activity, last URL):
+    /// rolling those back would make the snapshot lie about the
+    /// live session. The next successful save persists them.
+    pub fn save_state_best_effort(&mut self) -> Result<(), String> {
+        let result = self.write_state_file();
+        if result.is_ok() {
+            self.last_persisted_state = self.state.clone();
+            self.live_best_effort = None;
+        } else {
+            // Remember the live session values so a later strict
+            // rollback cannot wipe them (see LiveBestEffort).
+            self.live_best_effort = Some(LiveBestEffort::capture(&self.state));
+        }
+        result
+    }
+
+    fn write_state_file(&self) -> Result<(), String> {
         let text = serde_json::to_string_pretty(&self.state).map_err(|e| e.to_string())?;
         atomic_write(&self.dir.join("state.json"), &text).map_err(|e| e.to_string())
     }
@@ -1032,23 +1330,71 @@ impl Store {
             sealed.insert(key.clone(), stored);
         }
         let previous = std::mem::replace(&mut self.vault.entries, sealed);
+        let previous_version = self.vault.version;
         self.vault.version = 2;
         match self.save_vault() {
             Ok(()) => Ok(()),
             Err(e) => {
                 self.vault.entries = previous;
+                self.vault.version = previous_version;
                 Err(e)
             }
         }
     }
 
+    /// Replace state + vault as one pair (backup import, reset).
+    /// Writing the vault and then failing the state write used
+    /// to leave the new vault under the old on-disk state (old
+    /// profiles pointing at missing/replaced secrets, old
+    /// secrets gone) and the imported state in memory over the
+    /// old vault. Here either both files land, or both roll
+    /// back to the previous pair in memory and on disk.
+    pub fn replace_state_and_vault(
+        &mut self,
+        new_state: State,
+        entries: &std::collections::BTreeMap<String, String>,
+    ) -> Result<(), String> {
+        let previous_state = self.state.clone();
+        let previous_last_persisted = self.last_persisted_state.clone();
+        let previous_entries = self.vault.entries.clone();
+        let previous_version = self.vault.version;
+        let previous_encrypted = self.vault.encrypted;
+        self.state = new_state;
+        let result = self
+            .replace_vault_entries(entries)
+            .and_then(|()| self.save_state());
+        if let Err(e) = result {
+            // save_state already rolled state back to
+            // last_persisted; restore the exact previous pair,
+            // including re-writing the old vault if the new one
+            // landed before the state write failed.
+            self.state = previous_state;
+            self.last_persisted_state = previous_last_persisted;
+            if self.vault.entries != previous_entries {
+                self.vault.entries = previous_entries;
+                self.vault.version = previous_version;
+                self.vault.encrypted = previous_encrypted;
+                // Best effort: if this also fails, the error
+                // below still reports the import as failed and
+                // memory holds the previous pair.
+                let _ = self.save_vault();
+            }
+            return Err(e);
+        }
+        Ok(())
+    }
+
     /// Wipe state + vault back to defaults (forgot-lock-password
     /// reset). Browser profile data is handled by the caller.
     pub fn reset(&mut self) -> Result<(), String> {
-        self.state = State::default();
-        self.vault = VaultFile::default();
-        self.save_state()?;
-        self.save_vault()
+        let previous_vault = self.vault.clone();
+        let result = self.replace_state_and_vault(State::default(), &BTreeMap::new());
+        if result.is_err() {
+            // replace_state_and_vault restored the pair; keep the
+            // exact previous vault file shape too.
+            self.vault = previous_vault;
+        }
+        result
     }
 
     /// Directory holding one account's browser profile on Linux
@@ -1171,7 +1517,7 @@ mod tests {
         // stays pending across a restart mid-picker because
         // Some(false) is persisted with the first save.
         let dir = std::env::temp_dir().join(format!("muse-deck-test-{}", uuid::Uuid::new_v4()));
-        let store = Store::load(dir.clone());
+        let mut store = Store::load(dir.clone());
         assert!(store.fresh_install);
         assert_eq!(store.state.onboarded, Some(false));
         store.save_state().unwrap();
@@ -1668,6 +2014,283 @@ mod tests {
         assert_eq!(loaded.activity[0].kind, "download-done");
         assert_eq!(loaded.activity[0].detail.len(), 120);
         assert!(!loaded.activity[0].detail.contains('\u{7}'));
+    }
+
+    #[test]
+    fn failed_save_state_rolls_back_in_memory_change() {
+        let dir = temp_dir();
+        let keychain = FakeKeyStore::working();
+        let mut store = Store::load_with_key_store(dir.clone(), &keychain);
+        store.state.theme = "dark".into();
+        store.save_state().unwrap();
+        // Make the state write fail: state.json becomes a
+        // non-empty directory (rename over it must fail and the
+        // directory must not be moved aside).
+        std::fs::remove_file(dir.join("state.json")).unwrap();
+        std::fs::create_dir_all(dir.join("state.json")).unwrap();
+        std::fs::write(dir.join("state.json/keep"), "x").unwrap();
+        store.state.theme = "light".into();
+        store.state.zoom = 1.4;
+        assert!(store.save_state().is_err());
+        // Rolled back to the last persisted snapshot: a later
+        // unrelated save cannot persist the failed change.
+        assert_eq!(store.state.theme, "dark");
+        assert_eq!(store.state.zoom, 1.0);
+        assert!(dir.join("state.json/keep").exists());
+        // Best-effort keeps the live-session value instead.
+        store.state.theme = "light".into();
+        assert!(store.save_state_best_effort().is_err());
+        assert_eq!(store.state.theme, "light");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn plaintext_vault_entries_migrate_when_keychain_appears() {
+        let dir = temp_dir();
+        // Run 1: no keychain -> plaintext entries on disk.
+        let no_keychain = FakeKeyStore {
+            available: false,
+            ..Default::default()
+        };
+        {
+            let mut store = Store::load_with_key_store(dir.clone(), &no_keychain);
+            assert!(!store.encryption_available());
+            store
+                .vault_put("p1", "[Interface]\nPrivateKey = secret")
+                .unwrap();
+        }
+        let raw = std::fs::read_to_string(dir.join("vault.json")).unwrap();
+        assert!(raw.contains("secret"), "precondition: plaintext");
+        // Run 2: keychain available -> entries re-sealed on load.
+        let keychain = FakeKeyStore::working();
+        {
+            let store = Store::load_with_key_store(dir.clone(), &keychain);
+            assert!(store.encryption_available());
+            assert_eq!(
+                store.vault_get("p1").unwrap().as_deref(),
+                Some("[Interface]\nPrivateKey = secret")
+            );
+        }
+        let raw = std::fs::read_to_string(dir.join("vault.json")).unwrap();
+        assert!(
+            !raw.contains("secret"),
+            "migrated vault still plaintext: {raw}"
+        );
+        assert!(raw.contains("enc1:"));
+        // Run 3: still readable with the same keychain.
+        let store = Store::load_with_key_store(dir.clone(), &keychain);
+        assert_eq!(
+            store.vault_get("p1").unwrap().as_deref(),
+            Some("[Interface]\nPrivateKey = secret")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_unprefixed_plaintext_vault_migrates_too() {
+        let dir = temp_dir();
+        std::fs::write(
+            dir.join("vault.json"),
+            r#"{"version":1,"encrypted":false,"entries":{"p1":"legacy-secret"}}"#,
+        )
+        .unwrap();
+        let keychain = FakeKeyStore::working();
+        let store = Store::load_with_key_store(dir.clone(), &keychain);
+        assert_eq!(
+            store.vault_get("p1").unwrap().as_deref(),
+            Some("legacy-secret")
+        );
+        let raw = std::fs::read_to_string(dir.join("vault.json")).unwrap();
+        assert!(!raw.contains("legacy-secret"), "{raw}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn plaintext_migration_keeps_legacy_ciphertext_readable() {
+        // Mixed legacy file: an unprefixed ciphertext entry under
+        // the file-level encrypted flag, plus a plain1: entry from
+        // a keychain-less run. Migrating the plaintext must not
+        // clear the flag out from under the ciphertext entry —
+        // it would then decode as its own base64 gibberish.
+        let dir = temp_dir();
+        let keychain = FakeKeyStore::working();
+        {
+            let mut store = Store::load_with_key_store(dir.clone(), &keychain);
+            store.vault_put("p1", "legacy-cipher-secret").unwrap();
+        }
+        let raw = std::fs::read_to_string(dir.join("vault.json")).unwrap();
+        let sealed = raw
+            .split("enc1:")
+            .nth(1)
+            .and_then(|rest| rest.split('"').next())
+            .unwrap()
+            .to_string();
+        std::fs::write(
+            dir.join("vault.json"),
+            format!(
+                r#"{{"version":1,"encrypted":true,"entries":{{"p1":"{sealed}","p2":"plain1:plain-secret"}}}}"#
+            ),
+        )
+        .unwrap();
+        let store = Store::load_with_key_store(dir.clone(), &keychain);
+        assert_eq!(
+            store.vault_get("p1").unwrap().as_deref(),
+            Some("legacy-cipher-secret"),
+            "legacy ciphertext must survive plaintext migration"
+        );
+        assert_eq!(
+            store.vault_get("p2").unwrap().as_deref(),
+            Some("plain-secret")
+        );
+        let raw = std::fs::read_to_string(dir.join("vault.json")).unwrap();
+        assert!(!raw.contains("plain-secret"), "{raw}");
+        // And a restart still reads both.
+        let store = Store::load_with_key_store(dir.clone(), &keychain);
+        assert_eq!(
+            store.vault_get("p1").unwrap().as_deref(),
+            Some("legacy-cipher-secret")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn strict_rollback_keeps_live_best_effort_changes() {
+        // Best-effort session state (desired route, activity,
+        // last_url) whose write failed stays live in memory. A
+        // later strict save failing must roll back only the
+        // strict change, not wipe the live session values.
+        let dir = temp_dir();
+        let keychain = FakeKeyStore::working();
+        let mut store = Store::load_with_key_store(dir.clone(), &keychain);
+        store.state.accounts.push(Account {
+            id: "a1".into(),
+            name: "A".into(),
+            profile_id: "11111111-1111-4111-8111-111111111111".into(),
+            last_url: None,
+            email: None,
+            email_autofill: true,
+            last_active_at: None,
+            sleeping: false,
+            pinned: false,
+            auto_approve: Default::default(),
+            folder_id: None,
+            weekly_used_pct: None,
+            additional_millions: None,
+        });
+        store.state.theme = "dark".into();
+        store.save_state().unwrap();
+        // Writes start failing.
+        std::fs::remove_file(dir.join("state.json")).unwrap();
+        std::fs::create_dir_all(dir.join("state.json")).unwrap();
+        std::fs::write(dir.join("state.json/keep"), "x").unwrap();
+        // Live best-effort changes.
+        store.state.apply_route_preference(RoutePref::Vpn);
+        store.state.record_activity("route-change", None, "vpn", 42);
+        store.state.accounts[0].last_url = Some("https://muse.ai/chat/x".into());
+        assert!(store.save_state_best_effort().is_err());
+        // A strict change that fails to persist rolls back alone.
+        store.state.theme = "light".into();
+        assert!(store.save_state().is_err());
+        assert_eq!(store.state.theme, "dark", "strict change rolled back");
+        assert_eq!(store.state.route, RoutePref::Vpn, "live route kept");
+        assert_eq!(store.state.activity.len(), 1, "live activity kept");
+        assert_eq!(
+            store.state.accounts[0].last_url.as_deref(),
+            Some("https://muse.ai/chat/x"),
+            "live last_url kept"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn replace_state_and_vault_rolls_back_the_pair() {
+        let dir = temp_dir();
+        let keychain = FakeKeyStore::working();
+        let mut store = Store::load_with_key_store(dir.clone(), &keychain);
+        store.state.theme = "dark".into();
+        store.save_state().unwrap();
+        store.vault_put("p1", "old-secret").unwrap();
+        // State write will fail (state.json is a directory); the
+        // vault write would succeed first. The pair must roll
+        // back: old state in memory, old vault on disk.
+        std::fs::remove_file(dir.join("state.json")).unwrap();
+        std::fs::create_dir_all(dir.join("state.json")).unwrap();
+        std::fs::write(dir.join("state.json/keep"), "x").unwrap();
+        let new_state = State {
+            theme: "light".into(),
+            ..Default::default()
+        };
+        let mut entries = BTreeMap::new();
+        entries.insert("p1".to_string(), "new-secret".to_string());
+        assert!(store.replace_state_and_vault(new_state, &entries).is_err());
+        assert_eq!(store.state.theme, "dark");
+        assert_eq!(
+            store.vault_get("p1").unwrap().as_deref(),
+            Some("old-secret")
+        );
+        // On disk too: a fresh load sees the old vault entry.
+        std::fs::remove_dir_all(dir.join("state.json")).unwrap();
+        let reloaded = Store::load_with_key_store(dir.clone(), &keychain);
+        assert_eq!(
+            reloaded.vault_get("p1").unwrap().as_deref(),
+            Some("old-secret"),
+            "new vault must not survive under the old state"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn manual_password_is_bound_to_its_proxy() {
+        let binding =
+            ManualPasswordBinding::new("socks5", "Proxy.Example.", 1080, "user", "hunter2");
+        let stored = binding.encode().unwrap();
+        // Same proxy (host case/trailing dot normalized): sent.
+        assert_eq!(
+            manual_password_for(Some(&stored), "socks5", "proxy.example", 1080, "user", "en")
+                .unwrap(),
+            "hunter2"
+        );
+        // Different host/port/type/username: never sent.
+        for (proxy_type, host, port, username) in [
+            ("socks5", "evil.example", 1080, "user"),
+            ("socks5", "proxy.example", 1081, "user"),
+            ("http", "proxy.example", 1080, "user"),
+            ("socks5", "proxy.example", 1080, "other"),
+        ] {
+            assert!(
+                manual_password_for(Some(&stored), proxy_type, host, port, username, "en").is_err(),
+                "{proxy_type} {host}:{port} {username}"
+            );
+        }
+        // Legacy bare password is unbound: never sent anywhere.
+        assert!(manual_password_for(
+            Some("hunter2"),
+            "socks5",
+            "proxy.example",
+            1080,
+            "user",
+            "en"
+        )
+        .is_err());
+        // The binding error follows the UI language.
+        let id_error = manual_password_for(
+            Some("hunter2"),
+            "socks5",
+            "proxy.example",
+            1080,
+            "user",
+            "id",
+        )
+        .unwrap_err();
+        assert!(
+            id_error.contains("Password proxy yang tersimpan"),
+            "{id_error}"
+        );
+        // No saved password: empty, no error.
+        assert_eq!(
+            manual_password_for(None, "socks5", "proxy.example", 1080, "user", "en").unwrap(),
+            ""
+        );
     }
 
     #[test]

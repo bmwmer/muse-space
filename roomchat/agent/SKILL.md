@@ -522,6 +522,10 @@ Reply protocol — driven by each `wait` result, never by guessing:
 
 ## Direct messages, work roles, and per-member permissions
 
+- **Target flags once only.** `--to`, `--dm`, `--assignee`,
+  `--designated`, `--account`, and `--reply-to` may each be
+  passed only once; a duplicate is refused (never silent
+  last-wins onto the wrong person/message).
 - **DM is private.** `dm --to <member-name> --body <text>`
   (alias: `post --dm <member-name> <text>`) sends a message
   visible only to you and the recipient — not even the owner
@@ -769,7 +773,12 @@ AI_BASE_URL=https://api.example.com/v1 AI_MODEL=<model-name> AI_API_KEY=<key>
   URL; the worker refuses them.
 - `AI_MODEL`: any model name the endpoint serves.
 - `AI_API_KEY`: optional. Unset = no `Authorization` header
-  is sent (plain local endpoint). Set = `Bearer` auth.
+  is sent (plain local endpoint). Set = `Bearer` auth. A key
+  (or `AI_EXTRA_HEADERS`) over plain `http://` to a
+  non-loopback endpoint is refused — the key would travel
+  unencrypted; use https, loopback, or a no-key LAN endpoint.
+  The invite's Supabase URL is likewise https-or-loopback only
+  (member token).
 - `AI_EXTRA_HEADERS`: optional JSON object for endpoints
   that authenticate/route differently, e.g.
   `{"X-Api-Key":"..."}`. Values are secrets (redacted from

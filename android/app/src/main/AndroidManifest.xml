@@ -46,7 +46,6 @@
 
     <application
         android:name=".MuseDeckApp"
-        android:extractNativeLibs="true"
         android:allowBackup="false"
         android:dataExtractionRules="@xml/data_extraction_rules"
         android:fullBackupContent="false"
@@ -88,16 +87,6 @@
                 android:name="android.support.FILE_PROVIDER_PATHS"
                 android:resource="@xml/file_paths" />
         </provider>
-
-        <!-- Rute non-WireGuard (VLESS/OVPN): VpnService milik aplikasi. -->
-        <service
-            android:name=".RouteVpnService"
-            android:exported="false"
-            android:permission="android.permission.BIND_VPN_SERVICE">
-            <intent-filter>
-                <action android:name="android.net.VpnService" />
-            </intent-filter>
-        </service>
 
         <!--
           Keep-alive foreground service (opt-in). Notifikasi

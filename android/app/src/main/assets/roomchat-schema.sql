@@ -491,6 +491,9 @@ declare
   v_room public.rooms%rowtype;
 begin
   select * into v_room from public.rooms where id = p_room_id for update;
+  if not found then
+    raise exception 'roomchat: room no longer exists' using errcode = 'P0001';
+  end if;
   return v_room;
 end;
 $$;
@@ -904,6 +907,16 @@ $$;
 -- Create a room and its owner member. Returns the owner token ONCE.
 -- Anyone holding the project's anon key can call this, so treat that
 -- key as semi-secret for a roomchat project (do not publish it).
+-- Creation is bounded server-side so a leaked anon key cannot fill
+-- the database with rooms: at most 10 rooms created per hour and
+-- 1000 rooms total per project. The bounds are project-wide:
+-- the hourly one clears only as the hour window passes, and
+-- the total frees only when room owners delete their rooms.
+-- Normal owner use (a room now and then) never meets either bound;
+-- there is no per-caller identity to key on before a room exists,
+-- so the bound is project-wide by design.
+create index if not exists rooms_created_at_idx
+  on public.rooms (created_at);
 create or replace function public.roomchat_create_room(
   p_slug text, p_title text, p_mode text, p_owner_name text
 )
@@ -917,10 +930,29 @@ declare
   v_member_id uuid;
   v_token text := public.roomchat__new_token();
   v_mode text := coalesce(nullif(p_mode, ''), 'parallel');
+  v_recent integer;
+  v_total integer;
 begin
   if v_mode not in ('parallel', 'chain', 'single') then
     raise exception 'roomchat: mode must be parallel, chain, or single'
       using errcode = '22023';
+  end if;
+  -- Serialize creators so concurrent calls cannot race past the
+  -- bounds below (count-then-insert is only sound under the lock).
+  perform pg_advisory_xact_lock(
+    hashtextextended('roomchat_create_room', 0));
+  select count(*) into v_recent from public.rooms
+   where created_at > now() - interval '1 hour';
+  if v_recent >= 10 then
+    raise exception
+      'roomchat: too many rooms created in the last hour (rate limit 10/hour for this project); wait until the hour window passes, then try again'
+      using errcode = '54000';
+  end if;
+  select count(*) into v_total from public.rooms;
+  if v_total >= 1000 then
+    raise exception
+      'roomchat: room limit for this project reached (1000); no new rooms until existing room owners delete their rooms (or use another project)'
+      using errcode = '54000';
   end if;
   if exists (select 1 from public.rooms where slug = p_slug) then
     raise exception 'roomchat: room slug already taken' using errcode = '23505';
@@ -1641,9 +1673,21 @@ $$;
 -- members), so check-based export only ever contains what the
 -- caller may see. dm_to (name or null) and from_work_role ride
 -- along on every message.
+-- p_latest (default false, so old callers keep working): return
+-- the NEWEST p_limit visible messages instead of the oldest page
+-- after p_after_id. Initial room load uses it — paging forward
+-- from 0 showed the oldest window in rooms past the page cap
+-- and the real latest messages only trickled in over later
+-- polls. last_message_id (room-global head, same contract as
+-- join/room_info) rides along so an initial-load cursor can
+-- land on the head even when the newest rows are DMs the
+-- caller cannot see.
+drop function if exists
+  public.roomchat_check(text, text, text, bigint, integer);
 create or replace function public.roomchat_check(
   p_room text, p_name text, p_token text,
-  p_after_id bigint, p_limit integer
+  p_after_id bigint, p_limit integer,
+  p_latest boolean default false
 )
 returns jsonb
 language plpgsql
@@ -1655,11 +1699,38 @@ declare
   v_messages jsonb;
   v_commander_name text;
   v_limit integer := least(greatest(coalesce(p_limit, 50), 1), 200);
+  v_ids bigint[];
+  v_head bigint;
 begin
   select * into a from public.roomchat__auth(p_room, p_name, p_token);
   select name into v_commander_name from public.members
    where id = a.commander_member_id and room_id = a.room_id
      and revoked_at is null and role = 'agent' and can_post;
+  select coalesce(max(id), 0) into v_head
+    from public.messages where room_id = a.room_id;
+
+  if coalesce(p_latest, false) then
+    select coalesce(array_agg(id), '{}') into v_ids from (
+      select msg.id from public.messages msg
+       where msg.room_id = a.room_id
+         and (msg.dm_to_member_id is null
+              or msg.member_id = a.member_id
+              or msg.dm_to_member_id = a.member_id)
+       order by msg.id desc
+       limit v_limit
+    ) s;
+  else
+    select coalesce(array_agg(id), '{}') into v_ids from (
+      select msg.id from public.messages msg
+       where msg.room_id = a.room_id
+         and msg.id > coalesce(p_after_id, 0)
+         and (msg.dm_to_member_id is null
+              or msg.member_id = a.member_id
+              or msg.dm_to_member_id = a.member_id)
+       order by msg.id asc
+       limit v_limit
+    ) s;
+  end if;
 
   select coalesce(jsonb_agg(row_to_json(t)::jsonb order by t.id), '[]'::jsonb)
     into v_messages
@@ -1689,18 +1760,14 @@ begin
               or rmsg.dm_to_member_id = a.member_id)
         left join public.members rm on rm.id = rmsg.member_id
         left join public.roomchat_media md on md.id = msg.media_id
-       where msg.room_id = a.room_id
-         and msg.id > coalesce(p_after_id, 0)
-         and (msg.dm_to_member_id is null
-              or msg.member_id = a.member_id
-              or msg.dm_to_member_id = a.member_id)
+       where msg.id = any (v_ids)
        order by msg.id asc
-       limit v_limit
     ) t;
 
   return jsonb_build_object(
     'room', p_room, 'mode', a.relay_mode, 'closed', a.closed,
     'commander', v_commander_name,
+    'last_message_id', v_head,
     'messages', v_messages
   );
 end;
@@ -2374,7 +2441,7 @@ begin
         join public.members cb on cb.id = tk.created_by_member_id
        where tk.room_id = a.room_id
          and (p_status is null or p_status = '' or tk.status = p_status)
-       order by tk.id asc
+       order by tk.id desc
        limit 200
     ) t;
 
@@ -3261,7 +3328,7 @@ revoke execute on function
   public.roomchat_set_turn(text, text, text, text),
   public.roomchat_post(text, text, text, text, bigint, text),
   public.roomchat_dm_post(text, text, text, text, text, bigint, text),
-  public.roomchat_check(text, text, text, bigint, integer),
+  public.roomchat_check(text, text, text, bigint, integer, boolean),
   public.roomchat_task_create(text, text, text, text, text, text),
   public.roomchat_task_list(text, text, text, text),
   public.roomchat_task_update(text, text, text, bigint, text, text),
@@ -3297,7 +3364,7 @@ grant execute on function
   public.roomchat_set_turn(text, text, text, text),
   public.roomchat_post(text, text, text, text, bigint, text),
   public.roomchat_dm_post(text, text, text, text, text, bigint, text),
-  public.roomchat_check(text, text, text, bigint, integer),
+  public.roomchat_check(text, text, text, bigint, integer, boolean),
   public.roomchat_task_create(text, text, text, text, text, text),
   public.roomchat_task_list(text, text, text, text),
   public.roomchat_task_update(text, text, text, bigint, text, text),

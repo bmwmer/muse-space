@@ -623,6 +623,20 @@ function installVoiceTcp(isBlocked, gumGate, allowUdp) {
       try { track.stop(); } catch (e) {}
     });
   }
+  // A pending request rejected here never reaches the
+  // camera lane, so stopping only audio would leak a live
+  // camera from an audio+video stream. The rejecting lane
+  // stops every track of the stream.
+  function stopAllTracks(stream) {
+    var tracks = [];
+    try { tracks = stream.getTracks(); } catch (e) {}
+    if (!tracks || !tracks.length) {
+      tracks = [];
+      try { tracks = tracks.concat(stream.getAudioTracks()); } catch (e) {}
+      try { tracks = tracks.concat(stream.getVideoTracks()); } catch (e) {}
+    }
+    stopTracks(tracks);
+  }
   function closeLiveCalls() {
     var pcs = Array.from(live);
     live.clear();
@@ -754,7 +768,7 @@ function installVoiceTcp(isBlocked, gumGate, allowUdp) {
           var tracks = [];
           try { tracks = stream.getAudioTracks(); } catch (e) {}
           if (generation !== micGeneration) {
-            stopTracks(tracks);
+            stopAllTracks(stream);
             var denied;
             try {
               denied = new DOMException(
@@ -800,7 +814,7 @@ function installVoiceTcp(isBlocked, gumGate, allowUdp) {
             var tracks = [];
             try { tracks = stream.getAudioTracks(); } catch (e) {}
             if (generation !== micGeneration) {
-              stopTracks(tracks);
+              stopAllTracks(stream);
               if (typeof error === 'function') {
                 error(blockedError());
               }

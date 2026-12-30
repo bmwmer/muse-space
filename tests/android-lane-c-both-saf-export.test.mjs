@@ -2,11 +2,11 @@
 //  1) invite/setup is ONE both-active setup (standby replies in
 //     seconds + periodic check backup), never a Fast/Saver pick;
 //     old plain invite links keep working untouched.
-//  2) room attachment download picks a location via SAF
-//     CreateDocument; cancel honestly saves nothing; the live
-//     card is clickable for preview and carries a Download
-//     button; toasts name the file + chosen folder; native RPC
-//     stays fail-closed behind the VPN route.
+//  2) room attachment download saves in one tap straight to
+//     the download folder (no SAF picker); the live card is
+//     clickable for preview and carries a Download button;
+//     the saved banner names file + folder with Open/Share;
+//     native RPC stays fail-closed behind the VPN route.
 //  3) ROOM chat export/import parity: export stays token-free,
 //     import validates + previews + dedupes (incl. legit
 //     duplicate messages) + caps without loading unbounded rows.
@@ -48,11 +48,11 @@ assert.doesNotMatch(setup, /15 menit|15 minutes/);
 // kept next to both copy (pure helper, unit-tested in Kotlin).
 assert.match(room, /fun inviteLinkWithMode\(/);
 // Old invites stay: the plain invite link carries no mode and
-// the parser does not reject fast/saver/both params.
+// the parser validates mode shape without rejecting both.
 const build = slice(room, "fun buildInviteLink", 560);
 assert.doesNotMatch(build, /mode=/);
-const parse = slice(room, "fun parseInviteLink", 1600);
-assert.doesNotMatch(parse, /params\["mode"\]/);
+const parse = slice(room, "fun parseInviteLink", 2600);
+assert.match(parse, /params\["mode"\]/);
 const copyLink = slice(main, "private fun copyMemberLink", 1600);
 assert.doesNotMatch(copyLink, /mode=both/);
 // Members hint explains both instead of sending users to
@@ -64,32 +64,30 @@ const addMember = slice(main, "private fun addMember", 4200);
 assert.match(addMember, /setupTextBoth|copySetupText/);
 ok("setup both-active one copy, EN/ID, old invite untouched, add-agent both");
 
-// ---- 2 attachment download via SAF CreateDocument ------------
-assert.match(
-  main,
-  /roomAttachmentSaveLauncher[\s\S]{0,200}CreateDocument\("\*\/\*"\)/,
-);
-// Cancel is honest: named file, not saved (picker + room file).
-assert.match(main, /Unduh dibatalkan — .*tidak disimpan/);
-assert.match(main, /Download cancelled — .*was not saved/);
+// ---- 2 attachment download: one tap, direct save -----------
+// Owner called the SAF picker ribet: tapping Unduh/Simpan on a
+// room card (or Download in Muse's media menu) saves straight
+// to Gallery/Downloads/custom folder. No picker, no layered
+// dialog; the saved banner carries Open/Share. Full contract:
+// tests/android-download-one-tap.test.mjs.
+assert.doesNotMatch(main, /roomAttachmentSaveLauncher/);
+assert.doesNotMatch(main, /chooseAttachmentSaveLocation/);
+assert.doesNotMatch(main, /ke folder pilihan|to a folder you choose/);
+// Honest cancel copy stays for the room file (invite/export)
+// SAF saves, which still pick a location by design.
 assert.match(main, /onRoomFileSaveCancelled|Simpan dibatalkan/);
-// No more silent direct-to-Downloads save for room attachments.
 assert.doesNotMatch(main, /saveMediaToDownloads/);
-assert.match(main, /chooseAttachmentSaveLocation/);
-// Buttons say the picker opens; existing smoke/test label shape
-// "Simpan <name> ke ..." is kept for the cached-card button.
-assert.match(main, /Simpan \$\{meta\.name\} ke folder pilihan/);
-assert.match(main, /Unduh \$\{meta\.name\} ke folder pilihan/);
-assert.match(main, /Download \$\{meta\.name\} to a folder you choose/);
-// Success toast names the ACTUAL chosen file + chosen folder,
-// and the result is recorded for the Files tab.
-const saf = slice(main, "roomAttachmentSaveLauncher", 5200);
-assert.match(saf, /safDisplayName/);
-assert.match(saf, /folder yang kamu pilih/);
-assert.match(saf, /recordRecentDownload/);
-// A failed copy deletes the empty/partial SAF document instead
-// of leaving a mystery file at the chosen location.
-assert.match(saf, /deleteDocument/);
+assert.match(main, /saveAttachmentDirect/);
+assert.match(main, /Simpan \$\{meta\.name\}/);
+assert.match(main, /Unduh \$\{meta\.name\}/);
+assert.match(main, /Download \$\{meta\.name\}/);
+// Direct save goes through the shared stream saver (unique
+// name, magic-byte extension, custom folder) and reports via
+// onDownloadSaved (record + notification + Open/Share banner).
+const direct = slice(main, "private fun saveAttachmentDirect", 2600);
+assert.match(direct, /saveDownloadStream\(/);
+assert.match(direct, /onDownloadSaved\(/);
+assert.match(direct, /onDownloadFailed\(/);
 // Live card: header/preview clickable into the viewer, plus an
 // explicit Download button (cached and not-yet-fetched alike).
 assert.match(main, /Ketuk untuk pratinjau \$\{meta\.name\}/);
@@ -99,7 +97,7 @@ assert.match(main, /Tap to preview \$\{meta\.name\}/);
 const rpc = slice(main, "private fun postRpcRaw", 900);
 assert.match(rpc, /vpnState\.blocked/);
 assert.match(rpc, /VPN blocked \(fail-closed\)/);
-ok("attachment SAF picker, honest cancel, clickable card, fail-closed RPC");
+ok("attachment one-tap direct save, clickable card, fail-closed RPC");
 
 // ---- 3 ROOM export/import parity ------------------------------
 // Export whitelist: no token/anon/url fields are written.

@@ -178,7 +178,7 @@ ok("Windows anti-throttling args + native poke wired into monitor loop");
       documentElement: body,
       readyState: "complete",
       hidden: true, // hidden to tray from the start
-      querySelectorAll: (sel) => { findCount++; return body.querySelectorAll(sel); },
+      querySelectorAll: (sel) => { if (sel.includes("button")) findCount++; return body.querySelectorAll(sel); },
     },
     location: { pathname: "/chat/abc" },
     getComputedStyle: () => ({ display: "block", visibility: "visible", opacity: "1" }),

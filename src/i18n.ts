@@ -41,7 +41,7 @@ const STRINGS: Record<string, { en: string; id: string }> = {
   roomConnPillSaved: { en: "● Room server saved", id: "● Server room tersimpan" },
   roomConnPillOff: { en: "○ Room server not set", id: "○ Server room belum diisi" },
   roomConnPillBad: { en: "● Connection failed", id: "● Koneksi gagal" },
-  roomBadUrl: { en: "That URL does not look right. Use https://xxxx.supabase.co (Project URL from Supabase → Connect).", id: "URL itu kelihatan salah. Pakai https://xxxx.supabase.co (Project URL dari Supabase → Connect)." },
+  roomBadUrl: { en: "That URL does not look right. Use https://xxxx.supabase.co (Project URL from Supabase → Connect), or your self-hosted Supabase https URL.", id: "URL itu kelihatan salah. Pakai https://xxxx.supabase.co (Project URL dari Supabase → Connect), atau URL https Supabase self-hosted kamu." },
   roomBadKey: { en: "That key is empty or too short. Paste the anon / publishable key (sb_publishable_…).", id: "Key itu kosong atau kependekan. Tempel anon / publishable key (sb_publishable_…). " },
   roomSecretKey: { en: "That is a secret / service_role key — never paste it here. Use the anon / publishable key instead.", id: "Itu secret / service_role key — jangan pernah tempel di sini. Pakai anon / publishable key." },
   roomSchemaMissing: { en: "Project found, but the room tables are not installed yet. Do step 3 above (copy schema.sql → SQL Editor → Run), then test again.", id: "Project ketemu, tapi tabel room belum terpasang. Kerjakan langkah 3 di atas (salin schema.sql → SQL Editor → Run), lalu tes lagi." },
@@ -509,6 +509,18 @@ const STRINGS: Record<string, { en: string; id: string }> = {
   manualPasswordNote: {
     en: "The saved proxy password can no longer be decrypted (stored by an older version). Enter it again here and apply.",
     id: "Password proxy yang tersimpan sudah tidak bisa dibuka (disimpan versi lama). Ketik lagi di sini lalu terapkan.",
+  },
+  manualPasswordDelete: {
+    en: "Delete saved password",
+    id: "Hapus password tersimpan",
+  },
+  manualPasswordDeleted: {
+    en: "Saved proxy password deleted.",
+    id: "Password proxy tersimpan sudah dihapus.",
+  },
+  manualPasswordDeleteConfirm: {
+    en: "Delete the saved proxy password? You will need to type it again to use this proxy.",
+    id: "Hapus password proxy tersimpan? Kamu harus mengetiknya lagi untuk memakai proxy ini.",
   },
   useProxy: { en: "Use this proxy", id: "Pakai proxy ini" },
   proxyNote: {
@@ -1497,8 +1509,8 @@ const STRINGS: Record<string, { en: string; id: string }> = {
   whatsNewSkip: { en: "Skip", id: "Lewati" },
   whatsNewTitle: { en: "What's new", id: "Yang baru" },
   whatsNewBody: {
-    en: "New: move an account's session between devices with one password-encrypted session file (account menu > Cookie) — never share the file or its password, they are a sign-in key. Room & broadcast is also its own full page now. This short tour covers both, plus weekly tokens and Projects — skip any time, it will not show again.",
-    id: "Baru: pindahkan sesi akun antarperangkat pakai satu file sesi terenkripsi password (menu akun > Cookie) — jangan pernah membagikan file atau password-nya, keduanya kunci masuk. Room & broadcast juga sekarang halaman penuh sendiri. Panduan singkat ini membahas keduanya, plus token mingguan dan Project — lewati kapan saja, tidak akan tampil lagi.",
+    en: "New in v0.5.5: on Android, downloads save in one tap (long-press or Download — straight to Gallery/Downloads with Open/Share in the banner), chat is clean and full-screen with a slim header and an auto-hiding bottom bar, and the app is lighter on low-end phones. Desktop keeps its save dialog. This short tour also covers session files, weekly tokens, Projects, and Rooms — skip any time, it will not show again.",
+    id: "Baru di v0.5.5: di Android, unduhan tersimpan satu ketuk (tekan lama atau Download — langsung ke Galeri/Unduhan dengan Buka/Bagikan di banner), chat bersih layar penuh dengan header ramping dan bar bawah yang sembunyi sendiri, dan aplikasi lebih ringan di HP kelas bawah. Desktop tetap memakai dialog simpan. Panduan singkat ini juga membahas file sesi, token mingguan, Project, dan Room — lewati kapan saja, tidak akan tampil lagi.",
   },
   whatsNewApproveAllTitle: {
     en: "Auto-approve ALL, on by default (DWYOR)",
@@ -1525,8 +1537,8 @@ const STRINGS: Record<string, { en: string; id: string }> = {
   },
   whatsNewStabilityTitle: { en: "Sturdier everywhere", id: "Lebih kokoh di mana-mana" },
   whatsNewStabilityBody: {
-    en: "Downloads keep the right name and extension for every file type, backups are validated before import, the app lock can no longer be bypassed by shortcuts, and changing your lock password works again.",
-    id: "Unduhan menjaga nama dan ekstensi yang benar untuk semua jenis file, backup divalidasi sebelum impor, kunci aplikasi tidak bisa lagi ditembus shortcut, dan mengganti password kunci berfungsi lagi.",
+    en: "Downloads keep the right name and extension for every file type — on Android they now save in one tap with an Open/Share banner that never covers the composer, and a page script cannot trigger a save by itself. Android chat is full-screen with a slim header, the account name stays readable on narrow screens at large font, and low-end phones do less periodic page work. Backups are validated before import and the app lock can no longer be bypassed by shortcuts.",
+    id: "Unduhan menjaga nama dan ekstensi yang benar untuk semua jenis file — di Android sekarang tersimpan satu ketuk dengan banner Buka/Bagikan yang tidak menutupi kotak tulis, dan script halaman tidak bisa memicu simpan sendiri. Chat Android layar penuh dengan header ramping, nama akun tetap terbaca di layar sempit dengan font besar, dan HP kelas bawah bekerja lebih ringan secara berkala. Backup divalidasi sebelum impor dan kunci aplikasi tidak bisa lagi ditembus shortcut.",
   },
   whatsNewRoomTitle: { en: "Room replies + scenarios", id: "Balasan room + skenario" },
   whatsNewRoomBody: {
@@ -1543,20 +1555,36 @@ const STRINGS: Record<string, { en: string; id: string }> = {
     en: "That is it — same app, fewer surprises. The full list is in the changelog on GitHub.",
     id: "Itu saja — aplikasi yang sama, lebih sedikit kejutan. Daftar lengkapnya ada di changelog di GitHub.",
   },
-  // Announcement board (v0.5.4) — shown on every launch, closing
+  // Announcement board (v0.5.5) — shown on every launch, closing
   // only hides it for the session (see announcement.ts). The
   // Android twin copy lives in AnnouncementBoard.kt; keep in sync.
-  announcementOpen: { en: "What's new in v0.5.4", id: "Yang baru di v0.5.4" },
-  announcementTitle: { en: "Welcome to Muse Deck v0.5.4", id: "Selamat datang di Muse Deck v0.5.4" },
+  announcementOpen: { en: "What's new in v0.5.5", id: "Yang baru di v0.5.5" },
+  announcementTitle: { en: "Welcome to Muse Deck v0.5.5", id: "Selamat datang di Muse Deck v0.5.5" },
   announcementIntro: {
-    en: "Downloads (any file, .zip included), Space pages and voice calls are fixed; keep-alive and encrypted session export/import are new; and the tour no longer covers what it points at. Everything from v0.5.3 is still below — including auto-approve ALL by default (DWYOR).",
-    id: "Unduhan (file apa pun, termasuk .zip), halaman Space, dan panggilan suara sudah beres; keep-alive dan ekspor/impor sesi terenkripsi itu baru; dan panduan tidak lagi menutupi yang ditunjuknya. Semua dari v0.5.3 tetap ada di bawah ini — termasuk auto-approve ALL secara bawaan (DWYOR).",
+    en: "Android downloads now save in one tap, Android chat is clean and full-screen, and the app is lighter on low-end phones. Everything from v0.5.4 is still below — downloads for any file, Space pages, voice calls, keep-alive, encrypted session files, and auto-approve ALL by default (DWYOR).",
+    id: "Unduhan Android sekarang tersimpan satu ketuk, chat Android bersih layar penuh, dan aplikasi lebih ringan di HP kelas bawah. Semua dari v0.5.4 tetap ada di bawah ini — unduhan file apa pun, halaman Space, panggilan suara, keep-alive, file sesi terenkripsi, dan auto-approve ALL secara bawaan (DWYOR).",
+  },
+  announcementSectionV055: { en: "New & fixed in v0.5.5", id: "Baru & diperbaiki di v0.5.5" },
+  announcementOneTapTitle: { en: "Android downloads: one tap, saved", id: "Unduhan Android: satu ketuk, tersimpan" },
+  announcementOneTapBody: {
+    en: "On Android, tapping Download in Muse's media menu or on a file card, long-pressing a photo/video/file, or saving a room attachment now saves straight to the Gallery/Downloads (or your custom folder) — no location picker, no layered dialog. A compact banner at the top names the file and folder with Open and Share right there, and never covers the composer. Long-pressing plain text saves nothing, a double long-press does not save twice, and a page script cannot trigger a save by itself. Desktop keeps its save dialog.",
+    id: "Di Android, mengetuk Download di menu media Muse atau di kartu file, menekan lama foto/video/file, atau menyimpan lampiran room sekarang langsung tersimpan ke Galeri/Unduhan (atau folder pilihanmu) — tanpa pemilih lokasi, tanpa dialog berlapis. Banner ringkas di atas menyebut nama file dan foldernya dengan Buka dan Bagikan langsung di sana, dan tidak menutupi kotak tulis. Menekan lama teks biasa tidak menyimpan apa-apa, tekan lama dua kali tidak menyimpan dua kali, dan script halaman tidak bisa memicu simpan sendiri. Desktop tetap memakai dialog simpan.",
+  },
+  announcementFullscreenChromeTitle: { en: "Android: clean full-screen chat, finished", id: "Android: chat layar penuh bersih, tuntas" },
+  announcementFullscreenChromeBody: {
+    en: "Android chat owns the screen: one slim header line (menu, account, small route indicator, back/reload, decision bell, ⋮ overflow) and the 6-tab bottom bar hides while you scroll or type. Bring it back with the ☰ button in the header — on every tab, with nothing floating over the page or the composer — or by scrolling up or closing the keyboard. The account name stays readable on a narrow screen at large font size. Accounts, Projects, Room, Privacy, and Settings are slimmed the same way without losing any function.",
+    id: "Chat Android menguasai layar: header satu baris ramping (menu, akun, indikator rute kecil, kembali/muat ulang, lonceng keputusan, menu ⋮) dan bar bawah 6 tab sembunyi saat kamu scroll atau mengetik. Munculkan lagi lewat tombol ☰ di header — ada di semua tab, tanpa apa pun melayang menutupi halaman atau kotak tulis — atau scroll ke atas atau tutup keyboard. Nama akun tetap terbaca di layar sempit dengan font besar. Akun, Project, Room, Privasi, dan Setelan ikut dirampingkan tanpa menghilangkan fungsi.",
+  },
+  announcementLowEndPerfTitle: { en: "Lighter on low-end Android", id: "Lebih ringan di Android kelas bawah" },
+  announcementLowEndPerfBody: {
+    en: "Periodic page work costs less on low-end phones (Galaxy A50 class, even with one account): the agent-radar probe reads cheap text first and only layout-checks matching buttons, auto-approve full scans are capped while a reply streams (a newly appearing approval card still bypasses the cap at once), and the nav swipe observer does no service lookup per touch move. Keep-alive stays opt-in off by default, and sleeping an account still destroys its WebView to release RAM.",
+    id: "Kerja berkala di halaman lebih murah di HP kelas bawah (kelas Galaxy A50, bahkan dengan satu akun): probe radar agen membaca teks murah dulu dan hanya memeriksa layout tombol yang cocok, scan penuh auto-approve dibatasi selagi balasan streaming (kartu persetujuan yang baru muncul tetap langsung menembus batas itu), dan pengamat geser nav tidak mencari service di tiap gerakan sentuh. Keep-alive tetap opt-in mati secara bawaan, dan menidurkan akun tetap menghancurkan WebView-nya untuk melepas RAM.",
   },
   announcementSectionV054: { en: "New & fixed in v0.5.4", id: "Baru & diperbaiki di v0.5.4" },
   announcementDownloadsFixedTitle: { en: "Downloads fixed: any file, .zip included", id: "Unduhan beres: file apa pun, termasuk .zip" },
   announcementDownloadsFixedBody: {
-    en: "Saving a file Muse made now works for any file type — .zip included — and keeps its real name and extension. Downloads that only exist inside the page (blob downloads) are staged by the app and then saved for real, instead of vanishing or landing as a nameless file. On Android, long-press a photo or video to save it, and the ⬇ Downloads button in the header opens your downloaded files — no more digging through Settings.",
-    id: "Menyimpan file buatan Muse sekarang beres untuk jenis file apa pun — termasuk .zip — dan menjaga nama serta ekstensi aslinya. Unduhan yang hanya ada di dalam halaman (unduhan blob) ditampung dulu oleh aplikasi lalu disimpan sungguhan, bukan hilang atau jadi file tanpa nama. Di Android, tekan lama foto atau video untuk menyimpannya, dan tombol ⬇ Unduhan di header membuka file yang sudah kamu unduh — tidak perlu lagi mengubek Setelan.",
+    en: "Saving a file Muse made now works for any file type — .zip included — and keeps its real name and extension. Downloads that only exist inside the page (blob downloads) are staged by the app and then saved for real, instead of vanishing or landing as a nameless file. On Android, long-press a photo or video to save it, and the ⋮ menu in the Chat header opens ⬇ Downloads & folder — no more digging through Settings.",
+    id: "Menyimpan file buatan Muse sekarang beres untuk jenis file apa pun — termasuk .zip — dan menjaga nama serta ekstensi aslinya. Unduhan yang hanya ada di dalam halaman (unduhan blob) ditampung dulu oleh aplikasi lalu disimpan sungguhan, bukan hilang atau jadi file tanpa nama. Di Android, tekan lama foto atau video untuk menyimpannya, dan menu ⋮ di header Chat membuka ⬇ Unduhan & folder — tidak perlu lagi mengubek Setelan.",
   },
   announcementSpaceLoadsTitle: { en: "Space pages load again", id: "Halaman Space bisa dibuka lagi" },
   announcementSpaceLoadsBody: {
@@ -1653,8 +1681,8 @@ const STRINGS: Record<string, { en: string; id: string }> = {
   announcementSectionConnection: { en: "Connection & approvals", id: "Koneksi & persetujuan" },
   announcementNoVpnTitle: { en: "No VPN/proxy toggle, up front", id: "Saklar tanpa VPN/proxy, di depan" },
   announcementNoVpnBody: {
-    en: "A No VPN/proxy switch sits at the top of the Accounts panel (and on Android's Chat tab): Muse opens right away on your real connection, after a warning that your real IP becomes visible. Turning it off restores your previous VPN/proxy route, remembered across restarts. While a VPN is wanted, fail-closed stays always on.",
-    id: "Saklar Mode tanpa VPN/proxy ada di atas panel Akun (dan di tab Chat Android): Muse langsung terbuka lewat koneksi aslimu, sesudah peringatan bahwa IP aslimu jadi terlihat. Mematikannya memulihkan jalur VPN/proxy sebelumnya, diingat sesudah restart. Selama VPN diinginkan, fail-closed selalu nyala.",
+    en: "A No VPN/proxy switch sits at the top of the Accounts panel on desktop; on Android it lives in the Privacy tab and behind the route indicator in the Chat header: Muse opens right away on your real connection, after a warning that your real IP becomes visible. Turning it off restores your previous VPN/proxy route, remembered across restarts. While a VPN is wanted, fail-closed stays always on.",
+    id: "Saklar Mode tanpa VPN/proxy ada di atas panel Akun di desktop; di Android ada di tab Privasi dan di balik indikator rute di header Chat: Muse langsung terbuka lewat koneksi aslimu, sesudah peringatan bahwa IP aslimu jadi terlihat. Mematikannya memulihkan jalur VPN/proxy sebelumnya, diingat sesudah restart. Selama VPN diinginkan, fail-closed selalu nyala.",
   },
   announcementSmartApproveTitle: { en: "Auto-approve ALL is now the default (DWYOR)", id: "Auto-approve ALL sekarang bawaan (DWYOR)" },
   announcementSmartApproveBody: {
@@ -1677,6 +1705,11 @@ const STRINGS: Record<string, { en: string; id: string }> = {
     id: "Linux sekarang punya unduhan x64 dan arm64 (.deb dan AppImage) di halaman rilis yang sama.",
   },
   announcementSectionAndroidTour: { en: "Android & the tour", id: "Android & panduan" },
+  announcementAndroidFullscreenTitle: { en: "Android: clean full-screen chat", id: "Android: chat layar penuh, bersih" },
+  announcementAndroidFullscreenBody: {
+    en: "Android chat is now clean and full-screen: a slim one-line header with a small route indicator (green ● VPN only when the IP is proven changed; ● Real IP / ● Blocked stay clear warnings — tap for details + no VPN/proxy mode), and the 6-tab bottom bar hides itself while you scroll or type. Bring it back with the ☰ button in the header (on every tab, never covering the composer), or by scrolling up. Forward, home, downloads, and what's new moved into the ⋮ menu. Accounts, Projects, Room, Privacy, and Settings are slimmed the same way without losing any function.",
+    id: "Chat Android sekarang layar penuh dan bersih: header satu baris ramping dengan indikator rute kecil (● VPN hijau hanya bila IP terbukti berganti; ● IP asli / ● Diblokir tetap peringatan jelas — ketuk untuk detail + mode tanpa VPN/proxy), dan bar bawah 6 tab yang sembunyi sendiri saat kamu scroll atau mengetik. Munculkan lagi lewat tombol ☰ di header (ada di semua tab, tidak menutupi kotak tulis), atau scroll ke atas. Maju, beranda, unduhan, dan yang baru pindah ke menu ⋮. Akun, Project, Room, Privasi, dan Setelan ikut dirampingkan tanpa menghilangkan fungsi.",
+  },
   announcementAndroidRoomTitle: { en: "Android: Room tab", id: "Android: tab Room" },
   announcementAndroidRoomBody: {
     en: "Room & broadcast is now its own full-height bottom tab on Android (📣 Room); downloads moved to Settings › Downloads & folder. Inside a room, Hide panel collapses members/tasks/manage so the chat gets the full screen — the choice is remembered.",
@@ -1696,8 +1729,8 @@ const STRINGS: Record<string, { en: string; id: string }> = {
   announcementJoinGroup: { en: "Join WhatsApp group ↗", id: "Gabung grup WhatsApp ↗" },
   announcementClose: { en: "Close", id: "Tutup" },
   announcementEveryLaunchNote: {
-    en: "This board shows every time you open Muse Deck v0.5.4. Closing it only hides it for now — reopen it any time with the megaphone button in the left rail.",
-    id: "Papan ini tampil tiap kamu membuka Muse Deck v0.5.4. Menutupnya hanya menyembunyikan untuk sekarang — buka lagi kapan saja lewat tombol megafon di rail kiri.",
+    en: "This board shows every time you open Muse Deck v0.5.5. Closing it only hides it for now — reopen it any time with the megaphone button in the left rail.",
+    id: "Papan ini tampil tiap kamu membuka Muse Deck v0.5.5. Menutupnya hanya menyembunyikan untuk sekarang — buka lagi kapan saja lewat tombol megafon di rail kiri.",
   },
   tourOfferToast: {
     en: "New here? Take the tour in App, backup & lock — or set your app language there.",
@@ -2153,7 +2186,7 @@ function stripTechnicalTail(text: string): string {
  *  sentence is safe to keep for an English UI; an Indonesian UI
  *  gets the plain actionable equivalent instead of raw English. */
 const WGCONF_ERROR =
-  /^(The config (file is (empty|too large)|must have exactly one)|Section \[.+\] is not recognized|Line \d+ is not a "Key = value"|".+" is rejected for safety|Key ".+" (appears twice|in \[(Interface|Peer)\] is not recognized)|\[(Interface|Peer)\] has no|(PrivateKey|PublicKey|PresharedKey) is not valid|(Address|AllowedIPs) (".+" (is not a valid IP\/CIDR address|has a non-numeric prefix)|is empty)|That file is too large to be a WireGuard \.conf|DNS ".+" is not valid|MTU must be a number|Endpoint (must look like|host ".+" is not valid|port is (not a number|outside))|IPv6 endpoint must look like|The IPv6 address in Endpoint is not valid|PersistentKeepalive must be a number)/;
+  /^(That is an OpenVPN config|PrivateKey is a placeholder|The config (file is (empty|too large)|must have exactly one)|Section \[.+\] is not recognized|Line \d+ is not a "Key = value"|".+" is rejected for safety|Key ".+" (appears twice|in \[(Interface|Peer)\] is not recognized)|\[(Interface|Peer)\] has no|(PrivateKey|PublicKey|PresharedKey) is not valid|(Address|AllowedIPs) (".+" (is not a valid IP\/CIDR address|has a non-numeric prefix)|is empty)|That file is too large to be a WireGuard \.conf|DNS ".+" is not valid|MTU must be a number|Endpoint (must look like|host ".+" is not valid|port is (not a number|outside))|IPv6 endpoint must look like|The IPv6 address in Endpoint is not valid|PersistentKeepalive must be a number)/;
 const WGCONF_DUPLICATE =
   /^This exact config (?:is already imported as|already belongs to) “([^”\n]{1,80})”\./;
 

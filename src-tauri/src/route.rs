@@ -362,6 +362,41 @@ pub enum ProbeOutcome {
     Direct,
     /// Probe could not complete (timeout, echo service down, ...).
     Failed,
+    /// The answer cannot be compared with the baseline
+    /// (cross-family, unknown baseline, unparseable): it proves
+    /// neither health nor a leak. The monitor re-baselines in
+    /// the route's family like the connect-time verify does,
+    /// and never drops a healthy tunnel on this alone.
+    Inconclusive,
+}
+
+/// Classify a monitor exit-IP probe against the direct
+/// baseline. Only a same-family equal address is a leak
+/// suspicion and only a same-family different address is
+/// health; everything else is inconclusive (see
+/// `ip_proves_route_change` for why cross-family proves
+/// nothing in either direction).
+pub fn classify_monitor_probe(direct_ip: Option<&str>, route_ip: &str) -> ProbeOutcome {
+    let Some(direct) = direct_ip else {
+        return ProbeOutcome::Inconclusive;
+    };
+    match (
+        direct.trim().parse::<std::net::IpAddr>(),
+        route_ip.trim().parse::<std::net::IpAddr>(),
+    ) {
+        (Ok(direct), Ok(route)) => {
+            let direct = normalize_ip(direct);
+            let route = normalize_ip(route);
+            if direct.is_ipv4() != route.is_ipv4() {
+                ProbeOutcome::Inconclusive
+            } else if direct == route {
+                ProbeOutcome::Direct
+            } else {
+                ProbeOutcome::Changed
+            }
+        }
+        _ => ProbeOutcome::Inconclusive,
+    }
 }
 
 /// Periodic exit-IP reverify decisions. A single failed probe is
@@ -389,6 +424,13 @@ impl ReverifyTracker {
                     self.direct_seen = true;
                     HealthAction::CrossCheck
                 }
+            }
+            ProbeOutcome::Inconclusive => {
+                // Neither confirms nor clears a suspicion, and
+                // is not a probe failure: keep the tunnel and
+                // let the next cycle (with a re-baselined
+                // direct IP) decide.
+                HealthAction::Keep
             }
             ProbeOutcome::Failed => {
                 self.failed_probes += 1;
@@ -443,10 +485,43 @@ fn normalize_ip(ip: std::net::IpAddr) -> std::net::IpAddr {
 /// declared "verified" while account traffic exits on the real
 /// IP. Callers must obtain a baseline first and fail closed
 /// when they cannot (see `ensure_direct_baseline`).
+///
+/// The two answers must also be the same address family. On a
+/// dual-stack connection the direct probe can answer IPv4 while
+/// the route probe answers the *same connection's* IPv6 (echo
+/// endpoint fallback, proxy bypassing one family): different
+/// strings, same real exit — treating that as "changed" verified
+/// a leaking route. Cross-family is inconclusive, never proof;
+/// the caller re-baselines in the route's family and compares
+/// again (see `verify_upstream_route`).
 pub fn ip_proves_route_change(direct_ip: Option<&str>, route_ip: &str) -> bool {
-    match direct_ip {
-        Some(direct) => !same_ip(direct, route_ip),
-        None => false,
+    let Some(direct) = direct_ip else {
+        return false;
+    };
+    match (
+        direct.trim().parse::<std::net::IpAddr>(),
+        route_ip.trim().parse::<std::net::IpAddr>(),
+    ) {
+        (Ok(direct), Ok(route)) => {
+            let direct = normalize_ip(direct);
+            let route = normalize_ip(route);
+            // Same family and a different address.
+            direct.is_ipv4() == route.is_ipv4() && direct != route
+        }
+        _ => false,
+    }
+}
+
+/// Whether two probed IPs are in the same address family (after
+/// IPv4-mapped normalization). Unparseable values are same-family
+/// with nothing.
+pub fn same_ip_family(a: &str, b: &str) -> bool {
+    match (
+        a.trim().parse::<std::net::IpAddr>(),
+        b.trim().parse::<std::net::IpAddr>(),
+    ) {
+        (Ok(left), Ok(right)) => normalize_ip(left).is_ipv4() == normalize_ip(right).is_ipv4(),
+        _ => false,
     }
 }
 
@@ -543,6 +618,54 @@ mod tests {
     }
 
     #[test]
+    fn monitor_probe_cross_family_is_inconclusive_never_leak() {
+        // The monitor used to treat any not-proven-changed answer
+        // as Direct, so a healthy dual-stack tunnel whose exit
+        // answered in the other family was dropped as a leak.
+        assert_eq!(
+            classify_monitor_probe(Some("1.2.3.4"), "2001:db8::1"),
+            ProbeOutcome::Inconclusive
+        );
+        assert_eq!(
+            classify_monitor_probe(Some("2001:db8::1"), "5.6.7.8"),
+            ProbeOutcome::Inconclusive
+        );
+        assert_eq!(
+            classify_monitor_probe(None, "5.6.7.8"),
+            ProbeOutcome::Inconclusive
+        );
+        assert_eq!(
+            classify_monitor_probe(Some("1.2.3.4"), "not-an-ip"),
+            ProbeOutcome::Inconclusive
+        );
+        // Same-family verdicts are unchanged.
+        assert_eq!(
+            classify_monitor_probe(Some("1.2.3.4"), "1.2.3.4"),
+            ProbeOutcome::Direct
+        );
+        assert_eq!(
+            classify_monitor_probe(Some("1.2.3.4"), "::ffff:1.2.3.4"),
+            ProbeOutcome::Direct
+        );
+        assert_eq!(
+            classify_monitor_probe(Some("1.2.3.4"), "5.6.7.8"),
+            ProbeOutcome::Changed
+        );
+        assert_eq!(
+            classify_monitor_probe(Some("2001:db8::1"), "2001:db8::2"),
+            ProbeOutcome::Changed
+        );
+        // Inconclusive never drops and does not clear a pending
+        // direct suspicion either.
+        let mut t = ReverifyTracker::default();
+        assert_eq!(t.observe(ProbeOutcome::Inconclusive), HealthAction::Keep);
+        assert_eq!(t.observe(ProbeOutcome::Inconclusive), HealthAction::Keep);
+        assert_eq!(t.observe(ProbeOutcome::Direct), HealthAction::CrossCheck);
+        assert_eq!(t.observe(ProbeOutcome::Inconclusive), HealthAction::Keep);
+        assert_eq!(t.observe(ProbeOutcome::Direct), HealthAction::Drop);
+    }
+
+    #[test]
     fn ip_change_proof() {
         assert!(ip_proves_route_change(Some("1.2.3.4"), "5.6.7.8"));
         assert!(!ip_proves_route_change(Some("1.2.3.4"), "1.2.3.4"));
@@ -560,6 +683,19 @@ mod tests {
         assert!(!ip_proves_route_change(Some("::ffff:0102:0304"), "1.2.3.4"));
         assert!(same_ip("2001:DB8::1", "2001:db8:0:0:0:0:0:1"));
         assert!(!same_ip("1.2.3.4", "1.2.3.5"));
+        // Cross-family answers prove nothing: a dual-stack direct
+        // connection answers v4 to one probe and its own v6 to
+        // the other, and that must not verify a leaking route.
+        assert!(!ip_proves_route_change(Some("1.2.3.4"), "2001:db8::1"));
+        assert!(!ip_proves_route_change(Some("2001:db8::1"), "5.6.7.8"));
+        assert!(ip_proves_route_change(Some("2001:db8::1"), "2001:db8::2"));
+        // IPv4-mapped route answer is family v4 after normalize.
+        assert!(ip_proves_route_change(Some("1.2.3.4"), "::ffff:5.6.7.8"));
+        // Garbage never proves anything.
+        assert!(!ip_proves_route_change(Some("1.2.3.4"), "not-an-ip"));
+        assert!(!ip_proves_route_change(Some("junk"), "5.6.7.8"));
+        assert!(same_ip_family("1.2.3.4", "::ffff:5.6.7.8"));
+        assert!(!same_ip_family("1.2.3.4", "2001:db8::1"));
     }
 
     fn manual(proxy_type: &str, host: &str, port: u16) -> RoutePref {

@@ -1,7 +1,7 @@
-// Announcement board v0.5.4: forced on every launch (desktop +
-// Android), closing hides it only for the session, a small button
-// reopens it, copy follows the app language EN/ID, and the join
-// button opens the community link in the system browser.
+// Announcement board v0.5.5: desktop unchanged (forced on every
+// launch, session-only close, rail button reopens, copy EN/ID,
+// external join). Android fork removed the welcome board entirely,
+// so the Android assertions below check for its absence.
 // Run: node tests/announcement-board.test.mjs
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
@@ -18,28 +18,19 @@ const i18n = read("../src/i18n.ts");
 const main = read("../src/main.ts");
 const index = read("../index.html");
 const styles = read("../src/styles.css");
-const androidBoard = read(
-  "../android/app/src/main/java/com/musedeck/app/AnnouncementBoard.kt",
-);
 const androidMain = read(
   "../android/app/src/main/java/com/musedeck/app/MainActivity.kt",
 );
-const androidStore = read(
-  "../android/app/src/main/java/com/musedeck/app/Store.kt",
-);
 
-assert.equal(ANNOUNCEMENT_VERSION, "0.5.4");
+assert.equal(ANNOUNCEMENT_VERSION, "0.5.5");
 assert.equal(ANNOUNCEMENT_JOIN_URL, "https://lynk.id/morphosis");
-assert.match(androidBoard, /ANNOUNCEMENT_VERSION = "0\.5\.4"/);
-assert.match(
-  androidBoard,
-  /ANNOUNCEMENT_JOIN_URL = "https:\/\/lynk\.id\/morphosis"/,
-);
-ok("board version + join URL identical on desktop and Android");
+assert.doesNotMatch(androidMain, /showAnnouncementBoard/);
+ok("board version + join URL on desktop; Android board removed");
 
 // Complete what's-new vs v0.4.0, in a fixed order, same ids both
 // platforms (desktop structure vs Android data).
 const expectedIds = [
+  "v055", "downloads-one-tap", "fullscreen-chrome", "low-end-perf",
   "v054", "downloads-fixed", "space-loads", "voice-call-fixed",
   "keep-alive", "session-transfer", "tour-placement", "stale-waiting",
   "room", "both-active", "dm-roles-permissions", "commander",
@@ -47,7 +38,8 @@ const expectedIds = [
   "roomy-ui", "schema-note",
   "accounts-projects", "folders", "project-meta", "token-info",
   "connection-approvals", "no-vpn", "smart-approve", "voice-call", "no-freeze", "linux-arm64",
-  "android-tour", "android-room-tab", "complete-tour",
+  "android-tour", "android-fullscreen", "android-room-tab",
+  "complete-tour",
   "open-source", "bring-your-own",
 ];
 const desktopIds = ANNOUNCEMENT_SECTIONS.flatMap((section) => [
@@ -55,11 +47,7 @@ const desktopIds = ANNOUNCEMENT_SECTIONS.flatMap((section) => [
   ...section.items.map((item) => item.id),
 ]);
 assert.deepEqual(desktopIds, expectedIds);
-const androidIds = [...androidBoard.matchAll(/id = "([^"]+)"/g)].map(
-  (match) => match[1],
-);
-assert.deepEqual(androidIds, expectedIds);
-ok("complete section/item list, same ids and order on both platforms");
+ok("complete section/item list (desktop)");
 
 // Every desktop copy key exists with both languages.
 for (const section of ANNOUNCEMENT_SECTIONS) {
@@ -84,7 +72,11 @@ ok("every board string has EN + ID copy (desktop i18n)");
 
 // The required content, in both languages, on both platforms.
 const phrases = [
-  "Welcome to Muse Deck v0.5.4", "Selamat datang di Muse Deck v0.5.4",
+  "Welcome to Muse Deck v0.5.5", "Selamat datang di Muse Deck v0.5.5",
+  "New & fixed in v0.5.5", "Baru & diperbaiki di v0.5.5",
+  "Android downloads: one tap, saved", "Unduhan Android: satu ketuk, tersimpan",
+  "clean full-screen chat, finished", "chat layar penuh bersih, tuntas",
+  "Lighter on low-end Android", "Lebih ringan di Android kelas bawah",
   "New & fixed in v0.5.4", "Baru & diperbaiki di v0.5.4",
   "Downloads fixed: any file, .zip included", "Unduhan beres: file apa pun, termasuk .zip",
   "Space pages load again", "Halaman Space bisa dibuka lagi",
@@ -106,29 +98,23 @@ const phrases = [
   "Token info per account", "Info token per akun",
   "No VPN/proxy toggle", "Saklar tanpa VPN/proxy",
   "Auto-approve ALL is now the default (DWYOR)", "Auto-approve ALL sekarang bawaan (DWYOR)",
+  "Android: clean full-screen chat", "Android: chat layar penuh, bersih",
   "Android: Room tab", "Android: tab Room",
   "A complete tour", "Panduan yang lengkap",
   "Open source, free, bring your own", "Open source, gratis, bawa sendiri",
   "your own VPN config", "config VPN kamu sendiri",
   "free Supabase project", "project Supabase gratis",
   "Join WhatsApp group", "Gabung grup WhatsApp",
+  "every time you open Muse",
+  "tiap kamu membuka Muse Deck",
 ];
-// Desktop-only footer: Android fork removed the forced launch board.
-assert.ok(i18n.includes("every time you open Muse"));
-assert.ok(i18n.includes("tiap kamu membuka Muse Deck"));
 for (const phrase of phrases) {
   assert.ok(i18n.includes(phrase), `desktop copy: ${phrase}`);
-  assert.ok(
-    androidBoard.includes(phrase) || androidMain.includes(phrase),
-    `Android copy: ${phrase}`,
-  );
 }
 // Voice copy is platform-honest: desktop TCP-only, Android
 // media rides the full tunnel (UDP included).
 assert.ok(i18n.includes("Voice call, TCP-only (UDP blocked)"));
-assert.ok(androidBoard.includes("Voice call through the tunnel"));
-assert.ok(androidBoard.includes("Panggilan suara lewat tunnel"));
-ok("welcome, full what's-new, open-source/BYO, join + every-launch note EN/ID both platforms");
+ok("welcome, full what's-new, open-source/BYO, join + every-launch note EN/ID (desktop)");
 
 // Desktop: forced every launch, close is session-only (nothing
 // persisted), small rail button reopens, join goes external.
@@ -162,20 +148,10 @@ assert.match(styles, /#announcement-card \{[^}]*max-height: calc\(100vh - 32px\)
 assert.match(main, /function fitAnnouncement\(\)/);
 ok("desktop: overlay inert/native-hidden/tour guard + anti-clipping card");
 
-// Android (fork): the board is NOT auto-shown at launch and has no
-// header ✨ button; it opens on demand from the page ⋮ menu
-// ("✨ Yang baru"). Join still goes external; board content stays.
-assert.doesNotMatch(androidMain, /dipaksa tampil tiap launch/);
-assert.doesNotMatch(androidMain, /pendingAnnouncementAfterTour/);
-assert.doesNotMatch(androidMain, /pendingWhatsNew/);
-assert.match(androidMain, /s\("✨  Yang baru", "✨  What's new"\)/);
-assert.match(androidMain, /3 -> showAnnouncementBoard\(\)/);
-assert.match(
-  androidMain,
-  /openExternal\(Uri\.parse\(ANNOUNCEMENT_JOIN_URL\)\)/,
-);
-assert.match(androidMain, /for \(section in ANNOUNCEMENT_SECTIONS\)/);
-assert.match(androidMain, /s\(item\.titleId, item\.titleEn\)/);
-ok("Android fork: on-demand board from ⋮ menu, join external, no autopopup");
+// Android (fork): no welcome board, no what's-new tour, no menu entry.
+assert.doesNotMatch(androidMain, /showAnnouncementBoard|ANNOUNCEMENT_SECTIONS|pendingAnnouncement/);
+assert.doesNotMatch(androidMain, /showWhatsNew|whatsNewSteps|pendingWhatsNew|WHATS_NEW_VERSION/);
+assert.doesNotMatch(androidMain, /Yang baru di v0\.5\.5 — buka papan pengumuman/);
+ok("Android fork: welcome board + whats-new tour removed");
 
 console.log(`\nALL ${passed} CHECKS PASSED`);

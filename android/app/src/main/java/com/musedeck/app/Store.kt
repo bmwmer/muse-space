@@ -40,13 +40,22 @@ data class Account(
     var folderId: String? = null
 )
 
-/** Profil VPN: metadata aman untuk UI. Isi config tidak ada di sini. */
+/**
+ * Profil VPN: metadata aman untuk UI. Isi .conf tidak ada di
+ * sini; [configHash] hanya untuk deteksi duplikat (lihat
+ * configHash di WgConf.kt), kosong untuk profil lama yang
+ * belum di-backfill.
+ */
 data class VpnProfile(
     val id: String,
     var name: String,
-    val endpoint: String,
-    val kind: String = "wg"
+    var endpoint: String,
+    var configHash: String = ""
 )
+
+/** Config persis sama sudah terimpor sebagai profil lain. */
+class DuplicateProfileException(val existingName: String) :
+    Exception("duplicate profile: $existingName")
 
 /**
  * Penyimpanan lokal Muse Deck Android.
@@ -247,15 +256,12 @@ class Store(context: Context) {
                 val o = arr.optJSONObject(i) ?: continue
                 val id = o.optString("id", "")
                 if (id.isBlank() || result.any { it.id == id }) continue
-                val kind = o.optString("kind", "wg").takeIf {
-                    it == "wg" || it == "vless" || it == "ovpn"
-                } ?: "wg"
                 result.add(
                     VpnProfile(
                         id,
                         sanitizeName(o.optString("name"), "Profil VPN"),
                         o.optString("endpoint", ""),
-                        kind
+                        o.optString("configHash", "")
                     )
                 )
             }
@@ -273,7 +279,7 @@ class Store(context: Context) {
                     .put("id", p.id)
                     .put("name", p.name)
                     .put("endpoint", p.endpoint)
-                    .put("kind", p.kind)
+                    .put("configHash", p.configHash)
             )
         }
         prefs.edit().putString(KEY_PROFILES, arr.toString()).commit()
@@ -283,46 +289,59 @@ class Store(context: Context) {
      * Simpan profil baru dari teks .conf yang SUDAH lolos parser.
      * Teks dienkripsi sebelum menyentuh disk.
      */
-    fun addProfile(
-        name: String,
-        confText: String,
-        endpointSummary: String,
-        kind: String = "wg"
-    ): VpnProfile {
+    fun addProfile(name: String, confText: String, endpointSummary: String): VpnProfile {
+        val hash = configHash(confText)
+        val profiles = loadProfiles()
+        // Duplicate detection (desktop parity): the exact same
+        // config must not mint a second profile. A healthy
+        // existing profile refuses the import; a profile whose
+        // stored config is gone/corrupt is healed in place
+        // (same id, selection kept) instead.
+        var backfilled = false
+        for (existing in profiles) {
+            if (existing.configHash.isEmpty()) {
+                existing.configHash = try {
+                    configHash(readConfText(existing.id))
+                } catch (_: Exception) {
+                    ""
+                }
+                if (existing.configHash.isNotEmpty()) {
+                    backfilled = true
+                }
+            }
+            if (existing.configHash != hash) continue
+            val healthy = try {
+                configHash(readConfText(existing.id)) == hash
+            } catch (_: Exception) {
+                false
+            }
+            if (healthy) {
+                if (backfilled) saveProfiles(profiles)
+                throw DuplicateProfileException(existing.name)
+            }
+            // Heal: rewrite the encrypted config under the
+            // same id; name/selection stay as the user left
+            // them.
+            writeSecretFile(
+                profileFile(existing.id),
+                Crypto.encrypt(keystoreKey(), confText)
+            )
+            existing.endpoint = endpointSummary
+            saveProfiles(profiles)
+            return existing
+        }
+        if (backfilled) saveProfiles(profiles)
         val profile = VpnProfile(
             id = UUID.randomUUID().toString(),
             name = sanitizeName(name, "Profil VPN"),
             endpoint = endpointSummary,
-            kind = if (kind == "wg" || kind == "vless" || kind == "ovpn") kind else "wg"
+            configHash = hash
         )
         val blob = Crypto.encrypt(keystoreKey(), confText)
         writeSecretFile(profileFile(profile.id), blob)
-        val profiles = loadProfiles()
         profiles.add(profile)
         saveProfiles(profiles)
         return profile
-    }
-
-    /**
-     * Ganti isi config profil yang sudah ada (nama & id tetap). Teks baru
-     * sudah harus lolos parser/validator pemanggil dan dienkripsi sebelum
-     * menyentuh disk. Metadata jenis/endpoint ikut diperbarui.
-     */
-    fun replaceProfileContent(
-        id: String,
-        confText: String,
-        endpointSummary: String,
-        kind: String
-    ) {
-        val profiles = loadProfiles()
-        val index = profiles.indexOfFirst { it.id == id }
-        if (index < 0) throw WgConfException("Profil tidak ditemukan.")
-        val safeKind = if (kind == "wg" || kind == "vless" || kind == "ovpn") kind else "wg"
-        val blob = Crypto.encrypt(keystoreKey(), confText)
-        writeSecretFile(profileFile(id), blob)
-        val old = profiles[index]
-        profiles[index] = old.copy(endpoint = endpointSummary, kind = safeKind)
-        saveProfiles(profiles)
     }
 
     fun renameProfile(id: String, newName: String) {
@@ -349,7 +368,7 @@ class Store(context: Context) {
     fun readConfText(id: String): String {
         val file = profileFile(id)
         if (!file.exists()) {
-            throw WgConfException("File config profil ini hilang. Import ulang file profil VPN.")
+            throw WgConfException("File config profil ini hilang. Import ulang file .conf.")
         }
         return Crypto.decrypt(keystoreKey(), file.readText())
     }
@@ -443,10 +462,6 @@ class Store(context: Context) {
     var keepAliveEnabled: Boolean
         get() = prefs.getBoolean(KEY_KEEP_ALIVE, false)
         set(value) { prefs.edit().putBoolean(KEY_KEEP_ALIVE, value).commit() }
-
-    var onboardingTourDone: Boolean
-        get() = prefs.getBoolean(KEY_ONBOARDING_DONE, false)
-        set(value) { prefs.edit().putBoolean(KEY_ONBOARDING_DONE, value).commit() }
 
     /**
      * True bila sudah ada data dari pemakaian sebelumnya (pengguna lama
@@ -607,27 +622,6 @@ class Store(context: Context) {
     var hubSortRaw: String?
         get() = prefs.getString(KEY_HUB_SORT, null)
         set(value) = prefs.edit().putString(KEY_HUB_SORT, value).apply()
-
-    /** Filter chip hub terpilih, awet restart. */
-    var hubFilterRaw: String?
-        get() = prefs.getString(KEY_HUB_FILTER, null)
-        set(value) = prefs.edit().putString(KEY_HUB_FILTER, value).apply()
-
-    /**
-     * Waktu (epoch ms) terakhir status semua akun disegarkan dari tab
-     * Akun. 0 = belum pernah. Awet restart supaya baris "Terakhir
-     * disegarkan" tidak bohong setelah aplikasi dibuka ulang.
-     */
-    var lastRefreshMs: Long
-        get() = prefs.getLong(KEY_LAST_REFRESH, 0L)
-        set(value) = prefs.edit().putLong(KEY_LAST_REFRESH, value).apply()
-
-    /** Versi tour "Yang baru" yang sudah dilihat/dilewati. */
-    var whatsNewSeenVersion: String?
-        get() = prefs.getString(KEY_WHATS_NEW_SEEN, null)
-        set(value) {
-            prefs.edit().putString(KEY_WHATS_NEW_SEEN, value).commit()
-        }
 
     /**
      * Log aktivitas hub (maks [ACTIVITY_LOG_CAP]): nama akun +
@@ -958,9 +952,6 @@ class Store(context: Context) {
         private const val KEY_ROOM_NOTIFY_MODE = "roomNotifyMode"
         private const val KEY_ROOM_NOTIFY_TONE = "roomNotifyTone"
         private const val KEY_HUB_SORT = "hubSort"
-        private const val KEY_HUB_FILTER = "hubFilter"
-        private const val KEY_LAST_REFRESH = "lastRefreshMs"
-        private const val KEY_WHATS_NEW_SEEN = "whatsNewSeenVersion"
         private const val KEY_ACTIVITY_LOG = "activityLog"
         private const val KEY_RECENT_DOWNLOADS = "recentDownloads"
         private const val KEY_AUTO_APPROVE_LOG = "autoApproveLog"

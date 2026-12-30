@@ -40,7 +40,7 @@ assert.match(main, /onDownloadFailed\(\s*e,\s*suggested/);
 assert.match(main, /pending\.suggestedName/);
 // Room attachment download offers a real save to the download
 // folder (not only an internal cache), named in the button.
-assert.match(main, /Simpan \$\{meta\.name\} ke/);
+assert.match(main, /Simpan \$\{meta\.name\}/);
 ok("download success/failure toast+notification carry name+location");
 
 // ---- bulk attach (room) + WebView chooser multiple -----------
@@ -87,9 +87,14 @@ assert.match(main, /tab terpilih|selected tab/);
 // Muse home, decision inbox, downloads and reload.
 assert.match(main, /Menu halaman: beranda Muse, kotak keputusan\./);
 assert.match(main, /Halaman ditahan \(fail-closed\)/);
-// Route chip / privacy status / IP are not capped at 2-3 lines.
+// Route detail / privacy status / IP are not capped at 2-3
+// lines (the header indicator is one short line by design;
+// its full detail dialog wraps freely).
 assert.doesNotMatch(
-  main.slice(main.indexOf("routeChip = label"), main.indexOf("routeChip = label") + 500),
+  main.slice(
+    main.indexOf("label(routeDetailText()"),
+    main.indexOf("label(routeDetailText()") + 500,
+  ),
   /maxLines = 2/,
 );
 // Account-row status wraps instead of ellipsizing the agent

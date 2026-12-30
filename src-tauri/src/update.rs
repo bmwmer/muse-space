@@ -338,6 +338,44 @@ fn sh_quote(path: &std::path::Path) -> String {
     format!("'{}'", path.display().to_string().replace('\'', "'\\''"))
 }
 
+/// The macOS install script: stage the new bundle beside the
+/// old one, swap, and *restore the old bundle if the swap
+/// fails*. The previous &&-chain moved the running app to
+/// `.old`, and when moving the new bundle in then failed, the
+/// chain just stopped — `.old` was never moved back and `open`
+/// targeted a path that no longer existed, leaving no app.
+/// Extracted so the rollback shape is unit-tested (the script
+/// itself only runs on macOS).
+#[cfg(any(target_os = "macos", test))]
+fn macos_update_script(package: &std::path::Path) -> String {
+    format!(
+        "M=$(mktemp -d); \
+         hdiutil attach -nobrowse -mountpoint \"$M\" {} >/dev/null || exit 1; \
+         APP=$(ls -d \"$M\"/*.app | head -1); \
+         if [ -z \"$APP\" ]; then hdiutil detach \"$M\" >/dev/null; exit 1; fi; \
+         DEST=/Applications; [ -w \"$DEST\" ] || DEST=\"$HOME/Applications\"; \
+         mkdir -p \"$DEST\"; NAME=$(basename \"$APP\"); \
+         rm -rf \"$DEST/.$NAME.new\"; \
+         if cp -R \"$APP\" \"$DEST/.$NAME.new\"; then \
+           rm -rf \"$DEST/$NAME.old\"; \
+           if [ ! -e \"$DEST/$NAME\" ] || mv \"$DEST/$NAME\" \"$DEST/$NAME.old\"; then \
+             if mv \"$DEST/.$NAME.new\" \"$DEST/$NAME\"; then \
+               rm -rf \"$DEST/$NAME.old\"; \
+             else \
+               rm -rf \"$DEST/.$NAME.new\"; \
+               if [ -e \"$DEST/$NAME.old\" ]; then mv \"$DEST/$NAME.old\" \"$DEST/$NAME\"; fi; \
+             fi; \
+           else \
+             rm -rf \"$DEST/.$NAME.new\"; \
+           fi; \
+         fi; \
+         hdiutil detach \"$M\" >/dev/null; \
+         sleep 2; \
+         if [ -e \"$DEST/$NAME\" ]; then open \"$DEST/$NAME\"; fi",
+        sh_quote(package)
+    )
+}
+
 /// Relaunch after a short delay. The caller exits right after
 /// launch_installer returns; spawning the new copy immediately
 /// raced that exit — the single-instance plugin focused the old
@@ -374,15 +412,7 @@ pub fn launch_installer(package: &std::path::Path) -> Result<(), String> {
     }
     #[cfg(target_os = "macos")]
     {
-        let script = format!(
-            "M=$(mktemp -d); hdiutil attach -nobrowse -mountpoint \"$M\" {} >/dev/null && \
-             APP=$(ls -d \"$M\"/*.app | head -1) && [ -n \"$APP\" ] && \
-             DEST=/Applications; [ -w \"$DEST\" ] || DEST=\"$HOME/Applications\"; \
-             mkdir -p \"$DEST\"; rm -rf \"$DEST/$(basename \"$APP\")\"; \
-             cp -R \"$APP\" \"$DEST/\"; hdiutil detach \"$M\" >/dev/null; \
-             sleep 2; open \"$DEST/$(basename \"$APP\")\"",
-            sh_quote(package)
-        );
+        let script = macos_update_script(package);
         std::process::Command::new("sh")
             .args(["-c", &script])
             .spawn()
@@ -507,6 +537,86 @@ mod tests {
         );
         let mac = std::path::Path::new("/tmp/O'Brien/Muse Deck.dmg");
         assert_eq!(sh_quote(mac), "'/tmp/O'\\''Brien/Muse Deck.dmg'");
+    }
+
+    #[test]
+    fn macos_update_script_restores_old_app_on_swap_failure() {
+        let script = macos_update_script(std::path::Path::new("/tmp/Muse Deck.dmg"));
+        // Rollback: a failed move-in restores the .old bundle.
+        assert!(
+            script.contains("mv \"$DEST/$NAME.old\" \"$DEST/$NAME\""),
+            "{script}"
+        );
+        // The staged copy is cleaned up on failure, the old app
+        // is only deleted after the new one is in place, and
+        // `open` only runs when an app actually exists there.
+        assert!(script.contains("rm -rf \"$DEST/.$NAME.new\""));
+        let swap = script.find("mv \"$DEST/.$NAME.new\"").unwrap();
+        let drop_old = script.rfind("rm -rf \"$DEST/$NAME.old\"").unwrap();
+        assert!(swap < drop_old, "{script}");
+        assert!(script.contains("if [ -e \"$DEST/$NAME\" ]; then open"));
+        // Package path stays sh-quoted.
+        assert!(script.contains("'/tmp/Muse Deck.dmg'"), "{script}");
+    }
+
+    /// Run the macOS script for real (Linux only: /Applications
+    /// is absent there, so DEST falls back to $HOME/Applications)
+    /// with hdiutil/open/sleep stubbed and the swap move forced
+    /// to fail: the old bundle must be restored, not stranded as
+    /// `.old` with nothing at the app path.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn macos_update_script_rollback_runs() {
+        use std::os::unix::fs::PermissionsExt;
+        let root =
+            std::env::temp_dir().join(format!("muse-deck-mac-update-{}", uuid::Uuid::new_v4()));
+        let home = root.join("home");
+        let bin = root.join("bin");
+        let dest = home.join("Applications");
+        let app = dest.join("Muse Deck.app");
+        std::fs::create_dir_all(&app).unwrap();
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(app.join("version"), "old").unwrap();
+        let stub = |name: &str, body: &str| {
+            let path = bin.join(name);
+            std::fs::write(&path, body).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        stub(
+            "hdiutil",
+            "#!/bin/sh\nif [ \"$1\" = attach ]; then\n  while [ $# -gt 0 ]; do if [ \"$1\" = -mountpoint ]; then M=\"$2\"; fi; shift; done\n  mkdir -p \"$M/Muse Deck.app\"\n  printf new > \"$M/Muse Deck.app/version\"\nfi\nexit 0\n",
+        );
+        stub("open", "#!/bin/sh\nprintf '%s' \"$1\" > \"$HOME/opened\"\n");
+        stub("sleep", "#!/bin/sh\nexit 0\n");
+        // Fail only the staged-bundle move-in when asked.
+        stub(
+            "mv",
+            "#!/bin/sh\ncase \"$1\" in *.new) if [ -n \"$FAIL_SWAP\" ]; then exit 1; fi;; esac\nexec /bin/mv \"$@\"\n",
+        );
+        let script = macos_update_script(std::path::Path::new("/tmp/Muse Deck.dmg"));
+        let run = |fail_swap: bool| {
+            std::process::Command::new("sh")
+                .args(["-c", &script])
+                .env("HOME", &home)
+                .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+                .env("FAIL_SWAP", if fail_swap { "1" } else { "" })
+                .status()
+                .unwrap()
+        };
+        // Swap fails: old app restored in place, no .old/.new left.
+        assert!(run(true).success());
+        assert_eq!(
+            std::fs::read_to_string(app.join("version")).unwrap(),
+            "old",
+            "failed swap must restore the old bundle"
+        );
+        assert!(!dest.join("Muse Deck.app.old").exists());
+        assert!(!dest.join(".Muse Deck.app.new").exists());
+        // Swap succeeds: new app in place, old copy gone.
+        assert!(run(false).success());
+        assert_eq!(std::fs::read_to_string(app.join("version")).unwrap(), "new");
+        assert!(!dest.join("Muse Deck.app.old").exists());
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

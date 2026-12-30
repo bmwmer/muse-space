@@ -81,6 +81,59 @@ class RoomchatTest {
     }
 
     @Test
+    fun `loose invite links are rejected`() {
+        val good = "musedeck://room?room=r1&name=Sari&token=rc_1" +
+            "&url=https%3A%2F%2Fabcd.supabase.co&anon=sb_publishable_x"
+        assertEquals("r1", parseInviteLink(good)?.room)
+        // Wrong host, fragment, duplicate/unknown params, bad
+        // shapes, secret key as anon, unusable server url.
+        assertNull(parseInviteLink(
+            good.replace("musedeck://room", "musedeck://evil")))
+        assertNull(parseInviteLink("$good#frag"))
+        assertNull(parseInviteLink("$good&room=other"))
+        assertNull(parseInviteLink("$good&admin=1"))
+        assertNull(parseInviteLink(
+            good.replace("room=r1", "room=R1!")))
+        assertNull(parseInviteLink(
+            good.replace("anon=sb_publishable_x",
+                "anon=sb_secret_x")))
+        assertNull(parseInviteLink(
+            good.replace("https%3A%2F%2Fabcd.supabase.co",
+                "http%3A%2F%2F203.0.113.9")))
+        assertNull(parseInviteLink(
+            "room=r1&token=rc_1"))
+    }
+
+    @Test
+    fun `invite scheme and host case-insensitive, host exact`() {
+        // URL schemes/hostnames are case-insensitive; the JS
+        // parsers accept these, Android used to reject them.
+        val upper = "MUSEDECK://ROOM?room=r1&name=Sari" +
+            "&token=tok1" +
+            "&url=https%3A%2F%2Frooms.example.org%3A8443" +
+            "&anon=sb_publishable_x"
+        assertEquals("r1", parseInviteLink(upper)?.room)
+        assertEquals(
+            "https://rooms.example.org:8443",
+            parseInviteLink(upper)?.url
+        )
+        assertEquals(
+            "r1",
+            parseInviteLink(
+                "nih MUSEDECK://ROOM?room=r1&token=tok1 ya"
+            )?.room
+        )
+        // A different host is still refused, any casing.
+        assertNull(parseInviteLink(
+            upper.replace("MUSEDECK://ROOM", "MUSEDECK://ROOMX")))
+        assertNull(parseInviteLink(
+            upper.replace("MUSEDECK://ROOM", "musedeck://room:9")))
+        assertNull(parseInviteLink(
+            upper.replace(
+                "MUSEDECK://ROOM", "musedeck://room@evil.example")))
+    }
+
+    @Test
     fun `member names are free but cleaned to server rules`() {
         assertEquals("Budi-Santoso", normalizeMemberName("Budi Santoso"))
         assertEquals("sari_2", normalizeMemberName("  sari_2  "))
@@ -128,6 +181,14 @@ class RoomchatTest {
         )
         assertNull(normalizeSupabaseUrl("http://abcd.supabase.co"))
         assertNull(normalizeSupabaseUrl("bukan url"))
+        // Self-hosted Supabase https is accepted (desktop twin
+        // now agrees); http non-loopback stays refused.
+        assertEquals(
+            "https://rooms.example.org:8443",
+            normalizeSupabaseUrl("https://rooms.example.org:8443")
+        )
+        assertNull(
+            normalizeSupabaseUrl("http://rooms.example.org"))
     }
 
     @Test

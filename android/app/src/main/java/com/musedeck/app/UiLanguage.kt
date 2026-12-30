@@ -35,329 +35,31 @@ fun defaultUiLanguage(systemLanguage: String?): UiLanguage {
 fun resolveUiLanguage(stored: String?, systemLanguage: String?): UiLanguage =
     parseUiLanguage(stored) ?: defaultUiLanguage(systemLanguage)
 
-/** Tahap onboarding yang harus tampil saat aplikasi dibuka. */
+/** Tahap onboarding yang harus tampil saat aplikasi dibuka.
+ *  Fork membuang tour: pengguna baru hanya memilih bahasa sekali. */
 enum class OnboardingStage {
     /** Pengguna baru: layar pilih bahasa besar dulu. */
     LANGUAGE_PICKER,
 
-    /** Bahasa sudah dipilih, tour belum selesai/dilewati. */
-    TOUR,
-
-    /** Tidak ada onboarding (selesai, atau pengguna lama hasil update). */
+    /** Tidak ada onboarding (bahasa sudah dipilih, atau pengguna lama). */
     NONE
 }
 
 /**
  * Aturan onboarding:
- * - Tour sudah selesai/dilewati -> tidak tampil lagi.
  * - Pengguna lama (sudah punya data sebelum fitur ini) yang belum
  *   pernah memilih bahasa -> TIDAK dipaksa onboarding saat update.
- * - Pengguna baru -> pilih bahasa dulu, lalu tour.
- * - Bahasa sudah dipilih tapi tour belum selesai (mis. aplikasi
- *   ditutup di tengah tour) -> tour dilanjutkan, bukan picker lagi.
+ * - Pengguna baru yang belum memilih bahasa -> layar pilih bahasa.
+ * - Selain itu langsung ke UI utama (tanpa tour).
  */
 fun onboardingStage(
     hasExistingData: Boolean,
-    languageChosen: Boolean,
-    tourDone: Boolean
+    languageChosen: Boolean
 ): OnboardingStage = when {
-    tourDone -> OnboardingStage.NONE
     !languageChosen && hasExistingData -> OnboardingStage.NONE
     !languageChosen -> OnboardingStage.LANGUAGE_PICKER
-    else -> OnboardingStage.TOUR
+    else -> OnboardingStage.NONE
 }
-
-/** Jumlah langkah tour onboarding (termasuk Project, room/
- *  Supabase, sisa token, dan keep-alive latar). */
-const val TOUR_STEP_COUNT = 12
-
-/** Jumlah langkah tour "Yang baru". */
-const val WHATS_NEW_STEP_COUNT = 12
-
-/**
- * Elemen nyata yang ditunjuk tiap langkah tour. Pemetaan
- * langkah -> target tinggal di sini (murni, teruji) supaya
- * sorotan tidak pernah menunjuk layar yang salah dari teksnya
- * (dulu langkah auto-approve menyorot Privasi).
- */
-enum class TourTarget {
-    CHAT_ROUTE, CHAT_NO_VPN, ACCOUNTS_LIST, ADD_ACCOUNT,
-    DECISION_CHIPS, PROJECTS, ROOM, SETTINGS, PRIVACY_VPN,
-    PRIVACY_ROUTE, SETTINGS_KEEPALIVE
-}
-
-/** Target sorotan tour pertama per langkah (0-based). */
-fun firstRunTourTarget(step: Int): TourTarget = when (
-    step.coerceIn(0, TOUR_STEP_COUNT - 1)
-) {
-    0 -> TourTarget.CHAT_ROUTE
-    1 -> TourTarget.ACCOUNTS_LIST
-    2 -> TourTarget.ADD_ACCOUNT
-    3 -> TourTarget.DECISION_CHIPS
-    4 -> TourTarget.PROJECTS
-    // Room & broadcast: tab Room sendiri di nav bawah.
-    5 -> TourTarget.ROOM
-    // Sisa token: info akun ada di daftar Akun.
-    6 -> TourTarget.ACCOUNTS_LIST
-    7 -> TourTarget.PRIVACY_VPN
-    // Panggilan suara: kartu rute di tab Privasi.
-    8 -> TourTarget.PRIVACY_ROUTE
-    // Keep-alive: switch-nya sendiri di Setelan, bukan
-    // seluruh halaman Setelan.
-    9 -> TourTarget.SETTINGS_KEEPALIVE
-    // Ekspor/impor file sesi: menu akun di daftar Akun.
-    10 -> TourTarget.ACCOUNTS_LIST
-    else -> TourTarget.SETTINGS
-}
-
-/** Target sorotan tour "Yang baru" per langkah (0-based). */
-fun whatsNewTourTarget(step: Int): TourTarget = when (
-    step.coerceIn(0, WHATS_NEW_STEP_COUNT - 1)
-) {
-    0 -> TourTarget.CHAT_ROUTE
-    // Mode tanpa VPN/proxy: tombol menu ⋮ di header Chat
-    // (kartu kembarnya ada di Privasi & Akun).
-    1 -> TourTarget.CHAT_NO_VPN
-    2 -> TourTarget.PROJECTS
-    3 -> TourTarget.DECISION_CHIPS
-    // Auto-approve diatur dari menu akun di daftar Akun.
-    4 -> TourTarget.ACCOUNTS_LIST
-    // Room & broadcast: tab Room sendiri di nav bawah.
-    5 -> TourTarget.ROOM
-    // Sisa token: info akun ada di daftar Akun.
-    6 -> TourTarget.ACCOUNTS_LIST
-    7 -> TourTarget.PRIVACY_ROUTE
-    // Panggilan suara: kartu rute di tab Privasi.
-    8 -> TourTarget.PRIVACY_ROUTE
-    9 -> TourTarget.ACCOUNTS_LIST
-    // Keep-alive: switch-nya sendiri di Setelan, bukan
-    // seluruh halaman Setelan.
-    10 -> TourTarget.SETTINGS_KEEPALIVE
-    // Ekspor/impor file sesi: menu akun di daftar Akun.
-    else -> TourTarget.ACCOUNTS_LIST
-}
-
-/** Sisi layar tempat kartu tour ditaruh. */
-enum class TourCardPlacement { TOP, BOTTOM, LEFT, RIGHT }
-
-/**
- * Kartu tour tidak boleh menutupi target yang ditunjuknya:
- * kartu ditaruh di bawah hanya bila seluruh kartu muat di
- * bawah target, di atas hanya bila muat di atas target; bila
- * dua-duanya tidak muat (target setinggi halaman), sisi dengan
- * ruang lebih besar yang dipilih supaya bagian target yang
- * terlihat paling banyak. [cardHeight] termasuk margin kartu.
- */
-fun tourCardPlacement(
-    targetTop: Int,
-    targetBottom: Int,
-    overlayHeight: Int,
-    cardHeight: Int
-): TourCardPlacement {
-    if (overlayHeight <= 0 || cardHeight <= 0) {
-        return TourCardPlacement.BOTTOM
-    }
-    val spaceAbove = targetTop.coerceAtLeast(0)
-    val spaceBelow = (overlayHeight - targetBottom).coerceAtLeast(0)
-    val fitsBelow = spaceBelow >= cardHeight
-    val fitsAbove = spaceAbove >= cardHeight
-    return when {
-        fitsBelow && !fitsAbove -> TourCardPlacement.BOTTOM
-        fitsAbove && !fitsBelow -> TourCardPlacement.TOP
-        fitsBelow && fitsAbove ->
-            // Dua-duanya muat: kartu di sisi yang lebih lapang
-            // menjauh dari target (target di paruh atas -> kartu
-            // di bawah, dan sebaliknya).
-            if (spaceBelow >= spaceAbove) {
-                TourCardPlacement.BOTTOM
-            } else {
-                TourCardPlacement.TOP
-            }
-        else ->
-            if (spaceAbove > spaceBelow) {
-                TourCardPlacement.TOP
-            } else {
-                TourCardPlacement.BOTTOM
-            }
-    }
-}
-
-/** Hasil tata letak kartu tour untuk satu langkah. */
-data class TourCardLayout(
-    val placement: TourCardPlacement,
-    /** Lebar kartu (px), tidak pernah selebar penuh overlay. */
-    val cardWidth: Int,
-    /**
-     * Tinggi kartu maksimum (px). Atas/bawah: 45% tinggi
-     * overlay; kiri/kanan (landscape): hampir setinggi
-     * overlay. Isi di dalam kartu yang di-scroll, tombol
-     * selalu terlihat.
-     */
-    val maxCardHeight: Int
-)
-
-/**
- * Tata letak kartu tour:
- * - Landscape (overlay lebih lebar dari tinggi): kartu panel
- *   samping selebar maks 45% overlay (dijepit min/max),
- *   ditaruh kiri/kanan — sisi yang muat / lebih lapang, dan
- *   untuk target selebar halaman di sisi berlawanan pusat
- *   target supaya bagian target yang terlihat (awal bacaan)
- *   tidak tertutup.
- * - Portrait/sempit: kartu atas/bawah selebar overlay minus
- *   margin (dijepit lebar maks), tinggi maks 45% overlay,
- *   sisi dipilih [tourCardPlacement]; target setinggi
- *   halaman -> kartu di bawah, bagian atas target yang
- *   terlihat tetap bebas.
- * Semua ukuran px; pemanggil memberi margin/min/max dari dp.
- */
-fun tourCardLayout(
-    overlayWidth: Int,
-    overlayHeight: Int,
-    targetLeft: Int,
-    targetTop: Int,
-    targetRight: Int,
-    targetBottom: Int,
-    cardHeight: Int,
-    marginPx: Int,
-    minCardWidthPx: Int,
-    maxCardWidthPx: Int
-): TourCardLayout {
-    val safeMargin = marginPx.coerceAtLeast(0)
-    val availableWidth = (overlayWidth - 2 * safeMargin)
-        .coerceAtLeast(0)
-    if (overlayWidth > overlayHeight && overlayHeight > 0) {
-        val cardWidth = minOf(
-            availableWidth,
-            maxOf(
-                minCardWidthPx,
-                overlayWidth * 45 / 100
-            ).coerceAtMost(maxCardWidthPx)
-        ).coerceAtLeast(0)
-        val occupied = cardWidth + 2 * safeMargin
-        val spaceLeft = targetLeft.coerceAtLeast(0)
-        val spaceRight = (overlayWidth - targetRight)
-            .coerceAtLeast(0)
-        val fullWidthTarget =
-            targetRight - targetLeft >= overlayWidth * 4 / 5
-        val placement = when {
-            fullWidthTarget -> {
-                // Kartu di sisi berlawanan pusat target;
-                // target selebar halaman -> kanan, awal
-                // bacaan di kiri tetap terlihat.
-                val center = (targetLeft + targetRight) / 2
-                if (center > overlayWidth / 2) {
-                    TourCardPlacement.LEFT
-                } else {
-                    TourCardPlacement.RIGHT
-                }
-            }
-            spaceLeft >= occupied && spaceRight < occupied ->
-                TourCardPlacement.LEFT
-            spaceRight >= occupied && spaceLeft < occupied ->
-                TourCardPlacement.RIGHT
-            spaceLeft > spaceRight -> TourCardPlacement.LEFT
-            else -> TourCardPlacement.RIGHT
-        }
-        return TourCardLayout(
-            placement = placement,
-            cardWidth = cardWidth,
-            maxCardHeight = (overlayHeight - 2 * safeMargin)
-                .coerceAtLeast(0)
-        )
-    }
-    val cardWidth = minOf(availableWidth, maxCardWidthPx)
-        .coerceAtLeast(0)
-    val maxCardHeight = if (overlayHeight > 0) {
-        overlayHeight * 45 / 100
-    } else {
-        0
-    }
-    val fullPageTarget = overlayHeight > 0 &&
-        targetBottom - targetTop >= overlayHeight * 4 / 5
-    val placement = if (fullPageTarget) {
-        // Bagian atas halaman yang terlihat bebas; kartu di
-        // bawah menutup hanya bagian bawahnya.
-        TourCardPlacement.BOTTOM
-    } else {
-        tourCardPlacement(
-            targetTop, targetBottom, overlayHeight,
-            minOf(cardHeight, maxCardHeight) + 2 * safeMargin
-        )
-    }
-    return TourCardLayout(placement, cardWidth, maxCardHeight)
-}
-
-/**
- * Geseran scroll (px, positif = konten naik) supaya target
- * masuk pita layar yang tidak tertutup kartu tour
- * ([bandTop]..[bandBottom] dalam koordinat overlay). Target
- * lebih tinggi dari pita diratakan ke tepi atas pita.
- */
-fun tourScrollDelta(
-    targetTop: Int,
-    targetBottom: Int,
-    bandTop: Int,
-    bandBottom: Int
-): Int = when {
-    bandBottom <= bandTop -> 0
-    targetBottom - targetTop >= bandBottom - bandTop ->
-        targetTop - bandTop
-    targetTop < bandTop -> targetTop - bandTop
-    targetBottom > bandBottom -> targetBottom - bandBottom
-    else -> 0
-}
-
-/**
- * Topik tour yang bisa diulang sendiri dari Setelan (paritas
- * desktop: Room/Project/Token adalah irisan tour yang sama,
- * bukan tour tambahan).
- */
-enum class TourTopic { ROOM, PROJECT, TOKEN }
-
-/**
- * Indeks langkah tour pertama (0-based) untuk satu topik.
- * Di Android tiap topik tepat satu langkah existing — Project
- * langkah 5, Room langkah 6, sisa token langkah 7 — jadi
- * replay per topik mengiris langkah itu saja. Indeks ASLI
- * dipertahankan (bukan direnumber dari 0) supaya sorotan
- * [firstRunTourTarget] tetap menunjuk layar yang disebut
- * teks langkahnya.
- */
-fun tourTopicStepIndices(topic: TourTopic): List<Int> = when (topic) {
-    TourTopic.PROJECT -> listOf(4)
-    TourTopic.ROOM -> listOf(5)
-    TourTopic.TOKEN -> listOf(6)
-}
-
-/** Versi tour "Yang baru" Android saat ini.
- *  Naik ke 0.5.4: langkah ekspor/impor file sesi baru —
- *  pengguna lama (termasuk yang sudah melihat 0.5.3)
- *  melihatnya sekali lagi. */
-const val WHATS_NEW_VERSION = "0.5.4"
-
-/**
- * Tour "Yang baru" sekali tampil untuk pengguna lama hasil
- * update: bukan onboarding paksa (bisa dilewati, tidak pernah
- * tampil lagi sesudah dilihat/dilewati). Pengguna baru tidak
- * melihatnya — mereka dapat tour pertama yang sudah memuat
- * fitur yang sama. Versi tersimpan yang lebih baru/sama =
- * sudah dilihat.
- */
-fun shouldShowWhatsNew(
-    hasExistingData: Boolean,
-    onboardingPending: Boolean,
-    seenVersion: String?,
-    currentVersion: String = WHATS_NEW_VERSION
-): Boolean {
-    if (!hasExistingData || onboardingPending) return false
-    if (seenVersion.isNullOrBlank()) return true
-    return compareVersions(seenVersion, currentVersion) < 0
-}
-
-/** Pindah langkah tour dengan jepit di ujung (tidak pernah keluar rentang). */
-fun tourStepAfter(current: Int, delta: Int, total: Int = TOUR_STEP_COUNT): Int =
-    (current + delta).coerceIn(0, (total - 1).coerceAtLeast(0))
 
 /**
  * Pesan error yang aman ditampilkan, dalam bahasa UI.
@@ -530,6 +232,13 @@ private val CLEANED_MESSAGES: List<Triple<Regex, String, String>> = listOf(
             "apakah VPN aplikasi lain sedang aktif.",
         "The tunnel failed to start. Try again, or check " +
             "whether another VPN app is currently active."
+    ),
+    Triple(
+        Regex("""^truncated$"""),
+        "Unduhan terputus di tengah jalan (file tidak utuh), " +
+            "jadi tidak disimpan.",
+        "The download was cut off midway (incomplete file), " +
+            "so it was not saved."
     )
 )
 
@@ -568,6 +277,15 @@ private val ERROR_TRANSLATIONS: List<Pair<Regex, String>> = listOf(
         "[Peer] has no $1.",
     Regex("""^\[Peer\] tidak punya Endpoint \(alamat server VPN\)\.$""") to
         "[Peer] has no Endpoint (VPN server address).",
+    Regex("""^Itu config OpenVPN \(\.ovpn\), bukan WireGuard\..*$""") to
+        "That is an OpenVPN config (.ovpn), not WireGuard. Muse Deck only " +
+        "supports WireGuard: generate/download a WireGuard .conf from your " +
+        "provider (Surfshark: Manual setup > WireGuard > generate a key pair " +
+        "first), then import that file.",
+    Regex("""^PrivateKey masih placeholder, bukan kunci asli\..*$""") to
+        "PrivateKey is a placeholder, not a real key. Generate a key pair in " +
+        "your provider's WireGuard setup first (Surfshark: Manual setup > " +
+        "WireGuard), then download and import the .conf again.",
     Regex("""^PrivateKey tidak valid \(harus base64 44 karakter, 32 byte\)\. Pastikan file \.conf utuh dari Config Generator\.$""") to
         "PrivateKey is invalid (must be 44-character base64, 32 bytes). " +
         "Make sure the .conf file from the Config Generator is complete.",

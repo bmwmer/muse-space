@@ -1,9 +1,9 @@
 package com.musedeck.app
 
 /**
- * Pure logic for the "no VPN/proxy mode" toggles (compact row
- * on the main Chat tab + card on the Accounts screen, one
- * shared flow), mirroring the desktop semantics:
+ * Pure logic for the "no VPN/proxy mode" toggles (Privacy
+ * tab card + route-indicator dialog on Chat, one shared
+ * flow), mirroring the desktop semantics:
  *
  * - Toggle ON means go direct: Muse stays usable on the plain
  *   connection, the real IP is visible, and there is no

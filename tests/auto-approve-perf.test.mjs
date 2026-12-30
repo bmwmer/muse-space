@@ -93,6 +93,10 @@ class El {
         if (selector.includes("button") && child.tagName === "BUTTON") {
           out.push(child);
         }
+        if (selector.includes("hatch-inline-approval-card") &&
+            child.matches(selector)) {
+          out.push(child);
+        }
         walk(child);
       }
     };
@@ -278,7 +282,9 @@ function runFinder(body) {
       readyState: "complete",
       hidden: false,
       querySelectorAll: (sel) => {
-        findCount++;
+        // Only the full button walk counts as a full scan;
+        // the marked-signature probe queries marked roots.
+        if (sel.includes("button")) findCount++;
         return body.querySelectorAll(sel);
       },
     },
@@ -324,11 +330,16 @@ function runFinder(body) {
   now += 5000; // 6.5s since full scan
   sandbox.__scan(false);
   assert.equal(findCount, 2, "stale timer re-checks at 6s+");
-  // Mutation re-arms immediately.
+  // Mutation re-arms, but full scans cap at one per 3s
+  // while streaming (low-end phones): 1.5s after the last
+  // full scan is still capped, 3s+ scans.
   mutationCb();
   now += 1500;
   sandbox.__scan(false);
-  assert.equal(findCount, 3, "mutation re-arms scan");
+  assert.equal(findCount, 2, "streaming cap holds at 1.5s");
+  now += 1500;
+  sandbox.__scan(false);
+  assert.equal(findCount, 3, "mutation scan runs at 3s cap");
   // Hidden: throttled to 4s even when dirty.
   sandbox.document.hidden = true;
   mutationCb();
@@ -342,6 +353,10 @@ function runFinder(body) {
   sandbox.__scan(true);
   assert.equal(findCount, 5, "forced scan bypasses gates");
   // Scheduling coalesces; a later force upgrades the queue.
+  // (Visible page: a hidden page scans synchronously instead
+  // of queueing an idle callback that may never fire -- see
+  // tests/auto-approve-sweep-aa.test.mjs.)
+  sandbox.document.hidden = false;
   sandbox.__schedule(false);
   sandbox.__schedule(false);
   sandbox.__schedule(true);
@@ -349,6 +364,83 @@ function runFinder(body) {
   assert.equal(runIdle(), 1);
   assert.equal(findCount, 6, "upgraded forced scan ran");
   ok("scan scheduling: hidden/static/mutation/force/coalesce");
+}
+
+// 5b. Streaming cap must not delay a NEW marked approval card:
+// a card appearing 1.5s after the last full scan scans at that
+// tick (cheap marked-signature bypass), while streaming text
+// with no marked change stays capped. Unmarked cards keep the
+// cap (honest bound: next tick after 3s, + idle timeout).
+{
+  const chunk = rust
+    .split("  var lastSentAt = {{}};")[1]
+    .split("  window.__museDeckAutoApproveScan = function")[0]
+    .replaceAll("{{", "\u0001").replaceAll("}}", "\u0002")
+    .replaceAll("\u0001", "{").replaceAll("\u0002", "}");
+  const body = new El("body");
+  const log = body.add(new El("div", "", { role: "log" }));
+  log.add(new El("div", "streaming reply tokens"));
+  let now = 2_000_000;
+  let findCount = 0;
+  const sent = [];
+  let mutationCb = null;
+  const sandbox = {
+    document: {
+      body,
+      documentElement: body,
+      readyState: "complete",
+      hidden: false,
+      querySelectorAll: (sel) => {
+        if (sel.includes("button")) findCount++;
+        return body.querySelectorAll(sel);
+      },
+    },
+    location: { pathname: "/chat/abc" },
+    getComputedStyle: () => ({ display: "block", visibility: "visible", opacity: "1" }),
+    setTimeout: (fn) => { fn(); return 0; },
+    requestIdleCallback: (fn) => { fn(); return 1; },
+    MutationObserver: class {
+      constructor(cb) { mutationCb = cb; }
+      observe() {}
+    },
+    Date: { now: () => now },
+    console,
+  };
+  sandbox.window = sandbox;
+  sandbox.sent = sent;
+  sandbox.__museDeckAutoApproveClicked = {};
+  C = { innerText: 0, rects: 0, bcr: 0, qsa: 0, qsaNodes: 0, gcs: 0 };
+  vm.createContext(sandbox);
+  vm.runInContext(
+    `${core}\nfunction enabled() { return true; }\n` +
+      `function send(kind, payload) { sent.push([kind, payload]); }\n` +
+      `var lastSentAt = {};\n${chunk}\n` +
+      `this.__scan = scan;`,
+    sandbox,
+  );
+  sandbox.__scan(false);
+  assert.equal(findCount, 1, "first scan walks");
+  // Streaming text only: capped at 1.5s.
+  mutationCb();
+  now += 1500;
+  sandbox.__scan(false);
+  assert.equal(findCount, 1, "streaming text stays capped");
+  // A marked approval card appears: bypass at the same tick
+  // cadence, card reported without waiting out the 3s cap.
+  log.add(card("Send email via Gmail?", [btn("Send"), btn("Don't send")], marked));
+  mutationCb();
+  now += 100;
+  sandbox.__scan(false);
+  assert.equal(findCount, 2, "new marked card bypasses cap");
+  assert.equal(sent.filter(([k]) => k === "card").length, 1,
+    "marked card reported promptly");
+  // Same card, more streaming text: capped again (no change
+  // in the marked signature).
+  mutationCb();
+  now += 1500;
+  sandbox.__scan(false);
+  assert.equal(findCount, 2, "unchanged marked card stays capped");
+  ok("marked card bypasses streaming cap; streaming text capped");
 }
 
 // 6. Native side: emit + save coalescing on the switch path,

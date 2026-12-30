@@ -23,8 +23,6 @@ jobs:
         run: |
           yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-35" "build-tools;35.0.0"
-      - name: Fetch Android VPN deps (AAR + libxray, not in git)
-        run: bash ../scripts/fetch-android-vpn-deps.sh
       - name: Unit tests
         run: ./gradlew testDebugUnitTest --stacktrace
       - name: Lint

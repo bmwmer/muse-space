@@ -65,6 +65,8 @@ const samples = [
   "The IPv6 address in Endpoint is not valid.",
   "[Peer] has no AllowedIPs.",
   "PersistentKeepalive must be a number between 0 and 65535.",
+  "That is an OpenVPN config (.ovpn), not WireGuard. Muse Deck only supports WireGuard: generate/download a WireGuard .conf from your provider (Surfshark: Manual setup > WireGuard > generate a key pair first), then import that file.",
+  "PrivateKey is a placeholder, not a real key. Generate a key pair in your provider's WireGuard setup first (Surfshark: Manual setup > WireGuard), then download and import the .conf again.",
   "That file is too large to be a WireGuard .conf (limit 256 KB). Pick the config file your provider gave you.",
 ];
 

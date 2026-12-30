@@ -39,8 +39,6 @@ jobs:
       # Gate kualitas: unit test + lint release harus bersih sebelum
       # emulator jalan. Warning lint tidak diabaikan diam-diam:
       # lintRelease gagal pada error, laporan warning di-upload.
-      - name: Fetch Android VPN deps (AAR + libxray, not in git)
-        run: bash scripts/fetch-android-vpn-deps.sh
       - name: Unit tests + lint (gate)
         working-directory: android
         run: ./gradlew testDebugUnitTest lintRelease --stacktrace

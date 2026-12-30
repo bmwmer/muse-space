@@ -860,16 +860,18 @@ assert.doesNotMatch(i18n, /WebRTC stays blocked/);
 assert.doesNotMatch(mainKt, /WebRTC stays blocked|WebRTC tetap diblokir/);
 ok("copy: voice call TCP-only EN/ID, tour + announcement both platforms");
 
-// README attributes released work honestly: v0.5.4 is the
-// headline (voice calls included), and auto-approve ALL stays
-// credited to v0.5.3, not re-announced as new. The residual
+// README attributes released work honestly: v0.5.5 is the
+// headline (one-tap/fullscreen/perf), voice calls stay
+// credited to v0.5.4, and auto-approve ALL stays credited
+// to v0.5.3, not re-announced as new. The residual
 // embedded-frame limit is stated honestly.
-assert.match(readme, /New in \*\*v0\.5\.4\*\*:/);
-assert.match(readme, /voice\ncalls work/);
+assert.match(readme, /New in \*\*v0\.5\.5\*\*:/);
+assert.match(readme, /Since v0\.5\.4: downloads fixed/);
+assert.match(readme, /voice calls work on\nAndroid and desktop/);
 assert.match(readme, /Since v0\.5\.3:\nauto-approve approves \*\*ALL\*\*/);
-assert.doesNotMatch(readme, /New in \*\*v0\.5\.4\*\*: auto-approve approves/);
+assert.doesNotMatch(readme, /New in \*\*v0\.5\.5\*\*: auto-approve approves/);
 assert.match(readme, /embedded frame on macOS\/Linux/);
 assert.match(i18n, /embedded frame on macOS\/Linux/);
-ok("README v0.5.4 attribution honest; residual frame limit in copy");
+ok("README v0.5.5 attribution honest; residual frame limit in copy");
 
 console.log(`\nALL ${passed} CHECKS PASSED`);

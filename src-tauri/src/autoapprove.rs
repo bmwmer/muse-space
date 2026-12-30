@@ -1319,44 +1319,83 @@ const PAGE_CORE: &str = r#"
     if (!el.getClientRects || !el.getClientRects().length) return false;
     var rect = el.getBoundingClientRect();
     if (rect.width < 8 || rect.height < 8) return false;
-    // Must intersect the viewport: an off-screen card (below
-    // the fold, scrolled away, parked off-canvas) is not a
-    // card the user is being shown.
-    var viewW = (typeof window !== 'undefined' && window.innerWidth) ||
-      document.documentElement.clientWidth || 0;
-    var viewH = (typeof window !== 'undefined' && window.innerHeight) ||
-      document.documentElement.clientHeight || 0;
-    if (viewW > 0 && viewH > 0 &&
-        (rect.right <= 0 || rect.bottom <= 0 ||
-         rect.left >= viewW || rect.top >= viewH)) return false;
+    // No viewport-intersection gate: scroll position is not
+    // consent state. A card below the fold, scrolled past, or
+    // in a background account page is still the live approval
+    // the user turned auto-approve on for -- requiring it on
+    // screen stalled standby agents until someone scrolled to
+    // the card. The fake-card guards are the marker, the
+    // Allow+Deny pair, and the prose context, not the fold.
+    // The button's own computed style already resolves
+    // visibility/pointer-events overrides, so an ancestor
+    // with pointer-events none or visibility hidden must not
+    // veto a button that re-enables itself.
     var style = styleOf(el);
     if (style.display === 'none' || style.visibility === 'hidden' ||
         Number(style.opacity) === 0 ||
         style.pointerEvents === 'none') return false;
-    // Ancestors can hide or clip what the element itself
-    // claims: opacity 0, pointer-events none, display none,
-    // or an overflow clip that cuts the button out entirely.
-    var node = el.parentElement;
-    for (var depth = 0; node && depth < 16; depth++) {
-      var ancestor = styleOf(node);
-      if (ancestor.display === 'none' ||
-          ancestor.visibility === 'hidden' ||
-          Number(ancestor.opacity) === 0 ||
-          ancestor.pointerEvents === 'none') return false;
-      if ((ancestor.overflow === 'hidden' ||
-           ancestor.overflowX === 'hidden' ||
-           ancestor.overflowY === 'hidden') &&
-          node.getBoundingClientRect) {
-        var clip = node.getBoundingClientRect();
-        if (rect.right <= clip.left || rect.left >= clip.right ||
-            rect.bottom <= clip.top || rect.top >= clip.bottom) {
-          return false;
-        }
+    // Ancestors can still hide or disable what the element
+    // claims: display none and opacity 0 cannot be overridden
+    // by the child, and neither can aria-hidden or inert --
+    // a card in an aria-hidden collapsed panel or an inert
+    // background (modal open) is not reachable by the user,
+    // so auto-approve must not click it either. A descendant
+    // aria-hidden=false does not re-show the subtree.
+    // Overflow clipping alone is scroll position, not hiding:
+    // a below-fold card in a large or scrollable clip still
+    // clicks. Only a collapsed non-scrollable clip vetoes
+    // (see collapsedClip).
+    var node = el;
+    while (node) {
+      if (node.inert === true) return false;
+      if (node.getAttribute) {
+        var ariaHidden = node.getAttribute('aria-hidden');
+        if (ariaHidden === 'true' || ariaHidden === true) return false;
+        var inertAttr = node.getAttribute('inert');
+        if (inertAttr !== null && inertAttr !== undefined &&
+            inertAttr !== false) return false;
+      }
+      if (node !== el) {
+        var ancestor = styleOf(node);
+        if (ancestor.display === 'none' ||
+            Number(ancestor.opacity) === 0) return false;
+        if (collapsedClip(node, ancestor, rect)) return false;
       }
       if (node === document.body) break;
       node = node.parentElement;
     }
     return true;
+  }
+
+  // A collapsed panel clips with overflow hidden/clip and a
+  // box smaller than the button itself (height 0, max-height
+  // 0, 0fr row): the button cannot fit, let alone be read or
+  // clicked. A scrollable clip (auto/scroll) or a clip box at
+  // least the button's size is a scroller the card sits below
+  // the fold of, which stays clickable per the rule above.
+  function collapsedClip(node, style, rect) {
+    function clips(axis) {
+      var value = style[axis];
+      if (value === undefined || value === '') value = style.overflow;
+      return value === 'hidden' || value === 'clip';
+    }
+    var clipX = clips('overflowX');
+    var clipY = clips('overflowY');
+    if (!clipX && !clipY) return false;
+    if (!node.getBoundingClientRect) return false;
+    var box = node.getBoundingClientRect();
+    if (!box) return false;
+    if (clipY && typeof box.height === 'number' &&
+        box.height < rect.height &&
+        typeof box.top === 'number' && typeof box.bottom === 'number' &&
+        typeof rect.top === 'number' && typeof rect.bottom === 'number' &&
+        (rect.top < box.top || rect.bottom > box.bottom)) return true;
+    if (clipX && typeof box.width === 'number' &&
+        box.width < rect.width &&
+        typeof box.left === 'number' && typeof box.right === 'number' &&
+        typeof rect.left === 'number' && typeof rect.right === 'number' &&
+        (rect.left < box.left || rect.right > box.right)) return true;
+    return false;
   }
 
   // Clicked state with expiry, keyed by full fingerprint
@@ -1580,20 +1619,34 @@ const PAGE_CORE: &str = r#"
       else if (buttons.indexOf(b) >= 0) return;
       buttons.push(b);
     }
+    var markedBtns = (typeof Set === 'function') ? new Set() : null;
     try {
       var roots = allButtons.length > 600
         ? document.querySelectorAll(MARKER) : [];
-      // Newest marked roots first: the cap must not starve a
-      // fresh card behind twenty stale roots in history.
+      // Newest twenty marked roots: the cap must not starve a
+      // fresh card behind stale roots in history. Their
+      // buttons join the scan window wherever they sit.
       for (var r = roots.length - 1, taken = 0;
            r >= 0 && taken < 20; r--, taken++) {
         var rb = buttonsIn(roots[r]);
-        for (var q = 0; q < rb.length; q++) pushBtn(rb[q]);
+        for (var q = 0; q < rb.length; q++) {
+          if (markedBtns) markedBtns.add(rb[q]);
+          else pushBtn(rb[q]);
+        }
       }
     } catch (e) {}
+    // Document order, always: pushCard's cap evicts the
+    // oldest held card, which is only the stale one when
+    // cards are discovered oldest-first. Queueing marked
+    // roots newest-first made the cap evict the freshest
+    // card behind ten stale ones. The walk over allButtons
+    // is a Set lookup per button -- no label/layout reads
+    // outside the window.
     var startAt = Math.max(0, allButtons.length - 600);
-    for (var c = startAt; c < allButtons.length; c++) {
-      pushBtn(allButtons[c]);
+    for (var c = 0; c < allButtons.length; c++) {
+      if (c >= startAt || (markedBtns && markedBtns.has(allButtons[c]))) {
+        pushBtn(allButtons[c]);
+      }
     }
     var capped = seenBtn;
     var doneRoots = (typeof Set === 'function') ? new Set() : null;
@@ -1784,12 +1837,38 @@ pub fn init_script(enabled_seed: bool, allow_loopback: bool) -> String {
   var scanQueued = false;
   var scheduledTimer = null;
   var scheduledForce = false;
+  var scheduledIsIdle = false;
   try {{
     new MutationObserver(function () {{ domDirty = true; }})
       .observe(document.documentElement, {{
         subtree: true, childList: true, characterData: true
       }});
   }} catch (e) {{}}
+
+  // Cheap marked-card signature: only the approval roots
+  // Muse itself marks (newest 20, first 160 chars each), no
+  // button walk, no layout reads. A changed signature means
+  // a real approval card appeared/changed, so the streaming
+  // cap below must not delay it; unchanged streaming text
+  // keeps the cap. Unmarked cards keep the cap too: their
+  // honest worst case is the first tick after 3s plus the
+  // idle-scheduler timeout (<=800ms), not "<1.5s".
+  var lastMarkedSignature = null;
+  function markedSignature() {{
+    try {{
+      var roots = document.querySelectorAll(MARKER);
+      var parts = [String(roots.length)];
+      for (var i = Math.max(0, roots.length - 20);
+           i < roots.length; i++) {{
+        parts.push(
+          String(roots[i].textContent || '').slice(0, 160)
+        );
+      }}
+      return parts.join('\u0001').slice(0, 4000);
+    }} catch (e) {{
+      return null;
+    }}
+  }}
 
   function scan(force) {{
     if (scanning) {{ scanQueued = true; return; }}
@@ -1800,6 +1879,7 @@ pub fn init_script(enabled_seed: bool, allow_loopback: bool) -> String {
       // instead of stalling on the pre-toggle fingerprint.
       present = {{}};
       lastSentAt = {{}};
+      lastMarkedSignature = null;
       window.__museDeckAutoApproveClicked = {{}};
       return;
     }}
@@ -1813,6 +1893,15 @@ pub fn init_script(enabled_seed: bool, allow_loopback: bool) -> String {
       // (attribute-only reveals, the 20s re-report) instead of
       // walking every button every 1.5s in every account.
       if (document.hidden && now - lastScanAt < 4000) return;
+      // Streaming page: DOM is dirty on every tick, so cap
+      // full scans at one per 3s (low-end phones: a full
+      // button walk every 1.5s while tokens stream is the
+      // jank; the desktop twin keeps the same cap only
+      // because the marked-card bypass below means a real
+      // approval card is never delayed by it). domDirty
+      // stays set, so the next tick after the cap scans.
+      if (now - lastFullScanAt < 3000 &&
+          markedSignature() === lastMarkedSignature) return;
       if (!domDirty &&
           now - lastFullScanAt < (document.hidden ? 15000 : 6000)) return;
     }}
@@ -1823,6 +1912,7 @@ pub fn init_script(enabled_seed: bool, allow_loopback: bool) -> String {
     lastScanAt = now;
     lastFullScanAt = now;
     domDirty = false;
+    lastMarkedSignature = markedSignature();
     var stillPresent = {{}};
     // Signals ride intercepted navigations: several assigns in
     // one tick would replace each other and only the last card
@@ -1878,6 +1968,30 @@ pub fn init_script(enabled_seed: bool, allow_loopback: bool) -> String {
   // idle timeout caps approval latency on a busy (streaming)
   // page where idle never comes.
   function scheduleScan(force) {{
+    // Hidden page: idle callbacks and timers may be suspended
+    // indefinitely, so a queued scan could never run and
+    // every native watchdog poke would coalesce into it --
+    // auto-approve silently dead in the background. There is
+    // no paint to protect while hidden, so scan synchronously
+    // (scan's own hidden/static/streaming gates bound the
+    // cost); a scan queued while visible is superseded.
+    if (document.hidden) {{
+      var pendingForce = scheduledForce;
+      if (scheduledTimer !== null) {{
+        try {{
+          if (scheduledIsIdle &&
+              typeof cancelIdleCallback === 'function') {{
+            cancelIdleCallback(scheduledTimer);
+          }} else if (!scheduledIsIdle) {{
+            clearTimeout(scheduledTimer);
+          }}
+        }} catch (err) {{}}
+        scheduledTimer = null;
+        scheduledForce = false;
+      }}
+      scan(!!force || pendingForce);
+      return;
+    }}
     if (scheduledTimer !== null) {{
       if (force) scheduledForce = true;
       return;
@@ -1890,10 +2004,12 @@ pub fn init_script(enabled_seed: bool, allow_loopback: bool) -> String {
       scan(f);
     }};
     if (typeof requestIdleCallback === 'function') {{
+      scheduledIsIdle = true;
       scheduledTimer = requestIdleCallback(run, {{
         timeout: force ? 300 : 800
       }});
     }} else {{
+      scheduledIsIdle = false;
       scheduledTimer = setTimeout(run, force ? 0 : 50);
     }}
   }}

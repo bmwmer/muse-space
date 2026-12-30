@@ -5,6 +5,9 @@ import java.time.ZoneOffset
 import java.time.ZonedDateTime
 import java.time.format.DateTimeFormatter
 import java.util.Locale
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -467,3 +470,50 @@ fun expiredCookieHeaderValue(cookie: ImportedCookie): String =
         append("; Secure; Max-Age=0")
         append("; Expires=Thu, 01 Jan 1970 00:00:00 GMT")
     }
+
+/**
+ * Set one cookie and wait (bounded) for the jar's verdict.
+ *
+ * Android delivers the `CookieManager.setCookie` callback on
+ * the *calling thread's* Looper, and only a null callback is
+ * safe from a thread without one. The import runs on an io
+ * executor thread with no Looper, so calling setCookie there
+ * directly meant the callback never arrived, every wait timed
+ * out, and every session import rolled back. The set itself is
+ * therefore posted to a Looper thread ([postToLooperThread],
+ * the main thread in the app) while the caller blocks on the
+ * latch. Never call this from the Looper thread it posts to:
+ * the wait would starve the callback until the timeout.
+ *
+ * Returns false on rejection, timeout, interruption, or any
+ * failure to post/run the set — the caller rolls back.
+ */
+internal fun awaitVerifiedCookieSet(
+    postToLooperThread: (Runnable) -> Unit,
+    setCookie: ((Boolean) -> Unit) -> Unit,
+    timeoutMs: Long = 5_000L
+): Boolean {
+    val latch = CountDownLatch(1)
+    val accepted = AtomicBoolean(false)
+    try {
+        postToLooperThread(Runnable {
+            try {
+                setCookie { ok ->
+                    accepted.set(ok)
+                    latch.countDown()
+                }
+            } catch (e: Exception) {
+                latch.countDown()
+            }
+        })
+    } catch (e: Exception) {
+        return false
+    }
+    return try {
+        latch.await(timeoutMs, TimeUnit.MILLISECONDS) &&
+            accepted.get()
+    } catch (e: InterruptedException) {
+        Thread.currentThread().interrupt()
+        false
+    }
+}

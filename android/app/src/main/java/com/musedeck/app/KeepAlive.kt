@@ -202,7 +202,51 @@ class KeepAliveService : Service() {
                     "keepalive_stop_failed ${e.javaClass.simpleName}"
                 )
             }
+            // Clear the notification even when the service was
+            // already dead (OEM kill): stopService on a dead
+            // service removes nothing, and a stale permanent
+            // notification would claim keep-alive still runs.
+            try {
+                context.getSystemService(
+                    NotificationManager::class.java
+                )?.cancel(NOTIFICATION_ID)
+            } catch (e: Exception) {
+                AppLog.log(
+                    "keepalive_notify_cancel_failed " +
+                        e.javaClass.simpleName
+                )
+            }
             running = false
+        }
+
+        /**
+         * Re-post the running notification with current copy.
+         * After a sticky restart the notification says the
+         * account pages ended; once the user reopens the app
+         * the pages are back, but start() short-circuits on
+         * `running`, so without this refresh the stale
+         * "pages ended" text (or an old UI language) stayed
+         * forever while keep-alive actually ran.
+         */
+        fun refreshNotification(context: Context) {
+            if (!running || KeepAliveRuntime.stopped) return
+            if (!Store(context).keepAliveEnabled) return
+            try {
+                ensureChannel(context)
+                context.getSystemService(
+                    NotificationManager::class.java
+                )?.notify(
+                    NOTIFICATION_ID,
+                    buildNotification(
+                        context, restartedWithoutPages = false
+                    )
+                )
+            } catch (e: Exception) {
+                AppLog.log(
+                    "keepalive_notify_refresh_failed " +
+                        e.javaClass.simpleName
+                )
+            }
         }
 
         /**

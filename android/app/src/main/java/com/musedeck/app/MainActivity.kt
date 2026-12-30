@@ -2871,11 +2871,17 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
 
     /** Menu halaman Muse (⋮): beranda, kotak keputusan, unduhan, papan pengumuman, muat ulang. */
     private fun chatMenuDialog() {
+        val noVpnOn = noVpnToggleOn(vpnState.status)
+        val modeWord = if (noVpnOn) s("NYALA", "ON") else s("MATI", "OFF")
         val items = arrayOf(
             s("⌂  Ke beranda Muse", "⌂  Muse home"),
             s("🔔  Kotak keputusan", "🔔  Decision inbox"),
             s("⬇  Unduhan & file", "⬇  Downloads & files"),
             s("✨  Yang baru", "✨  What's new"),
+            s(
+                "🛡  Mode tanpa VPN/proxy: $modeWord",
+                "🛡  No VPN/proxy mode: $modeWord"
+            ),
             s("⟳  Muat ulang halaman", "⟳  Reload page")
         )
         AlertDialog.Builder(this)
@@ -2903,6 +2909,7 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
                     1 -> openHub(HubFilter.NEEDS_DECISION)
                     2 -> showTab(DeckTab.FILES)
                     3 -> showAnnouncementBoard()
+                    4 -> onNoVpnToggleChanged(!noVpnOn)
                     else -> {
                         val web = activeWebView()
                         if (vpnState.blocked) {
@@ -3397,70 +3404,6 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
         header.addView(menuFrame)
         content.addView(header)
 
-        // Chip rute selalu kelihatan di atas halaman chat.
-        routeChip = label("", 13f, bold = true).apply {
-            isSingleLine = false
-            ellipsize = null
-            gravity = Gravity.CENTER
-            minHeight = dp(44)
-            setPadding(dp(12), dp(6), dp(12), dp(6))
-            isClickable = true
-            isFocusable = true
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { setMargins(dp(12), dp(2), dp(12), dp(6)) }
-            setOnClickListener { showTab(DeckTab.PRIVACY) }
-        }
-        content.addView(routeChip)
-        // Compact no-VPN/proxy toggle on the main Chat tab,
-        // right under the route chip: the same derived switch
-        // and confirm/restore flow as the Accounts card, so
-        // going direct (or back) never needs a tab hunt. The
-        // label takes the remaining width and wraps fully at
-        // large font scales; the switch keeps its own size
-        // and a >=48dp touch target, so nothing clips or
-        // squeezes the switch off-screen.
-        chatNoVpnRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            background = roundedBg(card, 14, hairline)
-            setPadding(dp(12), dp(2), dp(8), dp(2))
-            minimumHeight = dp(48)
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { setMargins(dp(12), 0, dp(12), dp(6)) }
-        }
-        chatNoVpnRow?.addView(
-            label(
-                s(
-                    "Mode tanpa VPN/proxy",
-                    "No VPN/proxy mode"
-                ),
-                14f, bold = true
-            ).apply {
-                isSingleLine = false
-                ellipsize = null
-                layoutParams = LinearLayout.LayoutParams(
-                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f
-                )
-            }
-        )
-        chatNoVpnSwitch = SwitchCompat(this).apply {
-            minHeight = dp(48)
-            minWidth = dp(56)
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-            )
-            setOnCheckedChangeListener { _, checked ->
-                onNoVpnToggleChanged(checked)
-            }
-        }
-        chatNoVpnRow?.addView(chatNoVpnSwitch)
-        content.addView(chatNoVpnRow)
-        syncNoVpnToggle()
         // Banner pelacakan side chat baru, di atas halaman:
         // kelihatan selagi pengguna mengetik pesan pertama.
         content.addView(buildTrackingBanner())

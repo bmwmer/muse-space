@@ -207,8 +207,12 @@ def settings_open(xml=None):
     xml = xml or dump_ui()
     # Halaman bisa sedang ter-scroll: baris mana pun cukup bukti.
     return any(find(xml, text=row) is not None for row in (
-        "Jalur internet / VPN (tab Privasi)", "Internet route / VPN (Privacy tab)",
-        "Ulangi tour", "Replay tour", "Notifikasi", "Notifications",
+        "VPN & jalur internet", "VPN & internet route",
+        "Ulangi tour", "Replay the tour",
+        "Notifikasi VPN, download, agent, pesan room",
+        "VPN, download, agent, and room notifications",
+        "Tetap berjalan di latar (keep-alive)",
+        "Keep running in background (keep-alive)",
     ))
 
 
@@ -773,7 +777,8 @@ def main():
     node, _ = wait_for("tombol Lanjut ke 12", text="Lanjut")
     tap_node(node)
     wait_for("tour langkah 12", contains="Langkah 12 dari 12")
-    assert settings_open(), "langkah 12 tour: Setelan harus terbuka"
+    wait_for("langkah 12 tour: Setelan terbuka",
+             text="VPN & jalur internet")
     screenshot("tour-step-12-settings")
     node, _ = wait_for("tombol Selesai tour", text="Selesai")
     tap_node(node)

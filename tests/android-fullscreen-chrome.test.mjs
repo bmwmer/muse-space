@@ -275,6 +275,14 @@ console.log(`\nALL ${passed} CHECKS PASSED`);
     assert.ok(emu.includes(needle),
       `emulator needle tracks app copy: ${needle}`);
   }
+  for (const needle of [
+    "VPN & jalur internet",
+    "Notifikasi VPN, download, agent, pesan room",
+  ]) {
+    assert.ok(main.includes(needle), `app copy: ${needle}`);
+    assert.ok(emu.includes(needle),
+      `emulator settings_open tracks app copy: ${needle}`);
+  }
   assert.ok(!emu.includes("diduga macet") &&
     !emu.includes("hanya yang dipercaya"),
     "emulator has no pre-ALL stale needles");

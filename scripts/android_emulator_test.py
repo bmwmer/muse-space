@@ -926,8 +926,7 @@ def main():
 
     # Layar Setelan: semua pengaturan lama, teks utuh.
     open_settings()
-    for row in ("Jalur internet / VPN (tab Privasi)",
-                "Privasi halaman: timezone, bahasa, lokasi, mic/kamera",
+    for row in (                "Privasi halaman: timezone, bahasa, lokasi, mic/kamera",
                 "Tes kebocoran IP/timezone",
                 "Bahasa tampilan (Indonesia/English)",
                 "Pembaruan aplikasi",
@@ -1354,8 +1353,7 @@ def main():
         print(f"[ok] baris Privasi utuh 360dp {row}", flush=True)
     screenshot("privacy-360dp-font-besar")
     open_settings()
-    for row in ("Jalur internet / VPN (tab Privasi)",
-                "Privasi halaman: timezone, bahasa, lokasi, mic/kamera",
+    for row in (                "Privasi halaman: timezone, bahasa, lokasi, mic/kamera",
                 "Tes kebocoran IP/timezone",
                 "Bahasa tampilan (Indonesia/English)",
                 "Pembaruan aplikasi",

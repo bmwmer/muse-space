@@ -39,6 +39,7 @@ pub struct Interface {
     pub address: Vec<String>,
     pub dns: Vec<String>,
     pub mtu: Option<u16>,
+    pub listen_port: Option<u16>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -206,11 +207,19 @@ pub fn parse_wireguard_conf(text: &str) -> Result<WgConf, WgConfError> {
     // instead of failing later on a cryptic key/line error.
     let lower = text.to_ascii_lowercase();
     let ovpn = lower.lines().map(str::trim).any(|l| {
-        l == "client" || l.starts_with("dev tun") || l.starts_with("dev tap")
-            || l.starts_with("remote ") || l.starts_with("auth-user-pass")
-            || l == "<ca>" || l == "<cert>" || l == "<key>"
-            || l.starts_with("proto udp") || l.starts_with("proto tcp")
-            || l.starts_with("cipher ") || l == "nobind" || l == "persist-key"
+        l == "client"
+            || l.starts_with("dev tun")
+            || l.starts_with("dev tap")
+            || l.starts_with("remote ")
+            || l.starts_with("auth-user-pass")
+            || l == "<ca>"
+            || l == "<cert>"
+            || l == "<key>"
+            || l.starts_with("proto udp")
+            || l.starts_with("proto tcp")
+            || l.starts_with("cipher ")
+            || l == "nobind"
+            || l == "persist-key"
     });
     if ovpn && !lower.contains("[interface]") {
         return err("That is an OpenVPN config (.ovpn), not WireGuard. Muse Deck only supports WireGuard: generate/download a WireGuard .conf from your provider (Surfshark: Manual setup > WireGuard > generate a key pair first), then import that file.");
@@ -309,14 +318,20 @@ pub fn parse_wireguard_conf(text: &str) -> Result<WgConf, WgConfError> {
     let Some(private_key) = iface.get("privatekey") else {
         return err("[Interface] has no PrivateKey.");
     };
-    let pk_lower = private_key.to_ascii_lowercase();
-    if private_key.contains('<') || private_key.contains('>')
-        || pk_lower.contains("your") || pk_lower.contains("replace")
-        || pk_lower.contains("placeholder") || pk_lower.contains("privatekey")
-    {
-        return err("PrivateKey is a placeholder, not a real key. Generate a key pair in your provider's WireGuard setup first (Surfshark: Manual setup > WireGuard), then download and import the .conf again.");
-    }
     if !is_valid_key(private_key) {
+        // Placeholder verdict only for a value that is not a real
+        // key: a valid base64 key can legitimately contain the
+        // substring "your"/"replace" by chance and must import.
+        let pk_lower = private_key.to_ascii_lowercase();
+        if private_key.contains('<')
+            || private_key.contains('>')
+            || pk_lower.contains("your")
+            || pk_lower.contains("replace")
+            || pk_lower.contains("placeholder")
+            || pk_lower.contains("privatekey")
+        {
+            return err("PrivateKey is a placeholder, not a real key. Generate a key pair in your provider's WireGuard setup first (Surfshark: Manual setup > WireGuard), then download and import the .conf again.");
+        }
         return err("PrivateKey is not valid (must be 44-character base64, 32 bytes). Make sure the .conf file is complete and unmodified.");
     }
     let Some(address_raw) = iface.get("address") else {
@@ -343,6 +358,17 @@ pub fn parse_wireguard_conf(text: &str) -> Result<WgConf, WgConfError> {
         match mtu_raw.parse::<u32>() {
             Ok(v) if (576..=9000).contains(&v) => mtu = Some(v as u16),
             _ => return err("MTU must be a number between 576 and 9000."),
+        }
+    }
+
+    // ListenPort was whitelisted but silently dropped, so a
+    // provider config that pins the local UDP port (firewall /
+    // port-forward setups) connected from a random port instead.
+    let mut listen_port = None;
+    if let Some(raw) = iface.get("listenport") {
+        match raw.parse::<u32>() {
+            Ok(v) if (1..=65535).contains(&v) => listen_port = Some(v as u16),
+            _ => return err("ListenPort must be a number between 1 and 65535."),
         }
     }
 
@@ -382,6 +408,7 @@ pub fn parse_wireguard_conf(text: &str) -> Result<WgConf, WgConfError> {
             address,
             dns,
             mtu,
+            listen_port,
         },
         peer: Peer {
             public_key: public_key.trim().to_string(),
@@ -493,6 +520,9 @@ pub fn build_wireproxy_conf(parsed: &WgConf, socks_port: u16) -> Result<String, 
     if let Some(mtu) = parsed.interface.mtu {
         lines.push(format!("MTU = {mtu}"));
     }
+    if let Some(listen_port) = parsed.interface.listen_port {
+        lines.push(format!("ListenPort = {listen_port}"));
+    }
     // One CheckAlive target only: /readyz reports 503 if *any*
     // target's pong is stale, so more targets means more false
     // alarms. Interval 15 (not 5): the staleness threshold is
@@ -573,6 +603,42 @@ mod tests {
         let ph = conf("", "", "example.com:443").replace(PRIV, "<your-private-key>");
         let e = parse_wireguard_conf(&ph).unwrap_err().0;
         assert!(e.contains("placeholder"), "{e}");
+    }
+
+    #[test]
+    fn valid_key_containing_your_is_not_a_placeholder() {
+        // 44-char base64, 32 bytes, containing "your" by chance:
+        // the placeholder heuristic must not reject a real key.
+        let key = "yourAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+        assert_eq!(key.len(), 44);
+        assert!(is_valid_key(key));
+        let text = conf("", "", "example.com:443").replace(PRIV, key);
+        assert!(parse_wireguard_conf(&text).is_ok());
+        // A non-key placeholder still gets the plain message.
+        let text = conf("", "", "example.com:443").replace(PRIV, "your-private-key-here");
+        let e = parse_wireguard_conf(&text).unwrap_err().0;
+        assert!(e.contains("placeholder"), "{e}");
+    }
+
+    #[test]
+    fn listen_port_is_parsed_and_forwarded() {
+        let parsed =
+            parse_wireguard_conf(&conf("ListenPort = 51821", "", "example.com:443")).unwrap();
+        assert_eq!(parsed.interface.listen_port, Some(51821));
+        let out = build_wireproxy_conf(&parsed, 25344).unwrap();
+        assert!(out.contains("ListenPort = 51821\n"), "{out}");
+        // Absent stays absent; junk/out-of-range rejects plainly.
+        let parsed = parse_wireguard_conf(&conf("", "", "example.com:443")).unwrap();
+        assert_eq!(parsed.interface.listen_port, None);
+        assert!(!build_wireproxy_conf(&parsed, 25344)
+            .unwrap()
+            .contains("ListenPort"));
+        for bad in ["ListenPort = 0", "ListenPort = 70000", "ListenPort = abc"] {
+            assert!(
+                parse_wireguard_conf(&conf(bad, "", "example.com:443")).is_err(),
+                "{bad}"
+            );
+        }
     }
 
     #[test]

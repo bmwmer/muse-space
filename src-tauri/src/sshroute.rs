@@ -37,6 +37,47 @@ impl SshSecret {
     }
 }
 
+/// Answers for one keyboard-interactive InfoRequest, or None to
+/// refuse. The stored password may only answer a *single*
+/// echo-off prompt that actually asks for a password, and only
+/// once per login: answering every prompt in every round sprayed
+/// the password at OTP/2FA/new-password prompts a hostile or
+/// misconfigured server chose to ask (and harvested it repeatedly).
+pub fn keyboard_interactive_answers(
+    prompts: &[russh::client::Prompt],
+    password: &str,
+    already_answered: bool,
+) -> Option<Vec<String>> {
+    if already_answered || prompts.len() != 1 {
+        return None;
+    }
+    let prompt = &prompts[0];
+    if prompt.echo {
+        return None;
+    }
+    let text = prompt.prompt.to_ascii_lowercase();
+    let asks_password = text.contains("password") || text.contains("passphrase");
+    // A change/OTP prompt mentioning the password is not the
+    // login password prompt.
+    let not_login = [
+        "new password",
+        "current password",
+        "old password",
+        "one-time",
+        "otp",
+        "verification code",
+        "two-factor",
+        "2fa",
+        "token",
+    ]
+    .iter()
+    .any(|needle| text.contains(needle));
+    if !asks_password || not_login {
+        return None;
+    }
+    Some(vec![password.to_string()])
+}
+
 fn err(lang: &str, en: &str, id: &str) -> String {
     if lang == "id" {
         id.to_string()
@@ -338,9 +379,12 @@ pub async fn connect_ssh(
                     .authenticate_keyboard_interactive_start(username, None::<String>)
                     .await
                 {
-                    // Cap prompt rounds: a hostile/broken server must
-                    // not loop InfoRequest forever, harvesting the
-                    // password answer each round.
+                    // Answer at most one single echo-off password
+                    // prompt, once. Any other prompt shape (OTP,
+                    // multiple prompts, a second round) refuses:
+                    // the password is never sprayed at whatever
+                    // the server asks.
+                    let mut answered = false;
                     for _round in 0..8 {
                         match prompt {
                             russh::client::KeyboardInteractiveAuthResponse::Success => {
@@ -352,7 +396,12 @@ pub async fn connect_ssh(
                                 prompts,
                                 ..
                             } => {
-                                let answers = vec![password.clone(); prompts.len()];
+                                let Some(answers) =
+                                    keyboard_interactive_answers(&prompts, &password, answered)
+                                else {
+                                    break;
+                                };
+                                answered = true;
                                 match session
                                     .authenticate_keyboard_interactive_respond(answers)
                                     .await
@@ -527,6 +576,49 @@ mod tests {
             config.keepalive_interval.unwrap() < config.inactivity_timeout.unwrap(),
             "keepalive must fire before the inactivity reaper"
         );
+    }
+
+    #[test]
+    fn password_only_answers_single_password_prompt_once() {
+        let prompt = |text: &str, echo: bool| russh::client::Prompt {
+            prompt: text.to_string(),
+            echo,
+        };
+        // The normal keyboard-interactive password prompt.
+        assert_eq!(
+            keyboard_interactive_answers(&[prompt("Password: ", false)], "hunter2", false),
+            Some(vec!["hunter2".to_string()])
+        );
+        assert_eq!(
+            keyboard_interactive_answers(
+                &[prompt("deploy@vps's password: ", false)],
+                "hunter2",
+                false
+            ),
+            Some(vec!["hunter2".to_string()])
+        );
+        // Never again in a later round.
+        assert_eq!(
+            keyboard_interactive_answers(&[prompt("Password: ", false)], "hunter2", true),
+            None
+        );
+        // OTP / 2FA / change-password / echoed / multi prompts
+        // must not receive the login password.
+        for prompts in [
+            vec![prompt("One-time password (OTP): ", false)],
+            vec![prompt("Verification code: ", false)],
+            vec![prompt("New password: ", false)],
+            vec![prompt("Password: ", true)],
+            vec![prompt("Username: ", true)],
+            vec![prompt("Password: ", false), prompt("OTP: ", false)],
+            vec![],
+        ] {
+            assert_eq!(
+                keyboard_interactive_answers(&prompts, "hunter2", false),
+                None,
+                "{prompts:?}"
+            );
+        }
     }
 
     #[test]

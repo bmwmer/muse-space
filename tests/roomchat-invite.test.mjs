@@ -106,7 +106,7 @@ ok("incremental poll, presence, clear empty states");
 // Every room/broadcast string the UI asks for exists in EN and ID.
 const used = new Set();
 for (const m of room.matchAll(/\bt\("((?:room|broadcast|prompt|exportChat)[A-Za-z]+)"/g)) used.add(m[1]);
-const panel = html.slice(html.indexOf('id="panel-room"'), html.indexOf('id="view-host"'));
+const panel = html.slice(html.indexOf('id="panel-room"'), html.indexOf('id="panel-downloads"'));
 for (const m of panel.matchAll(/data-i18n(?:-placeholder|-aria|-title)?="([A-Za-z]+)"/g)) used.add(m[1]);
 for (const s of ["Open", "Doing", "Blocked", "Done"]) used.add(`roomTaskStatus${s}`);
 for (const key of used) {

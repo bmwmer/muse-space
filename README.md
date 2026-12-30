@@ -142,7 +142,10 @@ proof). Installing over an older version keeps your accounts.
   files keep their real name and extension (never
   `download.bin`, never silently overwriting). On Android,
   long-press media to save or share; photos and videos land in
-  the Gallery.
+  the Gallery. On desktop, the Downloads rail page lists the
+  files in your download folder with thumbnails, and can open
+  a file, open the folder, or delete files (permanently, after
+  a confirmation).
 - **Comforts** — sign-in e-mail autofill (never a stored
   password), optional session-cookie import, custom download
   folder, notifications with sound on by default, encrypted

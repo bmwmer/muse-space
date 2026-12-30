@@ -87,6 +87,7 @@ button:disabled, .btn:disabled, .mini-btn:disabled, .switch:disabled {
 #rail {
   display: flex; flex-direction: column; align-items: center;
   gap: 4px; padding: 8px 0;
+  overflow-y: auto; scrollbar-width: none;
   background: var(--canvas);
   border-right: 1px solid var(--hairline);
   z-index: 41;
@@ -1425,3 +1426,45 @@ html[data-theme="dark"] .room-msg-name { color: hsl(var(--agent-hue, 210) 75% 72
 .room-head-menu .room-export-bar .mini-btn { text-align: left; white-space: normal; overflow-wrap: anywhere; justify-content: flex-start; }
 .room-preset-row{display:flex;flex-wrap:wrap;gap:5px;align-items:center;padding-top:6px}
 .room-status-strip { display: none; }
+
+/* ---------- Downloads full page ---------- */
+/* Own page in the main pane (rail icon), never the 200px column:
+   file names need room to wrap beside size/time and actions.
+   The native account webview is hidden while it is open
+   (syncNativeViewsHidden via isFullPagePanel). */
+#app.downloads-open { grid-template-columns: 44px 1fr; grid-template-areas: "rail topbar" "rail main" "rail status"; }
+#app.downloads-open #sidebar { display: none; }
+#app.downloads-open #view-host { display: none; }
+.downloads-page { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; scrollbar-width: thin; padding: 10px 14px 12px; background: var(--canvas); }
+.downloads-head { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; max-width: 900px; margin: 0 auto 8px; }
+.downloads-head-main { flex: 1; min-width: 220px; }
+.downloads-head h2 { font-size: 1.0625rem; font-weight: 650; letter-spacing: -0.01em; }
+.downloads-subtitle { margin-top: 2px; font-size: 0.8125rem; }
+.downloads-head .btn { min-height: 32px; font-size: 0.8125rem; padding: 5px 13px; }
+.downloads-folder, .downloads-summary, .downloads-status,
+#downloads-fallback { max-width: 900px; margin: 4px auto 0; overflow-wrap: anywhere; }
+.downloads-folder { font-size: 0.8125rem; user-select: text; }
+.downloads-summary { font-weight: 600; color: var(--ink); }
+.downloads-status:empty { display: none; }
+.downloads-list { max-width: 900px; margin: 10px auto 0; display: flex; flex-direction: column; gap: 8px; }
+.download-row { display: flex; align-items: center; gap: 12px; background: var(--surface); border-radius: 14px; box-shadow: var(--shadow-card); padding: 10px 12px; min-width: 0; }
+.download-thumb { flex: none; width: 48px; height: 48px; border-radius: 10px; background: var(--fill); display: grid; place-items: center; overflow: hidden; color: var(--ink-3); }
+.download-thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.download-thumb svg { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
+.download-main { flex: 1; min-width: 0; }
+.download-name { font-size: 0.875rem; font-weight: 600; overflow-wrap: anywhere; user-select: text; }
+.download-meta { margin-top: 2px; font-size: 0.75rem; color: var(--ink-2); font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.download-actions { flex: none; display: flex; gap: 6px; flex-wrap: wrap; justify-content: flex-end; }
+.download-actions .btn { min-height: 32px; font-size: 0.8125rem; padding: 5px 13px; }
+.downloads-empty { background: var(--surface); border-radius: 14px; box-shadow: var(--shadow-card); padding: 28px 20px; text-align: center; }
+.downloads-empty-title { font-size: 0.9375rem; font-weight: 650; }
+.downloads-empty .note { margin-top: 6px; }
+.downloads-error { background: var(--surface); border-radius: 14px; box-shadow: var(--shadow-card); padding: 20px; text-align: center; display: flex; flex-direction: column; align-items: center; gap: 12px; }
+.downloads-error .note { overflow-wrap: anywhere; max-width: 52ch; }
+@media (max-width: 640px) {
+  .downloads-page { padding: 10px; }
+  .download-row { flex-wrap: wrap; }
+  .download-actions { flex: 1 1 100%; justify-content: flex-start; }
+  .downloads-head .btn { flex: 1 1 auto; }
+}
+#modal-title { overflow-wrap: anywhere; }

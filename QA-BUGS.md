@@ -9,6 +9,33 @@ Exhaustive/release runs re-run the regression scenarios for
 touched and critical surfaces. Verify note:
 `docs/verify.md` (critical-surface checklist + gates).
 
+## 2026-12-30 — Downloads page lock race + thumbnail resource bounds (pre-handover, adversarial round)
+
+- Surface: desktop Downloads page (new). Severity: medium
+  (page could wedge; memory growth while scrolling).
+- Repro: lock the app while the download list is loading,
+  then unlock — every Downloads action stayed disabled
+  (busy flag never cleared because the lock invalidated the
+  load sequence and the finally-block only cleared busy for
+  the current sequence). Separately, each re-render left the
+  thumbnail IntersectionObserver holding detached rows, and
+  the thumbnail data-URL cache grew without bound while
+  scrolling a large folder.
+- Root cause: sequence-guard and busy-flag cleanup were
+  coupled; observer/cache lifetimes were not tied to the
+  render that created the rows.
+- Fix: busy always clears in the load finally-block; a
+  delete finishing after lock re-clears instead of
+  repopulating names behind the lock screen and
+  renderDownloads renders nothing file-shaped while locked;
+  the observer disconnects on every re-render; the thumbnail
+  cache is capped at 120 entries (oldest evicted).
+- Regression: tests/downloads-manager.test.mjs pins the
+  busy/observer/cache guards; download_files.rs unit tests
+  cover traversal/symlink/delete/thumbnail rules.
+- Status: fixed in tree before first handover; physical
+  desktop proof still owed (see docs/verify.md gate).
+
 ## 2026-12-30 — Android session import always rolled back (escaped, basic)
 
 - Surface: Android session-file import. Severity: high

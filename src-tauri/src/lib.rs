@@ -6,6 +6,7 @@ mod backup;
 mod cookie;
 mod diag;
 mod download;
+mod download_files;
 mod extlink;
 mod extras;
 mod forwarder;
@@ -7308,6 +7309,104 @@ async fn set_download_dir(app: AppHandle, path: Option<String>) -> Result<Snapsh
     Ok(snapshot(&app))
 }
 
+// ------------------------------------------- download folder manager
+// List / open / delete for the files directly inside the download
+// folder (download_files.rs holds the guards). Shell-only like
+// every command here: account webviews have no IPC at all. A
+// locked app refuses, so the lock screen cannot be bypassed into
+// the user's files.
+
+fn download_manager_folders(
+    app: &AppHandle,
+) -> Result<(Option<String>, Option<std::path::PathBuf>), String> {
+    if *app.state::<AppState>().locked.lock().unwrap() {
+        return Err("Muse Deck is locked.".to_string());
+    }
+    let custom = {
+        let state = app.state::<AppState>();
+        let store = state.store.lock().unwrap();
+        store.state.download_dir.clone()
+    };
+    Ok((custom, app.path().download_dir().ok()))
+}
+
+/// Whether a listing of `folder` is the fallback system folder
+/// while a custom folder is chosen but unavailable.
+fn download_fallback_flag(folder: &std::path::Path, custom: Option<&str>) -> bool {
+    match custom.map(str::trim).filter(|p| !p.is_empty()) {
+        None => false,
+        Some(custom) => {
+            let custom_path = std::path::Path::new(custom);
+            match (
+                std::fs::canonicalize(folder),
+                std::fs::canonicalize(custom_path),
+            ) {
+                (Ok(a), Ok(b)) => a != b,
+                _ => folder != custom_path,
+            }
+        }
+    }
+}
+
+#[tauri::command]
+async fn list_download_files(app: AppHandle) -> Result<download_files::DownloadListing, String> {
+    let (custom, system) = download_manager_folders(&app)?;
+    let (folder, unavailable) = download_files::resolve_folder(custom.as_deref(), system)?;
+    download_files::list_folder(&folder, unavailable)
+}
+
+#[tauri::command]
+async fn open_download_file(app: AppHandle, folder: String, name: String) -> Result<(), String> {
+    use tauri_plugin_opener::OpenerExt;
+    let (custom, system) = download_manager_folders(&app)?;
+    let folder = download_files::checked_folder(&folder, custom.as_deref(), system)?;
+    let path = download_files::checked_file(&folder, &name)?;
+    app.opener()
+        .open_path(path.to_string_lossy().to_string(), None::<&str>)
+        .map_err(|_| format!("“{name}” could not be opened. It may have no app to open it with."))
+}
+
+#[tauri::command]
+async fn open_download_folder(app: AppHandle, folder: String) -> Result<(), String> {
+    use tauri_plugin_opener::OpenerExt;
+    let (custom, system) = download_manager_folders(&app)?;
+    let folder = download_files::checked_folder(&folder, custom.as_deref(), system)?;
+    // The default Downloads folder may not exist yet; downloads
+    // recreate it, and so does opening it from here.
+    let _ = std::fs::create_dir_all(&folder);
+    if !folder.is_dir() {
+        return Err(
+            "The download folder is unavailable. Choose another folder in Settings.".to_string(),
+        );
+    }
+    app.opener()
+        .open_path(folder.to_string_lossy().to_string(), None::<&str>)
+        .map_err(|_| "The download folder could not be opened.".to_string())
+}
+
+#[tauri::command]
+async fn delete_download_files(
+    app: AppHandle,
+    folder: String,
+    names: Vec<String>,
+) -> Result<download_files::DeleteOutcome, String> {
+    let (custom, system) = download_manager_folders(&app)?;
+    let folder = download_files::checked_folder(&folder, custom.as_deref(), system)?;
+    let unavailable = download_fallback_flag(&folder, custom.as_deref());
+    download_files::delete_files(&folder, unavailable, &names)
+}
+
+#[tauri::command]
+async fn download_file_thumbnail(
+    app: AppHandle,
+    folder: String,
+    name: String,
+) -> Result<Option<String>, String> {
+    let (custom, system) = download_manager_folders(&app)?;
+    let folder = download_files::checked_folder(&folder, custom.as_deref(), system)?;
+    download_files::thumbnail_data_url(&folder, &name)
+}
+
 #[tauri::command]
 async fn set_notification_settings(
     app: AppHandle,
@@ -10092,6 +10191,11 @@ pub fn run() {
             pick_room_save_path,
             write_room_saved_file,
             set_download_dir,
+            list_download_files,
+            open_download_file,
+            open_download_folder,
+            delete_download_files,
+            download_file_thumbnail,
             set_notification_settings,
             send_notification,
             set_theme,

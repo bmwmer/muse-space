@@ -3,6 +3,18 @@
 All notable changes to Muse Deck. Release downloads and checksums are on
 [GitHub Releases](https://github.com/moccalatte/muse-deck/releases).
 
+## Unreleased
+
+- **Desktop: Downloads page.** A rail icon opens a full page
+  listing the files directly inside your download folder
+  (name, size, time, image thumbnail), with open file, open
+  folder, and delete one / delete all behind a confirmation
+  that says the delete is permanent. Only that one folder is
+  reachable: names are validated, symlinks and subfolders are
+  never listed or deleted, and a locked app refuses. Opening
+  a program/page-like file asks first. English / Bahasa
+  Indonesia. Android unchanged.
+
 ## v0.5.5
 
 - **Android: session-file import works again.** It always

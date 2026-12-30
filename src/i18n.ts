@@ -1322,6 +1322,100 @@ const STRINGS: Record<string, { en: string; id: string }> = {
   },
   chooseFolder: { en: "Choose folder…", id: "Pilih folder…" },
   useDefaultFolder: { en: "Use default", id: "Pakai bawaan" },
+  // Download folder manager (desktop): list/open/delete for the
+  // files directly inside the download folder.
+  dlPanel: { en: "Downloads", id: "Unduhan" },
+  dlBack: { en: "← Accounts", id: "← Akun" },
+  dlSubtitle: {
+    en: "Files saved in your download folder. Open one, open the folder, or delete files for good.",
+    id: "File yang tersimpan di folder unduhanmu. Buka satu file, buka foldernya, atau hapus file selamanya.",
+  },
+  dlManage: { en: "Manage downloads…", id: "Kelola unduhan…" },
+  dlRefresh: { en: "Refresh", id: "Muat ulang" },
+  dlOpenFolder: { en: "Open folder", id: "Buka folder" },
+  dlDeleteAll: { en: "Delete all…", id: "Hapus semua…" },
+  dlFolderLine: { en: "Folder: {folder}", id: "Folder: {folder}" },
+  dlFallbackWarn: {
+    en: "Your chosen download folder is unavailable, so downloads go to the folder below instead. This list shows that folder.",
+    id: "Folder unduhan pilihanmu tidak tersedia, jadi unduhan masuk ke folder di bawah ini. Daftar ini menampilkan folder itu.",
+  },
+  dlSummary: { en: "{count} file(s) · {size}", id: "{count} file · {size}" },
+  dlSummaryTruncated: {
+    en: "Showing the newest {shown} of {count} files · {size} in total",
+    id: "Menampilkan {shown} file terbaru dari {count} file · total {size}",
+  },
+  dlEmptyTitle: { en: "No files here yet", id: "Belum ada file di sini" },
+  dlEmptyBody: {
+    en: "Files you download in Muse Deck will appear here.",
+    id: "File yang kamu unduh di Muse Deck akan muncul di sini.",
+  },
+  dlLoading: { en: "Loading your downloads…", id: "Memuat unduhanmu…" },
+  dlRetry: { en: "Try again", id: "Coba lagi" },
+  dlOpen: { en: "Open", id: "Buka" },
+  dlDelete: { en: "Delete", id: "Hapus" },
+  dlUnknownTime: { en: "time unknown", id: "waktu tidak diketahui" },
+  dlDeleteTitle: { en: "Delete “{name}” for good?", id: "Hapus “{name}” selamanya?" },
+  dlDeleteBody: {
+    en: "The file is deleted permanently — it does not go to the trash or recycle bin, and this cannot be undone.",
+    id: "File itu dihapus permanen — tidak masuk tong sampah atau recycle bin, dan ini tidak bisa diurungkan.",
+  },
+  dlDeleteConfirm: { en: "Delete permanently", id: "Hapus selamanya" },
+  dlDeleteAllTitle: {
+    en: "Delete all {count} files for good?",
+    id: "Hapus semua {count} file selamanya?",
+  },
+  dlDeleteAllBody: {
+    en: "Every file listed here ({size}) is deleted permanently — nothing goes to the trash or recycle bin, and this cannot be undone. Files that arrive after this list loaded are not included.",
+    id: "Semua file yang terdaftar di sini ({size}) dihapus permanen — tidak ada yang masuk tong sampah atau recycle bin, dan ini tidak bisa diurungkan. File yang datang setelah daftar ini dimuat tidak ikut terhapus.",
+  },
+  dlDeleteAllTruncatedBody: {
+    en: "Only the {shown} newest files listed here ({size}) are deleted permanently — older files stay. Nothing goes to the trash or recycle bin, and this cannot be undone.",
+    id: "Hanya {shown} file terbaru yang terdaftar di sini ({size}) yang dihapus permanen — file yang lebih lama tetap ada. Tidak ada yang masuk tong sampah atau recycle bin, dan ini tidak bisa diurungkan.",
+  },
+  dlDeletedOne: { en: "Deleted “{name}”.", id: "“{name}” terhapus." },
+  dlDeletedMany: { en: "Deleted {count} files.", id: "{count} file terhapus." },
+  dlDeletePartial: {
+    en: "Deleted {deleted} file(s). {failed} could not be deleted: {names}",
+    id: "{deleted} file terhapus. {failed} file tidak bisa dihapus: {names}",
+  },
+  dlDeleteFailedAll: {
+    en: "Nothing was deleted. {failed} file(s) could not be deleted: {names}",
+    id: "Tidak ada yang terhapus. {failed} file tidak bisa dihapus: {names}",
+  },
+  dlRiskyTitle: { en: "Open “{name}”?", id: "Buka “{name}”?" },
+  dlRiskyBody: {
+    en: "This kind of file can run a program or open a web page on your computer. Only open it if you trust where it came from.",
+    id: "Jenis file ini bisa menjalankan program atau membuka halaman web di komputermu. Buka hanya kalau kamu percaya asal file-nya.",
+  },
+  dlRiskyConfirm: { en: "Open anyway", id: "Tetap buka" },
+  dlErrFolderChanged: {
+    en: "The download folder changed since this list was loaded. Refresh the list and try again.",
+    id: "Folder unduhan berubah sejak daftar ini dimuat. Muat ulang daftarnya, lalu coba lagi.",
+  },
+  dlErrFolderUnavailable: {
+    en: "The download folder is unavailable. Choose another folder in Settings, then refresh.",
+    id: "Folder unduhan tidak tersedia. Pilih folder lain di Pengaturan, lalu muat ulang.",
+  },
+  dlErrFolderRead: {
+    en: "The download folder could not be read. Check that it still exists, then refresh.",
+    id: "Folder unduhan tidak bisa dibaca. Cek foldernya masih ada, lalu muat ulang.",
+  },
+  dlErrGone: {
+    en: "That file is no longer in the download folder. Refresh the list.",
+    id: "File itu sudah tidak ada di folder unduhan. Muat ulang daftarnya.",
+  },
+  dlErrOpen: {
+    en: "That file could not be opened. It may have no app to open it with.",
+    id: "File itu tidak bisa dibuka. Mungkin belum ada aplikasi untuk membukanya.",
+  },
+  dlErrBadName: {
+    en: "That file name cannot be used here. Open the folder and handle it there.",
+    id: "Nama file itu tidak bisa dipakai di sini. Buka foldernya dan urus dari sana.",
+  },
+  dlErrOpenFolder: {
+    en: "The download folder could not be opened. Refresh the list and try again.",
+    id: "Folder unduhan tidak bisa dibuka. Muat ulang daftarnya, lalu coba lagi.",
+  },
   notificationsLabel: {
     en: "System notifications (room messages, route drop/reconnect, update, download finished)",
     id: "Notifikasi sistem (pesan room, jalur putus/sambung lagi, pembaruan, unduhan selesai)",
@@ -1338,8 +1432,8 @@ const STRINGS: Record<string, { en: string; id: string }> = {
   menuLabel: { en: "Menu", id: "Menu" },
   drawerStepTitle: { en: "Menu & small windows", id: "Menu & jendela kecil" },
   drawerStepBody: {
-    en: "The ☰ button hides or shows the account column; the icon rail on the left switches between Accounts, Projects, Internet route, Privacy and Settings. Shrink the window as narrow as a phone and the column becomes a drawer over the page.",
-    id: "Tombol ☰ menyembunyikan atau menampilkan kolom akun; rail ikon di kiri berpindah antara Akun, Project, Jalur internet, Privasi, dan Pengaturan. Kecilkan jendela sesempit HP dan kolomnya jadi drawer di atas halaman.",
+    en: "The ☰ button hides or shows the account column; the icon rail on the left switches between Accounts, Projects, Internet route, Privacy, Room, Downloads and Settings. Shrink the window as narrow as a phone and the column becomes a drawer over the page.",
+    id: "Tombol ☰ menyembunyikan atau menampilkan kolom akun; rail ikon di kiri berpindah antara Akun, Project, Jalur internet, Privasi, Room, Unduhan, dan Pengaturan. Kecilkan jendela sesempit HP dan kolomnya jadi drawer di atas halaman.",
   },
   themeLabel: { en: "Theme", id: "Tema" },
   pageZoom: { en: "Page zoom", id: "Zoom halaman" },
@@ -2029,6 +2123,15 @@ export function t(key: string, vars?: Record<string, string | number>): string {
  *  wording must never be shown, in either UI language. First
  *  match wins, so specific patterns precede general ones. */
 const ERROR_PATTERNS: Array<[RegExp, string]> = [
+  // Download folder manager backend sentences, before the
+  // general file/page patterns below flatten them.
+  [/download folder changed since/i, "dlErrFolderChanged"],
+  [/no downloads folder was found|download folder is unavailable/i, "dlErrFolderUnavailable"],
+  [/download folder could not be read/i, "dlErrFolderRead"],
+  [/download folder could not be opened/i, "dlErrOpenFolder"],
+  [/not a plain name inside the download folder/i, "dlErrBadName"],
+  [/no longer in the download folder|not a regular file in the download folder|does not live directly in the download folder/i, "dlErrGone"],
+  [/could not be opened\. it may have no app/i, "dlErrOpen"],
   [/invalid (room|name, or token|token)|token (is )?(invalid|expired|revoked)|invalid room/i, "errInvalidToken"],
   [/room is closed/i, "errRoomClosed"],
   [/observers? cannot/i, "errObserver"],

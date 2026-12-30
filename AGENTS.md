@@ -335,6 +335,27 @@ updating must never be forced through onboarding.
   verify note `docs/verify.md` are read first in qa_fix_loop
   charters; physical-device + canary gates there are not
   waived by green CI/emulator.
+- Desktop Downloads page (`src-tauri/src/download_files.rs`,
+  tests/downloads-manager.test.mjs): a full page (rail icon,
+  Settings "Manage downloads", status-strip download item)
+  listing only regular files directly inside the resolved
+  download folder (custom when usable, else system Downloads
+  with a loud fallback note; never a temp folder), name/size/
+  time + lazy image thumbnails (magic-byte checked, size and
+  declared-pixel caps, no SVG). The shell sends only a plain
+  file name plus the folder string the backend handed out;
+  that folder must still be the custom or system folder, the
+  name must pass traversal validation (separators, drive/ADS,
+  Windows reserved/alias rules), and the canonical file must
+  be a direct child — symlinks, subfolders and special files
+  are never listed, opened or deleted. Delete is permanent
+  (no trash), confirms first in EN/ID, and "delete all" sends
+  exactly the names on screen at confirm time (truncated
+  listings say only the shown newest files go); failures are
+  reported by name. Opening a program/page-like file confirms
+  first. A locked app refuses every command and the shell
+  clears the list, so file names never sit behind the lock
+  screen. Android keeps its one-tap flow, untouched.
 - Android downloads are one tap (tests/
   android-download-one-tap.test.mjs): Muse's media ⋮ Download,
   a file-card tap, a room attachment Unduh/Simpan, and a

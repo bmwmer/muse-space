@@ -287,7 +287,7 @@ let lastNoVpnAction: { enabled: boolean; at: number } | null = null;
 // command when it exists; localStorage is the fallback store. No
 // token/quota numbers are ever shown — session + agent status only.
 
-type PanelId = "accounts" | "projects" | "route" | "privacy" | "settings" | "room";
+type PanelId = "accounts" | "projects" | "route" | "privacy" | "settings" | "room" | "downloads";
 type AccountFilter = "all" | "on" | "sleeping" | "pinned";
 type AccountSort = "name" | "recent" | "pinned";
 type AgentStatusKind = "working" | "done" | "stuck" | "waiting-approval";
@@ -356,10 +356,10 @@ function avatarColor(account: Account): string {
 }
 
 let activePanel: PanelId = "accounts";
-/** Only Room is a full page. Projects is a sidebar like
- *  Accounts (wider, 340px) so the Muse stays visible. */
+/** Room and Downloads are full pages. Projects is a sidebar
+ *  like Accounts (wider, 340px) so the Muse stays visible. */
 function isFullPagePanel(panel: PanelId): boolean {
-  return panel === "room";
+  return panel === "room" || panel === "downloads";
 }
 /** Route country code shown on every account row (e.g. "SG"),
  *  derived from the effective isolation timezone/language. */
@@ -927,6 +927,7 @@ function syncDrawer() {
   app.classList.toggle("sidebar-collapsed", !narrow && !sidebarOpenPref);
   app.classList.toggle("drawer-open", narrow && drawerOpen && !isFullPagePanel(activePanel));
   app.classList.toggle("room-open", activePanel === "room");
+  app.classList.toggle("downloads-open", activePanel === "downloads");
   app.classList.toggle("projects-open", activePanel === "projects");
   $("drawer-scrim").classList.toggle("hidden", !(narrow && drawerOpen && !isFullPagePanel(activePanel)));
   const toggle = $<HTMLButtonElement>("drawer-toggle");
@@ -984,7 +985,7 @@ function toggleSidebar() {
 function setPanel(panel: PanelId) {
   activePanel = panel;
   if (isFullPagePanel(panel)) drawerOpen = false;
-  for (const id of ["accounts", "projects", "route", "privacy", "settings", "room"] as PanelId[]) {
+  for (const id of ["accounts", "projects", "route", "privacy", "settings", "room", "downloads"] as PanelId[]) {
     $(`panel-${id}`).classList.toggle("hidden", id !== panel);
   }
   syncDrawer();
@@ -997,6 +998,9 @@ function setPanel(panel: PanelId) {
   // panel (and its height) becomes visible again.
   if (panel === "accounts") renderAccountWindow();
   if (panel === "projects" && snapshot) renderProjectsPage(snapshot);
+  // Fresh every entry: a download may have finished, or the
+  // folder may have changed in Settings, since the last look.
+  if (panel === "downloads") void loadDownloads();
 }
 
 /** Make the column visible without toggling it shut: rail icons,
@@ -1048,7 +1052,7 @@ function wireRail() {
   $("room-back").addEventListener("click", () => showPanel("accounts"));
   $("status-route").addEventListener("click", () => showPanel("route"));
   $("status-ram").addEventListener("click", () => showPanel("settings"));
-  $("status-download").addEventListener("click", () => showPanel("settings"));
+  $("status-download").addEventListener("click", () => showPanel("downloads"));
   $("status-warnings").addEventListener("click", () => showPanel("settings"));
 }
 
@@ -1073,6 +1077,473 @@ function wireDrawer() {
     syncDrawer();
   });
   syncDrawer();
+}
+
+// ------------------------------------------------- downloads page
+// Full-page manager for the files directly inside the download
+// folder. The backend (download_files.rs) owns every guard: the
+// shell sends only a plain file name plus the folder string the
+// backend handed out, and delete sends exactly the names that
+// were on screen when the user confirmed. File names are always
+// rendered as text, never HTML.
+
+interface DownloadFileEntry {
+  name: string;
+  sizeBytes: number;
+  modifiedMs: number;
+  isImage: boolean;
+}
+interface DownloadListing {
+  folder: string;
+  customFolderUnavailable: boolean;
+  files: DownloadFileEntry[];
+  totalFiles: number;
+  totalBytes: number;
+  truncated: boolean;
+}
+interface DownloadDeleteOutcome {
+  deleted: number;
+  failed: string[];
+  listing: DownloadListing;
+}
+
+let downloadsListing: DownloadListing | null = null;
+let downloadsError: string | null = null;
+let downloadsStatus = "";
+let downloadsBusy = false;
+let downloadsLoadSeq = 0;
+/** Thumbnail data URLs by folder+name+size+mtime; null means
+ *  "asked, none available" so scrolling never re-asks. */
+const downloadThumbCache = new Map<string, string | null>();
+let downloadThumbObserver: IntersectionObserver | null = null;
+let downloadThumbsInFlight = 0;
+const downloadThumbQueue: Array<() => void> = [];
+
+function clearDownloadsForLock() {
+  if (!downloadsListing && !downloadsError && !downloadsStatus) return;
+  downloadsListing = null;
+  downloadsError = null;
+  downloadsStatus = "";
+  downloadsLoadSeq++;
+  downloadThumbCache.clear();
+  renderDownloads();
+}
+
+function formatDownloadBytes(bytes: number): string {
+  const units = ["B", "KB", "MB", "GB", "TB"];
+  let value = Math.max(0, bytes);
+  let unit = 0;
+  while (value >= 1024 && unit < units.length - 1) {
+    value /= 1024;
+    unit++;
+  }
+  const text = new Intl.NumberFormat(uiLanguage() === "id" ? "id-ID" : "en-US", {
+    maximumFractionDigits: unit === 0 ? 0 : 1,
+  }).format(value);
+  return `${text} ${units[unit]}`;
+}
+
+function formatDownloadTime(modifiedMs: number): string {
+  if (!Number.isFinite(modifiedMs) || modifiedMs <= 0) return t("dlUnknownTime");
+  return new Intl.DateTimeFormat(uiLanguage() === "id" ? "id-ID" : "en-US", {
+    dateStyle: "medium",
+    timeStyle: "short",
+  }).format(new Date(modifiedMs));
+}
+
+/** Kinds that can run code or open a page when opened: one
+ *  explicit confirmation first, never a bare click. */
+const RISKY_DOWNLOAD_EXTS = new Set([
+  "exe", "msi", "bat", "cmd", "com", "scr", "ps1", "vbs", "js", "jse",
+  "wsf", "wsh", "sh", "bash", "zsh", "desktop", "appimage", "jar",
+  "lnk", "url", "reg", "hta", "html", "htm", "svg", "xhtml",
+]);
+function isRiskyDownload(name: string): boolean {
+  const dot = name.lastIndexOf(".");
+  if (dot < 0) return false;
+  return RISKY_DOWNLOAD_EXTS.has(name.slice(dot + 1).toLowerCase());
+}
+
+function downloadThumbKey(folder: string, entry: DownloadFileEntry): string {
+  return `${folder}\n${entry.name}\n${entry.sizeBytes}\n${entry.modifiedMs}`;
+}
+
+function queueDownloadThumb(job: () => Promise<void>) {
+  const run = () => {
+    downloadThumbsInFlight++;
+    void job().finally(() => {
+      downloadThumbsInFlight--;
+      downloadThumbQueue.shift()?.();
+    });
+  };
+  if (downloadThumbsInFlight < 3) run();
+  else downloadThumbQueue.push(run);
+}
+
+function fillDownloadThumb(
+  thumb: HTMLElement,
+  folder: string,
+  entry: DownloadFileEntry,
+) {
+  const key = downloadThumbKey(folder, entry);
+  const cached = downloadThumbCache.get(key);
+  if (cached !== undefined) {
+    if (cached) showDownloadThumb(thumb, cached);
+    return;
+  }
+  if (!downloadThumbObserver) {
+    downloadThumbObserver = new IntersectionObserver(
+      (records) => {
+        for (const record of records) {
+          if (!record.isIntersecting) continue;
+          const el = record.target as HTMLElement;
+          downloadThumbObserver?.unobserve(el);
+          const job = (el as HTMLElement & { __thumbJob?: () => Promise<void> })
+            .__thumbJob;
+          if (job) queueDownloadThumb(job);
+        }
+      },
+      { root: $("panel-downloads"), rootMargin: "200px" },
+    );
+  }
+  (thumb as HTMLElement & { __thumbJob?: () => Promise<void> }).__thumbJob =
+    async () => {
+      if (!thumb.isConnected || downloadThumbCache.has(key)) return;
+      let url: string | null = null;
+      try {
+        url = await invoke<string | null>("download_file_thumbnail", {
+          folder,
+          name: entry.name,
+        });
+      } catch {
+        url = null; // gone or unreadable: the icon stays, no toast spam
+      }
+      downloadThumbCache.set(key, url);
+      // Bound the cache: 500 scrolled-past thumbnails must not
+      // pin hundreds of MB of data URLs in the shell.
+      while (downloadThumbCache.size > 120) {
+        const oldest = downloadThumbCache.keys().next().value;
+        if (oldest === undefined) break;
+        downloadThumbCache.delete(oldest);
+      }
+      if (url && thumb.isConnected) showDownloadThumb(thumb, url);
+    };
+  downloadThumbObserver.observe(thumb);
+}
+
+function showDownloadThumb(thumb: HTMLElement, url: string) {
+  const img = document.createElement("img");
+  img.alt = "";
+  img.setAttribute("aria-hidden", "true");
+  // A file that changed mid-read can pass the header check yet
+  // fail to decode; fall back to the plain icon, never a
+  // broken-image glyph.
+  img.onerror = () => {
+    thumb.innerHTML =
+      '<svg viewBox="0 0 24 24"><path d="M7 3.5h7L19 8.5v12H7z"/><path d="M14 3.5v5h5"/></svg>';
+  };
+  img.src = url;
+  thumb.replaceChildren(img);
+}
+
+function renderDownloads() {
+  const list = $("downloads-list");
+  if (snapshot?.locked) {
+    // Nothing file-shaped renders behind the lock screen, even
+    // if an action that started before locking finishes now.
+    downloadThumbObserver?.disconnect();
+    list.replaceChildren();
+    $("downloads-folder").textContent = "";
+    $("downloads-summary").textContent = "";
+    $("downloads-status").textContent = "";
+    $("downloads-fallback").classList.add("hidden");
+    return;
+  }
+  const listing = downloadsListing;
+  $<HTMLButtonElement>("downloads-refresh").disabled = downloadsBusy;
+  $<HTMLButtonElement>("downloads-open-folder").disabled =
+    downloadsBusy || !listing;
+  $<HTMLButtonElement>("downloads-delete-all").disabled =
+    downloadsBusy || !listing || listing.files.length === 0;
+  $("downloads-folder").textContent = listing
+    ? t("dlFolderLine", { folder: listing.folder })
+    : "";
+  $("downloads-fallback").classList.toggle(
+    "hidden",
+    !(listing?.customFolderUnavailable),
+  );
+  $("downloads-summary").textContent = listing
+    ? listing.truncated
+      ? t("dlSummaryTruncated", {
+          shown: listing.files.length,
+          count: listing.totalFiles,
+          size: formatDownloadBytes(listing.totalBytes),
+        })
+      : t("dlSummary", {
+          count: listing.totalFiles,
+          size: formatDownloadBytes(listing.totalBytes),
+        })
+    : "";
+  $("downloads-status").textContent = downloadsStatus;
+  // Rows are rebuilt below; drop observations of the old ones so
+  // detached thumbs are not pinned by the observer.
+  downloadThumbObserver?.disconnect();
+  list.replaceChildren();
+
+  if (!listing) {
+    const box = document.createElement("div");
+    if (downloadsError) {
+      box.className = "downloads-error";
+      const note = document.createElement("p");
+      note.className = "note";
+      note.textContent = downloadsError;
+      const retry = document.createElement("button");
+      retry.className = "btn btn-primary";
+      retry.type = "button";
+      retry.textContent = t("dlRetry");
+      retry.disabled = downloadsBusy;
+      retry.addEventListener("click", () => void loadDownloads());
+      box.append(note, retry);
+    } else {
+      box.className = "downloads-empty";
+      const note = document.createElement("p");
+      note.className = "note";
+      note.textContent = t("dlLoading");
+      box.append(note);
+    }
+    list.append(box);
+    return;
+  }
+
+  if (listing.files.length === 0) {
+    const box = document.createElement("div");
+    box.className = "downloads-empty";
+    const title = document.createElement("p");
+    title.className = "downloads-empty-title";
+    title.textContent = t("dlEmptyTitle");
+    const body = document.createElement("p");
+    body.className = "note";
+    body.textContent = t("dlEmptyBody");
+    box.append(title, body);
+    list.append(box);
+    return;
+  }
+
+  listing.files.forEach((entry, index) => {
+    const row = document.createElement("div");
+    row.className = "download-row";
+    const thumb = document.createElement("div");
+    thumb.className = "download-thumb";
+    thumb.setAttribute("aria-hidden", "true");
+    thumb.innerHTML =
+      '<svg viewBox="0 0 24 24"><path d="M7 3.5h7L19 8.5v12H7z"/><path d="M14 3.5v5h5"/></svg>';
+    if (entry.isImage) fillDownloadThumb(thumb, listing.folder, entry);
+
+    const main = document.createElement("div");
+    main.className = "download-main";
+    const name = document.createElement("p");
+    name.className = "download-name";
+    name.textContent = entry.name;
+    name.title = entry.name;
+    const meta = document.createElement("p");
+    meta.className = "download-meta";
+    meta.textContent = `${formatDownloadBytes(entry.sizeBytes)} · ${formatDownloadTime(entry.modifiedMs)}`;
+    main.append(name, meta);
+
+    const actions = document.createElement("div");
+    actions.className = "download-actions";
+    const open = document.createElement("button");
+    open.className = "btn btn-secondary";
+    open.type = "button";
+    open.textContent = t("dlOpen");
+    open.disabled = downloadsBusy;
+    open.setAttribute("aria-label", `${t("dlOpen")} ${entry.name}`);
+    open.addEventListener("click", () => openDownload(entry));
+    const del = document.createElement("button");
+    del.className = "btn btn-danger download-delete";
+    del.type = "button";
+    del.textContent = t("dlDelete");
+    del.disabled = downloadsBusy;
+    del.setAttribute("aria-label", `${t("dlDelete")} ${entry.name}`);
+    del.addEventListener("click", () => confirmDeleteDownload(entry, index));
+    actions.append(open, del);
+    row.append(thumb, main, actions);
+    list.append(row);
+  });
+}
+
+async function loadDownloads() {
+  if (downloadsBusy) return;
+  const seq = ++downloadsLoadSeq;
+  downloadsBusy = true;
+  if (!downloadsListing) downloadsError = null;
+  renderDownloads();
+  try {
+    const listing = await invoke<DownloadListing>("list_download_files");
+    if (seq !== downloadsLoadSeq) return;
+    downloadsListing = listing;
+    downloadsError = null;
+  } catch (error) {
+    if (seq !== downloadsLoadSeq) return;
+    if (downloadsListing) fail(error);
+    else downloadsError = plainErrorText(error);
+  } finally {
+    // Always clear busy: locking mid-load invalidates the seq,
+    // and a stuck busy flag would disable the page for good.
+    downloadsBusy = false;
+    renderDownloads();
+  }
+}
+
+function openDownload(entry: DownloadFileEntry) {
+  const listing = downloadsListing;
+  if (!listing || downloadsBusy) return;
+  const doOpen = async () => {
+    downloadsBusy = true;
+    renderDownloads();
+    try {
+      await invoke("open_download_file", {
+        folder: listing.folder,
+        name: entry.name,
+      });
+    } catch (error) {
+      fail(error);
+    } finally {
+      downloadsBusy = false;
+      renderDownloads();
+    }
+  };
+  if (isRiskyDownload(entry.name)) {
+    showModal({
+      title: t("dlRiskyTitle", { name: entry.name }),
+      bodyHtml: `<p>${escapeHtml(t("dlRiskyBody"))}</p>`,
+      okLabel: t("dlRiskyConfirm"),
+      onOk: () => void doOpen(),
+    });
+    return;
+  }
+  void doOpen();
+}
+
+function failedNamesText(failed: string[]): string {
+  const shown = failed.slice(0, 5).join(", ");
+  return failed.length > 5 ? `${shown} … (+${failed.length - 5})` : shown;
+}
+
+async function runDeleteDownloads(
+  names: string[],
+  focusIndex: number,
+  successText: (outcome: DownloadDeleteOutcome) => string,
+) {
+  const listing = downloadsListing;
+  if (!listing || downloadsBusy) return;
+  downloadsBusy = true;
+  renderDownloads();
+  try {
+    const outcome = await invoke<DownloadDeleteOutcome>(
+      "delete_download_files",
+      { folder: listing.folder, names },
+    );
+    if (snapshot?.locked) {
+      clearDownloadsForLock();
+      return;
+    }
+    downloadsListing = outcome.listing;
+    downloadsError = null;
+    if (outcome.failed.length === 0) {
+      downloadsStatus = successText(outcome);
+    } else if (outcome.deleted > 0) {
+      downloadsStatus = t("dlDeletePartial", {
+        deleted: outcome.deleted,
+        failed: outcome.failed.length,
+        names: failedNamesText(outcome.failed),
+      });
+    } else {
+      downloadsStatus = t("dlDeleteFailedAll", {
+        failed: outcome.failed.length,
+        names: failedNamesText(outcome.failed),
+      });
+    }
+    toast(downloadsStatus);
+  } catch (error) {
+    fail(error);
+  } finally {
+    downloadsBusy = false;
+    renderDownloads();
+    // The button that opened the confirm may be gone with its
+    // row; land focus on the next row (or Refresh when empty)
+    // instead of dropping it to the page body.
+    if (activePanel === "downloads" && !snapshot?.locked) {
+      const buttons = document.querySelectorAll<HTMLButtonElement>(
+        "#downloads-list .download-delete",
+      );
+      const target =
+        buttons[Math.min(focusIndex, buttons.length - 1)] ??
+        $<HTMLButtonElement>("downloads-refresh");
+      target.focus();
+    }
+  }
+}
+
+function confirmDeleteDownload(entry: DownloadFileEntry, index: number) {
+  if (downloadsBusy) return;
+  showModal({
+    title: t("dlDeleteTitle", { name: entry.name }),
+    bodyHtml: `<p>${escapeHtml(t("dlDeleteBody"))}</p>`,
+    okLabel: t("dlDeleteConfirm"),
+    onOk: () =>
+      void runDeleteDownloads([entry.name], index, () =>
+        t("dlDeletedOne", { name: entry.name }),
+      ),
+  });
+}
+
+function confirmDeleteAllDownloads() {
+  const listing = downloadsListing;
+  if (!listing || downloadsBusy || listing.files.length === 0) return;
+  const names = listing.files.map((f) => f.name);
+  const shownBytes = listing.files.reduce((sum, f) => sum + f.sizeBytes, 0);
+  showModal({
+    title: t("dlDeleteAllTitle", { count: names.length }),
+    bodyHtml: `<p>${escapeHtml(
+      listing.truncated
+        ? t("dlDeleteAllTruncatedBody", {
+            shown: names.length,
+            size: formatDownloadBytes(shownBytes),
+          })
+        : t("dlDeleteAllBody", { size: formatDownloadBytes(shownBytes) }),
+    )}</p>`,
+    okLabel: t("dlDeleteConfirm"),
+    onOk: () =>
+      void runDeleteDownloads(names, 0, (outcome) =>
+        t("dlDeletedMany", { count: outcome.deleted }),
+      ),
+  });
+}
+
+function wireDownloads() {
+  $("downloads-back").addEventListener("click", () => showPanel("accounts"));
+  $("downloads-refresh").addEventListener("click", () => {
+    downloadsStatus = "";
+    void loadDownloads();
+  });
+  $("downloads-open-folder").addEventListener("click", async () => {
+    const listing = downloadsListing;
+    if (!listing || downloadsBusy) return;
+    downloadsBusy = true;
+    renderDownloads();
+    try {
+      await invoke("open_download_folder", { folder: listing.folder });
+    } catch (error) {
+      fail(error);
+    } finally {
+      downloadsBusy = false;
+      renderDownloads();
+    }
+  });
+  $("downloads-delete-all").addEventListener("click", confirmDeleteAllDownloads);
+  $("download-manage").addEventListener("click", () => showPanel("downloads"));
+  renderDownloads();
 }
 
 // A modal can open another modal from its OK handler (change-lock
@@ -1439,7 +1910,14 @@ function render(snap: Snapshot, force = false) {
   // Indonesia, anything else -> English). Separate from the
   // privacy-isolation language pages see.
   const lang = snapshotLanguage(snap);
-  if (lang !== uiLanguage()) setUiLanguage(lang);
+  const langChanged = lang !== uiLanguage();
+  if (langChanged) setUiLanguage(lang);
+  // Dynamic download rows carry their own labels; a language
+  // flip re-renders them from the listing already in hand.
+  if (langChanged && downloadsListing) {
+    downloadsStatus = ""; // already-shown sentence is old-language
+    renderDownloads();
+  }
   else if (!staticI18nApplied) {
     // Static shell text must match the i18n table even when the
     // stored language equals the navigator default (setUiLanguage
@@ -1800,6 +2278,9 @@ function render(snap: Snapshot, force = false) {
   if (snap.locked) {
     closeAccountSheet();
     closeInbox();
+    // File names are the user's business: the lock screen must
+    // not leave a readable download list behind it.
+    clearDownloadsForLock();
   }
   lockScreen.classList.toggle("hidden", !snap.locked);
   syncOverlayInert();
@@ -6900,6 +7381,7 @@ async function main() {
   wireAccountHub();
   wireDrawer();
   wireRail();
+  wireDownloads();
   initRoomchat(
     () => (snapshot?.accounts ?? []).map((a) => ({ ...a, active: a.id === snapshot?.activeAccountId })),
     toast,

@@ -244,7 +244,7 @@ class UiLanguageTest {
         assertEquals(
             listOf(
                 TourTarget.CHAT_ROUTE,
-                // Mode tanpa VPN/proxy: baris ringkas di Chat.
+                // Mode tanpa VPN/proxy: tombol menu ⋮ di header Chat.
                 TourTarget.CHAT_NO_VPN,
                 TourTarget.PROJECTS,
                 TourTarget.DECISION_CHIPS,

@@ -463,7 +463,7 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
     private var hubPendingScroll: ScrollView? = null
     private var lastHubPendingSig: String = ""
 
-    // Views + navigasi bawah 6 tab (Chat/Akun/Project/Room/
+    // Views + rail kanan 6 tab (Chat/Akun/Project/Room/
     // Privasi/Setelan; File di Setelan > Unduhan & folder).
     // Tidak ada drawer lagi: tiap tab layar
     // penuh, chat tetap hidup di belakang tab lain. Project
@@ -520,8 +520,8 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
     // separately, and both run the same confirm/restore flow.
     private var noVpnSwitch: SwitchCompat? = null
     private var noVpnDesc: TextView? = null
-    private var chatNoVpnRow: LinearLayout? = null
-    private var chatNoVpnSwitch: SwitchCompat? = null
+    /** Frame tombol ⋮ header chat: target sorotan tour mode tanpa VPN. */
+    private var chatMenuFrame: View? = null
     // One confirm dialog at a time: rapid taps must not stack
     // dialogs or go direct twice.
     private var noVpnConfirmShowing: Boolean = false
@@ -2675,6 +2675,7 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
         navItems.clear()
         navIcons.clear()
         navLabels.clear()
+        chatMenuFrame = null
         // Banner pelacakan dibangun ulang bersama shell (ganti
         // bahasa/tema/font): instance lama lepas dari pohon
         // view, jangan ditumpuk/diperbarui lagi.
@@ -3452,6 +3453,7 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
         val menuFrame = FrameLayout(this).apply {
             layoutParams = LinearLayout.LayoutParams(dp(48), dp(48))
         }
+        chatMenuFrame = menuFrame
         val menuButton = navButton(
             "⋮",
             s(
@@ -19868,28 +19870,33 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
     private fun whatsNewSteps(): List<TourStep> = listOf(
         TourStep(
             s(
-                "Yang baru: navigasi bawah",
-                "What's new: bottom navigation"
+                "Yang baru: rail menu kanan",
+                "What's new: right-side rail menu"
             ),
             s(
-                "Menu ☰ diganti bar bawah: Chat, Akun, " +
-                    "Project, Room, Privasi, Setelan — badge " +
-                    "menunjukkan jumlah akun dan projectmu. " +
-                    "Di atas chat selalu ada chip rute (yang " +
-                    "dilingkari biru): timezone, bahasa " +
-                    "halaman, dan bukti IP. Hijau hanya bila " +
-                    "IP terbukti berganti lewat VPN. " +
-                    "Baru juga: ekspor/impor file sesi " +
-                    "terenkripsi dari menu akun (langkah " +
+                "Menu tab ada di rail kanan: ketuk tab kecil " +
+                    "\u2039 di tepi kanan layar — Chat, Akun, " +
+                    "Project, Room, Privasi, Setelan; rail " +
+                    "menutup sendiri \u00b13 dtk jadi halaman " +
+                    "Muse tetap lebar. Badge menunjukkan jumlah " +
+                    "akun dan projectmu. Di atas chat selalu " +
+                    "ada chip rute (yang dilingkari biru): " +
+                    "timezone, bahasa halaman, dan bukti IP. " +
+                    "Hijau hanya bila IP terbukti berganti " +
+                    "lewat VPN. Baru juga: ekspor/impor file " +
+                    "sesi terenkripsi dari menu akun (langkah " +
                     "terakhir tour ini).",
-                "The ☰ menu is replaced by a bottom bar: Chat, " +
-                    "Accounts, Projects, Room, Privacy, " +
-                    "Settings — badges show how many accounts " +
-                    "and projects you have. Above the chat " +
-                    "there is always a route chip (circled in " +
-                    "blue): timezone, page language, and IP " +
-                    "proof. Green only when the IP is proven " +
-                    "changed via the VPN. Also new: encrypted " +
+                "The tab menu lives in the right-side rail: " +
+                    "tap the small \u2039 tab at the right screen " +
+                    "edge — Chat, Accounts, Projects, Room, " +
+                    "Privacy, Settings; the rail closes itself " +
+                    "after ~3 s so the Muse page stays wide. " +
+                    "Badges show how many accounts and " +
+                    "projects you have. Above the chat there " +
+                    "is always a route chip (circled in blue): " +
+                    "timezone, page language, and IP proof. " +
+                    "Green only when the IP is proven changed " +
+                    "via the VPN. Also new: encrypted " +
                     "session-file export/import from the " +
                     "account menu (the last step of this " +
                     "tour)."
@@ -19901,24 +19908,27 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
                 "What's new: no VPN/proxy mode"
             ),
             s(
-                "Baris ringkas yang dilingkari biru di bawah " +
-                    "chip rute ini (kartu kembarnya ada di " +
-                    "tab Akun): nyalakan untuk memakai Muse " +
+                "Buka menu \u22ee (titik tiga) di kanan atas " +
+                    "header chat, lalu ketuk \"Mode tanpa " +
+                    "VPN/proxy\": nyalakan untuk memakai Muse " +
                     "langsung dengan koneksi biasa, tanpa " +
                     "VPN/proxy — sesudah peringatan, karena " +
                     "IP aslimu jadi terlihat. Matikan lagi " +
                     "untuk menyambungkan profil VPN " +
-                    "sebelumnya. Selama VPN diinginkan, " +
+                    "sebelumnya. Kartu kembarnya ada di tab " +
+                    "Privasi dan Akun. Selama VPN diinginkan, " +
                     "fail-closed tetap selalu nyala.",
-                "The compact row circled in blue under the " +
-                    "route chip (its twin card is in the " +
-                    "Accounts tab): turn it on to use Muse " +
+                "Open the \u22ee (three-dot) menu at the top " +
+                    "right of the chat header, then tap \"No " +
+                    "VPN/proxy mode\": turn it on to use Muse " +
                     "right away on your plain connection, " +
                     "without VPN/proxy — after a warning, " +
                     "because your real IP becomes visible. " +
                     "Turn it off to reconnect your previous " +
-                    "VPN profile. While the VPN is wanted, " +
-                    "fail-closed stays always on."
+                    "VPN profile. Its twin card is in the " +
+                    "Privacy and Accounts tabs. While the " +
+                    "VPN is wanted, fail-closed stays always " +
+                    "on."
             )
         ),
         TourStep(
@@ -20004,7 +20014,7 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
                 "Room & broadcast via your Supabase"
             ),
             s(
-                "Tab Room di bawah berisi Room & broadcast: " +
+                "Tab Room di rail kanan berisi Room & broadcast: " +
                     "ruang chat bersama untuk kamu dan " +
                     "anggota/bot lain, berjalan di project " +
                     "Supabase milikmu sendiri (gratis). Isi " +
@@ -20016,7 +20026,7 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
                     "key. Lampiran room maks 25 MB per file " +
                     "(gambar maks 8 MB); file lebih besar " +
                     "kirim sebagai link Drive.",
-                "The Room tab below holds Room & broadcast: " +
+                "The Room tab in the right rail holds Room & broadcast: " +
                     "a shared chat space for you and other " +
                     "members/bots, running on your own " +
                     "Supabase project (free). Fill in the " +
@@ -20189,36 +20199,40 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
     private fun firstRunTourSteps(): List<TourStep> = listOf(
         TourStep(
             s(
-                "1. Chat + chip rute + navigasi bawah",
-                "1. Chat + route chip + bottom navigation"
+                "1. Chat + chip rute + rail kanan",
+                "1. Chat + route chip + right rail"
             ),
             s(
                 "Selamat datang! Halaman Muse besar di tengah. " +
                     "Chip rute yang dilingkari biru selalu " +
                     "kelihatan di atas chat: timezone, bahasa " +
-                    "halaman, dan bukti IP. Tepat di bawahnya " +
-                    "ada switch mode tanpa VPN/proxy: " +
-                    "nyalakan (sesudah peringatan) untuk " +
-                    "koneksi langsung dengan IP asli " +
-                    "terlihat, matikan untuk menyambungkan " +
-                    "lagi profil VPN sebelumnya. Di bawah " +
-                    "ada 6 tab: " +
-                    "Chat, Akun, Project, Room, Privasi, " +
-                    "Setelan. Lonceng " +
-                    "🔔 di kanan atas menghitung akun yang " +
-                    "menunggu keputusanmu.",
+                    "halaman, dan bukti IP. Mode tanpa " +
+                    "VPN/proxy ada di menu \u22ee (titik tiga) " +
+                    "di kanan atas header: nyalakan (sesudah " +
+                    "peringatan) untuk koneksi langsung dengan " +
+                    "IP asli terlihat, matikan untuk " +
+                    "menyambungkan lagi profil VPN sebelumnya. " +
+                    "Menu tab ada di rail kanan: ketuk tab " +
+                    "kecil \u2039 di tepi kanan layar — Chat, " +
+                    "Akun, Project, Room, Privasi, Setelan; " +
+                    "rail menutup sendiri \u00b13 dtk. Angka " +
+                    "di \u22ee menghitung akun yang menunggu " +
+                    "keputusanmu.",
                 "Welcome! The Muse page is big in the middle. " +
                     "The blue-circled route chip is always " +
                     "visible above the chat: timezone, page " +
-                    "language, and IP proof. Right under it " +
-                    "is the no VPN/proxy mode switch: turn " +
-                    "it on (after a warning) for a direct " +
+                    "language, and IP proof. No VPN/proxy " +
+                    "mode lives in the \u22ee (three-dot) menu " +
+                    "at the top right of the header: turn it " +
+                    "on (after a warning) for a direct " +
                     "connection with your real IP visible, " +
                     "off to reconnect your previous VPN " +
-                    "profile. Below are 6 tabs: " +
-                    "Chat, Accounts, Projects, Room, Privacy, " +
-                    "Settings. " +
-                    "The 🔔 bell at the top right counts " +
+                    "profile. The tab menu lives in the " +
+                    "right-side rail: tap the small \u2039 tab " +
+                    "at the right screen edge — Chat, " +
+                    "Accounts, Projects, Room, Privacy, " +
+                    "Settings; the rail closes itself after " +
+                    "~3 s. The number on \u22ee counts " +
                     "accounts waiting for your decision."
             )
         ),
@@ -20327,7 +20341,7 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
                 "6. Room & broadcast (your Supabase)"
             ),
             s(
-                "Tab Room di bawah berisi Room & broadcast: " +
+                "Tab Room di rail kanan berisi Room & broadcast: " +
                     "ruang chat bersama untuk kamu dan " +
                     "anggota/bot lain, berjalan di project " +
                     "Supabase milikmu sendiri (gratis). Isi " +
@@ -20340,7 +20354,7 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
                     "Lampiran room maks 25 MB per file " +
                     "(gambar maks 8 MB); file lebih besar " +
                     "kirim sebagai link Drive.",
-                "The Room tab below holds Room & broadcast: " +
+                "The Room tab in the right rail holds Room & broadcast: " +
                     "a shared chat space for you and other " +
                     "members/bots, running on your own " +
                     "Supabase project (free). Fill in the " +
@@ -20711,7 +20725,7 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
             }
             TourTarget.CHAT_NO_VPN -> {
                 showTab(DeckTab.CHAT)
-                chatNoVpnRow
+                chatMenuFrame ?: routeChip
             }
             TourTarget.ACCOUNTS_LIST -> {
                 openHub(HubFilter.ALL)
@@ -25333,8 +25347,7 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
             "Mode tanpa VPN/proxy. $desc",
             "No VPN/proxy mode. $desc"
         )
-        for (toggle in listOf(noVpnSwitch, chatNoVpnSwitch)) {
-            if (toggle == null) continue
+        noVpnSwitch?.let { toggle ->
             if (toggle.isChecked != on) toggle.isChecked = on
             toggle.contentDescription = description
         }

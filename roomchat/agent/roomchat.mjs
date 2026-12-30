@@ -470,6 +470,21 @@ function config(flags, { needRoom = true, needIdentity = true, needServer = true
       'SUPABASE_URL over plain http would send your member token ' +
       'unencrypted; use https:// (http is only allowed for localhost)');
   }
+  if (url) {
+    let parsedUrl = null;
+    try { parsedUrl = new URL(url); } catch { /* regex above */ }
+    if (parsedUrl && (parsedUrl.username || parsedUrl.password ||
+        parsedUrl.search || parsedUrl.hash)) {
+      throw new UsageError(
+        'SUPABASE_URL must be a bare https://host[:port] ' +
+        '(no credentials, query, or fragment)');
+    }
+  }
+  if (anonKey && isSecretKey(anonKey)) {
+    throw new UsageError(
+      'ANON_KEY is a secret/service_role key; never use it here ' +
+      '(it bypasses RLS) — use the anon/publishable key');
+  }
   return { url, anonKey, room, name, token, mode: invite.mode || '' };
 }
 

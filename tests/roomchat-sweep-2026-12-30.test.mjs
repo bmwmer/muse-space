@@ -197,6 +197,15 @@ assert.doesNotMatch(mainKt,
   "Android join: invalid invite url must not fall back silently");
 ok("invite strictness twins on desktop + Android");
 
+// Secret key as ANON_KEY via plain env is refused too, not
+// only when it rides inside an invite link.
+rpcCalls.length = 0;
+r = await run(cli, ["info"], envFor({ ANON_KEY: "sb_secret_xyz" }));
+assert.notEqual(r.code, 0);
+assert.match(r.err, /secret|service_role/i);
+assert.equal(rpcCalls.length, 0);
+ok("CLI refuses secret key as ANON_KEY from env");
+
 // 4+5. Schema: latest-window check + bounded anon room creation,
 // proven on live Postgres when binaries exist (runuser as root).
 import { spawnSync } from "node:child_process";
@@ -337,6 +346,9 @@ if (!bin) {
       wrap(join(bin, "pg_ctl"),
         ["-D", data, "-m", "immediate", "stop"]);
     }
+    // /tmp is a small tmpfs: a leaked PG data dir (40 MB) per
+    // run filled it and failed unrelated tests with ENOSPC.
+    spawnSync("rm", ["-rf", pgTmp]);
   }
 }
 

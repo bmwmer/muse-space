@@ -366,6 +366,19 @@ function parseInviteFile(path) {
   };
 }
 
+// Plain http is loopback-only for anything carrying a secret
+// (member token, AI API key/extra headers). A no-key LAN model
+// endpoint over http stays allowed; a key on it does not.
+// Twin of the ai-worker.mjs check — keep both in sync.
+function httpNonLoopback(raw) {
+  let u;
+  try { u = new URL(raw); } catch { return false; }
+  if (u.protocol !== 'http:') return false;
+  const host = u.hostname;
+  return !(host === 'localhost' || host.endsWith('.localhost') ||
+    host === '::1' || /^127\.\d+\.\d+\.\d+$/.test(host));
+}
+
 function config(flags, { needRoom = true, needIdentity = true, needServer = true } = {}) {
   // An explicitly named invite file is this room's setup; ambient
   // env may be stale from another room, so the file wins over env.
@@ -392,8 +405,7 @@ function config(flags, { needRoom = true, needIdentity = true, needServer = true
   if (url && !/^https?:\/\//.test(url)) {
     throw new UsageError('SUPABASE_URL must start with http:// or https://');
   }
-  if (url.startsWith('http://') &&
-      !/^http:\/\/(localhost|127\.\d+\.\d+\.\d+|\[::1\])([:/]|$)/.test(url)) {
+  if (httpNonLoopback(url)) {
     throw new UsageError(
       'SUPABASE_URL over plain http would send your member token ' +
       'unencrypted; use https:// (http is only allowed for localhost)');
@@ -3317,6 +3329,12 @@ async function daemonWorker(cfg, flags) {
     : !aiModel ? 'AI_MODEL is empty'
     : aiHeadersExtra === null ? 'AI_EXTRA_HEADERS must be a ' +
         'JSON object of header name/value strings'
+    : httpNonLoopback(aiBase) &&
+        (aiKey || Object.keys(aiHeadersExtra).length > 0)
+      ? 'AI_API_KEY/AI_EXTRA_HEADERS over plain http to a ' +
+        'non-loopback AI_BASE_URL would send the key ' +
+        'unencrypted; use https, a loopback endpoint, or ' +
+        'drop the key for a no-key LAN endpoint'
     : null;
   // Intended AI mode is what presence/health report: a
   // misconfigured endpoint reads "stalled" with the config

@@ -196,16 +196,42 @@ const ai = {
 if (!cfg.url || !cfg.room || !cfg.name || !cfg.token) {
   fail2("invite link is missing url/room/name/token");
 }
+// Plain http is loopback-only for anything carrying a secret:
+// the member token rides every room RPC, and AI_API_KEY /
+// AI_EXTRA_HEADERS ride every model call. A no-key LAN model
+// endpoint over http stays allowed (documented home setup);
+// putting a key on it does not.
+const isLoopbackHost = (host) =>
+  host === "localhost" || host.endsWith(".localhost") ||
+  host === "::1" || /^127\.\d+\.\d+\.\d+$/.test(host);
+const httpNonLoopback = (raw) => {
+  try {
+    const u = new URL(raw);
+    return u.protocol === "http:" && !isLoopbackHost(u.hostname);
+  } catch { return false; }
+};
 try {
   const u = new URL(cfg.url);
   if (!/^https?:$/.test(u.protocol)) throw new Error("scheme");
 } catch { fail2("invite link has an invalid server url"); }
+if (httpNonLoopback(cfg.url)) {
+  fail2("invite server url is plain http to a non-loopback host: " +
+    "the member token would travel unencrypted; use https " +
+    "(http is only allowed for localhost)");
+}
 if (!ai.base || !ai.model || /[\r\n]/.test(ai.model)) {
   fail2("need AI_BASE_URL (http(s) base URL, no key in the URL) and AI_MODEL");
 }
 if (ai.headers === null) {
   fail2("AI_EXTRA_HEADERS must be a JSON object of header " +
     "name/value strings (no Authorization/Content-Type override)");
+}
+if (httpNonLoopback(ai.base) &&
+    (ai.key || Object.keys(ai.headers).length > 0)) {
+  fail2("AI_API_KEY/AI_EXTRA_HEADERS over plain http to a " +
+    "non-loopback AI_BASE_URL would send the key unencrypted; " +
+    "use https, a loopback endpoint, or drop the key for a " +
+    "no-key LAN endpoint");
 }
 // Path candidates: owners copy whatever their endpoint shows,
 // with or without the /v1 segment. The configured base is

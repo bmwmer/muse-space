@@ -12,6 +12,22 @@ import java.util.Base64
  */
 class WgConfException(message: String) : Exception(message)
 
+/**
+ * FNV-1a over the normalized config text: duplicate detection
+ * only, desktop `config_hash` twin. The config contains a
+ * high-entropy private key, so the hash reveals nothing usable
+ * and is safe in profile metadata.
+ */
+fun configHash(text: String): String {
+    var hash = 0xcbf29ce484222325uL
+    for (byte in text.replace("\r\n", "\n").trim()
+        .toByteArray(Charsets.UTF_8)) {
+        hash = hash xor (byte.toInt() and 0xff).toULong()
+        hash *= 0x00000100000001b3uL
+    }
+    return hash.toString(16).padStart(16, '0')
+}
+
 data class WgInterface(
     val privateKey: String,
     val address: List<String>,

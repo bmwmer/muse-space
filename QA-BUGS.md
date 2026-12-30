@@ -284,3 +284,63 @@ touched and critical surfaces. Verify note:
 - Video quota tracking: NOT built — no proven Usage source
   (AGENTS.md: no per-account quota numbers without stable
   source). Needs a real Usage screen showing video quota.
+
+## 2026-12-30 Android audit sweep (post-v0.5.5, no release)
+- Session export: SAF statSize -1 (unknown, cloud/pipes) was
+  treated as new/empty, so a failed write deleted the user's
+  pre-existing file. Fix: delete only proven 0-byte files;
+  unknown size named honestly in the failure copy.
+- Room blob: decryptable-but-corrupt rooms JSON read as
+  empty/partial and persistAll overwrote the only copy;
+  undecryptable blob likewise destroyed by joining a new
+  room. Fix: corrupt detection (savedRoomsJsonIsCorrupt),
+  original blob backed up to rooms_json_enc_corrupt_backup
+  (never replaced) before any overwrite; notify engine
+  treats corrupt as unreadable, not empty.
+- Keep-alive stale notification: sticky-restart "pages
+  ended" copy (or old UI language) stayed forever after the
+  app returned because start() short-circuits on running.
+  Fix: refreshNotification on launch/resume/language change;
+  stop() cancels even when the service is already dead.
+- Session import clearing missed Domain=www.muse.ai /
+  Domain=api.muse.ai jar identities (host-only + Domain=
+  muse.ai only) and names the snapshot missed. Fix: expire
+  all three variants per host/path, imported names included.
+- Nav menu-tab: arriving on a menu tab with keyboard up and
+  a scroll-hidden nav left it hidden after keyboard close.
+  Fix: keyboard decision restores on menu tabs regardless of
+  who hid it (ChromeNavTest).
+- Download truncated false success: known Content-Length was
+  never compared with bytes written. Fix: mismatch throws
+  "truncated", partial deleted, honest bilingual reason.
+- Isolation twin drift: Android place list/detection lagged
+  desktop PLACES (missing Brisbane/Auckland/Bangkok/Oslo/
+  Mexico/etc, list-order instead of endpoint-first +
+  earliest mention, no ambiguous-token rule); script left
+  language/geolocation deletable on the instance, plain
+  permission-status shape, duplicate languages entry,
+  LANG-only locale leak, no WebTransport block. Fix: exact
+  place/token parity (extracted both twins in regression),
+  desktop detection algorithm, prototype locks,
+  resolvedOptions + toLocale locale parity.
+- Duplicate Android config: importing the exact same .conf
+  minted a duplicate profile (desktop refuses by config
+  hash). Fix: FNV-1a configHash twin, stored in profile
+  metadata with backfill, healthy duplicate refused naming
+  the existing profile, broken profile healed in place.
+- Tour drops context: finish/skip always landed on Chat.
+  Fix: capture return tab + nav visibility at entry points
+  only (rebuild re-show must not recapture), restore both.
+- Radar probe scanned the first 300 buttons: live
+  Stop/Allow/Deny at the end of a long chat never seen,
+  status stuck DONE. Fix: newest 300 buttons / 20 dialogs.
+- Why missed: contract tests pinned shapes, not unknown-size
+  SAF, corrupt-but-decryptable blobs, sticky-restart copy,
+  jar identity variants, menu-tab+keyboard arrival,
+  Content-Length verification, twin extraction, duplicate
+  import, tour origin, or >300-button transcripts.
+- Regression: tests/qa-android-sweep-2026-12-30.test.mjs
+  (red first, behavioural isolation + radar probes) +
+  ChromeNavTest/IsolationTest/WgConfTest cases.
+- Status: fixed in tree, local commit only; physical-device
+  proof still owed (docs/verify.md gate).

@@ -61,59 +61,131 @@ fun voiceCallAllowed(
     }
 }
 
-/** Token negara/kota umum di nama profil / endpoint -> zona IANA + bahasa. */
+/**
+ * Token negara/kota di nama profil / endpoint -> zona IANA +
+ * bahasa. Twin of desktop PLACES (isolation.rs): same places,
+ * same tokens, same detection — keep in sync
+ * (tests/qa-android-sweep-2026-12-30.test.mjs extracts both).
+ */
 private val LOCATION_HINTS: List<Triple<List<String>, String, String>> = listOf(
-    Triple(listOf("singapore", "sg-", "-sg", "sin-", "laksa"), "Asia/Singapore", "en-SG"),
-    Triple(listOf("jakarta", "indonesia", "id-", "-id", "cgk"), "Asia/Jakarta", "id-ID"),
-    Triple(listOf("kuala", "malaysia", "my-", "-my", "kul"), "Asia/Kuala_Lumpur", "en-MY"),
-    Triple(listOf("tokyo", "japan", "jp-", "-jp", "nrt", "hnd"), "Asia/Tokyo", "ja-JP"),
-    Triple(listOf("sydney", "australia", "au-", "-au", "syd"), "Australia/Sydney", "en-AU"),
+    Triple(listOf("singapore", "sg", "sin"), "Asia/Singapore", "en-SG"),
+    Triple(listOf("sydney", "syd", "australia", "au"), "Australia/Sydney", "en-AU"),
     Triple(listOf("melbourne", "mel"), "Australia/Melbourne", "en-AU"),
     Triple(listOf("perth", "per"), "Australia/Perth", "en-AU"),
-    Triple(listOf("london", "united kingdom", "uk-", "-uk", "gb-", "lhr"), "Europe/London", "en-GB"),
-    Triple(listOf("amsterdam", "netherlands", "nl-", "-nl", "ams"), "Europe/Amsterdam", "nl-NL"),
-    Triple(listOf("frankfurt", "germany", "de-", "-de", "fra"), "Europe/Berlin", "de-DE"),
-    Triple(listOf("zurich", "switzerland", "ch-", "-ch", "zrh"), "Europe/Zurich", "de-CH"),
-    Triple(listOf("paris", "france", "fr-", "-fr", "cdg"), "Europe/Paris", "fr-FR"),
-    Triple(listOf("toronto", "canada", "ca-", "-ca", "yyz"), "America/Toronto", "en-CA"),
-    Triple(listOf("vancouver", "yvr"), "America/Vancouver", "en-CA"),
-    Triple(listOf("new york", "us-", "-us", "nyc", "jfk", "ewr"), "America/New_York", "en-US"),
-    Triple(listOf("chicago", "ord"), "America/Chicago", "en-US"),
-    Triple(listOf("denver", "den"), "America/Denver", "en-US"),
-    Triple(listOf("los angeles", "lax"), "America/Los_Angeles", "en-US"),
-    Triple(listOf("seattle", "sea"), "America/Los_Angeles", "en-US"),
-    Triple(listOf("hong kong", "hk-", "-hk", "hkg"), "Asia/Hong_Kong", "en-HK"),
-    Triple(listOf("taipei", "taiwan", "tw-", "-tw", "tpe"), "Asia/Taipei", "zh-TW"),
-    Triple(listOf("seoul", "korea", "kr-", "-kr", "icn"), "Asia/Seoul", "ko-KR"),
-    Triple(listOf("mumbai", "india", "in-", "-in", "bom"), "Asia/Kolkata", "en-IN"),
-    Triple(listOf("bucharest", "romania", "ro-", "-ro", "otp"), "Europe/Bucharest", "ro-RO"),
-    Triple(listOf("warsaw", "poland", "pl-", "-pl", "waw"), "Europe/Warsaw", "pl-PL")
+    Triple(listOf("brisbane", "bne"), "Australia/Brisbane", "en-AU"),
+    Triple(listOf("auckland", "new zealand", "nz"), "Pacific/Auckland", "en-NZ"),
+    Triple(listOf("tokyo", "japan", "jp", "nrt", "hnd"), "Asia/Tokyo", "ja-JP"),
+    Triple(listOf("seoul", "korea", "kr", "icn"), "Asia/Seoul", "ko-KR"),
+    Triple(listOf("hong kong", "hk", "hkg"), "Asia/Hong_Kong", "en-HK"),
+    Triple(listOf("taipei", "taiwan", "tw", "tpe"), "Asia/Taipei", "zh-TW"),
+    Triple(listOf("kuala lumpur", "malaysia", "my", "kul"), "Asia/Kuala_Lumpur", "en-MY"),
+    Triple(listOf("jakarta", "indonesia", "id", "cgk"), "Asia/Jakarta", "id-ID"),
+    Triple(listOf("bangkok", "thailand", "th", "bkk"), "Asia/Bangkok", "th-TH"),
+    Triple(listOf("manila", "philippines", "ph", "mnl"), "Asia/Manila", "en-PH"),
+    Triple(listOf("ho chi minh", "saigon", "vietnam", "vn", "sgn"), "Asia/Ho_Chi_Minh", "vi-VN"),
+    Triple(listOf("mumbai", "india", "in", "bom", "delhi", "del"), "Asia/Kolkata", "en-IN"),
+    Triple(listOf("dubai", "uae", "ae", "dxb"), "Asia/Dubai", "en-AE"),
+    Triple(listOf("london", "united kingdom", "uk", "gb", "lhr"), "Europe/London", "en-GB"),
+    Triple(listOf("dublin", "ireland", "ie", "dub"), "Europe/Dublin", "en-IE"),
+    Triple(listOf("paris", "france", "fr", "cdg"), "Europe/Paris", "fr-FR"),
+    Triple(listOf("berlin", "frankfurt", "germany", "de", "fra", "ber"), "Europe/Berlin", "de-DE"),
+    Triple(listOf("amsterdam", "netherlands", "nl", "ams"), "Europe/Amsterdam", "nl-NL"),
+    Triple(listOf("bucharest", "romania", "ro", "otp"), "Europe/Bucharest", "ro-RO"),
+    Triple(listOf("warsaw", "poland", "pl", "waw"), "Europe/Warsaw", "pl-PL"),
+    Triple(listOf("oslo", "norway", "no", "osl"), "Europe/Oslo", "nb-NO"),
+    Triple(listOf("mexico city", "mexico", "mx", "mex"), "America/Mexico_City", "es-MX"),
+    Triple(listOf("zurich", "switzerland", "ch", "zrh"), "Europe/Zurich", "de-CH"),
+    Triple(listOf("stockholm", "sweden", "se", "arn"), "Europe/Stockholm", "sv-SE"),
+    Triple(listOf("madrid", "spain", "es", "mad"), "Europe/Madrid", "es-ES"),
+    Triple(listOf("rome", "milan", "italy", "it", "mxp"), "Europe/Rome", "it-IT"),
+    Triple(listOf("new york", "nyc", "jfk", "ewr", "ashburn", "iad", "united states", "usa", "us"), "America/New_York", "en-US"),
+    Triple(listOf("chicago", "ord", "dallas", "dal", "dfw"), "America/Chicago", "en-US"),
+    Triple(listOf("denver", "den", "phoenix", "phx"), "America/Denver", "en-US"),
+    Triple(listOf("los angeles", "lax", "san jose", "sjc", "seattle", "sea", "san francisco", "sfo"), "America/Los_Angeles", "en-US"),
+    Triple(listOf("toronto", "canada", "ca", "yyz", "vancouver", "yvr"), "America/Toronto", "en-CA"),
+    Triple(listOf("sao paulo", "brazil", "br", "gru"), "America/Sao_Paulo", "pt-BR"),
+    Triple(listOf("johannesburg", "south africa", "za", "jnb"), "Africa/Johannesburg", "en-ZA"),
+    Triple(listOf("utc"), "UTC", "en-US")
 )
 
-fun detectLocation(profileName: String?, endpoint: String?): Pair<String, String>? {
-    val hay = "${profileName ?: ""} ${endpoint ?: ""}".lowercase()
-    if (hay.isBlank()) return null
-    // Nama kota/negara utuh dulu, token pendek terakhir supaya "sin-"
-    // tidak menang atas nama eksplisit. Token pendek (kode bandara /
-    // negara) wajib berdiri sendiri: "Super"/"Personal" bukan Perth
-    // ("per"), "Ocean" bukan Los Angeles ("sea"), "garden" bukan
-    // Denver ("den"). Batas = bukan huruf di kedua sisi, jadi
-    // "au-syd.windscribe.com" dan "SG - Laksa" tetap terbaca.
-    fun bounded(token: String): Boolean {
-        // Tanda hubung di tepi token ("sg-", "-sg") adalah batas itu
-        // sendiri; yang dijaga hanya sisi hurufnya.
-        val left = if (token.first().isLetter()) "(?<![a-z])" else ""
-        val right = if (token.last().isLetter()) "(?![a-z])" else ""
-        return Regex(left + Regex.escape(token) + right)
-            .containsMatchIn(hay)
+/**
+ * Tokens that are also ordinary English words. In a profile
+ * *name* they only count in uppercase code form ("NO-FREE",
+ * "IN - Mumbai"); lowercase/titlecase is prose ("My VPN -
+ * Amsterdam" is Amsterdam, not Kuala Lumpur). In an endpoint
+ * host they are structured codes and count as-is. Desktop
+ * AMBIGUOUS_TOKENS twin.
+ */
+private val AMBIGUOUS_TOKENS = setOf(
+    "in", "it", "my", "no", "per", "sea", "mad", "ber", "del"
+)
+
+/**
+ * Detect the place a VPN profile points at: endpoint host
+ * first (structured provider hostname, e.g. "sin-17.example"),
+ * then the profile name ("SG - Laksa"). Tokens match on word
+ * boundaries ("single" is not Singapore, "Super" is not
+ * Perth); when several places match, the earliest mention
+ * wins ("Amsterdam via Singapore" exits in Amsterdam).
+ * Desktop detect_place twin.
+ */
+fun detectLocation(
+    profileName: String?,
+    endpoint: String?
+): Pair<String, String>? =
+    detectIn(endpoint, structured = true)
+        ?: detectIn(profileName, structured = false)
+
+private fun detectIn(
+    text: String?,
+    structured: Boolean
+): Pair<String, String>? {
+    if (text.isNullOrBlank()) return null
+    // (word, position, was-uppercase) in original case.
+    val words = mutableListOf<Triple<String, Int, Boolean>>()
+    var start: Int? = null
+    for (i in 0..text.length) {
+        val c = if (i < text.length) text[i] else ' '
+        if (c.isLetterOrDigit()) {
+            if (start == null) start = i
+        } else if (start != null) {
+            val word = text.substring(start, i)
+            val uppercase = word.any { it.isLetter() } &&
+                word.none { it.isLowerCase() }
+            words.add(Triple(word.lowercase(), start, uppercase))
+            start = null
+        }
+    }
+    val lowered = text.lowercase()
+    // Best match: earliest position, then longest token.
+    var bestPos = Int.MAX_VALUE
+    var bestLen = -1
+    var best: Pair<String, String>? = null
+    fun consider(pos: Int, tokenLen: Int, zone: String, lang: String) {
+        if (pos < bestPos || (pos == bestPos && tokenLen > bestLen)) {
+            bestPos = pos
+            bestLen = tokenLen
+            best = zone to lang
+        }
     }
     for ((tokens, zone, lang) in LOCATION_HINTS) {
-        if (tokens.any { it.length > 4 && hay.contains(it) }) return zone to lang
+        for (token in tokens) {
+            if (token.contains(' ')) {
+                val pos = lowered.indexOf(token)
+                if (pos >= 0) consider(pos, token.length, zone, lang)
+            } else {
+                for ((word, pos, uppercase) in words) {
+                    if (word == token &&
+                        (structured || uppercase ||
+                            token !in AMBIGUOUS_TOKENS)
+                    ) {
+                        consider(pos, token.length, zone, lang)
+                    }
+                }
+            }
+        }
     }
-    for ((tokens, zone, lang) in LOCATION_HINTS) {
-        if (tokens.any { bounded(it) }) return zone to lang
-    }
-    return null
+    return best
 }
 
 private val ZONE_RE = Regex("^[A-Za-z_]+(/[A-Za-z_+-]+){0,2}$")
@@ -159,29 +231,43 @@ fun effectiveIsolation(
 /** Zona IANA yang dikenal -> kode negara 2 huruf untuk chip rute. */
 private val ZONE_COUNTRY_CODES: Map<String, String> = mapOf(
     "Asia/Singapore" to "SG",
-    "Asia/Jakarta" to "ID",
-    "Asia/Kuala_Lumpur" to "MY",
-    "Asia/Tokyo" to "JP",
     "Australia/Sydney" to "AU",
     "Australia/Melbourne" to "AU",
     "Australia/Perth" to "AU",
+    "Australia/Brisbane" to "AU",
+    "Pacific/Auckland" to "NZ",
+    "Asia/Tokyo" to "JP",
+    "Asia/Seoul" to "KR",
+    "Asia/Hong_Kong" to "HK",
+    "Asia/Taipei" to "TW",
+    "Asia/Kuala_Lumpur" to "MY",
+    "Asia/Jakarta" to "ID",
+    "Asia/Bangkok" to "TH",
+    "Asia/Manila" to "PH",
+    "Asia/Ho_Chi_Minh" to "VN",
+    "Asia/Kolkata" to "IN",
+    "Asia/Dubai" to "AE",
     "Europe/London" to "GB",
-    "Europe/Amsterdam" to "NL",
-    "Europe/Berlin" to "DE",
-    "Europe/Zurich" to "CH",
+    "Europe/Dublin" to "IE",
     "Europe/Paris" to "FR",
-    "America/Toronto" to "CA",
-    "America/Vancouver" to "CA",
+    "Europe/Berlin" to "DE",
+    "Europe/Amsterdam" to "NL",
+    "Europe/Bucharest" to "RO",
+    "Europe/Warsaw" to "PL",
+    "Europe/Oslo" to "NO",
+    "America/Mexico_City" to "MX",
+    "Europe/Zurich" to "CH",
+    "Europe/Stockholm" to "SE",
+    "Europe/Madrid" to "ES",
+    "Europe/Rome" to "IT",
     "America/New_York" to "US",
     "America/Chicago" to "US",
     "America/Denver" to "US",
     "America/Los_Angeles" to "US",
-    "Asia/Hong_Kong" to "HK",
-    "Asia/Taipei" to "TW",
-    "Asia/Seoul" to "KR",
-    "Asia/Kolkata" to "IN",
-    "Europe/Bucharest" to "RO",
-    "Europe/Warsaw" to "PL"
+    "America/Toronto" to "CA",
+    "America/Sao_Paulo" to "BR",
+    "Africa/Johannesburg" to "ZA",
+    "America/Vancouver" to "CA"
 )
 
 /**
@@ -202,18 +288,27 @@ fun countryCodeForRoute(
 }
 
 val COMMON_TIMEZONES = listOf(
-    "UTC", "Asia/Singapore", "Asia/Jakarta", "Asia/Kuala_Lumpur", "Asia/Tokyo",
-    "Asia/Hong_Kong", "Asia/Taipei", "Asia/Seoul", "Asia/Kolkata",
-    "Australia/Sydney", "Australia/Melbourne", "Australia/Perth",
-    "Europe/London", "Europe/Amsterdam", "Europe/Berlin", "Europe/Zurich",
-    "Europe/Paris", "Europe/Bucharest", "Europe/Warsaw",
-    "America/New_York", "America/Chicago", "America/Denver",
-    "America/Los_Angeles", "America/Toronto", "America/Vancouver"
+    "UTC", "Asia/Singapore", "Australia/Sydney", "Australia/Melbourne",
+    "Australia/Perth", "Australia/Brisbane", "Pacific/Auckland", "Asia/Tokyo",
+    "Asia/Seoul", "Asia/Hong_Kong", "Asia/Taipei", "Asia/Kuala_Lumpur",
+    "Asia/Jakarta", "Asia/Bangkok", "Asia/Manila", "Asia/Ho_Chi_Minh",
+    "Asia/Kolkata", "Asia/Dubai", "Europe/London", "Europe/Dublin",
+    "Europe/Paris", "Europe/Berlin", "Europe/Amsterdam", "Europe/Bucharest",
+    "Europe/Warsaw", "Europe/Oslo", "America/Mexico_City", "Europe/Zurich",
+    "Europe/Stockholm", "Europe/Madrid", "Europe/Rome", "America/New_York",
+    "America/Chicago", "America/Denver", "America/Los_Angeles", "America/Toronto",
+    "America/Sao_Paulo", "Africa/Johannesburg"
 )
 
 val COMMON_LANGUAGES = listOf(
-    "en-US", "en-SG", "en-GB", "en-AU", "id-ID", "ms-MY", "ja-JP",
-    "zh-TW", "ko-KR", "de-DE", "fr-FR", "nl-NL"
+    "en-US", "en-SG", "en-GB", "en-AU",
+    "en-NZ", "en-MY", "en-HK", "en-PH",
+    "en-IN", "en-AE", "en-IE", "en-CA",
+    "en-ZA", "id-ID", "ms-MY", "ja-JP",
+    "ko-KR", "zh-TW", "th-TH", "vi-VN",
+    "fr-FR", "de-DE", "de-CH", "nl-NL",
+    "ro-RO", "pl-PL", "nb-NO", "es-MX",
+    "es-ES", "sv-SE", "it-IT", "pt-BR"
 )
 
 /**
@@ -1080,7 +1175,7 @@ function installVoiceTcp(isBlocked, gumGate, allowUdp) {
     var ZONE = $zone;
     var LANG = $lang;
     var VOICE_ALLOWED = $voiceAllowed;
-    if (ZONE) {
+    if (ZONE || LANG) {
       var OrigDTF = Intl.DateTimeFormat;
       // Offset dihitung PER TANGGAL, bukan sekali saat halaman
       // dimuat: zona ber-DST punya offset berbeda di musim lain,
@@ -1102,16 +1197,34 @@ function installVoiceTcp(isBlocked, gumGate, allowUdp) {
         } catch (e) {}
         return null;
       };
+      var explicitTz = new WeakMap();
       var PatchedDTF = function (locales, options) {
         options = Object.assign({}, options || {});
-        if (!options.timeZone) options.timeZone = ZONE;
-        if (locales === undefined && LANG) locales = LANG;
-        return new OrigDTF(locales, options);
+        var hadTz = !!options.timeZone;
+        if (ZONE && !hadTz) options.timeZone = ZONE;
+        if ((locales === undefined || locales === null) && LANG) {
+          locales = LANG;
+        }
+        var instance = new OrigDTF(locales, options);
+        explicitTz.set(instance, hadTz);
+        return instance;
       };
-      PatchedDTF.prototype = OrigDTF.prototype;
+      PatchedDTF.prototype = Object.create(OrigDTF.prototype, {
+        constructor: { value: PatchedDTF }
+      });
       PatchedDTF.supportedLocalesOf = OrigDTF.supportedLocalesOf.bind(OrigDTF);
+      // resolvedOptions must agree with the spoofed values
+      // (desktop twin): zone unless the page asked for one
+      // explicitly, locale always the isolation language.
+      var origResolved = OrigDTF.prototype.resolvedOptions;
+      OrigDTF.prototype.resolvedOptions = function () {
+        var result = origResolved.call(this);
+        if (ZONE && !explicitTz.get(this)) result.timeZone = ZONE;
+        if (LANG) result.locale = LANG;
+        return result;
+      };
       Intl.DateTimeFormat = PatchedDTF;
-      if (offsetFor(new Date()) !== null) {
+      if (ZONE && offsetFor(new Date()) !== null) {
         Date.prototype.getTimezoneOffset = function () {
           var v = offsetFor(this);
           return v === null ? 0 : v;
@@ -1198,66 +1311,122 @@ function installVoiceTcp(isBlocked, gumGate, allowUdp) {
           var p = zonedParts(this);
           return p.weekday + ' ' + p.month + ' ' + p.day + ' ' + p.year;
         };
-        // toLocale* tanpa argumen memakai locale + zona sistem.
-        var origToLocaleString = Date.prototype.toLocaleString;
-        var origToLocaleDateString = Date.prototype.toLocaleDateString;
-        var origToLocaleTimeString = Date.prototype.toLocaleTimeString;
-        var withZone = function (options) {
-          options = Object.assign({}, options || {});
-          if (!options.timeZone) options.timeZone = ZONE;
-          return options;
-        };
-        Date.prototype.toLocaleString = function (locales, options) {
-          return origToLocaleString.call(
-            this, locales === undefined && LANG ? LANG : locales,
-            withZone(options));
-        };
-        Date.prototype.toLocaleDateString = function (locales, options) {
-          return origToLocaleDateString.call(
-            this, locales === undefined && LANG ? LANG : locales,
-            withZone(options));
-        };
-        Date.prototype.toLocaleTimeString = function (locales, options) {
-          return origToLocaleTimeString.call(
-            this, locales === undefined && LANG ? LANG : locales,
-            withZone(options));
-        };
       }
+      // toLocale* tanpa argumen memakai locale + zona sistem;
+      // berlaku juga saat hanya bahasa yang dispoof (zona
+      // System + bahasa Custom tidak boleh bocor locale asli).
+      var origToLocaleString = Date.prototype.toLocaleString;
+      var origToLocaleDateString = Date.prototype.toLocaleDateString;
+      var origToLocaleTimeString = Date.prototype.toLocaleTimeString;
+      var withZone = function (options) {
+        options = Object.assign({}, options || {});
+        if (ZONE && !options.timeZone) options.timeZone = ZONE;
+        return options;
+      };
+      Date.prototype.toLocaleString = function (locales, options) {
+        return origToLocaleString.call(
+          this,
+          (locales === undefined || locales === null) && LANG
+            ? LANG : locales,
+          withZone(options));
+      };
+      Date.prototype.toLocaleDateString = function (locales, options) {
+        return origToLocaleDateString.call(
+          this,
+          (locales === undefined || locales === null) && LANG
+            ? LANG : locales,
+          withZone(options));
+      };
+      Date.prototype.toLocaleTimeString = function (locales, options) {
+        return origToLocaleTimeString.call(
+          this,
+          (locales === undefined || locales === null) && LANG
+            ? LANG : locales,
+          withZone(options));
+      };
     }
     if (LANG) {
       try {
-        Object.defineProperty(navigator, 'language', { get: function () { return LANG; } });
-        Object.defineProperty(navigator, 'languages', {
-          get: function () { return [LANG, LANG.split('-')[0]]; }
+        // Locked on Navigator.prototype like desktop: an
+        // instance property was deletable and the prototype
+        // getter still revealed the real language.
+        Object.defineProperty(Navigator.prototype, 'language', {
+          configurable: false,
+          get: function () { return LANG; }
+        });
+        Object.defineProperty(Navigator.prototype, 'languages', {
+          configurable: false,
+          get: function () {
+            var base = LANG.split('-')[0];
+            return base === LANG ? [LANG] : [LANG, base];
+          }
         });
       } catch (e) {}
     }
     try {
+      // Locked on Navigator.prototype like desktop: mutating
+      // the instance left the real geolocation reachable via
+      // the prototype getter, and clearWatch unpatched.
+      var origGeo = navigator.geolocation;
+      var geoError = function () {
+        return { code: 1, message: 'User denied Geolocation',
+          PERMISSION_DENIED: 1, POSITION_UNAVAILABLE: 2,
+          TIMEOUT: 3 };
+      };
       var denied = function (success, error) {
         if (error) setTimeout(function () {
-          error({ code: 1, message: 'User denied Geolocation' });
+          error(geoError());
         }, 0);
         return 0;
       };
-      if (navigator.geolocation) {
-        navigator.geolocation.getCurrentPosition = denied;
-        navigator.geolocation.watchPosition = denied;
-      }
+      var geo = {
+        getCurrentPosition: denied,
+        watchPosition: denied,
+        clearWatch: function (id) {
+          if (origGeo) origGeo.clearWatch(id);
+        }
+      };
+      Object.defineProperty(Navigator.prototype, 'geolocation', {
+        configurable: false,
+        get: function () { return geo; }
+      });
     } catch (e) {}
     try {
       if (navigator.permissions && navigator.permissions.query) {
         var origQuery = navigator.permissions.query.bind(navigator.permissions);
+        var permissionStatus = function (state) {
+          return Promise.resolve({
+            state: state, onchange: null,
+            addEventListener: function () {},
+            removeEventListener: function () {},
+            dispatchEvent: function () { return false; }
+          });
+        };
         navigator.permissions.query = function (desc) {
           if (desc && ['geolocation', 'notifications'].indexOf(desc.name) >= 0) {
-            return Promise.resolve({ state: 'denied', onchange: null });
+            return permissionStatus('denied');
           }
           if (desc && ['camera', 'microphone'].indexOf(desc.name) >= 0) {
             // Bukan denied: situs harus mencoba getUserMedia, lalu dialog
             // izin native Muse Deck yang memutuskan per akun.
-            return Promise.resolve({ state: 'prompt', onchange: null });
+            return permissionStatus('prompt');
           }
           return origQuery(desc);
         };
+      }
+    } catch (e) {}
+    // WebTransport opens a direct QUIC/UDP connection; block
+    // it unconditionally like desktop (muse.ai does not
+    // need it, and in Direct/blocked states it would bypass
+    // the route the page is supposed to follow).
+    try {
+      function BlockedWebTransport() {
+        throw new DOMException(
+          'WebTransport is blocked by Muse Deck privacy isolation',
+          'NotAllowedError');
+      }
+      if (window.WebTransport) {
+        window.WebTransport = BlockedWebTransport;
       }
     } catch (e) {}
     // Voice lane (snippet identik dengan desktop voice_tcp.js):

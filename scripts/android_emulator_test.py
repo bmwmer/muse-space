@@ -1228,7 +1228,8 @@ def main():
     screenshot("tour-replay-step-1")
     node, _ = wait_for("tombol Lewati tour ulang", text="Lewati")
     tap_node(node)
-    assert chat_open(), "sesudah Lewati harus kembali ke Chat"
+    # Tour returns to its origin tab (Settings), not Chat.
+    assert settings_open(), "sesudah Lewati harus kembali ke Setelan"
     assert not hub_open(), "Akun harus tertutup sesudah tour"
     print("[ok] tour diputar ulang dari Setelan, Lewati jalan", flush=True)
     assert_no_crash()

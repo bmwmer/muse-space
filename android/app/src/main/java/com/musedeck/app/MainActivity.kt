@@ -607,6 +607,14 @@ class MainActivity : AppCompatActivity() {
     // menunjuk layar langkah itu, bukan langkah 0.
     private var tourStepIndices: List<Int>? = null
     private var tourOnDone: (() -> Unit)? = null
+    // Context the tour was started from: finishing/skipping
+    // returns to that tab (and nav visibility) instead of
+    // always dumping the user on Chat. Captured only at the
+    // entry points, never in showTourOverlay — a shell
+    // rebuild re-shows the overlay mid-tour and must not
+    // recapture the step's tab as the return context.
+    private var tourReturnTab: DeckTab = DeckTab.CHAT
+    private var tourReturnNavVisible: Boolean = true
     private var tourHighlighted: Pair<View, Drawable?>? = null
     // Generasi langkah tour: post pengukuran/scroll langkah
     // lama tidak boleh memosisikan kartu langkah baru.
@@ -1391,6 +1399,10 @@ class MainActivity : AppCompatActivity() {
         renderAccounts()
         if (store.keepAliveEnabled && !KeepAliveService.running) {
             startKeepAliveConfirmed(fromToggle = false)
+        } else if (store.keepAliveEnabled) {
+            // Service survived (sticky restart): its notification
+            // may still say the pages ended. They are back now.
+            KeepAliveService.refreshNotification(this)
         }
         mainHandler.postDelayed(
             keepAliveScanRunnable, KEEPALIVE_SCAN_MS
@@ -1907,6 +1919,8 @@ class MainActivity : AppCompatActivity() {
                 !KeepAliveService.running
             ) {
                 startKeepAliveConfirmed(fromToggle = false)
+            } else if (store.keepAliveEnabled) {
+                KeepAliveService.refreshNotification(this)
             }
         }
         // Kembali ke aplikasi: cek pesan room sekarang juga,
@@ -2588,7 +2602,9 @@ class MainActivity : AppCompatActivity() {
                     navActionForKeyboard(
                         imeVisible = imeNow,
                         navVisible = bottomNavVisible,
-                        hiddenByKeyboard = navHiddenByKeyboard
+                        hiddenByKeyboard = navHiddenByKeyboard,
+                        menuTab = currentTab != DeckTab.CHAT &&
+                            currentTab != DeckTab.ROOM
                     )
                 ) {
                     NavAction.HIDE -> setBottomNavVisible(
@@ -4477,8 +4493,15 @@ class MainActivity : AppCompatActivity() {
         // persistAll. A blob that no longer decrypts (keystore key
         // gone) is preserved untouched instead of overwritten with
         // an empty list: the rooms are unrecoverable either way,
-        // but destroying the blob helps nobody.
+        // but destroying the blob helps nobody. Same for a blob
+        // that decrypts to corrupt JSON: tolerant decode read it
+        // as empty/partial and persistAll then overwrote the only
+        // copy. [corruptRoomsBlob] holds the original encrypted
+        // blob until persistAll has backed it up under
+        // "rooms_json_enc_corrupt_backup" (never overwritten once
+        // set) ahead of any new write.
         private var roomsDecryptFailed: Boolean = false
+        private var corruptRoomsBlob: String? = null
         private var rooms: MutableList<SavedRoom> = loadSavedRooms()
         private var sharedUrl: String = prefs.getString("url", "").orEmpty()
         private var sharedAnon: String = prefs.getString("anon", "").orEmpty()
@@ -4781,14 +4804,26 @@ class MainActivity : AppCompatActivity() {
             val enc = prefs.getString("rooms_json_enc", null)
             if (enc != null) {
                 try {
-                    return savedRoomsFromJson(
-                        store.decryptSecret(enc)
-                    )
+                    val decrypted = store.decryptSecret(enc)
+                    if (savedRoomsJsonIsCorrupt(decrypted)) {
+                        // Decrypts but unreadable: preserve the
+                        // blob (persistAll backs it up before any
+                        // overwrite) instead of reading "no rooms"
+                        // and persisting that over the only copy.
+                        corruptRoomsBlob = enc
+                        roomsDecryptFailed = true
+                        return savedRoomsFromJson(decrypted)
+                    }
+                    return savedRoomsFromJson(decrypted)
                 } catch (_: Exception) {
                     // A readable pre-encryption copy next to a dead
                     // blob (crash mid-migration) still wins; only
                     // with no plaintext at all is the blob preserved
-                    // untouched and the list honestly empty.
+                    // untouched and the list honestly empty. Either
+                    // way the dead blob is backed up before the
+                    // first overwrite (joining a new room must not
+                    // silently destroy it).
+                    corruptRoomsBlob = enc
                     val plain = prefs.getString("rooms_json", null)
                     if (plain == null) {
                         roomsDecryptFailed = true
@@ -4821,12 +4856,13 @@ class MainActivity : AppCompatActivity() {
                     sharedUrl.isEmpty() || sharedAnon.isEmpty()
                 setupUrlDraft = sharedUrl
                 setupKeyDraft = sharedAnon
+                val roomsUnreadable = roomsDecryptFailed
                 persistAll()
-                if (roomsDecryptFailed) {
+                if (roomsUnreadable) {
                     setStatus(
                         s(
-                            "✗ Room tersimpan tidak bisa dibuka (kunci enkripsi perangkat berubah). Gabung lagi pakai link undangan; room lama tidak ditimpa.",
-                            "✗ Saved rooms cannot be opened (the device encryption key changed). Join again with an invite link; the old rooms were not overwritten."
+                            "✗ Room tersimpan tidak bisa dibuka (kunci enkripsi perangkat berubah atau datanya rusak). Gabung lagi pakai link undangan; data room lama disimpan sebagai cadangan dan tidak ditimpa begitu saja.",
+                            "✗ Saved rooms cannot be opened (the device encryption key changed, or the data is damaged). Join again with an invite link; the old room data is kept as a backup, not simply overwritten."
                         ),
                         error = true
                     )
@@ -4875,6 +4911,19 @@ class MainActivity : AppCompatActivity() {
                 return
             }
             try {
+                // Back up a corrupt/undecryptable blob BEFORE
+                // overwriting it (user joined a new room, or a
+                // plaintext copy healed the list). An existing
+                // backup is never replaced: the first preserved
+                // blob is the one closest to the original rooms.
+                val corrupt = corruptRoomsBlob
+                if (corrupt != null &&
+                    !prefs.contains("rooms_json_enc_corrupt_backup")
+                ) {
+                    editor.putString(
+                        "rooms_json_enc_corrupt_backup", corrupt
+                    )
+                }
                 editor.putString(
                     "rooms_json_enc",
                     store.encryptSecret(savedRoomsToJson(rooms))
@@ -4883,6 +4932,7 @@ class MainActivity : AppCompatActivity() {
                 // only once the encrypted copy exists.
                 editor.remove("rooms_json").remove("invite")
                 roomsDecryptFailed = false
+                corruptRoomsBlob = null
             } catch (_: Exception) {
                 // Never fall back to plaintext tokens. Rooms stay
                 // usable this session; say honestly they may not
@@ -10969,7 +11019,10 @@ class MainActivity : AppCompatActivity() {
             toastDownloadStarted(meta.name, mime)
             io.execute {
                 try {
-                    val saved = saveDownloadStream(meta.name, mime) {
+                    val saved = saveDownloadStream(
+                        meta.name, mime,
+                        totalBytes = file.length()
+                    ) {
                         file.inputStream()
                     }
                     onDownloadSaved(saved)
@@ -19444,6 +19497,8 @@ class MainActivity : AppCompatActivity() {
     private fun setUiLanguage(language: UiLanguage) {
         store.uiLanguageRaw = language.name
         uiLang = language
+        // Permanent notification follows the UI language too.
+        KeepAliveService.refreshNotification(this)
         if (!mainUiStarted) return
         rebuildUiPreservingWebViews()
         toast(
@@ -19667,6 +19722,8 @@ class MainActivity : AppCompatActivity() {
      */
     private fun showTourFirstRun() {
         tourMode = TourMode.FIRST_RUN
+        tourReturnTab = DeckTab.CHAT
+        tourReturnNavVisible = true
         tourStepIndices = null
         tourOnDone = {
             store.onboardingTourDone = true
@@ -19684,6 +19741,8 @@ class MainActivity : AppCompatActivity() {
     private fun showTourReplay(topic: TourTopic? = null) {
         if (!mainUiStarted) return
         tourMode = TourMode.REPLAY
+        tourReturnTab = currentTab
+        tourReturnNavVisible = bottomNavVisible
         tourStepIndices = topic?.let { tourTopicStepIndices(it) }
         tourOnDone = {}
         showTourOverlay()
@@ -19810,6 +19869,8 @@ class MainActivity : AppCompatActivity() {
     private fun showWhatsNew() {
         if (!mainUiStarted || tourOverlay != null) return
         tourMode = TourMode.WHATS_NEW
+        tourReturnTab = currentTab
+        tourReturnNavVisible = bottomNavVisible
         tourStepIndices = null
         tourOnDone = {
             store.whatsNewSeenVersion = WHATS_NEW_VERSION
@@ -21048,7 +21109,16 @@ class MainActivity : AppCompatActivity() {
         tourOverlay?.let { (it.parent as? ViewGroup)?.removeView(it) }
         tourOverlay = null
         tourStepIndices = null
-        showTab(DeckTab.CHAT)
+        // Back to where the user was (Settings replay, the
+        // tab a what's-new tour interrupted), with the nav
+        // as they left it — menu tabs keep the nav via
+        // showTab, Chat/Room restore the captured state.
+        showTab(tourReturnTab)
+        if (tourReturnTab == DeckTab.CHAT ||
+            tourReturnTab == DeckTab.ROOM
+        ) {
+            setBottomNavVisible(tourReturnNavVisible)
+        }
         if (tourMode == TourMode.FIRST_RUN) {
             // Pengguna baru sudah dapat fitur yang sama di tour
             // pertama: "Yang baru" tidak perlu tampil sesudahnya.
@@ -22053,7 +22123,8 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
                 val saved = saveDownloadStream(
-                    pending.suggestedName, pending.mime
+                    pending.suggestedName, pending.mime,
+                    totalBytes = pending.tempFile.length()
                 ) { pending.tempFile.inputStream() }
                 onDownloadSaved(saved, pending.share)
             } catch (e: Exception) {
@@ -22390,7 +22461,10 @@ class MainActivity : AppCompatActivity() {
                 if (bytes.size > MAX_DOWNLOAD_BYTES) {
                     throw IllegalStateException("too-large")
                 }
-                val saved = saveDownloadStream(suggested, dataMime) {
+                val saved = saveDownloadStream(
+                    suggested, dataMime,
+                    totalBytes = bytes.size.toLong()
+                ) {
                     ByteArrayInputStream(bytes)
                 }
                 onDownloadSaved(saved, share)
@@ -24516,6 +24590,21 @@ class MainActivity : AppCompatActivity() {
                                         )
                                     }
                                 }
+                            } catch (e: DuplicateProfileException) {
+                                runOnUiThread {
+                                    profiles = store.loadProfiles()
+                                    updateManageProfilesLabel()
+                                    errorDialog(
+                                        s(
+                                            "Config sudah terimpor",
+                                            "Config already imported"
+                                        ),
+                                        s(
+                                            "Config yang persis sama sudah terimpor sebagai \"${e.existingName}\". Pilih profil itu di daftar profil, tidak perlu impor lagi.",
+                                            "This exact config is already imported as \"${e.existingName}\". Select it in the profile list instead of importing it again."
+                                        )
+                                    )
+                                }
                             } catch (e: Exception) {
                                 runOnUiThread {
                                     errorDialog(
@@ -25963,8 +26052,12 @@ class MainActivity : AppCompatActivity() {
             }
             // Was there a pre-existing non-empty file at the
             // picked URI? A failure must not delete the user's
-            // own file; only a file we created (new/empty) is
-            // ours to clean up.
+            // own file; only a file proven empty (0 bytes: the
+            // picker just created it) is ours to clean up.
+            // statSize is -1 when the provider cannot say
+            // (cloud drives, pipes): unknown is NOT empty, and
+            // treating it as empty deleted the user's old file
+            // on a failed write.
             val preExistingBytes = try {
                 contentResolver.openFileDescriptor(uri, "r")
                     ?.use { it.statSize } ?: -1L
@@ -25992,9 +26085,10 @@ class MainActivity : AppCompatActivity() {
                 }
             } catch (e: Exception) {
                 // Tulis gagal: hapus file parsial hanya bila
-                // file itu baru/kosong sebelum kita menulis.
-                // File lama pengguna tidak pernah dihapus.
-                val deleted = if (preExistingBytes <= 0L) {
+                // terbukti kosong sebelum kita menulis. Ukuran
+                // tak diketahui (-1) tidak pernah dihapus:
+                // itu bisa file lama pengguna.
+                val deleted = if (preExistingBytes == 0L) {
                     deletePickedSessionFile(uri)
                 } else {
                     false
@@ -26013,6 +26107,8 @@ class MainActivity : AppCompatActivity() {
                                     " File parsialnya sudah dihapus."
                                 } else if (preExistingBytes > 0L) {
                                     " File lama di lokasi itu tidak dihapus, tapi mungkin sudah tertimpa sebagian."
+                                } else if (preExistingBytes < 0L) {
+                                    " File di lokasi itu tidak dihapus (ukurannya tidak bisa dipastikan), tapi mungkin sudah tertimpa sebagian."
                                 } else {
                                     ""
                                 } +
@@ -26023,6 +26119,8 @@ class MainActivity : AppCompatActivity() {
                                     " The partial file was deleted."
                                 } else if (preExistingBytes > 0L) {
                                     " The pre-existing file there was not deleted, but may have been partly overwritten."
+                                } else if (preExistingBytes < 0L) {
+                                    " The file there was not deleted (its size could not be confirmed), but may have been partly overwritten."
                                 } else {
                                     ""
                                 } +
@@ -26731,8 +26829,12 @@ class MainActivity : AppCompatActivity() {
                 expiredCookieHeaderValue(old)
             )
         }
+        // Imported names too: a same-name old cookie the
+        // snapshot missed (path-scoped, www/api-only) must not
+        // survive next to the imported session.
         val names = (previousJar.map { it.name } +
-            previousStored.map { it.name }).distinct()
+            previousStored.map { it.name } +
+            imported.map { it.name }).distinct()
         val hosts = listOf("muse.ai", "www.muse.ai", "api.muse.ai")
         for (name in names) {
             val paths = (listOf("/", "/chat") +
@@ -26742,24 +26844,28 @@ class MainActivity : AppCompatActivity() {
                     .map { it.path }).distinct()
             for (host in hosts) {
                 for (path in paths) {
-                    manager.setCookie(
-                        "https://$host",
-                        expiredCookieHeaderValue(
-                            ImportedCookie(
-                                name, "", host, path,
-                                hostOnly = true
+                    // Three distinct jar identities per host:
+                    // host-only, Domain=muse.ai, and
+                    // Domain=<host> (www/api domain cookies).
+                    // Expiring only the first two left live
+                    // Domain=www.muse.ai / Domain=api.muse.ai
+                    // cookies mixing with the imported session.
+                    val variants = listOf(
+                        true to host,
+                        false to "muse.ai",
+                        false to host
+                    ).distinct()
+                    for ((hostOnly, domain) in variants) {
+                        manager.setCookie(
+                            "https://$host",
+                            expiredCookieHeaderValue(
+                                ImportedCookie(
+                                    name, "", domain, path,
+                                    hostOnly = hostOnly
+                                )
                             )
                         )
-                    )
-                    manager.setCookie(
-                        "https://$host",
-                        expiredCookieHeaderValue(
-                            ImportedCookie(
-                                name, "", "muse.ai", path,
-                                hostOnly = false
-                            )
-                        )
-                    )
+                    }
                 }
             }
         }
@@ -26853,15 +26959,15 @@ class MainActivity : AppCompatActivity() {
             return when {
                 customTree != null -> saveToCustomFolder(
                     customTree, finalName, finalMime, headBytes, input,
-                    onProgress, abortIfBlocked
+                    onProgress, abortIfBlocked, totalBytes
                 )
                 Build.VERSION.SDK_INT >= 29 -> saveToMediaStoreDownloads(
                     finalName, finalMime, headBytes, input, onProgress,
-                    abortIfBlocked
+                    abortIfBlocked, totalBytes
                 )
                 else -> saveToLegacyDownloads(
                     finalName, finalMime, headBytes, input, onProgress,
-                    abortIfBlocked
+                    abortIfBlocked, totalBytes
                 )
             }
         }
@@ -26872,7 +26978,8 @@ class MainActivity : AppCompatActivity() {
         headBytes: ByteArray,
         input: InputStream,
         onProgress: (Long) -> Unit = {},
-        abortIfBlocked: Boolean = false
+        abortIfBlocked: Boolean = false,
+        expectedBytes: Long = -1L
     ) {
         out.write(headBytes)
         var total = headBytes.size.toLong()
@@ -26899,6 +27006,14 @@ class MainActivity : AppCompatActivity() {
             out.write(buffer, 0, read)
             onProgress(total)
         }
+        // A known Content-Length that the stream did not
+        // deliver is a truncated download, not a success:
+        // fail so the saver deletes the partial file instead
+        // of banner-ing a corrupt file as saved. (Chunked /
+        // gzip responses report -1 and cannot be checked.)
+        if (expectedBytes >= 0 && total != expectedBytes) {
+            throw IllegalStateException("truncated")
+        }
         out.flush()
     }
 
@@ -26922,7 +27037,8 @@ class MainActivity : AppCompatActivity() {
         headBytes: ByteArray,
         input: InputStream,
         onProgress: (Long) -> Unit = {},
-        abortIfBlocked: Boolean = false
+        abortIfBlocked: Boolean = false,
+        expectedBytes: Long = -1L
     ): SavedDownload {
         // Foto/video masuk Galeri (Pictures/Movies), file lain ke
         // Downloads. User awam mencari foto di Galeri, bukan folder.
@@ -26963,7 +27079,7 @@ class MainActivity : AppCompatActivity() {
             ?: throw IllegalStateException("MediaStore insert")
         try {
             contentResolver.openOutputStream(uri)?.use { out ->
-                writeDownloadBody(out, headBytes, input, onProgress, abortIfBlocked)
+                writeDownloadBody(out, headBytes, input, onProgress, abortIfBlocked, expectedBytes)
             } ?: throw IllegalStateException("openOutputStream null")
             val done = ContentValues().apply {
                 put(MediaStore.MediaColumns.IS_PENDING, 0)
@@ -26998,7 +27114,8 @@ class MainActivity : AppCompatActivity() {
         headBytes: ByteArray,
         input: InputStream,
         onProgress: (Long) -> Unit = {},
-        abortIfBlocked: Boolean = false
+        abortIfBlocked: Boolean = false,
+        expectedBytes: Long = -1L
     ): SavedDownload {
         val tree = Uri.parse(treeUri)
         val parentDoc = DocumentsContract.buildDocumentUriUsingTree(
@@ -27026,7 +27143,7 @@ class MainActivity : AppCompatActivity() {
         ) ?: throw IllegalStateException("createDocument null")
         try {
             contentResolver.openOutputStream(target)?.use { out ->
-                writeDownloadBody(out, headBytes, input, onProgress, abortIfBlocked)
+                writeDownloadBody(out, headBytes, input, onProgress, abortIfBlocked, expectedBytes)
             } ?: throw IllegalStateException("openOutputStream null")
         } catch (e: Exception) {
             try {
@@ -27051,7 +27168,8 @@ class MainActivity : AppCompatActivity() {
         headBytes: ByteArray,
         input: InputStream,
         onProgress: (Long) -> Unit = {},
-        abortIfBlocked: Boolean = false
+        abortIfBlocked: Boolean = false,
+        expectedBytes: Long = -1L
     ): SavedDownload {
         val dir = getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)
             ?: filesDir
@@ -27062,7 +27180,7 @@ class MainActivity : AppCompatActivity() {
         val file = File(dir, uniqueName)
         try {
             FileOutputStream(file).use { out ->
-                writeDownloadBody(out, headBytes, input, onProgress, abortIfBlocked)
+                writeDownloadBody(out, headBytes, input, onProgress, abortIfBlocked, expectedBytes)
             }
         } catch (e: Exception) {
             file.delete()
@@ -28469,7 +28587,12 @@ class MainActivity : AppCompatActivity() {
               }
               var els=document.querySelectorAll(
                 'button,[role="button"]');
-              for(var i=0;i<els.length&&i<300;i++){
+              // Newest 300, not first 300: in a long chat the
+              // live Stop/Allow/Deny buttons sit at the end,
+              // and scanning from the top never saw them
+              // (status stuck on DONE / waiting missed).
+              var start=Math.max(0,els.length-300);
+              for(var i=start;i<els.length;i++){
                 var el=els[i];
                 if(el.disabled)continue;
                 if(el.getAttribute&&
@@ -28487,7 +28610,8 @@ class MainActivity : AppCompatActivity() {
                 var dialogs=document.querySelectorAll(
                   '[role="dialog"],[role="alertdialog"],'+
                   '[role="alert"]');
-                for(var d=0;d<dialogs.length&&d<20;d++){
+                var dStart=Math.max(0,dialogs.length-20);
+                for(var d=dStart;d<dialogs.length;d++){
                   var dlg=dialogs[d];
                   var cheap=norm(
                     (dlg.textContent||'').slice(0,2000));

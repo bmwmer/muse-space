@@ -75,6 +75,27 @@ fun savedRoomsToJson(rooms: List<SavedRoom>): String {
     return arr.toString()
 }
 
+/**
+ * True when [raw] claims to hold saved rooms but cannot be read
+ * back whole: not a JSON array, or entries the tolerant decode
+ * would silently drop. Callers must preserve such a blob before
+ * any overwrite — reading it as "no rooms" and persisting the
+ * empty list destroys the only copy (tokens inside).
+ */
+fun savedRoomsJsonIsCorrupt(raw: String?): Boolean {
+    if (raw.isNullOrBlank()) return false
+    val arr = try {
+        JSONArray(raw)
+    } catch (_: Exception) {
+        return true
+    }
+    for (i in 0 until arr.length()) {
+        val obj = arr.optJSONObject(i) ?: return true
+        if (obj.optString("slug").trim().isEmpty()) return true
+    }
+    return false
+}
+
 /** Tolerant decode: broken entries are skipped, never fatal. */
 fun savedRoomsFromJson(raw: String?): MutableList<SavedRoom> {
     val out = mutableListOf<SavedRoom>()

@@ -98,6 +98,19 @@ class ChromeNavTest {
                 hiddenByKeyboard = true
             )
         )
+        // Menu tab reached while keyboard up + scroll-hidden
+        // nav: keyboard close must bring the nav back (menu
+        // tabs keep the nav), even though the keyboard did
+        // not hide it.
+        assertEquals(
+            NavAction.SHOW,
+            navActionForKeyboard(
+                imeVisible = false,
+                navVisible = false,
+                hiddenByKeyboard = false,
+                menuTab = true
+            )
+        )
     }
 
     @Test

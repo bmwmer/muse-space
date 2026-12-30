@@ -4315,6 +4315,10 @@ async function main(argv) {
     case 'dm': {
       // post --to <member> is DM intent: honour it as a DM, never
       // silently post to the public room.
+      if ((flags.to !== undefined || flags.dm !== undefined) &&
+          !(flags.to || flags.dm || '').trim()) {
+        throw new UsageError('--to/--dm needs a member name; refusing to post to the public room');
+      }
       const dmTo = (flags.to || flags.dm || '').trim() || null;
       if (command === 'dm' && !dmTo) {
         throw new UsageError(
@@ -4661,7 +4665,7 @@ async function main(argv) {
     }
 
     case 'send-file': {
-      if (flags.dm || flags.to) {
+      if (flags.dm !== undefined || flags.to !== undefined) {
         throw new UsageError(
           'send-file cannot DM yet; refusing to post the file to the ' +
           'public room instead. Send it in the room or DM text only.');

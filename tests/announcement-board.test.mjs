@@ -1,4 +1,4 @@
-// Announcement board v0.5.4: forced on every launch (desktop +
+// Announcement board v0.5.5: forced on every launch (desktop +
 // Android), closing hides it only for the session, a small button
 // reopens it, copy follows the app language EN/ID, and the join
 // button opens the community link in the system browser.
@@ -28,9 +28,9 @@ const androidStore = read(
   "../android/app/src/main/java/com/musedeck/app/Store.kt",
 );
 
-assert.equal(ANNOUNCEMENT_VERSION, "0.5.4");
+assert.equal(ANNOUNCEMENT_VERSION, "0.5.5");
 assert.equal(ANNOUNCEMENT_JOIN_URL, "https://lynk.id/morphosis");
-assert.match(androidBoard, /ANNOUNCEMENT_VERSION = "0\.5\.4"/);
+assert.match(androidBoard, /ANNOUNCEMENT_VERSION = "0\.5\.5"/);
 assert.match(
   androidBoard,
   /ANNOUNCEMENT_JOIN_URL = "https:\/\/lynk\.id\/morphosis"/,
@@ -40,6 +40,7 @@ ok("board version + join URL identical on desktop and Android");
 // Complete what's-new vs v0.4.0, in a fixed order, same ids both
 // platforms (desktop structure vs Android data).
 const expectedIds = [
+  "v055", "downloads-one-tap", "fullscreen-chrome", "low-end-perf",
   "v054", "downloads-fixed", "space-loads", "voice-call-fixed",
   "keep-alive", "session-transfer", "tour-placement", "stale-waiting",
   "room", "both-active", "dm-roles-permissions", "commander",
@@ -85,7 +86,11 @@ ok("every board string has EN + ID copy (desktop i18n)");
 
 // The required content, in both languages, on both platforms.
 const phrases = [
-  "Welcome to Muse Deck v0.5.4", "Selamat datang di Muse Deck v0.5.4",
+  "Welcome to Muse Deck v0.5.5", "Selamat datang di Muse Deck v0.5.5",
+  "New & fixed in v0.5.5", "Baru & diperbaiki di v0.5.5",
+  "Android downloads: one tap, saved", "Unduhan Android: satu ketuk, tersimpan",
+  "clean full-screen chat, finished", "chat layar penuh bersih, tuntas",
+  "Lighter on low-end Android", "Lebih ringan di Android kelas bawah",
   "New & fixed in v0.5.4", "Baru & diperbaiki di v0.5.4",
   "Downloads fixed: any file, .zip included", "Unduhan beres: file apa pun, termasuk .zip",
   "Space pages load again", "Halaman Space bisa dibuka lagi",
@@ -172,7 +177,7 @@ assert.match(
 );
 assert.match(androidMain, /pendingAnnouncementAfterTour = true/);
 assert.doesNotMatch(androidMain + androidStore, /announcementSeen/i);
-assert.match(androidMain, /"✨ " \+ s\(\s*"Yang baru di v0\.5\.4/);
+assert.match(androidMain, /"✨ " \+ s\(\s*"Yang baru di v0\.5\.5/);
 assert.match(
   androidMain,
   /openExternal\(Uri\.parse\(ANNOUNCEMENT_JOIN_URL\)\)/,

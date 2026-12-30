@@ -1,7 +1,7 @@
 package com.musedeck.app
 
 /**
- * Papan pengumuman v0.5.4 (announcement board).
+ * Papan pengumuman v0.5.5 (announcement board).
  *
  * Sengaja TIDAK digerbangi penanda "sudah dilihat" tersimpan
  * (beda dengan tour "Yang baru" di UiLanguage.kt): papan tampil
@@ -14,7 +14,7 @@ package com.musedeck.app
  * desktop: src/announcement.ts + copy di src/i18n.ts — id dan
  * isi jaga tetap sinkron (tests/announcement-board.test.mjs).
  */
-const val ANNOUNCEMENT_VERSION = "0.5.4"
+const val ANNOUNCEMENT_VERSION = "0.5.5"
 
 /** Tautan gabung komunitas, dibuka di browser sistem. */
 const val ANNOUNCEMENT_JOIN_URL = "https://lynk.id/morphosis"
@@ -35,6 +35,34 @@ data class AnnouncementSection(
 )
 
 val ANNOUNCEMENT_SECTIONS: List<AnnouncementSection> = listOf(
+    AnnouncementSection(
+        id = "v055",
+        titleId = "Baru & diperbaiki di v0.5.5",
+        titleEn = "New & fixed in v0.5.5",
+        items = listOf(
+            AnnouncementItem(
+                id = "downloads-one-tap",
+                titleId = "Unduhan Android: satu ketuk, tersimpan",
+                titleEn = "Android downloads: one tap, saved",
+                bodyId = "Di Android, mengetuk Download di menu media Muse atau di kartu file, menekan lama foto/video/file, atau menyimpan lampiran room sekarang langsung tersimpan ke Galeri/Unduhan (atau folder pilihanmu) — tanpa pemilih lokasi, tanpa dialog berlapis. Banner ringkas di atas menyebut nama file dan foldernya dengan Buka dan Bagikan langsung di sana, dan tidak menutupi kotak tulis. Menekan lama teks biasa tidak menyimpan apa-apa, tekan lama dua kali tidak menyimpan dua kali, dan script halaman tidak bisa memicu simpan sendiri. Desktop tetap memakai dialog simpan.",
+                bodyEn = "On Android, tapping Download in Muse's media menu or on a file card, long-pressing a photo/video/file, or saving a room attachment now saves straight to the Gallery/Downloads (or your custom folder) — no location picker, no layered dialog. A compact banner at the top names the file and folder with Open and Share right there, and never covers the composer. Long-pressing plain text saves nothing, a double long-press does not save twice, and a page script cannot trigger a save by itself. Desktop keeps its save dialog."
+            ),
+            AnnouncementItem(
+                id = "fullscreen-chrome",
+                titleId = "Android: chat layar penuh bersih, tuntas",
+                titleEn = "Android: clean full-screen chat, finished",
+                bodyId = "Chat Android menguasai layar: header satu baris ramping (menu, akun, indikator rute kecil, kembali/muat ulang, lonceng keputusan, menu ⋮) dan bar bawah 6 tab sembunyi saat kamu scroll atau mengetik. Munculkan lagi lewat tombol ☰ di header — ada di semua tab, tanpa apa pun melayang menutupi halaman atau kotak tulis — atau scroll ke atas atau tutup keyboard. Nama akun tetap terbaca di layar sempit dengan font besar. Akun, Project, Room, Privasi, dan Setelan ikut dirampingkan tanpa menghilangkan fungsi.",
+                bodyEn = "Android chat owns the screen: one slim header line (menu, account, small route indicator, back/reload, decision bell, ⋮ overflow) and the 6-tab bottom bar hides while you scroll or type. Bring it back with the ☰ button in the header — on every tab, with nothing floating over the page or the composer — or by scrolling up or closing the keyboard. The account name stays readable on a narrow screen at large font size. Accounts, Projects, Room, Privacy, and Settings are slimmed the same way without losing any function."
+            ),
+            AnnouncementItem(
+                id = "low-end-perf",
+                titleId = "Lebih ringan di Android kelas bawah",
+                titleEn = "Lighter on low-end Android",
+                bodyId = "Kerja berkala di halaman lebih murah di HP kelas bawah (kelas Galaxy A50, bahkan dengan satu akun): probe radar agen membaca teks murah dulu dan hanya memeriksa layout tombol yang cocok, scan penuh auto-approve dibatasi selagi balasan streaming (kartu persetujuan yang baru muncul tetap langsung menembus batas itu), dan pengamat geser nav tidak mencari service di tiap gerakan sentuh. Keep-alive tetap opt-in mati secara bawaan, dan menidurkan akun tetap menghancurkan WebView-nya untuk melepas RAM.",
+                bodyEn = "Periodic page work costs less on low-end phones (Galaxy A50 class, even with one account): the agent-radar probe reads cheap text first and only layout-checks matching buttons, auto-approve full scans are capped while a reply streams (a newly appearing approval card still bypasses the cap at once), and the nav swipe observer does no service lookup per touch move. Keep-alive stays opt-in off by default, and sleeping an account still destroys its WebView to release RAM."
+            )
+        )
+    ),
     AnnouncementSection(
         id = "v054",
         titleId = "Baru & diperbaiki di v0.5.4",

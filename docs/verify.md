@@ -31,7 +31,9 @@ explicitly waived by Dre, waiver recorded here.
       upload/attach photo and file. Android one-tap: media
       ⋮ Download, long-press, and room Unduh save straight
       away (no picker/dialog) and the banner's Open/Share
-      work; banner does not cover the composer for good.
+      work; banner is a compact top overlay that never
+      covers the composer/nav/keyboard, and Open/Share
+      survive a shell rebuild while it is live.
 - [ ] Status honesty: route indicator green only when IP
       proven changed; Real IP / Blocked clear; fail-closed
       overlay with Try again / Turn VPN off.
@@ -42,11 +44,13 @@ explicitly waived by Dre, waiver recorded here.
 - [ ] Voice call through tunnel; Space pages load.
 - [ ] Restart persistence: accounts, route mode, nav
       state, tour/what's-new once-only.
-- [ ] Narrow screen (360dp, 320dp), font 1.3/2.0,
-      landscape, keyboard open/close (menu tabs + Room:
-      visible way back, restore after shell rebuild),
-      gesture nav (no resize mid-gesture, pinch guard),
-      composer never covered while nav hidden.
+- [ ] Narrow screen (360dp, 320dp), font 1.3/2.0 (header
+      account name readable), landscape, keyboard
+      open/close (menu tabs + Room: header menu way back,
+      restore after shell rebuild; no floating reveal
+      duplicating it), gesture nav (no resize
+      mid-gesture, pinch guard), composer never covered
+      while nav hidden or banner shown.
 - [ ] TalkBack: nav never auto-hides under touch
       exploration; every header control labelled.
 - [ ] Low-end (Galaxy A50 class, 1 account): scroll +
@@ -65,7 +69,21 @@ explicitly waived by Dre, waiver recorded here.
   with stop criteria (crash, basic-bug report) and the
   previous release as rollback. No fix-forward churn to
   all users.
-- Current status (2026-12-30, clean-fullscreen + low-end
-  perf, unreleased): physical-device and canary gates
-  NOT yet satisfied — internal build only, no tag, no
-  release until Dre's device pass or recorded waiver.
+- Current status (2026-12-30, v0.5.5): **WAIVER recorded —
+  Dre ordered the v0.5.5 release** (one-tap downloads +
+  clean-fullscreen chrome + low-end perf) without waiting
+  for the physical-device/canary gates. The gates are
+  waived for this release only, not satisfied: the
+  following remain UNPROVEN on physical hardware and must
+  not be claimed as proven — real Android phone (incl.
+  low-end/Galaxy A50 class) pass of the checklist above:
+  one-tap long-press/Download/room save + top banner
+  Open/Share with keyboard up, plain-text long-press
+  saving nothing, 320dp/font-2.0 header name, nav
+  auto-hide/return without a floating reveal, TalkBack,
+  radar/auto-approve behaviour on a live account, and
+  real desktop (Windows/macOS/Linux) install/upgrade.
+  CI/emulator + node contract suite are the proof that
+  exists; first user reports are the canary, previous
+  release (v0.5.4) is the rollback. Next release: gates
+  apply again unless Dre waives again on the record.

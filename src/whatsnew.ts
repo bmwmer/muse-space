@@ -11,7 +11,10 @@
 // without the app: tests/whatsnew.test.mjs.
 
 /** Release whose features the current What's-new tour describes.
- *  v0.5.4: password-encrypted session files (export/import one
+ *  v0.5.5: Android one-tap downloads, clean full-screen
+ *  Android chrome, and low-end perf (announced here too so
+ *  desktop updaters hear it), on top of the v0.5.4 tour:
+ *  password-encrypted session files (export/import one
  *  account's session from its menu > Cookie), the ultra-compact
  *  account column (search/filter/sort/pin/bulk sleep-wake,
  *  sleep-idle, virtual list), agent radar dots, decision inbox
@@ -19,7 +22,7 @@
  *  and Room (Supabase setup, replies/scenarios, notifications)
  *  — plus the stability/privacy audit. The tour steps live in
  *  main.ts (WHATS_NEW_STEPS); keep them in sync with this note. */
-export const WHATS_NEW_VERSION = "0.5.4";
+export const WHATS_NEW_VERSION = "0.5.5";
 
 /** Compare dotted numeric versions: -1, 0 or 1. Non-numeric or
  *  missing parts count as 0, so a damaged stored value can never

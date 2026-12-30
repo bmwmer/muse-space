@@ -412,12 +412,16 @@ class MainActivity : AppCompatActivity() {
     // bendera global: download lain yang selesai duluan tidak
     // boleh ikut ter-share.
     @Volatile private var lastProgressNotifyMs = 0L
-    @Volatile private var lastDownloadSaveMs = 0L
-    // Bridge save() is page-callable: only honour it inside the
-    // short window after a real native long-press armed the
-    // probe, one save per long-press. A page script calling it
-    // on its own must never download anything.
-    @Volatile private var probeSaveArmedUntilMs = 0L
+    // Media-download dedupe: accountId+URL -> start time. A
+    // double long-press (or hit-test + probe both firing for
+    // one gesture) must not save the same file twice; a
+    // deliberate re-save after the window still works. There
+    // is deliberately NO page-callable save bridge and no
+    // global arm window a page script could steal: the
+    // long-press probe returns through the native
+    // evaluateJavascript callback of that account's WebView.
+    private val recentMediaDownloads =
+        java.util.concurrent.ConcurrentHashMap<String, Long>()
     private val savingAttachments =
         java.util.Collections.synchronizedSet(mutableSetOf<String>())
     private val downloadNameHandlers =
@@ -509,10 +513,10 @@ class MainActivity : AppCompatActivity() {
     // floating pill: it overlaid the Chat/Room composer.
     private var routeIndicator: TextView? = null
     private var bottomNav: LinearLayout? = null
-    // Small top-corner menu button shown only while the nav
-    // is hidden: always visible (keyboard up, header scrolled
-    // off on Room/menu tabs) and never over the composer.
-    private var navRevealButton: Button? = null
+    // No floating reveal button: it duplicated the header
+    // menu toggle (present on every tab) and covered page
+    // content. The header toggle + scroll-up + keyboard-close
+    // are the way back when the nav is hidden.
     private var bottomNavVisible: Boolean = true
     private var navHiddenByKeyboard: Boolean = false
     private var imeVisible: Boolean = false
@@ -555,6 +559,13 @@ class MainActivity : AppCompatActivity() {
     private var hubUndoGeneration: Int = 0
     private var downloadBanner: LinearLayout? = null
     private var downloadBannerGeneration: Int = 0
+    // Still-live saved banner across a shell rebuild
+    // (language/theme/font): the old banner view belongs to
+    // the discarded root frame, so buildUi clears the orphan
+    // reference and re-shows this one instead of stranding
+    // Open/Share on a dead view.
+    private var pendingSavedBanner: SavedDownload? = null
+    private var pendingSavedBannerUntilMs: Long = 0L
     private var hubQuery: String = ""
     // Layar Project full-screen: daftar recycle project + chat
     // tersimpan + cari sendiri (terpisah dari cari Akun).
@@ -579,7 +590,7 @@ class MainActivity : AppCompatActivity() {
     private var agentProbeCursor: Int = 0
     private var tourMode: TourMode = TourMode.FIRST_RUN
     private var pendingWhatsNew: Boolean = false
-    // Papan pengumuman v0.5.4: paksa tampil tiap aplikasi dibuka,
+    // Papan pengumuman v0.5.5: paksa tampil tiap aplikasi dibuka,
     // tanpa penanda "sudah dilihat" — tutup hanya untuk sesi ini,
     // tombol ✨ di header Chat membukanya lagi (AnnouncementBoard.kt).
     private var announcementDialog: AlertDialog? = null
@@ -1595,7 +1606,7 @@ class MainActivity : AppCompatActivity() {
             pendingRoomDmPeer = null
             openRoomFromNotification(slug, dmPeer)
         }
-        // Papan pengumuman v0.5.4 dipaksa tampil tiap launch.
+        // Papan pengumuman v0.5.5 dipaksa tampil tiap launch.
         // Tour pertama (pengguna baru) jalan dulu supaya papan
         // dibaca dalam bahasa pilihan dan tidak menumpuk tour;
         // tour "Yang baru" sekali-tampil menunggu di belakang
@@ -2512,6 +2523,12 @@ class MainActivity : AppCompatActivity() {
         trackingBanners.clear()
         trackingBannerTexts.clear()
         trackingBannerButtons.clear()
+        // Saved banner likewise: its view belongs to the
+        // discarded root frame. Clear the orphan reference,
+        // invalidate its pending dismiss, and re-show it on
+        // the new shell below while it is still live.
+        downloadBanner = null
+        downloadBannerGeneration++
         val shell = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(canvas)
@@ -2555,24 +2572,6 @@ class MainActivity : AppCompatActivity() {
                 )
             )
         }
-        navRevealButton = menuToggleButton().apply {
-            background = roundedBg(card, 14, hairline)
-            contentDescription = s(
-                "Tampilkan menu bawah: Chat, Akun, Project, " +
-                    "Room, Privasi, Setelan",
-                "Show the bottom menu: Chat, Accounts, " +
-                    "Projects, Room, Privacy, Settings"
-            )
-            layoutParams = FrameLayout.LayoutParams(
-                dp(48), dp(48),
-                Gravity.TOP or Gravity.END
-            ).apply {
-                topMargin = dp(54)
-                marginEnd = dp(6)
-            }
-            visibility = View.GONE
-        }
-        frame.addView(navRevealButton)
         rootFrame = frame
         ViewCompat.setOnApplyWindowInsetsListener(frame) { v, insets ->
             val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars())
@@ -2615,6 +2614,14 @@ class MainActivity : AppCompatActivity() {
         // Pelacakan yang sedang jalan harus tetap kelihatan
         // sesudah shell dibangun ulang.
         if (newChatTracking != null) refreshTrackingBanner()
+        val pendingBanner = pendingSavedBanner
+        if (pendingBanner != null &&
+            System.currentTimeMillis() < pendingSavedBannerUntilMs
+        ) {
+            showDownloadSavedBanner(pendingBanner)
+        } else {
+            pendingSavedBanner = null
+        }
     }
 
     /** Bar navigasi bawah ramping: ikon+label, target >= 48dp. */
@@ -2728,23 +2735,6 @@ class MainActivity : AppCompatActivity() {
         navHiddenByKeyboard = !visible && byKeyboard
         bottomNav?.visibility =
             if (visible) View.VISIBLE else View.GONE
-        refreshNavReveal()
-    }
-
-    /**
-     * The reveal button shows exactly while the nav is
-     * hidden (keyboard included) and no tour is running, so
-     * there is always a visible way back that never covers
-     * the composer at the bottom.
-     */
-    private fun refreshNavReveal() {
-        navRevealButton?.visibility = if (
-            !bottomNavVisible && tourOverlay == null
-        ) {
-            View.VISIBLE
-        } else {
-            View.GONE
-        }
     }
 
     /**
@@ -3342,6 +3332,15 @@ class MainActivity : AppCompatActivity() {
             setPadding(dp(4), dp(2), dp(4), dp(2))
             minimumHeight = dp(48)
         }
+        // 320dp at font scale 2.0: the account name was the
+        // only flexible item and shrank to a couple of huge
+        // glyphs. Narrow screens give it room back: icon
+        // buttons 36dp wide (still 48dp tall), route cap
+        // tighter, and the name wraps to 2 lines with its
+        // effective size capped (see label below).
+        val narrowHeader =
+            resources.configuration.screenWidthDp < 400
+        val headerButtonDp = if (narrowHeader) 36 else 40
         fun navButton(
             text: String, desc: String, action: () -> Unit
         ): Button = smallButton(text, action).apply {
@@ -3354,23 +3353,30 @@ class MainActivity : AppCompatActivity() {
             )
             setTextColor(ink)
             background = roundedBg(Color.TRANSPARENT, 12)
-            // Fixed 40x48dp x5 buttons + capped route
-            // indicator (72dp) + padding = 280dp, leaving
-            // >= 40dp for the ellipsized account name even
-            // at 320dp / font 2.0.
-            minWidth = dp(40)
-            minimumWidth = dp(40)
+            // Fixed-width buttons (36dp narrow / 40dp else)
+            // + capped route indicator + padding leave the
+            // account name a readable share even at 320dp.
+            minWidth = dp(headerButtonDp)
+            minimumWidth = dp(headerButtonDp)
             minHeight = dp(48)
             setPadding(dp(2), dp(2), dp(2), dp(2))
             layoutParams = LinearLayout.LayoutParams(
-                dp(40), dp(48)
+                dp(headerButtonDp), dp(48)
             )
             contentDescription = desc
         }
         // Menu: the always-visible way to show/hide the bottom
         // nav by hand (auto-hide also returns via scroll up
         // or closing the keyboard).
-        header.addView(menuToggleButton())
+        header.addView(menuToggleButton().apply {
+            if (narrowHeader) {
+                minWidth = dp(36)
+                minimumWidth = dp(36)
+                layoutParams = LinearLayout.LayoutParams(
+                    dp(36), dp(48)
+                )
+            }
+        })
         activeAvatar = label("", 12f, bold = true, color = Color.WHITE)
             .apply {
                 gravity = Gravity.CENTER
@@ -3391,7 +3397,19 @@ class MainActivity : AppCompatActivity() {
             }
         header.addView(activeAvatar)
         activeAccountLabel = label("", 15f, bold = true).apply {
-            isSingleLine = true
+            // Cap the EFFECTIVE size at ~18dp: at font scale
+            // 2.0 a plain 15sp name is 30dp glyphs and only
+            // 2-3 fit the flexible slot. The full name stays
+            // in the content description (updateActiveAccount-
+            // Label) and one tap opens the account list.
+            val fontScale =
+                resources.configuration.fontScale.coerceAtLeast(1f)
+            setTextSize(
+                android.util.TypedValue.COMPLEX_UNIT_SP,
+                minOf(15f * fontScale, 18f) / fontScale
+            )
+            isSingleLine = !narrowHeader
+            maxLines = if (narrowHeader) 2 else 1
             ellipsize = android.text.TextUtils.TruncateAt.END
             layoutParams = LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f
@@ -3418,7 +3436,7 @@ class MainActivity : AppCompatActivity() {
             ellipsize = null
             gravity = Gravity.CENTER
             minHeight = dp(48)
-            maxWidth = dp(72)
+            maxWidth = dp(if (narrowHeader) 54 else 72)
             setPadding(dp(6), dp(4), dp(6), dp(4))
             isClickable = true
             isFocusable = true
@@ -3477,7 +3495,9 @@ class MainActivity : AppCompatActivity() {
         // keputusanmu. Ketuk membuka Akun tersaring keputusan;
         // persetujuan tetap diklik di halaman akun itu.
         val bellFrame = FrameLayout(this).apply {
-            layoutParams = LinearLayout.LayoutParams(dp(40), dp(48))
+            layoutParams = LinearLayout.LayoutParams(
+                dp(headerButtonDp), dp(48)
+            )
         }
         val bellButton = navButton(
             "🔔",
@@ -3664,8 +3684,8 @@ class MainActivity : AppCompatActivity() {
                     "Downloads & folder — your downloaded files"
                 ),
                 "✨ " + s(
-                    "Yang baru di v0.5.4 — buka papan pengumuman",
-                    "What's new in v0.5.4 — open the announcement board"
+                    "Yang baru di v0.5.5 — buka papan pengumuman",
+                    "What's new in v0.5.5 — open the announcement board"
                 )
             ),
             negativeLabel = s("Batal", "Cancel")
@@ -17685,72 +17705,13 @@ class MainActivity : AppCompatActivity() {
         val host = web.url?.let { Uri.parse(it).host } ?: return
         if (!isInAppHost(host)) return
         // Low-end budget (Galaxy A50 class): this runs every
-        // 15s per awake account. textContent only -- innerText
-        // forces layout of the whole transcript -- and the
-        // visibility/layout check runs only for buttons whose
-        // label already matches, not all 300.
-        val script = """
-            (function(){try{
-              var stop=false,allow=false,deny=false,waiting=false;
-              function vis(el){
-                return !(el.offsetParent===null&&
-                  el.getClientRects().length===0);
-              }
-              var els=document.querySelectorAll(
-                'button,[role="button"]');
-              for(var i=0;i<els.length&&i<300;i++){
-                var el=els[i];
-                // Kartu yang sudah ditangani tinggal di
-                // transkrip dengan tombol disabled: itu
-                // riwayat, bukan prompt hidup.
-                if(el.disabled)continue;
-                if(el.getAttribute('aria-disabled')==='true')
-                  continue;
-                var tx=((el.textContent||'').slice(0,80)+' '+
-                  (el.getAttribute('aria-label')||''))
-                  .trim().toLowerCase();
-                var isStop=tx==='stop'||tx==='stop generating'||
-                  tx==='berhenti'||tx==='hentikan'||
-                  tx.indexOf('stop generating')>=0||
-                  tx.indexOf('stop response')>=0;
-                var isAllow=tx==='allow'||tx==='allow once'||
-                  tx==='always allow'||tx==='approve'||
-                  tx==='izinkan'||tx==='setujui';
-                var isDeny=tx==='deny'||tx==='reject'||
-                  tx==='tolak'||tx==='decline';
-                if(!isStop&&!isAllow&&!isDeny)continue;
-                if(!vis(el))continue;
-                if(isStop)stop=true;
-                if(isAllow)allow=true;
-                if(isDeny)deny=true;
-              }
-              if(!allow||!deny){
-                // Frasa hanya di dialog/alert, bukan seluruh
-                // transkrip: teks kartu lama / obrolan tentang
-                // persetujuan bukan prompt hidup (paritas
-                // radar desktop).
-                var dialogs=document.querySelectorAll(
-                  '[role="dialog"],[role="alertdialog"],'+
-                  '[role="alert"]');
-                for(var d=0;d<dialogs.length&&d<20;d++){
-                  var dlg=dialogs[d];
-                  var body=(dlg.textContent||'')
-                    .slice(0,2000).toLowerCase();
-                  if(body.indexOf('waiting for approval')<0&&
-                     body.indexOf('menunggu persetujuan')<0)
-                    continue;
-                  if(!vis(dlg))continue;
-                  waiting=true;break;
-                }
-              }
-              var composer=!!document.querySelector(
-                'textarea,[contenteditable="true"]');
-              var len=document.body?
-                (document.body.textContent||'').length:0;
-              return [stop?1:0,((allow&&deny)||waiting)?1:0,
-                composer?1:0,len].join(',');
-            }catch(e){return ''}})()
-        """.trimIndent()
+        // 15s per awake account. The cheap pass reads
+        // textContent only; innerText + computed-style checks
+        // run only for label candidates, so hidden text and
+        // aria labels normalize exactly like the desktop
+        // radar (src-tauri/src/radar.rs label()/visible())
+        // without laying out the whole transcript.
+        val script = RADAR_PROBE_SCRIPT
         web.evaluateJavascript(script) { raw ->
             val parts = raw?.trim('"')?.split(",")
                 ?: return@evaluateJavascript
@@ -18314,56 +18275,57 @@ class MainActivity : AppCompatActivity() {
             // UNKNOWN with no URL and no menu ever appears. Probe
             // the page at the finger for the nearest file link.
             if (hit.type == WebView.HitTestResult.UNKNOWN_TYPE) {
-                probeSaveArmedUntilMs =
-                    System.currentTimeMillis() + 3_000L
                 val density = resources.displayMetrics.density
                 val cssX = (lastTouchX / density).toInt()
                 val cssY = (lastTouchY / density).toInt()
-                web.evaluateJavascript(
-                    """
-                    (function() {
-                      var el = document.elementFromPoint($cssX, $cssY);
-                      if (!el) return;
-                      function mediaUrl(node) {
-                        if (!node || !node.querySelector) return '';
-                        var m = node.querySelector(
-                          'img[src],video[src],video source[src]');
-                        return m ? (m.currentSrc || m.src || '') : '';
-                      }
-                      var url = '';
-                      var name = '';
-                      var a = el.closest ? el.closest('a[href]') : null;
-                      if (a && a.href) {
-                        url = a.href;
-                        name = a.download || '';
-                      }
-                      if (!url && (el.tagName === 'IMG' ||
-                          el.tagName === 'VIDEO')) {
-                        url = el.currentSrc || el.src || '';
-                      }
-                      if (!url) {
-                        var card = el.closest
-                          ? el.closest(
-                              'button,[role=button],li,article')
-                          : null;
-                        if (card) {
-                          var inner = card.querySelector('a[href]');
-                          if (inner && inner.href) {
-                            url = inner.href;
-                            name = inner.download || '';
-                          } else {
-                            url = mediaUrl(card);
-                          }
-                        }
-                      }
-                      if (url) {
-                        try {
-                          MuseDeckDownload.save(url, name);
-                        } catch (e) {}
-                      }
-                    })();
-                    """.trimIndent(), null
-                )
+                val script = LONG_PRESS_PROBE_SCRIPT
+                    .replace("__X__", cssX.toString())
+                    .replace("__Y__", cssY.toString())
+                // The result returns ONLY through this native
+                // callback, bound to this account's WebView:
+                // there is no page-callable save bridge and no
+                // arm window for a page script to steal. A
+                // result arriving after the account's WebView
+                // was replaced/destroyed is dropped.
+                web.evaluateJavascript(script) { raw ->
+                    if (isFinishing || isDestroyed) return@evaluateJavascript
+                    if (webViews[accountId] !== web) {
+                        return@evaluateJavascript
+                    }
+                    val decoded = try {
+                        org.json.JSONObject(
+                            "{\"v\":" + (raw ?: "null") + "}"
+                        ).optString("v")
+                    } catch (e: Exception) {
+                        ""
+                    }
+                    val parts = decoded.split("\n")
+                    if (parts.size != 3) return@evaluateJavascript
+                    val (foundUrl, foundName, kind) = parts
+                    if (foundUrl.length > 4096 ||
+                        foundName.length > 255 ||
+                        foundName.any { it.isISOControl() }
+                    ) return@evaluateJavascript
+                    if (!foundUrl.startsWith("blob:") &&
+                        !foundUrl.startsWith("data:") &&
+                        !foundUrl.startsWith("http://") &&
+                        !foundUrl.startsWith("https://")
+                    ) return@evaluateJavascript
+                    // Anchor/card results must name a file;
+                    // media under the finger may be an
+                    // extensionless CDN URL. Ordinary page
+                    // links are never saved by a long-press.
+                    if (kind != "media" &&
+                        !foundUrl.startsWith("blob:") &&
+                        !foundUrl.startsWith("data:") &&
+                        foundName.isBlank() &&
+                        !isDownloadableFileUrl(foundUrl)
+                    ) return@evaluateJavascript
+                    if (foundName.isNotBlank()) {
+                        pendingDownloadNames[foundUrl] = foundName
+                    }
+                    startMediaDownload(accountId, foundUrl)
+                }
                 // Never swallow the long-press: the probe is
                 // async, and plain text under the finger must
                 // still get its selection handles. When the
@@ -18451,9 +18413,13 @@ class MainActivity : AppCompatActivity() {
      * "Tersimpan" banner with Open/Share right there (a Toast
      * cannot be tapped, and sending the user to Settings >
      * Downloads to find the file they just saved was the
-     * ribet part). Bottom overlay over the shell, replaces
-     * any previous banner, auto-dismisses; the file also
-     * stays in Downloads & folder + the notification.
+     * ribet part). Compact TOP overlay below the header:
+     * the old bottom banner covered the composer and the
+     * bottom nav for its whole lifetime, and the keyboard
+     * pushed it over the composer too. Top is keyboard-safe
+     * and never covers typing or navigation. Replaces any
+     * previous banner, auto-dismisses; the file also stays
+     * in Downloads & folder + the notification.
      */
     private fun showDownloadSavedBanner(saved: SavedDownload) {
         val frame = rootFrame
@@ -18468,10 +18434,16 @@ class MainActivity : AppCompatActivity() {
         }
         downloadBanner?.let { frame.removeView(it) }
         val generation = ++downloadBannerGeneration
+        pendingSavedBanner = saved
+        pendingSavedBannerUntilMs =
+            System.currentTimeMillis() + 8_000L
         fun dismiss() {
             if (generation != downloadBannerGeneration) return
             downloadBanner?.let { frame.removeView(it) }
             downloadBanner = null
+            if (pendingSavedBanner === saved) {
+                pendingSavedBanner = null
+            }
         }
         val message = downloadOutcomeMessage(
             true, saved.fileName, saved.location, null,
@@ -18483,7 +18455,7 @@ class MainActivity : AppCompatActivity() {
             setTextColor(accent)
             background = roundedBg(fillControl, 10)
             minHeight = dp(48)
-            setPadding(dp(14), 0, dp(14), 0)
+            setPadding(dp(10), 0, dp(10), 0)
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
@@ -18493,19 +18465,21 @@ class MainActivity : AppCompatActivity() {
         val bar = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             background = roundedBg(card, 14, hairline)
-            setPadding(dp(14), dp(10), dp(8), dp(8))
+            setPadding(dp(12), dp(8), dp(6), dp(6))
             elevation = dp(6).toFloat()
             layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT,
-                Gravity.BOTTOM
+                Gravity.TOP
             ).apply {
                 leftMargin = dp(10); rightMargin = dp(10)
-                bottomMargin = dp(10)
+                // Below the 48dp header, clear of the
+                // composer/nav/keyboard at the bottom.
+                topMargin = dp(56)
             }
             addView(label(message, 14f).apply {
                 isSingleLine = false
-                maxLines = 3
+                maxLines = 2
                 ellipsize = android.text.TextUtils.TruncateAt.END
             })
             addView(LinearLayout(this@MainActivity).apply {
@@ -18540,6 +18514,36 @@ class MainActivity : AppCompatActivity() {
     private fun startMediaDownload(
         accountId: String, url: String, share: Boolean = false
     ) {
+        // Dedupe one gesture firing twice (hit-test + probe,
+        // double long-press): the same account+file inside a
+        // short window saves once, and the suppressed repeat
+        // is announced -- never a silent drop. A deliberate
+        // re-save after the window works again. Recording
+        // happens only once a download actually starts, so a
+        // fail-closed hold does not burn the window.
+        val dedupeKey = "$accountId\n$share\n$url"
+        val nowMs = System.currentTimeMillis()
+        val lastMs = recentMediaDownloads[dedupeKey]
+        if (lastMs != null && nowMs - lastMs < 4_000L) {
+            toast(s(
+                "File ini baru saja disimpan — tidak disimpan " +
+                    "dua kali.",
+                "This file was just saved — not saving it twice."
+            ))
+            return
+        }
+        fun recordStart() {
+            if (recentMediaDownloads.size > 64) {
+                val stale = recentMediaDownloads.entries
+                    .iterator()
+                while (stale.hasNext()) {
+                    if (nowMs - stale.next().value >= 4_000L) {
+                        stale.remove()
+                    }
+                }
+            }
+            recentMediaDownloads[dedupeKey] = nowMs
+        }
         // Nama dari klik download terakhir untuk URL yang sama
         // menang atas tebakan URL (blob zip tidak punya nama).
         val suggested = pendingDownloadNames[url]
@@ -18547,10 +18551,14 @@ class MainActivity : AppCompatActivity() {
         val extMime = splitDownloadName(suggested).second
             ?.let { extToMime(it) }
         when {
-            url.startsWith("blob:") ->
+            url.startsWith("blob:") -> {
+                recordStart()
                 startBlobDownload(accountId, url, suggested, extMime, share)
-            url.startsWith("data:") ->
+            }
+            url.startsWith("data:") -> {
+                recordStart()
                 startDataDownload(url, suggested, extMime, share)
+            }
             url.startsWith("http://") || url.startsWith("https://") -> {
                 if (routeTrafficBlocked()) {
                     val label = downloadDisplayLabel(suggested, null)
@@ -18562,6 +18570,7 @@ class MainActivity : AppCompatActivity() {
                     ))
                     return
                 }
+                recordStart()
                 startHttpDownload(
                     accountId, url,
                     (webViews[accountId] ?: popupWebView
@@ -19681,7 +19690,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     /**
-     * Papan pengumuman v0.5.4: dipaksa tampil tiap aplikasi
+     * Papan pengumuman v0.5.5: dipaksa tampil tiap aplikasi
      * dibuka, tanpa penanda "sudah dilihat" tersimpan. Menutup
      * (tombol Tutup / Back / ketuk luar) hanya menyembunyikan
      * untuk sesi ini; launch berikutnya tampil lagi, dan tombol
@@ -19704,8 +19713,8 @@ class MainActivity : AppCompatActivity() {
         container.addView(
             label(
                 s(
-                    "Unduhan (file apa pun, termasuk .zip), halaman Space, dan panggilan suara sudah beres; keep-alive dan ekspor/impor sesi terenkripsi itu baru; dan panduan tidak lagi menutupi yang ditunjuknya. Semua dari v0.5.3 tetap ada di bawah ini — termasuk auto-approve ALL secara bawaan (DWYOR).",
-                    "Downloads (any file, .zip included), Space pages and voice calls are fixed; keep-alive and encrypted session export/import are new; and the tour no longer covers what it points at. Everything from v0.5.3 is still below — including auto-approve ALL by default (DWYOR)."
+                    "Unduhan Android sekarang tersimpan satu ketuk, chat Android bersih layar penuh, dan aplikasi lebih ringan di HP kelas bawah. Semua dari v0.5.4 tetap ada di bawah ini — unduhan file apa pun, halaman Space, panggilan suara, keep-alive, file sesi terenkripsi, dan auto-approve ALL secara bawaan (DWYOR).",
+                    "Android downloads now save in one tap, Android chat is clean and full-screen, and the app is lighter on low-end phones. Everything from v0.5.4 is still below — downloads for any file, Space pages, voice calls, keep-alive, encrypted session files, and auto-approve ALL by default (DWYOR)."
                 ),
                 15f, color = inkSecondary
             )
@@ -19745,11 +19754,11 @@ class MainActivity : AppCompatActivity() {
             label(
                 s(
                     "Papan ini tampil tiap kamu membuka Muse Deck " +
-                        "v0.5.4. Menutupnya hanya menyembunyikan " +
+                        "v0.5.5. Menutupnya hanya menyembunyikan " +
                         "untuk sekarang — buka lagi kapan saja " +
                         "lewat menu ⋮ di atas tab Chat.",
                     "This board shows every time you open Muse " +
-                        "Deck v0.5.4. Closing it only hides it " +
+                        "Deck v0.5.5. Closing it only hides it " +
                         "for now — reopen it any time with the " +
                         "⋮ menu above the Chat tab."
                 ),
@@ -19759,8 +19768,8 @@ class MainActivity : AppCompatActivity() {
         val dialog = AlertDialog.Builder(this)
             .setTitle(
                 s(
-                    "Selamat datang di Muse Deck v0.5.4",
-                    "Welcome to Muse Deck v0.5.4"
+                    "Selamat datang di Muse Deck v0.5.5",
+                    "Welcome to Muse Deck v0.5.5"
                 )
             )
             .setView(ScrollView(this).apply { addView(container) })
@@ -19841,7 +19850,14 @@ class MainActivity : AppCompatActivity() {
                     "Aksi lain (maju, beranda, unduhan, yang " +
                     "baru) pindah ke menu ⋮. Baru juga: " +
                     "ekspor/impor file sesi terenkripsi dari " +
-                    "menu akun (langkah terakhir tour ini).",
+                    "menu akun (langkah terakhir tour ini). " +
+                    "Baru di v0.5.5: unduhan tersimpan satu " +
+                    "ketuk — tekan lama foto/video/file atau " +
+                    "ketuk Download dan file langsung masuk " +
+                    "Galeri/Unduhan, banner di atas memberi " +
+                    "Buka/Bagikan tanpa menutupi kotak tulis; " +
+                    "dan aplikasi lebih ringan di HP kelas " +
+                    "bawah.",
                 "Chat is now clean and full-screen: a slim " +
                     "one-line header, a small route indicator " +
                     "circled in blue (green ● VPN only when " +
@@ -19855,7 +19871,13 @@ class MainActivity : AppCompatActivity() {
                     "what's new) moved into the ⋮ menu. Also " +
                     "new: encrypted session-file export/import " +
                     "from the account menu (the last step of " +
-                    "this tour)."
+                    "this tour). New in v0.5.5: downloads " +
+                    "save in one tap — long-press a " +
+                    "photo/video/file or tap Download and it " +
+                    "lands straight in Gallery/Downloads, " +
+                    "with Open/Share in a top banner that " +
+                    "never covers the composer; and the app " +
+                    "is lighter on low-end phones."
             )
         ),
         TourStep(
@@ -20628,7 +20650,6 @@ class MainActivity : AppCompatActivity() {
         // The tour explains the bottom nav: never tour over a
         // hidden nav (auto-hide is also paused while touring).
         if (!bottomNavVisible) setBottomNavVisible(true)
-        refreshNavReveal()
         val overlay = tourOverlay ?: return
         val steps = tourSteps()
         tourGeneration++
@@ -21896,38 +21917,6 @@ class MainActivity : AppCompatActivity() {
                 }
             }, 90_000L)
             return true
-        }
-
-        /** Long-press probe found a file link under the finger
-         *  (button/div file cards have no hit-test URL): save
-         *  it straight away, same as a long-pressed anchor. */
-        @JavascriptInterface
-        fun save(url: String, fileName: String) {
-            if (isFinishing || isDestroyed) return
-            if (url.length > 4096 || fileName.length > 255) return
-            if (fileName.any { it.isISOControl() }) return
-            if (!url.startsWith("blob:") && !url.startsWith("data:") &&
-                !url.startsWith("http://") && !url.startsWith("https://")
-            ) return
-            // A page calling this directly must not save
-            // ordinary page links.
-            if (!url.startsWith("blob:") && !url.startsWith("data:") &&
-                fileName.isBlank() && !isDownloadableFileUrl(url)
-            ) return
-            if (System.currentTimeMillis() > probeSaveArmedUntilMs) {
-                return
-            }
-            probeSaveArmedUntilMs = 0L
-            // Rate-limit AFTER validation: junk calls must not
-            // burn the window a real long-press needs, and a
-            // page calling this directly must not spam saves.
-            val nowMs = System.currentTimeMillis()
-            if (nowMs - lastDownloadSaveMs < 2000) return
-            lastDownloadSaveMs = nowMs
-            if (fileName.isNotBlank() && fileName.length <= 255) {
-                pendingDownloadNames[url] = fileName
-            }
-            runOnUiThread { startMediaDownload(accountId, url) }
         }
 
         // name() flood guard, per bridge (account): a page
@@ -28417,6 +28406,156 @@ class MainActivity : AppCompatActivity() {
               document.addEventListener('click', onClick, true);
               document.addEventListener('click', onClick, false);
             })();
+        """
+
+        // Agent-radar probe (see probeAgentStatus). Label
+        // normalization mirrors desktop radar.rs: aria-label
+        // / title take precedence over text, whitespace
+        // collapses, and hidden text (textContent only, not
+        // innerText) or a hidden element never counts. The
+        // cheap textContent pass only nominates candidates;
+        // innerText/computed style confirm them, bounding
+        // layout cost on low-end phones.
+        private const val RADAR_PROBE_SCRIPT = """
+            (function(){try{
+              var stop=false,allow=false,deny=false,waiting=false;
+              function norm(raw){
+                return String(raw||'').trim().toLowerCase()
+                  .replace(/\s+/g,' ');
+              }
+              function label(el,confirm){
+                var aria=el.getAttribute&&
+                  (el.getAttribute('aria-label')||
+                   el.getAttribute('title'));
+                if(aria)return norm(aria);
+                if(confirm){
+                  // No textContent fallback: an all-hidden
+                  // label has innerText '' and must stay ''.
+                  return norm(typeof el.innerText==='string'
+                    ? el.innerText
+                    : (el.textContent||''));
+                }
+                return norm((el.textContent||'').slice(0,80));
+              }
+              function vis(el){
+                if(el.disabled)return false;
+                if(el.getAttribute&&
+                   el.getAttribute('aria-disabled')==='true')
+                  return false;
+                if(el.closest&&
+                   el.closest('[aria-hidden="true"]'))
+                  return false;
+                if(!el.getClientRects||
+                   !el.getClientRects().length)return false;
+                var style=getComputedStyle(el);
+                return style.display!=='none'&&
+                  style.visibility!=='hidden'&&
+                  Number(style.opacity)!==0;
+              }
+              function kind(tx){
+                if(tx==='stop'||tx==='berhenti'||
+                   tx==='hentikan'||
+                   tx.indexOf('stop generating')===0||
+                   tx.indexOf('stop response')===0)
+                  return 'stop';
+                if(tx==='allow'||tx==='allow once'||
+                   tx==='always allow'||tx==='approve'||
+                   tx==='izinkan'||tx==='setujui')
+                  return 'allow';
+                if(tx==='deny'||tx==='reject'||
+                   tx==='tolak'||tx==='decline')
+                  return 'deny';
+                return '';
+              }
+              var els=document.querySelectorAll(
+                'button,[role="button"]');
+              for(var i=0;i<els.length&&i<300;i++){
+                var el=els[i];
+                if(el.disabled)continue;
+                if(el.getAttribute&&
+                   el.getAttribute('aria-disabled')==='true')
+                  continue;
+                if(!kind(label(el,false)))continue;
+                var k=kind(label(el,true));
+                if(!k)continue;
+                if(!vis(el))continue;
+                if(k==='stop')stop=true;
+                if(k==='allow')allow=true;
+                if(k==='deny')deny=true;
+              }
+              if(!allow||!deny){
+                var dialogs=document.querySelectorAll(
+                  '[role="dialog"],[role="alertdialog"],'+
+                  '[role="alert"]');
+                for(var d=0;d<dialogs.length&&d<20;d++){
+                  var dlg=dialogs[d];
+                  var cheap=norm(
+                    (dlg.textContent||'').slice(0,2000));
+                  if(cheap.indexOf('waiting for approval')<0&&
+                     cheap.indexOf('menunggu persetujuan')<0)
+                    continue;
+                  var body=norm(
+                    (typeof dlg.innerText==='string'
+                      ? dlg.innerText
+                      : (dlg.textContent||''))
+                      .slice(0,2000));
+                  if(body.indexOf('waiting for approval')<0&&
+                     body.indexOf('menunggu persetujuan')<0)
+                    continue;
+                  if(!vis(dlg))continue;
+                  waiting=true;break;
+                }
+              }
+              var composer=!!document.querySelector(
+                'textarea,[contenteditable="true"]');
+              var len=document.body?
+                (document.body.textContent||'').length:0;
+              return [stop?1:0,((allow&&deny)||waiting)?1:0,
+                composer?1:0,len].join(',');
+            }catch(e){return ''}})()
+        """
+
+        // Long-press probe: resolve ONLY the finger target --
+        // media under the finger, its anchor, or a button /
+        // role=button card containing exactly one file. Plain
+        // text inside a container (article/li/div) that merely
+        // contains a file link elsewhere resolves nothing, so
+        // selecting text can never save an unrelated file.
+        // Returns "url\nname\nkind" or "" to the native
+        // evaluateJavascript callback; it never calls a
+        // page-visible bridge.
+        private const val LONG_PRESS_PROBE_SCRIPT = """
+            (function() {
+              var el = document.elementFromPoint(__X__, __Y__);
+              if (!el) return '';
+              if (el.tagName === 'IMG' ||
+                  el.tagName === 'VIDEO') {
+                var media = el.currentSrc || el.src || '';
+                return media ? media + '\n\nmedia' : '';
+              }
+              var a = el.closest ? el.closest('a[href]') : null;
+              if (a && a.href) {
+                return a.href + '\n' + (a.download || '') +
+                  '\nanchor';
+              }
+              var card = el.closest
+                ? el.closest('button,[role="button"]') : null;
+              if (!card || !card.querySelectorAll) return '';
+              var found = {};
+              var count = 0;
+              var nodes = card.querySelectorAll(
+                'a[href],img[src],video[src]');
+              for (var i = 0; i < nodes.length; i++) {
+                var n = nodes[i];
+                var u = n.href || n.currentSrc || n.src || '';
+                if (!u || found[u]) continue;
+                found[u] = n.download || '';
+                count++;
+              }
+              if (count !== 1) return '';
+              var only = Object.keys(found)[0];
+              return only + '\n' + found[only] + '\ncard';
+            })()
         """
 
         private const val HOME_URL = "https://muse.ai"

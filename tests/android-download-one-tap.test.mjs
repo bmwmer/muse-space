@@ -32,19 +32,20 @@ assert.doesNotMatch(main, /Simpan lalu bagikan|Save, then share/);
 const longPress = slice(main, "private fun installMediaLongPress", 5200);
 assert.match(longPress, /startMediaDownload\(accountId, url\)/);
 assert.doesNotMatch(longPress, /choiceDialog|AlertDialog/);
-// The probe bridge saves too (renamed from menu: it is not one),
-// still validated + rate-limited so a page cannot spam saves.
-assert.match(main, /MuseDeckDownload\.save\(url, name\)/);
-const bridgeSave = slice(main, "fun save(url: String, fileName: String)", 2200);
-assert.match(bridgeSave, /isDownloadableFileUrl/);
-assert.match(bridgeSave, /lastDownloadSaveMs/);
-// Page-callable bridge: only honoured right after a real
-// native long-press armed the probe, once per long-press.
-assert.match(bridgeSave, /probeSaveArmedUntilMs/);
-assert.match(longPress, /probeSaveArmedUntilMs =/);
-assert.match(bridgeSave, /startMediaDownload\(accountId, url\)/);
-assert.doesNotMatch(bridgeSave, /Dialog/);
-ok("long-press + probe save in one gesture, no dialog, bridge guarded");
+// No page-callable save bridge at all (v0.5.5 C1): the probe
+// returns through the native evaluateJavascript callback
+// bound to that account's WebView, validated natively. A
+// page script cannot steal a long-press arm to save an
+// arbitrary file, and there is no silent rate-limit drop.
+assert.doesNotMatch(main, /MuseDeckDownload\.save\(/);
+assert.doesNotMatch(main, /probeSaveArmedUntilMs/);
+assert.doesNotMatch(main, /lastDownloadSaveMs/);
+assert.match(longPress, /evaluateJavascript\(script\) \{ raw ->/);
+assert.match(longPress, /webViews\[accountId\] !== web/);
+assert.match(longPress, /isDownloadableFileUrl\(foundUrl\)/);
+assert.match(longPress, /startMediaDownload\(accountId, foundUrl\)/);
+assert.doesNotMatch(longPress, /choiceDialog|AlertDialog/);
+ok("long-press + probe save in one gesture, no dialog, no bridge trust");
 
 // ---- 2 room attachment: direct save, no SAF picker ----------
 assert.doesNotMatch(main, /roomAttachmentSaveLauncher/);
@@ -64,11 +65,12 @@ assert.match(main, /Download \$\{meta\.name\}/);
 ok("room card/viewer save direct via saveDownloadStream, no picker");
 
 // ---- 3 success banner with Open/Share, not a dead toast -----
-const banner = slice(main, "private fun showDownloadSavedBanner", 4200);
+const banner = slice(main, "private fun showDownloadSavedBanner", 4600);
 assert.match(banner, /Buka|Open/);
 assert.match(banner, /Bagikan|Share/);
 assert.match(banner, /openDownload\(/);
 assert.match(banner, /shareDownload\(/);
+assert.match(banner, /Gravity\.TOP/); // never over composer/nav
 assert.match(banner, /postDelayed/); // auto-dismiss
 assert.match(banner, /removeView|visibility = View\.GONE/);
 const saved = slice(main, "private fun onDownloadSaved", 1400);

@@ -1,9 +1,9 @@
 // Low-end Android (Galaxy A50 class, 1 account) perf contract:
 // the periodic work must not force full-page layout reads.
 // - Radar probe (15s): no body.innerText (whole-transcript
-//   layout + allocation), no per-button innerText, and the
-//   visibility/layout check runs only for text-matching
-//   buttons, not all 300.
+//   layout + allocation); the cheap textContent label gate
+//   runs first and innerText/visibility confirm only the
+//   matching candidates, not all 300 buttons.
 // - Auto-approve scan: a streaming page (DOM always dirty)
 //   caps full scans at one per 3s visible (was every 1.5s
 //   interval tick); force/hidden/static gates unchanged.
@@ -23,24 +23,22 @@ const store = read("android/app/src/main/java/com/musedeck/app/Store.kt");
 let passed = 0;
 const ok = (label) => console.log(`PASS ${++passed} ${label}`);
 
-const probe = main.slice(
-  main.indexOf("private fun probeAgentStatus"),
-  main.indexOf("private fun handleAgentEvent"),
-);
-assert.ok(probe.length > 0, "radar probe found");
+const probeAt = main.indexOf("const val RADAR_PROBE_SCRIPT");
+const probe = main.slice(probeAt, probeAt + 5200);
+assert.ok(probeAt >= 0, "radar probe script found");
 assert.ok(!probe.includes("document.body.innerText"),
   "no whole-body innerText in radar probe");
-assert.ok(!probe.includes("el.innerText"),
-  "no per-button innerText in radar probe");
-assert.ok(!probe.includes("dlg.innerText"),
-  "no dialog innerText in radar probe");
 assert.ok(probe.includes("textContent"),
-  "probe reads textContent (no layout)");
-const textAt = probe.indexOf("var tx=");
+  "cheap pass reads textContent (no layout)");
+// innerText/computed style only confirm label candidates
+// (hidden-text/aria normalization like desktop), never run
+// for all 300 buttons: the cheap kind() gate comes first.
+const cheapAt = probe.indexOf("if(!kind(label(el,false)))continue;");
+const confirmAt = probe.indexOf("var k=kind(label(el,true));");
 const visAt = probe.indexOf("if(!vis(el))continue;");
-assert.ok(textAt >= 0 && visAt > textAt,
-  "visibility/layout check after text match, not before");
-ok("radar probe: no innerText, layout check only on matches");
+assert.ok(cheapAt >= 0 && confirmAt > cheapAt && visAt > confirmAt,
+  "innerText/visibility confirm only after cheap label match");
+ok("radar probe: cheap textContent gate, layout only on candidates");
 
 for (const [name, text] of [["kotlin", approveKt], ["rust", approveRs]]) {
   assert.ok(

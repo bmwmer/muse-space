@@ -3,7 +3,7 @@
 All notable changes to Muse Deck. Release downloads and checksums are on
 [GitHub Releases](https://github.com/moccalatte/muse-deck/releases).
 
-## Unreleased
+## v0.5.5
 
 - **Android downloads are one tap now.** Tapping Download in
   Muse's own media ⋮ menu, on a file card, or long-pressing a
@@ -37,6 +37,34 @@ All notable changes to Muse Deck. Release downloads and checksums are on
   does no service lookup per touch move. Keep-alive stays
   opt-in off by default and sleeping an account still
   destroys its WebView.
+
+- **Download hardening (Android).** There is no
+  page-callable save bridge anymore: the long-press probe
+  returns only through the native callback bound to that
+  account's WebView, so a page script cannot steal a
+  long-press to save an arbitrary file. Long-pressing plain
+  text inside a container saves nothing (only the media,
+  anchor, or single-file button card under the finger
+  resolves), a double long-press saves once and says so
+  instead of silently dropping, and the saved banner moved
+  to a compact top overlay that never covers the composer,
+  the bottom nav, or the keyboard area — and survives a
+  shell rebuild (language/theme/font) with Open/Share
+  intact.
+- **Chrome + radar fixes (Android).** The floating reveal
+  button is gone (it duplicated the header ☰ present on
+  every tab and covered page content); the account name
+  stays readable at 320dp with font scale 2.0; and the
+  agent-radar label matching normalizes whitespace,
+  aria-label/title precedence, and hidden text like the
+  desktop radar, so hidden or mislabelled buttons no
+  longer fabricate a Stop/Allow/Deny state.
+- **Release plumbing.** The release workflow tag pattern
+  matches exact `vX.Y.Z` only (legacy `vX.Y.Z-android`
+  tags no longer trigger a unified release), and a
+  verify job fails the release before any build when the
+  tag disagrees with the package/Cargo/Tauri/Android
+  version or the release notes are missing.
 
 ## v0.5.4
 

@@ -198,3 +198,68 @@ touched and critical surfaces. Verify note:
   direct-save contract. Physical-device proof still owed:
   banner over composer/nav, TalkBack, 320dp/font 2.0.
 - Status: fixed in tree; CI + physical gate pending.
+
+## 2026-12-30 — v0.5.5 verifier findings (C1/I1-I6/M1/M5)
+
+- Surface: Android long-press download, saved banner, chrome,
+  radar; desktop announcement copy; release plumbing.
+  Severity: critical (C1) + high/medium.
+- Findings / root causes:
+  1. C1: the long-press probe armed a GLOBAL 3s window and
+     any page script could call the page-visible
+     `MuseDeckDownload.save(url, name)` inside it to save an
+     arbitrary file — the arm was bound to no account,
+     WebView, URL, or position.
+  2. I1: plain-text long-press inside an article/li/button
+     container saved an unrelated file link found by
+     descendant search in that container.
+  3. I2: the 2s save rate-limit consumed the arm first, then
+     silently dropped the save.
+  4. I3: the saved banner sat at the bottom for 8s, covering
+     the composer and bottom nav (keyboard pushed it over
+     the composer too); a shell rebuild orphaned its view
+     reference and stranded Open/Share.
+  5. I4: the floating top-corner reveal duplicated the
+     header menu toggle present on every tab and covered
+     page content.
+  6. I5: Android radar concatenated textContent + aria-label
+     with no whitespace collapse and counted hidden text,
+     unlike the desktop radar label()/visible().
+  7. I6: at 320dp / font scale 2.0 the flexible account
+     name shrank to 2-3 huge glyphs (unreadable).
+  8. M1: desktop announcement copy still told users to use
+     the deleted bottom "Menu pill".
+  9. M5: repeated media long-press saved duplicates (unique
+     names, no dedupe).
+  10. Emulator needle: `desc="Akun bangun"` (x4) is not a
+      substring of the app copy "Akun <name> bangun. Matikan
+      (Off) ...", so the awake-switch steps could never pass.
+- Why missed: contract tests pinned the arm/bridge/banner/
+  reveal as correct; no charter attacked the bridge from the
+  page side, long-pressed plain text in a file container,
+  measured banner clearance with keyboard up, or checked
+  emulator needles against the exact app copy.
+- Fix: bridge trust removed entirely — probe result returns
+  only via the native evaluateJavascript callback bound to
+  that account's WebView (replaced/destroyed WebView drops
+  it), validated natively; probe resolves only the finger
+  target (media / anchor / single-file button card);
+  rate-limit deleted, same-file dedupe (4s) announces the
+  suppressed repeat; banner compact at top below the header,
+  2-line cap, re-shown across shell rebuild while live;
+  floating reveal deleted (header toggle + scroll-up +
+  keyboard-close remain); radar cheap-textContent gate then
+  innerText/computed-style confirm with desktop label
+  normalization; narrow header 36dp buttons, tighter route
+  cap, name effective size capped + 2-line wrap; desktop
+  copy matches Android; emulator `account_awake_switches()`
+  helper with the exact app needle. Release plumbing: exact
+  `vX.Y.Z` tag glob + tag==version verify job.
+- Regression: `tests/qa-v055-regressions.test.mjs` (seen red
+  on C1 first, green after; behavioural fake-DOM probes for
+  the shipped long-press + radar JS and the emulator helper)
+  plus updated one-tap/fullscreen/low-end contracts.
+- Status: fixed in tree for v0.5.5, local commit only at
+  entry time. Physical-device proof NOT done — see the
+  recorded waiver in docs/verify.md (Dre ordered the
+  release; unproven items named there, not claimed).

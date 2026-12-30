@@ -9,7 +9,8 @@
 //   other home is Privacy, not a pinned Accounts card.
 // - Bottom nav auto-hides on scroll / keyboard, with a clear
 //   way back: header menu button + floating "Menu" pill, scroll
-//   up, and keyboard-close restore. TalkBack touch exploration
+//   up, and keyboard-close restore (no floating pill/reveal
+//   duplicating the header). TalkBack touch exploration
 //   and the tour never lose the nav.
 // - Same slimming on Accounts/Projects/Room/Privacy/Settings/
 //   Files without removing save/delete/overflow actions.
@@ -44,7 +45,7 @@ assert.match(main, /showChatOverflowMenu\(\)/,
   "secondary header actions live in overflow");
 for (const label of [
   "Maju ke halaman berikutnya", "Ke beranda Muse",
-  "Unduhan & folder", "Yang baru di v0.5.4",
+  "Unduhan & folder", "Yang baru di v0.5.5",
 ]) {
   assert.ok(main.includes(label), `overflow keeps: ${label}`);
 }
@@ -92,13 +93,12 @@ assert.match(main, /fun setBottomNavVisible\(/);
 // Room composer/send button. The way back is the header \u2630,
 // present on EVERY tab (incl. while the keyboard is up).
 assert.ok(!main.includes("navRevealPill"), "no overlay pill over composer");
-// The always-visible way back while hidden is a small \u2630 at
-// the TOP corner (scrollable content), never bottom/composer,
-// and it stays visible while the keyboard is up and even if
-// the tab header has scrolled off (Room/menu tabs).
-assert.match(main, /navRevealButton/, "top-corner reveal button");
-assert.match(main, /Gravity\.TOP or Gravity\.END/,
-  "reveal button anchored top, away from the composer");
+// No floating reveal either (v0.5.5 I4): it duplicated the
+// header menu toggle present on every tab and covered page
+// content. Header \u2630 + scroll-up + keyboard-close are the
+// way back; nothing floats over content or the composer.
+assert.ok(!main.includes("navRevealButton"),
+  "no floating reveal duplicating the header toggle");
 assert.ok(!main.includes("\u2303 Menu"), "pill gone");
 assert.match(main, /private fun menuToggleButton\(/,
   "shared header menu toggle");
@@ -184,13 +184,18 @@ console.log(`\nALL ${passed} CHECKS PASSED`);
   );
   assert.match(chat, /COMPLEX_UNIT_DIP/,
     "header icon glyphs sized in DIP, immune to font scale");
-  assert.match(chat, /minWidth = dp\(40\)/, "icon buttons fixed 40dp");
-  assert.match(chat, /maxWidth = dp\(72\)/,
-    "route indicator width capped");
+  assert.match(chat, /dp\(36\)/,
+    "narrow icon buttons shrink to 36dp for the name");
+  assert.match(chat, /maxWidth = dp\(if \(narrowHeader\) 54 else 72\)/,
+    "route indicator width capped, tighter when narrow");
+  assert.match(chat, /fontScale/,
+    "account name effective size capped at font 2.0");
+  assert.match(chat, /maxLines = if \(narrowHeader\) 2 else 1/,
+    "account name wraps to 2 lines when narrow");
   assert.match(chat, /screenWidthDp/,
     "avatar yields on narrow screens");
-  assert.ok(8 + 5 * 40 + 72 <= 320 - 40,
-    "320dp budget leaves room for the account name");
+  assert.ok(8 + 5 * 36 + 54 + 6 <= 320 - 72,
+    "320dp budget leaves >=72dp for the account name");
   ok("header fits 320dp / font 2.0 without pushing controls off");
 }
 

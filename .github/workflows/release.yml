@@ -9,13 +9,58 @@ name: Release (unified, all platforms)
 on:
   push:
     tags:
-      - "v[0-9]*.[0-9]*.[0-9]*"
+      # Exact vX.Y.Z only: the old star glob
+      # also matched vX.Y.Z-android (the last * ate the
+      # suffix), so legacy Android tags still triggered a
+      # unified release. "+" = one or more of the class.
+      - "v[0-9]+.[0-9]+.[0-9]+"
 
 permissions:
   contents: write
 
 jobs:
+  # Tag must equal every shipped version string, checked
+  # before any platform build starts: a mismatched tag
+  # fails fast instead of publishing installers/APK whose
+  # internal version disagrees with the release name.
+  verify-version:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tag == package/Cargo/tauri/Android version
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          python3 - <<'PY'
+          import json, os, re, sys
+          tag = os.environ["TAG"]
+          assert re.fullmatch(r"v\d+\.\d+\.\d+", tag), tag
+          version = tag[1:]
+          spots = {
+              "package.json": json.load(
+                  open("package.json"))["version"],
+              "src-tauri/tauri.conf.json": json.load(
+                  open("src-tauri/tauri.conf.json"))["version"],
+              "src-tauri/Cargo.toml": re.search(
+                  r'(?m)^version = "([^"]+)"',
+                  open("src-tauri/Cargo.toml").read()).group(1),
+              "android/app/build.gradle.kts": re.search(
+                  r'versionName = "([^"]+)"',
+                  open("android/app/build.gradle.kts")
+                  .read()).group(1),
+          }
+          bad = {k: v for k, v in spots.items() if v != version}
+          if bad:
+              print(f"tag {tag} != version spots: {bad}")
+              sys.exit(1)
+          notes = f"docs/release-notes/{tag}.md"
+          if not os.path.isfile(notes):
+              print(f"missing release notes: {notes}")
+              sys.exit(1)
+          print(f"tag {tag} == all version spots; {notes} present")
+          PY
   build:
+    needs: verify-version
     strategy:
       fail-fast: false
       matrix:
@@ -81,6 +126,7 @@ jobs:
             src-tauri/target/${{ matrix.target }}/release/bundle/deb/*.deb
 
   android:
+    needs: verify-version
     uses: ./.github/workflows/android-release.yml
     with:
       tag: ${{ github.ref_name }}

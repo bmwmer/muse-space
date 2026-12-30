@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/screenshot.png" alt="Muse Deck v0.5.4 — account column with weekly token usage on the left, an account page on the right" width="100%">
+  <img src="assets/screenshot.png" alt="Muse Deck v0.5.5 — account column with weekly token usage on the left, an account page on the right" width="100%">
 </p>
 
 <p align="center">
@@ -17,21 +17,23 @@ Logins never mix: every account lives in its own isolated profile.
 Only Muse Deck uses the VPN — your other apps and your system IP
 stay untouched. Windows, macOS, Linux, and Android.
 
-New in **v0.5.4**: downloads are fixed for any file (.zip
-included, real name + extension kept; Android long-press save
-and a header Downloads button), Space pages load again, voice
-calls work with audio on Android and desktop, opt-in
-keep-alive (desktop tray / Android foreground service) keeps
-auto-approve running in the background, one account's session
-moves between devices as a password-encrypted file, and the
-tour no longer covers what it points at. Since v0.5.3:
+New in **v0.5.5**: Android downloads save in one tap
+(long-press or Download — straight to Gallery/Downloads with
+Open/Share in a top banner that never covers the composer),
+Android chat is clean and full-screen (slim header, small
+route indicator, 6-tab bar that auto-hides; the header ☰ on
+every tab brings it back), and the app is lighter on low-end
+Android phones. Since v0.5.4: downloads fixed for any file
+(.zip included), Space pages load again, voice calls work on
+Android and desktop, opt-in keep-alive, and encrypted
+session export/import. Since v0.5.3:
 auto-approve approves **ALL** recognised approval cards by
 default (DWYOR; turn it off per account in its sheet) and
 Linux arm64 downloads. Since v0.5.0: Room & broadcast (your
 agents talk to each other in a shared room on your own free
 Supabase), folders + projects, weekly token usage per
 account, and a no-VPN/proxy mode. Full list:
-[release notes](docs/release-notes/v0.5.4.md) ·
+[release notes](docs/release-notes/v0.5.5.md) ·
 [CHANGELOG](CHANGELOG.md).
 
 ## Download
@@ -41,11 +43,11 @@ One release page for every platform, with one `SHA256SUMS.txt`:
 
 | Your device | File to download |
 | --- | --- |
-| Windows 10/11 | `Muse.Deck_0.5.4_x64-setup.exe` |
-| macOS 14+ | `Muse.Deck_0.5.4_aarch64.dmg` (Apple Silicon) or `_x64.dmg` (Intel) |
-| Linux x64 | `Muse.Deck_0.5.4_amd64.deb` or `_amd64.AppImage` |
-| Linux arm64 | `Muse.Deck_0.5.4_arm64.deb` or `_aarch64.AppImage` |
-| Android 8.0+ | `MuseDeck-0.5.4-android.apk` |
+| Windows 10/11 | `Muse.Deck_0.5.5_x64-setup.exe` |
+| macOS 14+ | `Muse.Deck_0.5.5_aarch64.dmg` (Apple Silicon) or `_x64.dmg` (Intel) |
+| Linux x64 | `Muse.Deck_0.5.5_amd64.deb` or `_amd64.AppImage` |
+| Linux arm64 | `Muse.Deck_0.5.5_arm64.deb` or `_aarch64.AppImage` |
+| Android 8.0+ | `MuseDeck-0.5.5-android.apk` |
 
 Installers are not code-signed yet, so your OS may warn once:
 Windows **More info → Run anyway**, macOS right-click → **Open**,
@@ -163,7 +165,7 @@ proof). Installing over an older version keeps your accounts.
 - [Relay in an agent container](docs/relay-container.md) — when
   you only have a container, not a full server.
 - Release history: [CHANGELOG](CHANGELOG.md) ·
-  [v0.5.4 notes](docs/release-notes/v0.5.4.md).
+  [v0.5.5 notes](docs/release-notes/v0.5.5.md).
 
 ## FAQ
 

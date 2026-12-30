@@ -142,6 +142,17 @@ def find_all(xml, desc=None, text=None, contains=None):
     return out
 
 
+def account_awake_switches(xml):
+    # Switch akun yang bangun: content-desc aplikasi adalah
+    # "Akun <nama> bangun. Matikan (Off) untuk ..." -- needle
+    # lama "Akun bangun" bukan substring-nya (nama akun
+    # ada di tengah), jadi tidak pernah ketemu. Akun tidur
+    # berbunyi "Akun <nama> tidur ... Nyalakan (On)" dan
+    # sengaja tidak ikut: indeks di sini = urutan akun bangun
+    # yang terlihat, atas ke bawah.
+    return find_all(xml, desc="bangun. Matikan (Off)")
+
+
 def tap_desc(desc, index=0):
     # Menu akun ("…") tinggal di baris layar Akun: buka dulu.
     open_hub()
@@ -1698,7 +1709,7 @@ def main():
     screenshot("hub-account-woken")
     print("[ok] ketuk baris tidur membangunkan akun", flush=True)
     # Switch On/Off di baris akun diklik langsung (bukan lewat menu).
-    switches = find_all(dump_ui(), desc="Akun bangun")
+    switches = account_awake_switches(dump_ui())
     assert len(switches) >= 2, "switch On akun tidak ketemu"
     tap_node(switches[1], x_frac=0.85)
     wait_for("switch Off menidurkan Akun 2", contains="Tidur (hemat RAM)")
@@ -1883,11 +1894,11 @@ def main():
     print("[ok] nama akun sangat panjang tidak keluar layar", flush=True)
     # Campuran On/Off: tidurkan dua akun pertama dari layar Akun.
     open_hub()
-    switches = find_all(dump_ui(), desc="Akun bangun")
+    switches = account_awake_switches(dump_ui())
     assert len(switches) >= 2, "switch akun untuk campuran On/Off"
     tap_node(switches[1], x_frac=0.85)
     time.sleep(1)
-    switches = find_all(dump_ui(), desc="Akun bangun")
+    switches = account_awake_switches(dump_ui())
     tap_node(switches[0], x_frac=0.85)
     wait_for("status tidur campuran", contains="Tidur (hemat RAM)")
     wait_for("switch Off campuran", text="Off")
@@ -1943,7 +1954,7 @@ def main():
     tap_account_row("Akun 1")
     wait_for("Akun 1 aktif sesudah bangun", text="Akun 1")
     open_hub()
-    switches = find_all(dump_ui(), desc="Akun bangun")
+    switches = account_awake_switches(dump_ui())
     assert switches, "switch Akun 1 aktif tidak ketemu"
     tap_node(switches[0], x_frac=0.85)
     time.sleep(2)

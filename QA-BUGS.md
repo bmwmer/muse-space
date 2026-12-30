@@ -284,3 +284,51 @@ touched and critical surfaces. Verify note:
 - Video quota tracking: NOT built — no proven Usage source
   (AGENTS.md: no per-account quota numbers without stable
   source). Needs a real Usage screen showing video quota.
+
+## 2026-12-30 sweep AA — auto-approve ON (DWYOR) but cards never clicked (escaped, basic)
+
+- Surface: auto-approve page finder/scheduler, desktop +
+  Android twins; desktop radar classify. Severity: high
+  (headline feature silently dead in common states).
+- Repro / root causes (all page-side; native default/
+  migration/opt-out/gates audited clean):
+  1. `visible()` required viewport intersection and
+     ancestor overflow-clip intersection: a card below the
+     fold, scrolled past, or in a background account was
+     "invisible" and never reported. Ancestor
+     pointer-events:none / visibility:hidden also vetoed a
+     button that re-enables itself (valid CSS override).
+  2. Finder card cap (10) evicted the newest marked card:
+     marked roots queued newest-first, so pushCard's
+     shift() dropped the freshest cards behind stale ones
+     on any >600-button page with >10 marked cards.
+  3. `scheduleScan()` always deferred to
+     requestIdleCallback: in a hidden/background page idle
+     callbacks may never fire, so the native watchdog poke
+     queued one scan that never ran and later pokes
+     coalesced into it (Android keep-alive dead).
+  4. Radar classify scanned the FIRST 400 buttons: Stop /
+     Allow+Deny at the end of a long transcript missed, so
+     working read as done (sticky) and waiting never showed.
+- Why missed: finder fakes returned rects with no
+  left/top/right/bottom and no window size, so the viewport
+  gate was never exercised; cap tests used one marked card;
+  scheduler tests ran visible or called scan() directly;
+  radar had no long-transcript classify test.
+- Fix: no viewport/clip gate (marker + pair + prose context
+  are the fake-card guards; display/opacity hiding still
+  gates, own computed style decides visibility/pointer);
+  scan window built in document order (newest-20 marked
+  roots join wherever they sit) so the cap evicts oldest;
+  hidden-page scheduleScan runs synchronously, superseding
+  any queued idle scan; radar scans newest 400 buttons and
+  newest 20 dialogs. Android radar probe cap (first 300,
+  in MainActivity.kt RADAR_PROBE_SCRIPT) NOT fixed here —
+  outside this sweep's file scope, needs its own change.
+- Regression: `tests/auto-approve-sweep-aa.test.mjs`
+  (seen red before, green after; behavioural fake-DOM for
+  finder, scheduler, radar classify) + perf-test contract
+  updated for hidden-sync scheduling.
+- Status: fixed in tree, local commit only; physical-device
+  proof (background WebView rects/idle behaviour, real
+  below-fold card) still owed (docs/verify.md gate).

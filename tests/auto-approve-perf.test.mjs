@@ -353,6 +353,10 @@ function runFinder(body) {
   sandbox.__scan(true);
   assert.equal(findCount, 5, "forced scan bypasses gates");
   // Scheduling coalesces; a later force upgrades the queue.
+  // (Visible page: a hidden page scans synchronously instead
+  // of queueing an idle callback that may never fire -- see
+  // tests/auto-approve-sweep-aa.test.mjs.)
+  sandbox.document.hidden = false;
   sandbox.__schedule(false);
   sandbox.__schedule(false);
   sandbox.__schedule(true);

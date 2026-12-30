@@ -447,7 +447,12 @@ pub fn init_script() -> &'static str {
   function classify() {
     var approve = false, deny = false, stop = false;
     var buttons = document.querySelectorAll('button, [role="button"]');
-    for (var i = 0; i < buttons.length && i < 400; i++) {
+    // Newest 400, not first 400: Stop and the live approval
+    // pair sit at the END of a long transcript. Scanning the
+    // head missed both, so a working agent read as done
+    // (sticky) and a waiting card never showed.
+    var startAt = Math.max(0, buttons.length - 400);
+    for (var i = startAt; i < buttons.length; i++) {
       // Label first (cheap-ish text), layout/style only for a
       // button whose label could matter; stop as soon as the
       // approval pair is proven -- the rest of the transcript
@@ -467,7 +472,10 @@ pub fn init_script() -> &'static str {
     if (approve && deny) return 'waiting-approval';
     var dialogs = document.querySelectorAll(
       '[role="dialog"], [role="alertdialog"], [role="alert"]');
-    for (var d = 0; d < dialogs.length && d < 20; d++) {
+    // Newest dialogs first for the same reason: the live
+    // approval dialog is appended after the transcript.
+    for (var d = dialogs.length - 1, seen = 0;
+         d >= 0 && seen < 20; d--, seen++) {
       if (!visible(dialogs[d])) continue;
       var body = (dialogs[d].innerText || '').slice(0, 2000).toLowerCase();
       if (APPROVAL_PHRASE.test(body)) return 'waiting-approval';

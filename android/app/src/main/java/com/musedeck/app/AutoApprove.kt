@@ -691,40 +691,30 @@ private val PAGE_CORE = """
     if (!el.getClientRects || !el.getClientRects().length) return false;
     var rect = el.getBoundingClientRect();
     if (rect.width < 8 || rect.height < 8) return false;
-    // Must intersect the viewport: an off-screen card (below
-    // the fold, scrolled away, parked off-canvas) is not a
-    // card the user is being shown.
-    var viewW = (typeof window !== 'undefined' && window.innerWidth) ||
-      document.documentElement.clientWidth || 0;
-    var viewH = (typeof window !== 'undefined' && window.innerHeight) ||
-      document.documentElement.clientHeight || 0;
-    if (viewW > 0 && viewH > 0 &&
-        (rect.right <= 0 || rect.bottom <= 0 ||
-         rect.left >= viewW || rect.top >= viewH)) return false;
+    // No viewport-intersection gate: scroll position is not
+    // consent state. A card below the fold, scrolled past, or
+    // in a background account page is still the live approval
+    // the user turned auto-approve on for -- requiring it on
+    // screen stalled standby agents until someone scrolled to
+    // the card. The fake-card guards are the marker, the
+    // Allow+Deny pair, and the prose context, not the fold.
+    // The button's own computed style already resolves
+    // visibility/pointer-events overrides, so an ancestor
+    // with pointer-events none or visibility hidden must not
+    // veto a button that re-enables itself.
     var style = styleOf(el);
     if (style.display === 'none' || style.visibility === 'hidden' ||
         Number(style.opacity) === 0 ||
         style.pointerEvents === 'none') return false;
-    // Ancestors can hide or clip what the element itself
-    // claims: opacity 0, pointer-events none, display none,
-    // or an overflow clip that cuts the button out entirely.
+    // Ancestors can still hide what the element claims via
+    // display none or opacity 0 (neither can be overridden
+    // by the child). Overflow clipping is scroll position,
+    // not hiding, so it does not veto either.
     var node = el.parentElement;
     for (var depth = 0; node && depth < 16; depth++) {
       var ancestor = styleOf(node);
       if (ancestor.display === 'none' ||
-          ancestor.visibility === 'hidden' ||
-          Number(ancestor.opacity) === 0 ||
-          ancestor.pointerEvents === 'none') return false;
-      if ((ancestor.overflow === 'hidden' ||
-           ancestor.overflowX === 'hidden' ||
-           ancestor.overflowY === 'hidden') &&
-          node.getBoundingClientRect) {
-        var clip = node.getBoundingClientRect();
-        if (rect.right <= clip.left || rect.left >= clip.right ||
-            rect.bottom <= clip.top || rect.top >= clip.bottom) {
-          return false;
-        }
-      }
+          Number(ancestor.opacity) === 0) return false;
       if (node === document.body) break;
       node = node.parentElement;
     }
@@ -952,20 +942,34 @@ private val PAGE_CORE = """
       else if (buttons.indexOf(b) >= 0) return;
       buttons.push(b);
     }
+    var markedBtns = (typeof Set === 'function') ? new Set() : null;
     try {
       var roots = allButtons.length > 600
         ? document.querySelectorAll(MARKER) : [];
-      // Newest marked roots first: the cap must not starve a
-      // fresh card behind twenty stale roots in history.
+      // Newest twenty marked roots: the cap must not starve a
+      // fresh card behind stale roots in history. Their
+      // buttons join the scan window wherever they sit.
       for (var r = roots.length - 1, taken = 0;
            r >= 0 && taken < 20; r--, taken++) {
         var rb = buttonsIn(roots[r]);
-        for (var q = 0; q < rb.length; q++) pushBtn(rb[q]);
+        for (var q = 0; q < rb.length; q++) {
+          if (markedBtns) markedBtns.add(rb[q]);
+          else pushBtn(rb[q]);
+        }
       }
     } catch (e) {}
+    // Document order, always: pushCard's cap evicts the
+    // oldest held card, which is only the stale one when
+    // cards are discovered oldest-first. Queueing marked
+    // roots newest-first made the cap evict the freshest
+    // card behind ten stale ones. The walk over allButtons
+    // is a Set lookup per button -- no label/layout reads
+    // outside the window.
     var startAt = Math.max(0, allButtons.length - 600);
-    for (var c = startAt; c < allButtons.length; c++) {
-      pushBtn(allButtons[c]);
+    for (var c = 0; c < allButtons.length; c++) {
+      if (c >= startAt || (markedBtns && markedBtns.has(allButtons[c]))) {
+        pushBtn(allButtons[c]);
+      }
     }
     var capped = seenBtn;
     var doneRoots = (typeof Set === 'function') ? new Set() : null;
@@ -1149,6 +1153,7 @@ $BRIDGE_SEND
   var scanQueued = false;
   var scheduledTimer = null;
   var scheduledForce = false;
+  var scheduledIsIdle = false;
   try {
     new MutationObserver(function () { domDirty = true; })
       .observe(document.documentElement, {
@@ -1279,6 +1284,30 @@ $BRIDGE_SEND
   // idle timeout caps approval latency on a busy (streaming)
   // page where idle never comes.
   function scheduleScan(force) {
+    // Hidden page: idle callbacks and timers may be suspended
+    // indefinitely, so a queued scan could never run and
+    // every native watchdog poke would coalesce into it --
+    // auto-approve silently dead in the background. There is
+    // no paint to protect while hidden, so scan synchronously
+    // (scan's own hidden/static/streaming gates bound the
+    // cost); a scan queued while visible is superseded.
+    if (document.hidden) {
+      var pendingForce = scheduledForce;
+      if (scheduledTimer !== null) {
+        try {
+          if (scheduledIsIdle &&
+              typeof cancelIdleCallback === 'function') {
+            cancelIdleCallback(scheduledTimer);
+          } else if (!scheduledIsIdle) {
+            clearTimeout(scheduledTimer);
+          }
+        } catch (err) {}
+        scheduledTimer = null;
+        scheduledForce = false;
+      }
+      scan(!!force || pendingForce);
+      return;
+    }
     if (scheduledTimer !== null) {
       if (force) scheduledForce = true;
       return;
@@ -1291,10 +1320,12 @@ $BRIDGE_SEND
       scan(f);
     };
     if (typeof requestIdleCallback === 'function') {
+      scheduledIsIdle = true;
       scheduledTimer = requestIdleCallback(run, {
         timeout: force ? 300 : 800
       });
     } else {
+      scheduledIsIdle = false;
       scheduledTimer = setTimeout(run, force ? 0 : 50);
     }
   }

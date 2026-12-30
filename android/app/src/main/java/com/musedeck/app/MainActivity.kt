@@ -498,8 +498,9 @@ class MainActivity : AppCompatActivity() {
     private var keepAliveStartPending = false
     private var keepAliveStartAttempt = 0
     private val navItems = mutableMapOf<DeckTab, FrameLayout>()
-    private val navIcons = mutableMapOf<DeckTab, TextView>()
+    private val navIcons = mutableMapOf<DeckTab, ImageView>()
     private val navLabels = mutableMapOf<DeckTab, TextView>()
+    private val navPills = mutableMapOf<DeckTab, FrameLayout>()
     private var accountsBadge: TextView? = null
     private var projectsBadge: TextView? = null
     private var activeAvatar: TextView? = null
@@ -2483,6 +2484,7 @@ class MainActivity : AppCompatActivity() {
         navItems.clear()
         navIcons.clear()
         navLabels.clear()
+        navPills.clear()
         // Banner pelacakan dibangun ulang bersama shell (ganti
         // bahasa/tema/font): instance lama lepas dari pohon
         // view, jangan ditumpuk/diperbarui lagi.
@@ -2594,30 +2596,53 @@ class MainActivity : AppCompatActivity() {
 
     /** Bar navigasi bawah ramping: ikon+label, target >= 48dp. */
     private fun buildBottomNav(): LinearLayout {
-        val nav = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            setBackgroundColor(card)
-            setPadding(dp(4), dp(2), dp(4), dp(2))
+        // Header/footer chrome: 1dp divider above, solid card surface,
+        // monochrome 22dp vector icons (tint = accent when selected,
+        // inkSecondary otherwise) inside a 44x28dp pill so the badge
+        // anchors to the icon instead of the whole column.
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
             )
         }
+        root.addView(View(this).apply {
+            setBackgroundColor(hairline)
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(1)
+            )
+        })
+        val nav = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setBackgroundColor(card)
+            setPadding(dp(4), dp(6), dp(4), dp(6))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        }
+        root.addView(nav)
+        data class NavItem(val tab: DeckTab, val icon: Int, val text: String)
         val items = listOf(
-            Triple(DeckTab.CHAT, "💬", s("Chat", "Chat")),
-            Triple(DeckTab.ACCOUNTS, "👥", s("Akun", "Accounts")),
-            Triple(DeckTab.PROJECTS, "🗂", s("Project", "Projects")),
-            Triple(DeckTab.ROOM, "📣", s("Room", "Room")),
-            Triple(DeckTab.PRIVACY, "🛡", s("Privasi", "Privacy")),
-            Triple(DeckTab.SETTINGS, "⚙", s("Setelan", "Settings"))
+            NavItem(DeckTab.CHAT, R.drawable.ic_nav_chat, s("Chat", "Chat")),
+            NavItem(DeckTab.ACCOUNTS, R.drawable.ic_nav_accounts, s("Akun", "Accounts")),
+            NavItem(DeckTab.PROJECTS, R.drawable.ic_nav_projects, s("Project", "Projects")),
+            NavItem(DeckTab.ROOM, R.drawable.ic_nav_room, s("Room", "Room")),
+            NavItem(DeckTab.PRIVACY, R.drawable.ic_nav_privacy, s("Privasi", "Privacy")),
+            NavItem(DeckTab.SETTINGS, R.drawable.ic_nav_settings, s("Setelan", "Settings"))
         )
-        for ((tab, icon, text) in items) {
-            val iconView = label(icon, 18f).apply {
-                gravity = Gravity.CENTER
+        for ((tab, iconRes, text) in items) {
+            val iconView = ImageView(this).apply {
+                setImageResource(iconRes)
+                scaleType = ImageView.ScaleType.CENTER_INSIDE
+                layoutParams = FrameLayout.LayoutParams(
+                    dp(22), dp(22), Gravity.CENTER
+                )
             }
             // 6 tab: label sedikit lebih kecil supaya
             // "Setelan"/"Settings" tetap utuh di HP sempit.
-            val labelView = label(text, 10.5f, bold = true).apply {
+            val labelView = label(text, 11f, bold = true).apply {
                 gravity = Gravity.CENTER
                 isSingleLine = true
                 ellipsize = null
@@ -2626,18 +2651,30 @@ class MainActivity : AppCompatActivity() {
                 // "Settings"/"Setelan" mid-word.
                 androidx.core.widget.TextViewCompat
                     .setAutoSizeTextTypeUniformWithConfiguration(
-                        this, 8, 11, 1,
+                        this, 9, 11, 1,
                         android.util.TypedValue
                             .COMPLEX_UNIT_SP
                     )
             }
+            val pill = FrameLayout(this).apply {
+                layoutParams = FrameLayout.LayoutParams(
+                    dp(44), dp(28), Gravity.CENTER_HORIZONTAL
+                )
+                addView(iconView)
+            }
             val inner = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
                 gravity = Gravity.CENTER
-                setPadding(dp(2), dp(2), dp(2), dp(2))
-                minimumHeight = dp(48)
-                addView(iconView)
-                addView(labelView)
+                setPadding(dp(2), dp(4), dp(2), dp(2))
+                minimumHeight = dp(56)
+                addView(pill)
+                addView(
+                    labelView,
+                    LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT
+                    ).apply { topMargin = dp(2) }
+                )
             }
             val item = FrameLayout(this).apply {
                 isClickable = true
@@ -2658,33 +2695,36 @@ class MainActivity : AppCompatActivity() {
             if (tab == DeckTab.ACCOUNTS ||
                 tab == DeckTab.PROJECTS
             ) {
-                // Badge jumlah di tab Akun dan Project.
+                // Badge jumlah (Akun & Project) menempel ke pill ikon
+                // di kanan-atas, tidak lagi melayang di lebar kolom.
                 val badge = label(
-                    "", 11f, bold = true, color = Color.WHITE
+                    "", 9.5f, bold = true, color = Color.WHITE
                 ).apply {
                     gravity = Gravity.CENTER
-                    background = roundedBg(accent, 10)
-                    setPadding(dp(5), dp(1), dp(5), dp(1))
-                    minWidth = dp(20)
+                    background = roundedBg(accent, 8)
+                    setPadding(dp(4), 0, dp(4), 0)
+                    minWidth = dp(16)
+                    minHeight = dp(16)
                     layoutParams = FrameLayout.LayoutParams(
                         ViewGroup.LayoutParams.WRAP_CONTENT,
                         ViewGroup.LayoutParams.WRAP_CONTENT,
                         Gravity.TOP or Gravity.END
-                    )
+                    ).apply { marginEnd = dp(2) }
                 }
                 if (tab == DeckTab.ACCOUNTS) {
                     accountsBadge = badge
                 } else {
                     projectsBadge = badge
                 }
-                item.addView(badge)
+                pill.addView(badge)
             }
             navItems[tab] = item
             navIcons[tab] = iconView
             navLabels[tab] = labelView
+            navPills[tab] = pill
             nav.addView(item)
         }
-        return nav
+        return root
     }
 
     /**
@@ -2892,18 +2932,16 @@ class MainActivity : AppCompatActivity() {
             } else {
                 tabName
             }
-            item.background = roundedBg(
-                if (selected) {
-                    Color.argb(31, 0, 113, 227)
-                } else {
-                    Color.TRANSPARENT
-                },
-                14
+            item.background = null
+            navPills[itemTab]?.setBackground(
+                if (selected) roundedBg(Color.argb(36, 0, 113, 227), 14) else null
             )
             navLabels[itemTab]?.setTextColor(
                 if (selected) accent else inkSecondary
             )
-            navIcons[itemTab]?.alpha = if (selected) 1f else 0.65f
+            navIcons[itemTab]?.setColorFilter(
+                if (selected) accent else inkSecondary
+            )
         }
         when (tab) {
             DeckTab.CHAT -> {
@@ -3386,10 +3424,10 @@ class MainActivity : AppCompatActivity() {
             minHeight = dp(48)
             gravity = Gravity.CENTER_VERTICAL
             contentDescription = s(
-                "Akun aktif. Ketuk untuk membuka daftar semua akun.",
-                "Active account. Tap to open the full account list."
+                "Akun aktif. Ketuk untuk ganti akun cepat.",
+                "Active account. Tap to switch accounts quickly."
             )
-            setOnClickListener { showTab(DeckTab.ACCOUNTS) }
+            setOnClickListener { showAccountSwitcher() }
         }
         header.addView(activeAccountLabel)
         // Small route indicator: state always visible, detail
@@ -18867,7 +18905,7 @@ class MainActivity : AppCompatActivity() {
         if (!WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) return
         val script = isolationScript(
             currentEffectiveIsolation(), currentVoiceAllowed()
-        ) + ExternalLinks.initScript
+        ) + ExternalLinks.initScript + museCompactCssJs
         appliedIsolationScript[web] = script
         isolationHandlers.remove(web)?.remove()
         isolationHandlers[web] =
@@ -18903,7 +18941,7 @@ class MainActivity : AppCompatActivity() {
         lastVoiceRouteKey = routeKey
         val script = isolationScript(
             currentEffectiveIsolation(), allowed
-        ) + ExternalLinks.initScript
+        ) + ExternalLinks.initScript + museCompactCssJs
         // Per WebView, bukan satu bendera global: WebView baru yang
         // sudah memakai script baru tidak boleh membuat akun lama
         // yang masih memakai script sebelumnya terlewat.
@@ -19888,7 +19926,7 @@ class MainActivity : AppCompatActivity() {
                     isolationScript(
                         currentEffectiveIsolation(),
                         currentVoiceAllowed()
-                    ) + ExternalLinks.initScript,
+                    ) + ExternalLinks.initScript + museCompactCssJs,
                     null
                 )
             }
@@ -22372,6 +22410,84 @@ class MainActivity : AppCompatActivity() {
             negativeLabel = s("Tutup", "Close")
         ) { which -> list.getOrNull(which)?.let { cookieDialog(it) } }
     }
+
+    /**
+     * Ganti akun cepat dari nama akun di header Chat: daftar semua
+     * akun (aktif ditandai ✓), pilih = langsung pindah; "Kelola
+     * akun…" membuka tab Akun untuk tambah/ubah/hapus.
+     */
+    private fun showAccountSwitcher() {
+        val list = accounts.toList()
+        if (list.isEmpty()) {
+            showTab(DeckTab.ACCOUNTS)
+            return
+        }
+        val choices = list.map { a ->
+            val name = a.name.ifBlank { s("Akun tanpa nama", "Unnamed account") }
+            if (a.id == activeAccountId) "✓ $name" else name
+        } + s("Kelola akun…", "Manage accounts…")
+        choiceDialog(
+            title = s("Ganti akun", "Switch account"),
+            message = s(
+                "Pilih akun untuk langsung pindah tanpa membuka tab Akun.",
+                "Pick an account to jump straight in without opening the Accounts tab."
+            ),
+            choices = choices,
+            negativeLabel = s("Batal", "Cancel")
+        ) { which ->
+            if (which in list.indices) {
+                switchAccount(list[which].id)
+            } else {
+                showTab(DeckTab.ACCOUNTS)
+            }
+        }
+    }
+
+    /**
+     * Fork: rapatkan bar bawah halaman Muse (in-page) + hilangkan
+     * pita hitam antara komposer dan bar itu. Pembungkus komposer
+     * fixed di Muse menyisakan padding-bottom setinggi nav aslinya;
+     * setelah nav dipadatkan ke 42px, sisa padding = pita kosong.
+     * CSS var --musedeck-nav-h diukur ulang tiap mutasi/resize
+     * (termasuk slack: sisa jarak di atas bar dikurangi), dengan
+     * fallback inline padding untuk DOM yang tidak cocok :has().
+     */
+    private val museCompactCssJs: String =
+        "(function(){try{if(document.getElementById('musedeck-compact'))return;" +
+            "var s=document.createElement('style');s.id='musedeck-compact';" +
+            "s.textContent='a.flex.min-w-0.flex-1.cursor-pointer{height:42px!important;min-height:42px!important}'" +
+            "+'div.fixed:has(textarea){padding-bottom:var(--musedeck-nav-h,42px)!important}'" +
+            "+'div.flex.shrink-0.flex-col.py-3:has(textarea){padding-bottom:0!important}'" +
+            "+'nav.absolute.bottom-0,nav[class*=\"absolute\"][class*=\"bottom-0\"]{position:fixed!important;bottom:0!important;left:0!important;right:0!important;height:auto!important;min-height:0!important;padding-bottom:0!important}'" +
+            "+'nav.absolute.bottom-0 *,nav[class*=\"absolute\"][class*=\"bottom-0\"] *{padding-bottom:0!important}';" +
+            "(document.head||document.documentElement).appendChild(s);" +
+            "var seen=false,pend=false;" +
+            "function setV(v){document.documentElement.style.setProperty('--musedeck-nav-h',v+'px')}" +
+            "function findNav(){var n=document.querySelector('nav.absolute.bottom-0');" +
+            "if(n)return n;" +
+            "n=document.querySelector('nav[class*=\"absolute\"][class*=\"bottom-0\"]');" +
+            "if(n)return n;" +
+            "var a=document.querySelector('a.flex.min-w-0.flex-1.cursor-pointer');" +
+            "return a?a.closest('nav'):null}" +
+            "function sync(){" +
+            "var nav=findNav();if(!nav)return;" +
+            "var h=Math.round(nav.getBoundingClientRect().height);" +
+            "if(h<=0){if(seen)setV(0);return}seen=true;" +
+            "var base=h;setV(base);" +
+            "var ta=document.querySelector('textarea,[contenteditable=\"true\"]');" +
+            "if(ta){var slack=Math.round(nav.getBoundingClientRect().top-" +
+            "ta.getBoundingClientRect().bottom-6);" +
+            "if(slack>1)base=Math.max(0,h-slack)}setV(base);" +
+            "if(ta){var p=ta.parentElement,w=null;" +
+            "while(p&&p!==document.body){if(getComputedStyle(p).position==='fixed'){w=p;break}p=p.parentElement}" +
+            "if(w){var cs=parseFloat(getComputedStyle(w).paddingBottom)||0;" +
+            "if(cs>base+1)w.style.setProperty('padding-bottom',base+'px','important')}}}" +
+            "function syncSoon(){if(pend)return;pend=true;" +
+            "setTimeout(function(){pend=false;sync()},250)}" +
+            "sync();var n=0;var iv=setInterval(function(){sync();if(++n>40)clearInterval(iv)},500);" +
+            "if(window.ResizeObserver){try{new ResizeObserver(syncSoon).observe(document.body)}catch(e){}}" +
+            "if(window.MutationObserver){try{new MutationObserver(syncSoon).observe(document.documentElement,{childList:true,subtree:true})}catch(e){}}" +
+            "window.addEventListener('resize',syncSoon)}catch(e){}})();"
 
     private fun accountMenuDialog(account: Account? = accounts.firstOrNull { it.id == activeAccountId }) {
         if (account == null) return

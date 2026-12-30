@@ -298,7 +298,8 @@ const roomMod = await import(pathToFileURL(join(pureDir, "roomchat.mjs")).href);
   // One call site, but inside the per-account loop (before hide()).
   // Desired: a single save after the loop finishes.
   check("F6b-hide-save-state-once",
-    hide.indexOf("save_state()") > hide.lastIndexOf("webview.hide()"),
+    Math.max(hide.indexOf("save_state()"), hide.indexOf("save_state_best_effort()")) >
+      hide.lastIndexOf("webview.hide()"),
     `hide_account_webviews calls save_state() (full pretty-JSON ` +
     `atomic write) inside the per-account loop: N awake accounts = ` +
     `N full state.json writes per modal/lock/route hide, even when ` +

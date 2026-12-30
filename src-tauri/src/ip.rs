@@ -40,10 +40,49 @@ pub fn probe_public_ip_quick(proxy_url: Option<&str>) -> Result<String, String> 
     probe_with_timeouts(proxy_url, 3, 4)
 }
 
+/// Probe one address family specifically (api.ipify.org is
+/// IPv4-only, api6.ipify.org IPv6-only). Route proof compares
+/// like with like: when the route answers in the other family
+/// than the direct baseline, the baseline is re-probed in the
+/// route's family instead of treating cross-family answers as
+/// proof the IP changed (a dual-stack direct connection answers
+/// both families itself).
+pub fn probe_public_ip_family(proxy_url: Option<&str>, ipv6: bool) -> Result<String, String> {
+    // Smoke override: the loopback echo answers whatever family
+    // it answers; the caller still family-checks the result.
+    if probe_endpoints().len() == 1 && probe_endpoints()[0].starts_with("http://") {
+        return probe_with_timeouts(proxy_url, 6, 8);
+    }
+    let endpoint = if ipv6 {
+        "https://api6.ipify.org"
+    } else {
+        "https://api.ipify.org"
+    };
+    let ip = probe_endpoints_with(proxy_url, 6, 8, &[endpoint.to_string()])?;
+    // The family-specific endpoint must actually answer in that
+    // family; anything else is not a baseline for comparison.
+    match ip.parse::<IpAddr>() {
+        Ok(parsed) if parsed.is_ipv6() == ipv6 => Ok(ip),
+        _ => Err(format!(
+            "The {} IP check answered in the wrong address family.",
+            if ipv6 { "IPv6" } else { "IPv4" }
+        )),
+    }
+}
+
 fn probe_with_timeouts(
     proxy_url: Option<&str>,
     connect_secs: u64,
     read_secs: u64,
+) -> Result<String, String> {
+    probe_endpoints_with(proxy_url, connect_secs, read_secs, &probe_endpoints())
+}
+
+fn probe_endpoints_with(
+    proxy_url: Option<&str>,
+    connect_secs: u64,
+    read_secs: u64,
+    endpoints: &[String],
 ) -> Result<String, String> {
     let mut builder = ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(connect_secs))
@@ -56,8 +95,8 @@ fn probe_with_timeouts(
     }
     let agent = builder.build();
     let mut last_error = String::new();
-    for endpoint in probe_endpoints() {
-        match agent.get(&endpoint).call() {
+    for endpoint in endpoints {
+        match agent.get(endpoint).call() {
             // Bounded read: an echo endpoint (or a redirect target)
             // must not be able to stream an unbounded body into
             // memory; a real IP answer is a few dozen bytes.

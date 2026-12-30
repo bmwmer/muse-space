@@ -95,7 +95,7 @@ pub fn validate_payload(payload: &mut BackupPayload) -> Result<(), String> {
         );
     }
     let mut ids: HashSet<&str> = HashSet::new();
-    let mut profile_ids: HashSet<&str> = HashSet::new();
+    let mut profile_ids: HashSet<String> = HashSet::new();
     for account in &mut state.accounts {
         if crate::store::safe_id_component(&account.id) != account.id
             || !ids.insert(account.id.as_str())
@@ -106,18 +106,26 @@ pub fn validate_payload(payload: &mut BackupPayload) -> Result<(), String> {
         }
         // Two accounts with one profile_id share one browser
         // profile/session — the isolation the app exists for.
-        if !profile_ids.insert(account.profile_id.as_str()) {
+        // Compare parsed UUIDs: nil, and braced/urn/simple/
+        // uppercase spellings of one UUID, are the same profile
+        // bytes and must not slip past string dedupe.
+        let canonical = uuid::Uuid::parse_str(account.profile_id.trim())
+            .ok()
+            .filter(|parsed| !parsed.is_nil())
+            .map(|parsed| parsed.to_string());
+        let Some(canonical) = canonical else {
+            return Err(
+                "That backup contains an account with an invalid profile. Nothing was changed."
+                    .into(),
+            );
+        };
+        if !profile_ids.insert(canonical.clone()) {
             return Err(
                 "That backup contains accounts sharing one browser profile. Nothing was changed."
                     .into(),
             );
         }
-        if uuid::Uuid::parse_str(&account.profile_id).is_err() {
-            return Err(
-                "That backup contains an account with an invalid profile. Nothing was changed."
-                    .into(),
-            );
-        }
+        account.profile_id = canonical;
         // last_url is re-opened on wake; keep only muse.ai pages.
         // Sanitize rather than reject: backups exported by older
         // versions can legitimately contain an auth-provider URL
@@ -230,7 +238,24 @@ pub fn validate_payload(payload: &mut BackupPayload) -> Result<(), String> {
     // Vault entries: only known keys, and cookie entries must be
     // valid muse.ai cookies (same guard as cookie import).
     for (key, value) in &payload.vault_entries {
-        if key == crate::store::MANUAL_PASSWORD_KEY || vault_ids.contains(key.as_str()) {
+        if key == crate::store::MANUAL_PASSWORD_KEY {
+            // Bound envelope (current) or a legacy bare password
+            // from an old backup (unbound: apply asks for
+            // re-entry, it is never sent). A damaged envelope
+            // shape or an oversized value rejects the backup.
+            let looks_like_envelope = value.trim_start().starts_with('{');
+            if value.len() > 4096
+                || (looks_like_envelope
+                    && crate::store::ManualPasswordBinding::decode(value).is_none())
+            {
+                return Err(
+                    "That backup contains an invalid saved proxy password. Nothing was changed."
+                        .into(),
+                );
+            }
+            continue;
+        }
+        if vault_ids.contains(key.as_str()) {
             continue;
         }
         if let Some(account_id) = key.strip_prefix("cookie:") {
@@ -485,6 +510,27 @@ mod tests {
         twin.id = "a2".into();
         bad.state.accounts.push(twin);
         assert!(validate_payload(&mut bad).is_err());
+        // Same UUID in another spelling (braced/uppercase) is
+        // still the same browser profile.
+        let mut bad = payload();
+        let mut twin = bad.state.accounts[0].clone();
+        twin.id = "a2".into();
+        twin.profile_id = "{11111111-1111-4111-8111-111111111111}".into();
+        bad.state.accounts.push(twin);
+        assert!(validate_payload(&mut bad).is_err());
+        // The nil UUID is the shared all-zeroes profile: reject.
+        let mut bad = payload();
+        bad.state.accounts[0].profile_id = "00000000-0000-0000-0000-000000000000".into();
+        assert!(validate_payload(&mut bad).is_err());
+        // A lone variant spelling canonicalizes instead of
+        // rejecting a legitimate backup.
+        let mut soft = payload();
+        soft.state.accounts[0].profile_id = "urn:uuid:11111111-1111-4111-8111-111111111111".into();
+        validate_payload(&mut soft).unwrap();
+        assert_eq!(
+            soft.state.accounts[0].profile_id,
+            "11111111-1111-4111-8111-111111111111"
+        );
         // An unknown manual proxy type must not silently become
         // SOCKS5 at apply time.
         let mut bad = payload();

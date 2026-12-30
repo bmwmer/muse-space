@@ -38,7 +38,7 @@ ok("toggle/no-vpn/retry/reconnect decided inside gate");
 assert.ok(lib.includes("fn probe_via_upstream"));
 assert.ok(lib.includes("verify_upstream_route(&state, upstream"));
 assert.ok(!lib.includes("probe_public_ip(Some(&proxy_url))"), "no bypass probe at engine/manual");
-assert.match(route, /None => false/);
+assert.match(route, /let Some\(direct\) = direct_ip else \{\s*return false;/);
 assert.ok(lib.includes("NO_BASELINE_MESSAGE"));
 ok("probe via forwarder path + baseline fail-closed");
 

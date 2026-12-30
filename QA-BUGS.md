@@ -284,3 +284,31 @@ touched and critical surfaces. Verify note:
 - Video quota tracking: NOT built — no proven Usage source
   (AGENTS.md: no per-account quota numbers without stable
   source). Needs a real Usage screen showing video quota.
+- Desktop sweep C (audit critical/high): macOS updater swap
+  failure stranded the old app as `.old` (rollback never
+  restored); profile repair accepted nil/braced/urn/simple UUID
+  spellings as distinct profiles and was not persisted, so a
+  minted id changed every launch; a valid WG key containing
+  "your" was rejected as placeholder and ListenPort was dropped;
+  IP proof accepted cross-IPv4/IPv6 answers (dual-stack direct
+  false-positive); manual-proxy password was sent to any later
+  host and could not be deleted in the UI; camera tracks
+  survived account switch (mic-only release); SSH password
+  answered every keyboard-interactive prompt/round; save_state
+  failure left the failed change in memory to persist later;
+  plaintext vault entries never migrated when a keychain
+  appeared; backup import could land vault without state;
+  extlink opened CGNAT 100.64/10 targets externally.
+  Fixes: rollback script + restore, canonical non-nil profile
+  ids persisted at startup, valid-key-first placeholder check,
+  ListenPort forwarded, same-family IP proof with family
+  re-baseline, host-bound proxy password + delete button,
+  desktop camera-track release, single password-prompt SSH
+  answer, save_state rollback (best-effort variant for session
+  state), vault plaintext migration on load, paired
+  state+vault replace with rollback, CGNAT refused.
+  Regression: Rust unit tests per module +
+  tests/qa-sweep-desk-2026-12-30.test.mjs (red before, green
+  after). Unproven: real macOS update, real dual-stack/VPN
+  family probes, physical camera light, real SSH server
+  keyboard-interactive variants.

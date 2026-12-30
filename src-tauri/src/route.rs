@@ -443,10 +443,43 @@ fn normalize_ip(ip: std::net::IpAddr) -> std::net::IpAddr {
 /// declared "verified" while account traffic exits on the real
 /// IP. Callers must obtain a baseline first and fail closed
 /// when they cannot (see `ensure_direct_baseline`).
+///
+/// The two answers must also be the same address family. On a
+/// dual-stack connection the direct probe can answer IPv4 while
+/// the route probe answers the *same connection's* IPv6 (echo
+/// endpoint fallback, proxy bypassing one family): different
+/// strings, same real exit — treating that as "changed" verified
+/// a leaking route. Cross-family is inconclusive, never proof;
+/// the caller re-baselines in the route's family and compares
+/// again (see `verify_upstream_route`).
 pub fn ip_proves_route_change(direct_ip: Option<&str>, route_ip: &str) -> bool {
-    match direct_ip {
-        Some(direct) => !same_ip(direct, route_ip),
-        None => false,
+    let Some(direct) = direct_ip else {
+        return false;
+    };
+    match (
+        direct.trim().parse::<std::net::IpAddr>(),
+        route_ip.trim().parse::<std::net::IpAddr>(),
+    ) {
+        (Ok(direct), Ok(route)) => {
+            let direct = normalize_ip(direct);
+            let route = normalize_ip(route);
+            // Same family and a different address.
+            direct.is_ipv4() == route.is_ipv4() && direct != route
+        }
+        _ => false,
+    }
+}
+
+/// Whether two probed IPs are in the same address family (after
+/// IPv4-mapped normalization). Unparseable values are same-family
+/// with nothing.
+pub fn same_ip_family(a: &str, b: &str) -> bool {
+    match (
+        a.trim().parse::<std::net::IpAddr>(),
+        b.trim().parse::<std::net::IpAddr>(),
+    ) {
+        (Ok(left), Ok(right)) => normalize_ip(left).is_ipv4() == normalize_ip(right).is_ipv4(),
+        _ => false,
     }
 }
 
@@ -560,6 +593,19 @@ mod tests {
         assert!(!ip_proves_route_change(Some("::ffff:0102:0304"), "1.2.3.4"));
         assert!(same_ip("2001:DB8::1", "2001:db8:0:0:0:0:0:1"));
         assert!(!same_ip("1.2.3.4", "1.2.3.5"));
+        // Cross-family answers prove nothing: a dual-stack direct
+        // connection answers v4 to one probe and its own v6 to
+        // the other, and that must not verify a leaking route.
+        assert!(!ip_proves_route_change(Some("1.2.3.4"), "2001:db8::1"));
+        assert!(!ip_proves_route_change(Some("2001:db8::1"), "5.6.7.8"));
+        assert!(ip_proves_route_change(Some("2001:db8::1"), "2001:db8::2"));
+        // IPv4-mapped route answer is family v4 after normalize.
+        assert!(ip_proves_route_change(Some("1.2.3.4"), "::ffff:5.6.7.8"));
+        // Garbage never proves anything.
+        assert!(!ip_proves_route_change(Some("1.2.3.4"), "not-an-ip"));
+        assert!(!ip_proves_route_change(Some("junk"), "5.6.7.8"));
+        assert!(same_ip_family("1.2.3.4", "::ffff:5.6.7.8"));
+        assert!(!same_ip_family("1.2.3.4", "2001:db8::1"));
     }
 
     fn manual(proxy_type: &str, host: &str, port: u16) -> RoutePref {

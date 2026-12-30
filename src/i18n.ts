@@ -510,6 +510,14 @@ const STRINGS: Record<string, { en: string; id: string }> = {
     en: "The saved proxy password can no longer be decrypted (stored by an older version). Enter it again here and apply.",
     id: "Password proxy yang tersimpan sudah tidak bisa dibuka (disimpan versi lama). Ketik lagi di sini lalu terapkan.",
   },
+  manualPasswordDelete: {
+    en: "Delete saved password",
+    id: "Hapus password tersimpan",
+  },
+  manualPasswordDeleted: {
+    en: "Saved proxy password deleted.",
+    id: "Password proxy tersimpan sudah dihapus.",
+  },
   useProxy: { en: "Use this proxy", id: "Pakai proxy ini" },
   proxyNote: {
     en: "Proxy passwords are stored encrypted. Note: some system webviews ignore proxy authentication.",

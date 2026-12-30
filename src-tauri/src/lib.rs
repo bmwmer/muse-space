@@ -513,6 +513,10 @@ struct Snapshot {
     message: Option<String>,
     encryption_available: bool,
     manual_password_needs_reentry: bool,
+    /// A saved manual-proxy password exists (bound to its proxy).
+    /// The shell shows the delete-saved-password action only
+    /// then; the password itself never reaches the frontend.
+    manual_password_saved: bool,
     warnings: Vec<String>,
     theme: String,
     version: String,
@@ -628,6 +632,12 @@ fn sanitize_loaded_state(state: &mut store::State) {
     // Invalid/duplicate account or profile ids must never share a
     // browser profile (profile_bytes falls back to zeroes): repair
     // by minting fresh ids, keeping the first occurrence stable.
+    // Profile ids are compared as parsed UUIDs, not strings:
+    // the nil UUID, and braced / urn: / simple / uppercase
+    // spellings of one UUID, all map to the same profile bytes,
+    // so string dedupe let two accounts share one browser
+    // profile (and nil shared the all-zeroes fallback profile).
+    // Valid ids are canonicalized to hyphenated lowercase.
     {
         let mut seen_ids = std::collections::HashSet::new();
         let mut seen_profiles = std::collections::HashSet::new();
@@ -636,11 +646,18 @@ fn sanitize_loaded_state(state: &mut store::State) {
                 account.id = uuid::Uuid::new_v4().to_string();
                 seen_ids.insert(account.id.clone());
             }
-            if uuid::Uuid::parse_str(&account.profile_id).is_err()
-                || !seen_profiles.insert(account.profile_id.clone())
-            {
-                account.profile_id = uuid::Uuid::new_v4().to_string();
-                seen_profiles.insert(account.profile_id.clone());
+            let canonical = uuid::Uuid::parse_str(account.profile_id.trim())
+                .ok()
+                .filter(|parsed| !parsed.is_nil())
+                .map(|parsed| parsed.to_string());
+            match canonical {
+                Some(canonical) if seen_profiles.insert(canonical.clone()) => {
+                    account.profile_id = canonical;
+                }
+                _ => {
+                    account.profile_id = uuid::Uuid::new_v4().to_string();
+                    seen_profiles.insert(account.profile_id.clone());
+                }
             }
         }
     }
@@ -743,7 +760,7 @@ fn record_activity(app: &AppHandle, kind: &str, account_id: Option<&str>, detail
         .state
         .record_activity(kind, account_id, detail, now_secs())
     {
-        let _ = store.save_state();
+        let _ = store.save_state_best_effort();
     }
 }
 
@@ -789,7 +806,7 @@ fn apply_agent_signal(app: &AppHandle, account_id: &str, signal: radar::PageSign
             }
         }
         if changed {
-            let _ = store.save_state();
+            let _ = store.save_state_best_effort();
             drop(store);
             emit_state(app);
         }
@@ -1276,7 +1293,7 @@ fn handle_auto_approve_signal(app: &AppHandle, account_id: &str, signal: autoapp
                             matched_by: approved.matched_by.as_str().to_string(),
                         },
                     );
-                    let _ = store.save_state();
+                    let _ = store.save_state_best_effort();
                 }
                 emit_state(app);
             }
@@ -1378,6 +1395,8 @@ fn snapshot(app: &AppHandle) -> Snapshot {
         encryption_available: store.encryption_available(),
         manual_password_needs_reentry: store.vault_entry_status(MANUAL_PASSWORD_KEY)
             == store::VaultEntryStatus::Undecryptable,
+        manual_password_saved: store.vault_entry_status(MANUAL_PASSWORD_KEY)
+            != store::VaultEntryStatus::Missing,
         warnings: store.warnings.clone(),
         theme: store.state.theme.clone(),
         version: env!("CARGO_PKG_VERSION").to_string(),
@@ -1505,11 +1524,11 @@ fn schedule_state_save(app: &AppHandle) {
         }
         {
             let state = app.state::<AppState>();
-            let store = state.store.lock().unwrap();
+            let mut store = state.store.lock().unwrap();
             // A failed deferred write keeps the in-RAM state;
             // the next save anywhere persists it. There is no
             // caller left to report to on this path.
-            let _ = store.save_state();
+            let _ = store.save_state_best_effort();
         }
         let state = app.state::<AppState>();
         if state.save_generation.load(Ordering::SeqCst) == seen {
@@ -2473,7 +2492,7 @@ fn create_account_webview(app: &AppHandle, account: &Account) -> Result<(), Stri
                     {
                         if account.last_url.as_deref() != Some(url.as_str()) {
                             account.last_url = Some(url);
-                            let _ = store.save_state();
+                            let _ = store.save_state_best_effort();
                         }
                     }
                 }
@@ -2616,7 +2635,7 @@ fn hide_account_webviews(app: &AppHandle) {
         }
     }
     if changed {
-        let _ = store.save_state();
+        let _ = store.save_state_best_effort();
     }
 }
 
@@ -2963,7 +2982,32 @@ fn verify_upstream_route(
 ) -> Result<(Upstream, Option<String>), String> {
     let route_ip = probe_via_upstream(&upstream)
         .map_err(|e| format!("The {what} is up but traffic does not flow through it yet. {e}"))?;
-    let direct_ip = state.direct_ip.lock().unwrap().clone();
+    let mut direct_ip = state.direct_ip.lock().unwrap().clone();
+    // Cross-family answers prove nothing (a dual-stack direct
+    // connection answers v4 to one probe and its own v6 to the
+    // other). Re-baseline direct in the route's family and
+    // compare like with like; if that family cannot be probed
+    // directly, the route stays unproven (fail closed).
+    if let Some(direct) = &direct_ip {
+        if !route::same_ip_family(direct, &route_ip) {
+            let route_is_v6 = route_ip
+                .parse::<std::net::IpAddr>()
+                .map(|ip| ip.is_ipv6())
+                .unwrap_or(false);
+            match ip::probe_public_ip_family(None, route_is_v6) {
+                Ok(family_direct) => {
+                    *state.direct_ip.lock().unwrap() = Some(family_direct.clone());
+                    direct_ip = Some(family_direct);
+                }
+                Err(_) => {
+                    return Err(format!(
+                        "Muse Deck could not check your real {} public IP, so it cannot prove this route changed it. Account traffic stays blocked. Check the connection and try again, or switch to Direct.",
+                        if route_is_v6 { "IPv6" } else { "IPv4" }
+                    ));
+                }
+            }
+        }
+    }
     if !route::ip_proves_route_change(direct_ip.as_deref(), &route_ip) {
         return Err(format!(
             "The public IP did not change ({route_ip}), so the {what} is not actually carrying traffic. Account traffic stays blocked."
@@ -3250,7 +3294,16 @@ fn apply_route(app: &AppHandle, pref: RoutePref, generation: u64) {
                 let password = {
                     let store = state.store.lock().unwrap();
                     match store.vault_get(MANUAL_PASSWORD_KEY) {
-                        Ok(password) => password.unwrap_or_default(),
+                        // Host-bound: a password saved for a
+                        // different proxy setting is never sent
+                        // to this host (fail closed, re-enter).
+                        Ok(stored) => store::manual_password_for(
+                            stored.as_deref(),
+                            proxy_type,
+                            host,
+                            *port,
+                            username,
+                        )?,
                         Err(_) => {
                             return Err(
                                 "The saved manual-proxy password can no longer be decrypted. Enter it again in the manual proxy form and apply."
@@ -3467,7 +3520,7 @@ fn apply_route(app: &AppHandle, pref: RoutePref, generation: u64) {
                         .find(|p| &p.id == profile_id)
                     {
                         stored.host_key_fingerprint = Some(fingerprint);
-                        let _ = store.save_state();
+                        let _ = store.save_state_best_effort();
                     }
                 }
                 match verify_local_socks_route(&state, socks_port, "SSH tunnel") {
@@ -3734,7 +3787,7 @@ fn request_route_decided_if(
         {
             let mut store = state.store.lock().unwrap();
             store.state.apply_route_preference(pref.clone());
-            let _ = store.save_state();
+            let _ = store.save_state_best_effort();
         }
         if pref.is_direct() {
             set_phase(&app, Event::BeginDirect);
@@ -3901,7 +3954,7 @@ async fn set_no_vpn_mode(app: AppHandle, enabled: bool) -> Result<NoVpnModeResul
                     // with what just happened.
                     if store.state.previous_non_direct_route.is_some() {
                         store.state.previous_non_direct_route = None;
-                        let _ = store.save_state();
+                        let _ = store.save_state_best_effort();
                     }
                     *flag.lock().unwrap() = true;
                     None
@@ -4054,12 +4107,16 @@ async fn switch_account(app: AppHandle, account_id: String) -> Result<Snapshot, 
         (store.state.accounts.clone(), was_sleeping)
     };
     schedule_state_save(&app);
-    // Leaving an account releases its mic/call (Android twin):
-    // a background track makes the next account's call fail
-    // NotReadableError. Only other accounts are swept.
+    // Leaving an account releases its mic/call and camera: a
+    // background track makes the next account's call fail
+    // NotReadableError, and a background camera keeps capturing
+    // (light on) in an account the user left. Only other
+    // accounts are swept.
     for account in accounts.iter().filter(|a| a.id != account_id) {
         if let Some(webview) = app.get_webview(&account_label(&account.id)) {
-            let _ = webview.eval("if(window.__museDeckReleaseMic)window.__museDeckReleaseMic();");
+            let _ = webview.eval(
+                "if(window.__museDeckReleaseMic)window.__museDeckReleaseMic();if(window.__museDeckReleaseCamera)window.__museDeckReleaseCamera();",
+            );
         }
     }
     // The permanent webview should already exist; create it if an
@@ -5530,10 +5587,13 @@ fn import_profile_inner(
         let state = app.state::<AppState>();
         let mut store = state.store.lock().unwrap();
         // A vault failure before any in-memory change is a clean
-        // error; a save failure after the selection change is
-        // not — the reconnect below must still run so the old
-        // tunnel does not keep carrying traffic under the new
-        // selection, and only then is the error reported.
+        // error. A state-save failure rolls the state back
+        // (save_state contract), so the vault entry must roll
+        // back too — otherwise the new secret sits orphaned, or
+        // replaces the healed profile's old secret under rolled-
+        // back metadata. The reconnect below still runs so no
+        // tunnel keeps carrying traffic under a stale selection.
+        let previous_vault = store.vault_get(&profile_id).ok().flatten();
         store.vault_put(&profile_id, &text)?;
         if let Some(existing) = store.state.profiles.iter_mut().find(|p| p.id == profile_id) {
             existing.provider = wgconf::sanitize_name(&provider, "WireGuard");
@@ -5553,8 +5613,18 @@ fn import_profile_inner(
                 config_hash: Some(hash),
             });
         }
-        store.state.selected_profile_id = Some(profile_id);
+        store.state.selected_profile_id = Some(profile_id.clone());
         let persisted = store.save_state();
+        if persisted.is_err() {
+            match previous_vault {
+                Some(previous) => {
+                    let _ = store.vault_put(&profile_id, &previous);
+                }
+                None => {
+                    let _ = store.vault_remove(&profile_id);
+                }
+            }
+        }
         (matches!(store.state.route, RoutePref::Vpn), persisted)
     };
     if route_is_vpn {
@@ -5693,12 +5763,16 @@ async fn delete_profile(app: AppHandle, profile_id: String) -> Result<Snapshot, 
         if was_selected {
             store.state.selected_profile_id = store.state.profiles.first().map(|p| p.id.clone());
         }
-        // Vault/persist failure after the in-memory delete must
-        // not leave a tunnel running on the deleted profile:
-        // reapply below regardless, then report the error.
+        // Persist the delete before removing the vault entry:
+        // a state-save failure rolls the metadata back, and the
+        // secret must still be there for the restored profile
+        // (vault-first left a profile with no config). A vault
+        // failure after the state lands leaves an orphaned
+        // encrypted entry and is reported; reapply below runs
+        // regardless so no tunnel keeps the deleted profile.
         let persisted = store
-            .vault_remove(&profile_id)
-            .and_then(|()| store.save_state());
+            .save_state()
+            .and_then(|()| store.vault_remove(&profile_id));
         (
             was_selected && route_is_vpn,
             effective_values_changed(&before, &current_effective(&store)),
@@ -5721,14 +5795,46 @@ async fn delete_profile(app: AppHandle, profile_id: String) -> Result<Snapshot, 
     Ok(snapshot(&app))
 }
 
+/// Save (bound to this exact proxy setting) or delete (empty
+/// password) the manual-proxy password. The binding is what
+/// stops a later host change from sending this password to a
+/// different server when the field is left empty.
 #[tauri::command]
-async fn set_manual_password(app: AppHandle, password: String) -> Result<Snapshot, String> {
+async fn set_manual_password(
+    app: AppHandle,
+    password: String,
+    proxy_type: Option<String>,
+    host: Option<String>,
+    port: Option<u16>,
+    username: Option<String>,
+) -> Result<Snapshot, String> {
+    if *app.state::<AppState>().locked.lock().unwrap() {
+        return Err("Muse Deck is locked.".to_string());
+    }
     let state = app.state::<AppState>();
     let mut store = state.store.lock().unwrap();
     if password.is_empty() {
         store.vault_remove(MANUAL_PASSWORD_KEY)?;
     } else {
-        store.vault_put(MANUAL_PASSWORD_KEY, &password)?;
+        let (Some(proxy_type), Some(host), Some(port)) = (proxy_type, host, port) else {
+            return Err(
+                "Enter the proxy host and port first, then apply with the password.".to_string(),
+            );
+        };
+        if !route::manual_route_valid(&proxy_type, &host, port) {
+            return Err(
+                "That manual proxy setting is not valid. Check the type, host, and port, then apply again."
+                    .to_string(),
+            );
+        }
+        let binding = store::ManualPasswordBinding::new(
+            &proxy_type,
+            &host,
+            port,
+            username.as_deref().unwrap_or_default(),
+            &password,
+        );
+        store.vault_put(MANUAL_PASSWORD_KEY, &binding.encode()?)?;
     }
     drop(store);
     Ok(snapshot(&app))
@@ -5778,7 +5884,7 @@ async fn import_alt_link(app: AppHandle, name: String, link: String) -> Result<S
             parsed.name.clone()
         };
         store.state.alt_profiles.push(AltProfileMeta {
-            id: profile_id,
+            id: profile_id.clone(),
             name: wgconf::sanitize_name(
                 if name.trim().is_empty() {
                     &fallback
@@ -5795,7 +5901,11 @@ async fn import_alt_link(app: AppHandle, name: String, link: String) -> Result<S
             username: None,
             host_key_fingerprint: None,
         });
-        store.save_state()?;
+        if let Err(e) = store.save_state() {
+            // State rolled back: do not orphan the secret.
+            let _ = store.vault_remove(&profile_id);
+            return Err(e);
+        }
     }
     record_activity(&app, "profile-import", None, &parsed.protocol);
     emit_state(&app);
@@ -5887,7 +5997,7 @@ async fn save_ssh_profile(app: AppHandle, input: SshProfileInput) -> Result<Snap
             name.clone()
         };
         store.state.alt_profiles.push(AltProfileMeta {
-            id: profile_id,
+            id: profile_id.clone(),
             name: wgconf::sanitize_name(&display_name, "SSH profile"),
             kind: "ssh".to_string(),
             summary: format!("SSH · {username}@{host}"),
@@ -5897,7 +6007,10 @@ async fn save_ssh_profile(app: AppHandle, input: SshProfileInput) -> Result<Snap
             username: Some(username),
             host_key_fingerprint: None,
         });
-        store.save_state()?;
+        if let Err(e) = store.save_state() {
+            let _ = store.vault_remove(&profile_id);
+            return Err(e);
+        }
     }
     record_activity(&app, "profile-import", None, "ssh");
     emit_state(&app);
@@ -5927,12 +6040,13 @@ async fn delete_alt_profile(app: AppHandle, profile_id: String) -> Result<Snapsh
         if was_active {
             store.state.route = RoutePref::Direct;
         }
-        // As in delete_profile: a vault/persist failure after the
-        // in-memory delete must not leave the deleted profile's
-        // tunnel carrying traffic behind a Direct-looking state.
+        // As in delete_profile: persist first (rollback keeps
+        // metadata + secret paired), then remove the vault
+        // entry; reapply below regardless so the deleted
+        // profile's tunnel never keeps carrying traffic.
         let persisted = store
-            .vault_remove(&profile_id)
-            .and_then(|()| store.save_state());
+            .save_state()
+            .and_then(|()| store.vault_remove(&profile_id));
         (was_active, persisted)
     };
     if reapply {
@@ -8730,8 +8844,8 @@ async fn import_backup(app: AppHandle, password: String) -> Result<Snapshot, Str
         let lock_enabled = store.state.lock_enabled;
         let lock_hash = store.state.lock_hash.clone();
         let auto_lock = store.state.auto_lock_minutes;
-        store.state = payload.state;
-        if store.state.accounts.is_empty() {
+        let mut imported_state = payload.state;
+        if imported_state.accounts.is_empty() {
             // Same as first run / reset: never land on a zero-account
             // app with a permanent "Preparing…" placeholder.
             let account = Account {
@@ -8749,16 +8863,25 @@ async fn import_backup(app: AppHandle, password: String) -> Result<Snapshot, Str
                 weekly_used_pct: None,
                 additional_millions: None,
             };
-            store.state.active_account_id = Some(account.id.clone());
-            store.state.accounts.push(account);
+            imported_state.active_account_id = Some(account.id.clone());
+            imported_state.accounts.push(account);
         }
-        store.state.lock_enabled = lock_enabled;
-        store.state.lock_hash = lock_hash;
-        store.state.auto_lock_minutes = auto_lock;
-        store
-            .replace_vault_entries(&payload.vault_entries)
-            .and_then(|()| store.save_state())
+        imported_state.lock_enabled = lock_enabled;
+        imported_state.lock_hash = lock_hash;
+        imported_state.auto_lock_minutes = auto_lock;
+        // State + vault land as a pair or roll back as a pair:
+        // a vault-only landing left the old state pointing at
+        // replaced/missing secrets with the old secrets gone.
+        store.replace_state_and_vault(imported_state, &payload.vault_entries)
     };
+    // The pair rolled back on failure, so nothing was imported:
+    // do not close webviews or apply the imported route over the
+    // still-current state.
+    if let Err(e) = persisted {
+        return Err(format!(
+            "Backup import could not be saved ({e}). Nothing was changed."
+        ));
+    }
     app.state::<AppState>().agent_radar.lock().unwrap().clear();
     clear_auto_approve_state(&app);
     // Imported auto-approve arrives switched off (backup.rs);
@@ -8810,7 +8933,6 @@ async fn import_backup(app: AppHandle, password: String) -> Result<Snapshot, Str
     // imported route as Connected on the previous exit.
     request_route(app.clone(), imported_route);
     emit_state(&app);
-    persisted?;
     toast(
         &app,
         "Backup imported. Muse sign-in sessions are not part of a backup, so sign in again on each account.",
@@ -9104,11 +9226,7 @@ fn monitor_loop(app: AppHandle) {
                     let proxy = state.forwarder.proxy_url();
                     let direct_ip = state.direct_ip.lock().unwrap().clone();
                     match ip::probe_public_ip_quick(Some(proxy.as_str())) {
-                        Ok(ip)
-                            if !direct_ip
-                                .as_deref()
-                                .is_some_and(|direct| route::same_ip(direct, &ip)) =>
-                        {
+                        Ok(ip) if route::ip_proves_route_change(direct_ip.as_deref(), &ip) => {
                             if route_changed(&state) {
                                 continue;
                             }
@@ -9152,14 +9270,15 @@ fn monitor_loop(app: AppHandle) {
                     let direct_ip = state.direct_ip.lock().unwrap().clone();
                     let outcome = match ip::probe_public_ip_quick(Some(proxy.as_str())) {
                         Ok(ip) => {
-                            if direct_ip
-                                .as_deref()
-                                .is_some_and(|direct| route::same_ip(direct, &ip))
-                            {
-                                ProbeOutcome::Direct
-                            } else {
+                            // Only a same-family different address
+                            // is Changed; equal, cross-family, or
+                            // unknown-baseline answers are Direct
+                            // suspicion, never proof of health.
+                            if route::ip_proves_route_change(direct_ip.as_deref(), &ip) {
                                 write_public_ip_if_current(&state, generation, ip);
                                 ProbeOutcome::Changed
+                            } else {
+                                ProbeOutcome::Direct
                             }
                         }
                         Err(_) => ProbeOutcome::Failed,
@@ -9183,9 +9302,10 @@ fn monitor_loop(app: AppHandle) {
                                 // probe before believing a leak.
                                 match ip::probe_public_ip_quick(Some(proxy.as_str())) {
                                     Ok(ip)
-                                        if direct_ip
-                                            .as_deref()
-                                            .is_some_and(|direct| route::same_ip(direct, &ip)) =>
+                                        if !route::ip_proves_route_change(
+                                            direct_ip.as_deref(),
+                                            &ip,
+                                        ) =>
                                     {
                                         if reverify.observe(ProbeOutcome::Direct)
                                             == HealthAction::Drop
@@ -9272,7 +9392,7 @@ fn monitor_loop(app: AppHandle) {
                                         }
                                     }
                                     if changed {
-                                        let _ = store.save_state();
+                                        let _ = store.save_state_best_effort();
                                     }
                                 }
                                 if changed {
@@ -9359,7 +9479,49 @@ pub fn run() {
             };
             let diag_dir = data_dir.clone();
             let mut store = Store::load(data_dir);
+            // Repairs must persist: a minted profile id that only
+            // lives in memory is re-minted every launch, orphaning
+            // the browser profile (session) created last run.
+            let state_before_repair =
+                serde_json::to_string(&store.state).unwrap_or_default();
             sanitize_loaded_state(&mut store.state);
+            if serde_json::to_string(&store.state).unwrap_or_default() != state_before_repair {
+                let _ = store.save_state_best_effort();
+            }
+            // Legacy bare manual-proxy password: bind it once to
+            // the manual route it was saved for (live route, else
+            // the remembered previous one). With no manual route
+            // to bind to it stays unbound and apply will ask for
+            // re-entry instead of sending it anywhere.
+            {
+                let manual_route = match (&store.state.route, &store.state.previous_non_direct_route)
+                {
+                    (RoutePref::Manual { .. }, _) => Some(store.state.route.clone()),
+                    (_, Some(previous @ RoutePref::Manual { .. })) => Some(previous.clone()),
+                    _ => None,
+                };
+                if let (
+                    Some(RoutePref::Manual {
+                        proxy_type,
+                        host,
+                        port,
+                        username,
+                    }),
+                    Ok(Some(stored)),
+                ) = (manual_route, store.vault_get(MANUAL_PASSWORD_KEY))
+                {
+                    if store::ManualPasswordBinding::decode(&stored).is_none()
+                        && !stored.is_empty()
+                    {
+                        let binding = store::ManualPasswordBinding::new(
+                            &proxy_type, &host, port, &username, &stored,
+                        );
+                        if let Ok(encoded) = binding.encode() {
+                            let _ = store.vault_put(MANUAL_PASSWORD_KEY, &encoded);
+                        }
+                    }
+                }
+            }
             // Engine configs a crash left behind contain credentials;
             // clear them before any new route starts.
             tunnel::cleanup_stale_configs(&store.runtime_dir());
@@ -9381,7 +9543,7 @@ pub fn run() {
                 };
                 store.state.active_account_id = Some(account.id.clone());
                 store.state.accounts.push(account);
-                let _ = store.save_state();
+                let _ = store.save_state_best_effort();
             }
             let initial_route = store.state.route.clone();
             let start_locked = store.state.lock_enabled && store.state.lock_hash.is_some();
@@ -9874,8 +10036,8 @@ pub fn run() {
                     // Flush a deferred switch save (see
                     // schedule_state_save) before teardown.
                     {
-                        let store = state.store.lock().unwrap();
-                        let _ = store.save_state();
+                        let mut store = state.store.lock().unwrap();
+                        let _ = store.save_state_best_effort();
                     }
                     if let Some(mut tunnel) = state.engine.lock().unwrap().take() {
                         tunnel.stop();
@@ -9990,6 +10152,66 @@ mod tests {
         assert!(state.ui_language.is_none());
         assert!(state.active_account_id.is_none());
         assert!(state.selected_profile_id.is_none());
+    }
+
+    #[test]
+    fn profile_repair_canonicalizes_and_never_shares() {
+        // Nil, braced/urn/simple/uppercase spellings of one UUID
+        // all map to the same profile bytes: repair must give
+        // every account a distinct canonical non-nil profile id,
+        // keeping the first valid occurrence stable.
+        let account = |id: &str, profile_id: &str| Account {
+            id: id.into(),
+            name: id.into(),
+            profile_id: profile_id.into(),
+            last_url: None,
+            email: None,
+            email_autofill: true,
+            last_active_at: None,
+            sleeping: false,
+            pinned: false,
+            auto_approve: autoapprove::AutoApproveConfig::default(),
+            folder_id: None,
+            weekly_used_pct: None,
+            additional_millions: None,
+        };
+        let mut state = store::State {
+            accounts: vec![
+                account("a1", "11111111-1111-4111-8111-111111111111"),
+                account("a2", "{11111111-1111-4111-8111-111111111111}"),
+                account("a3", "00000000-0000-0000-0000-000000000000"),
+                account("a4", "urn:uuid:22222222-2222-4222-8222-222222222222"),
+                account("a5", "22222222222242228222222222222222"),
+                account("a6", "not-a-uuid"),
+            ],
+            ..Default::default()
+        };
+        sanitize_loaded_state(&mut state);
+        let profiles: Vec<String> = state
+            .accounts
+            .iter()
+            .map(|a| a.profile_id.clone())
+            .collect();
+        // First occurrence stable, variant canonicalized.
+        assert_eq!(profiles[0], "11111111-1111-4111-8111-111111111111");
+        assert_eq!(profiles[3], "22222222-2222-4222-8222-222222222222");
+        let unique: std::collections::HashSet<&String> = profiles.iter().collect();
+        assert_eq!(unique.len(), profiles.len(), "{profiles:?}");
+        for profile in &profiles {
+            let parsed = uuid::Uuid::parse_str(profile).unwrap();
+            assert!(!parsed.is_nil());
+            assert_eq!(*profile, parsed.to_string(), "canonical form");
+        }
+        // Idempotent: a second repair (next launch, after the
+        // startup persist) changes nothing.
+        let before = profiles.clone();
+        sanitize_loaded_state(&mut state);
+        let after: Vec<String> = state
+            .accounts
+            .iter()
+            .map(|a| a.profile_id.clone())
+            .collect();
+        assert_eq!(before, after);
     }
 
     #[test]

@@ -229,23 +229,41 @@ fn is_private_or_loopback_host(host: &str) -> bool {
             ip.is_loopback()
                 || ip.is_unspecified()
                 || match ip {
-                    std::net::IpAddr::V4(v4) => {
-                        v4.is_private() || v4.is_link_local() || v4.is_broadcast()
-                    }
+                    std::net::IpAddr::V4(v4) => v4_is_non_global(v4),
                     std::net::IpAddr::V6(v6) => {
                         v6.is_unique_local()
                             || v6.is_unicast_link_local()
                             || v6.to_ipv4_mapped().is_some_and(|v4| {
-                                v4.is_loopback()
-                                    || v4.is_private()
-                                    || v4.is_link_local()
-                                    || v4.is_unspecified()
+                                v4.is_loopback() || v4.is_unspecified() || v4_is_non_global(v4)
                             })
                     }
                 }
         }
         Err(_) => false,
     }
+}
+
+/// IPv4 ranges that are never a public website: private,
+/// link-local, broadcast, documentation, multicast, and the
+/// CGNAT shared address space 100.64.0.0/10 — `is_private()`
+/// does not cover CGNAT, so a page could bounce the system
+/// browser at the ISP/Tailscale 100.x address on the real IP.
+fn v4_is_non_global(v4: std::net::Ipv4Addr) -> bool {
+    let octets = v4.octets();
+    v4.is_private()
+        || v4.is_link_local()
+        || v4.is_broadcast()
+        || v4.is_documentation()
+        || v4.is_multicast()
+        // CGNAT shared address space 100.64.0.0/10.
+        || (octets[0] == 100 && (64..=127).contains(&octets[1]))
+        // Benchmarking 198.18.0.0/15.
+        || (octets[0] == 198 && (18..=19).contains(&octets[1]))
+}
+
+#[cfg(test)]
+fn is_cgnat_host(host: &str) -> bool {
+    is_private_or_loopback_host(host)
 }
 
 /// Parse the signal navigation back into the external URL to open.
@@ -433,6 +451,25 @@ mod tests {
             if let Ok(parsed) = Url::parse(raw) {
                 assert_eq!(external_target(&parsed), None, "{raw}");
             }
+        }
+    }
+
+    #[test]
+    fn cgnat_targets_never_leave_the_app() {
+        // 100.64.0.0/10 is CGNAT shared space (ISP NAT, Tailscale):
+        // is_private() misses it, so it used to open externally.
+        for raw in [
+            "http://100.64.0.1/",
+            "https://100.100.100.100/admin",
+            "http://100.127.255.255/",
+            "http://[::ffff:100.64.0.1]/",
+        ] {
+            assert_eq!(external_target(&url(raw)), None, "{raw}");
+            assert!(is_cgnat_host(url(raw).host_str().unwrap()), "{raw}");
+        }
+        // Just outside the /10 stays a normal public target.
+        for raw in ["https://100.63.0.1/", "https://100.128.0.1/"] {
+            assert_eq!(external_target(&url(raw)), Some(raw.to_string()), "{raw}");
         }
     }
 

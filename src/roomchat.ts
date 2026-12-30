@@ -5378,9 +5378,40 @@ export function initRoomchat(
     pollBusy = true;
     const stillActive = () => active() === entry;
     try {
-      // Incremental: only messages after the last id we rendered,
-      // so a busy room never replays its first 50 forever.
-      for (let page = 0; page < 5; page++) {
+      // First load of a room asks for the LATEST window
+      // (p_latest): paging forward from 0 showed the oldest
+      // messages in big rooms and the real latest trickled in
+      // over later polls. Old schema 404s the unknown param;
+      // fall back to forward paging there. Later polls are
+      // incremental: only messages after the last id rendered.
+      let latestDone = false;
+      if (lastMessageId === 0 && channelCache.length === 0) {
+        try {
+          const checked = await rpc(store, "roomchat_check",
+            { ...auth(entry), p_after_id: 0, p_limit: 200,
+              p_latest: true }) as
+            { messages: RoomMessage[]; mode?: string;
+              closed?: boolean; last_message_id?: number };
+          if (!stillActive()) return;
+          appendMessages(entry, checked.messages || []);
+          ingestForNotify(entry, checked.messages || [], true);
+          // Cursor lands on the room head even when the newest
+          // rows are DMs this member cannot see.
+          if (typeof checked.last_message_id === "number" &&
+              checked.last_message_id > lastMessageId) {
+            lastMessageId = checked.last_message_id;
+          }
+          if (checked.mode && checked.mode !== entry.mode) { entry.mode = checked.mode; persist(); roomListSig = ""; }
+          if (checked.closed !== undefined && checked.closed !== entry.closed) {
+            entry.closed = checked.closed; persist(); roomListSig = "";
+          }
+          latestDone = true;
+        } catch (e) {
+          if (!isSchemaOutdated(e)) throw e;
+          schemaOutdated = true;
+        }
+      }
+      for (let page = 0; !latestDone && page < 5; page++) {
         const checked = await rpc(store, "roomchat_check",
           { ...auth(entry), p_after_id: lastMessageId, p_limit: 100 }) as
           { messages: RoomMessage[]; mode?: string; closed?: boolean };

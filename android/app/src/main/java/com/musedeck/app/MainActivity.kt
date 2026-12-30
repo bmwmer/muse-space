@@ -13502,6 +13502,7 @@ class MainActivity : AppCompatActivity() {
                 var newMembers: JSONArray? = null
                 var newTasks: JSONArray? = null
                 val fetched = mutableListOf<JSONObject>()
+                var fetchedHead = 0L
                 try {
                     // 1) Room info (new RPC), join as old fallback.
                     val (infoCode, infoRaw) = postRpcRaw(
@@ -13561,12 +13562,54 @@ class MainActivity : AppCompatActivity() {
                         } else if (!silent && failure == null) {
                             failure = taskCode to taskRaw
                         }
-                        // 4) Messages: first load pages from the
-                        // start and keeps the latest window; later
-                        // loads are incremental by id.
+                        // 4) Messages: first load asks the server
+                        // for the LATEST window (p_latest) — paging
+                        // forward from 0 showed the oldest 1000 in
+                        // big rooms and the real latest trickled
+                        // in over later polls. Old schema (404 on
+                        // the unknown param) falls back to paging.
+                        // Later loads are incremental by id.
                         var cursor = if (wantInitial) 0L else afterId
+                        var latestDone = false
+                        if (wantInitial) {
+                            val latestBody = authBody(room)
+                                .put("p_after_id", 0)
+                                .put("p_limit", 200)
+                                .put("p_latest", true)
+                                .toString()
+                            val (latestCode, latestRaw) =
+                                postRpcRaw(
+                                    base, anon,
+                                    "roomchat_check", latestBody
+                                )
+                            if (latestCode in 200..299) {
+                                val obj = try {
+                                    JSONObject(latestRaw)
+                                } catch (_: Exception) {
+                                    null
+                                }
+                                val arr = obj
+                                    ?.optJSONArray("messages")
+                                if (arr != null) {
+                                    for (i in 0 until arr.length()) {
+                                        arr.optJSONObject(i)
+                                            ?.let { fetched.add(it) }
+                                    }
+                                    fetchedHead = obj.optLong(
+                                        "last_message_id", 0L
+                                    )
+                                    latestDone = true
+                                }
+                            } else if (latestCode != 404 &&
+                                !silent && failure == null
+                            ) {
+                                failure = latestCode to latestRaw
+                                latestDone = true
+                            }
+                        }
                         val pages = if (wantInitial) 5 else 2
                         for (page in 0 until pages) {
+                            if (latestDone) break
                             val checkBody = authBody(room)
                                 .put("p_after_id", cursor)
                                 .put("p_limit", 200)
@@ -13730,6 +13773,12 @@ class MainActivity : AppCompatActivity() {
                         lastMessageId = messages
                             .maxOfOrNull { it.optLong("id", 0L) }
                             ?: lastMessageId
+                    }
+                    // Latest-window load: cursor lands on the
+                    // room head even if the newest rows are DMs
+                    // this member cannot see (fetched may lag it).
+                    if (wantInitial && fetchedHead > lastMessageId) {
+                        lastMessageId = fetchedHead
                     }
                     if (failure == null) {
                         detailLoaded = true

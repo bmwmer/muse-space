@@ -197,5 +197,148 @@ assert.doesNotMatch(mainKt,
   "Android join: invalid invite url must not fall back silently");
 ok("invite strictness twins on desktop + Android");
 
+// 4+5. Schema: latest-window check + bounded anon room creation,
+// proven on live Postgres when binaries exist (runuser as root).
+import { spawnSync } from "node:child_process";
+import { chmodSync, existsSync, readdirSync } from "node:fs";
+const schema = readFileSync(
+  join(root, "roomchat/supabase/schema.sql"), "utf8");
+const asset = readFileSync(join(root,
+  "android/app/src/main/assets/roomchat-schema.sql"), "utf8");
+assert.equal(asset, schema,
+  "Android schema asset must stay in sync with schema.sql");
+assert.match(schema, /p_latest boolean default false/);
+assert.match(schema, /roomchat_check\(text, text, text, bigint, integer, boolean\)/);
+assert.match(desktop, /p_latest: true/,
+  "desktop initial load asks for latest window");
+assert.match(mainKt, /put\("p_latest", true\)/,
+  "Android initial load asks for latest window");
+ok("schema contract: p_latest + Android asset in sync");
+
+function pgBin() {
+  const base = "/usr/lib/postgresql";
+  if (!existsSync(base)) return null;
+  for (const v of readdirSync(base).sort().reverse()) {
+    const bin = join(base, v, "bin");
+    if (existsSync(join(bin, "initdb"))) return bin;
+  }
+  return null;
+}
+const bin = pgBin();
+if (!bin) {
+  console.log("SKIP live Postgres: no local PG binaries found");
+} else {
+  const pgTmp = mkdtempSync(join(tmpdir(), "sweep-pg-"));
+  const data = join(pgTmp, "data"), sock = join(pgTmp, "sock");
+  spawnSync("mkdir", ["-p", sock]);
+  const asPg = process.getuid?.() === 0;
+  if (asPg) {
+    spawnSync("chown", ["-R", "postgres:postgres", pgTmp]);
+    chmodSync(pgTmp, 0o755);
+  }
+  const wrap = (cmd, args) => asPg
+    ? spawnSync("runuser", ["-u", "postgres", "--", cmd, ...args],
+      { encoding: "utf8" })
+    : spawnSync(cmd, args, { encoding: "utf8" });
+  const port = 56000 + (process.pid % 900);
+  let started = false;
+  try {
+    let p = wrap(join(bin, "initdb"),
+      ["-D", data, "-U", "postgres", "--auth=trust"]);
+    assert.equal(p.status, 0, `initdb: ${p.stderr}`);
+    p = wrap(join(bin, "pg_ctl"), ["-D", data, "-o",
+      `-k ${sock} -p ${port} -c listen_addresses=''`,
+      "-l", join(pgTmp, "log"), "start"]);
+    assert.equal(p.status, 0, `pg_ctl start: ${p.stderr}`);
+    started = true;
+    const psql = (input, expectFail = false) => {
+      const q = spawnSync(join(bin, "psql"),
+        ["-h", sock, "-p", String(port), "-U", "postgres",
+         "-d", "postgres", "-v", "ON_ERROR_STOP=1", "-At"],
+        { input, encoding: "utf8" });
+      if (expectFail) {
+        assert.notEqual(q.status, 0, `expected SQL fail: ${input}`);
+        return q.stderr;
+      }
+      assert.equal(q.status, 0, `SQL: ${input}\n${q.stderr}`);
+      return q.stdout.trim();
+    };
+    psql("create role anon nologin; " +
+      "create role authenticated nologin; " +
+      "grant usage on schema public to anon, authenticated;");
+    const schemaPath = join(root, "roomchat/supabase/schema.sql");
+    for (let i = 0; i < 2; i++) {
+      const q = spawnSync(join(bin, "psql"),
+        ["-h", sock, "-p", String(port), "-U", "postgres",
+         "-d", "postgres", "-v", "ON_ERROR_STOP=1", "-q",
+         "-f", schemaPath], { encoding: "utf8" });
+      assert.equal(q.status, 0, `schema run ${i + 1}: ${q.stderr}`);
+    }
+    const fmt = (v) => v === null ? "null"
+      : typeof v === "boolean" || typeof v === "number" ? String(v)
+      : `'${String(v).replaceAll("'", "''")}'`;
+    const rpc = (fn, args) => JSON.parse(psql(
+      `set role anon; select public.${fn}(` +
+      Object.entries(args).map(([k, v]) => `${k} := ${fmt(v)}`)
+        .join(",") + ");").split("\n").at(-1));
+    const rpcFail = (fn, args) => psql(
+      `set role anon; select public.${fn}(` +
+      Object.entries(args).map(([k, v]) => `${k} := ${fmt(v)}`)
+        .join(",") + ");", true);
+
+    const created = rpc("roomchat_create_room", {
+      p_slug: "sweep-room", p_title: "", p_mode: "parallel",
+      p_owner_name: "Dre" });
+    const owner = created.token;
+    // 1500 messages: initial load must get the LATEST window.
+    psql(`insert into public.messages (room_id, member_id, body)
+      select r.id, m.id, 'msg ' || g from public.rooms r
+      join public.members m on m.room_id = r.id
+      cross join generate_series(1, 1500) g
+      where r.slug = 'sweep-room';`);
+    const head = Number(psql(
+      "select max(id) from public.messages;"));
+    const latest = rpc("roomchat_check", {
+      p_room: "sweep-room", p_name: "Dre", p_token: owner,
+      p_after_id: 0, p_limit: 200, p_latest: true });
+    assert.equal(latest.messages.length, 200);
+    assert.equal(latest.messages.at(-1).id, head,
+      "latest window ends at head");
+    assert.equal(latest.messages[0].id, head - 199,
+      "latest window is the newest 200, not the oldest");
+    assert.equal(latest.last_message_id, head);
+    // Old call shape (no p_latest) still pages from after_id.
+    const page = rpc("roomchat_check", {
+      p_room: "sweep-room", p_name: "Dre", p_token: owner,
+      p_after_id: 0, p_limit: 5 });
+    assert.equal(page.messages.length, 5);
+    assert.ok(page.messages[0].id < head - 1000);
+    ok("live PG: check p_latest window + old shape intact");
+
+    // Anon room creation is bounded: 10/hour, then refused;
+    // backdating the window frees it again.
+    for (let i = 0; i < 9; i++) {
+      rpc("roomchat_create_room", {
+        p_slug: `sweep-fill-${i}`, p_title: "",
+        p_mode: "parallel", p_owner_name: "Dre" });
+    }
+    const err = rpcFail("roomchat_create_room", {
+      p_slug: "sweep-one-too-many", p_title: "",
+      p_mode: "parallel", p_owner_name: "Dre" });
+    assert.match(err, /too many rooms|rate/i);
+    psql("update public.rooms set created_at = " +
+      "now() - interval '2 hours';");
+    rpc("roomchat_create_room", {
+      p_slug: "sweep-after-window", p_title: "",
+      p_mode: "parallel", p_owner_name: "Dre" });
+    ok("live PG: anon create-room rate bounded per hour");
+  } finally {
+    if (started) {
+      wrap(join(bin, "pg_ctl"),
+        ["-D", data, "-m", "immediate", "stop"]);
+    }
+  }
+}
+
 server.close();
 console.log(`roomchat-sweep-2026-12-30: ${passed} ok`);

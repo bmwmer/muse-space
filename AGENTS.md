@@ -60,7 +60,12 @@ updating must never be forced through onboarding.
   successful inject (partial failure rolls back old jar + stored
   copy). Locked/awake/exists are re-checked under the store lock
   immediately before write/vault/apply. Reload only while the
-  route allows traffic. The file + password are a sign-in key
+  route allows traffic. Android export failure deletes the
+  picked file only when proven 0-byte before writing; SAF
+  size -1 (unknown) is never deletable. Import clearing
+  expires host-only, Domain=muse.ai AND Domain=<host>
+  (www/api) variants for stored+live+imported names.
+  The file + password are a sign-in key
   (never share, forgotten = no recovery) and the UI must say so.
   No per-account quota/credit numbers: there is no stable supported
   source, so session status + last active is the honest ceiling.
@@ -91,7 +96,12 @@ updating must never be forced through onboarding.
   default is Block; never present real coordinates unless the user
   explicitly picked System. Do not spoof hardware/screen fingerprint
   signals. Windows `--accept-lang` is part of the identical browser
-  args built once at startup.
+  args built once at startup. Android place list/tokens/
+  detection are exact desktop PLACES twins (endpoint-first,
+  earliest mention, ambiguous tokens; regression extracts
+  both); language/geolocation lock on Navigator.prototype,
+  permission status keeps the full shape, WebTransport is
+  blocked, LANG-only still patches Intl/toLocale locale.
 - Auto-approve (`src-tauri/src/autoapprove.rs`, Android
   `AutoApprove.kt`, docs/auto-approve.md): **on by default per
   account, approve ALL (owner decision, DWYOR)** — every
@@ -161,7 +171,10 @@ updating must never be forced through onboarding.
   gates queued background clicks (no click after Stop);
   gates (sleeping / opt-out / blocked) unchanged. Copy
   (setting + tour, EN/ID) states battery/RAM cost, Stop,
-  force-stop and OEM-kill limits.
+  force-stop and OEM-kill limits. Sticky-restart
+  notification copy is refreshed when the app returns
+  (pages back / language changed); Stop cancels even a
+  dead service's stale notification.
 - Folders/projects (`src-tauri/src/organize.rs`, Android
   `Organize.kt`): folders group accounts (deleting one ungroups,
   never deletes accounts); projects hold saved side chats
@@ -302,7 +315,8 @@ updating must never be forced through onboarding.
   36dp wide when narrow, capped route indicator, avatar
   yields, account name effective size capped + 2-line wrap
   so it stays readable); menu tabs
-  keep the nav, TalkBack touch
+  keep the nav (incl. arriving with keyboard up + scroll-
+  hidden nav: keyboard close restores it), TalkBack touch
   exploration and the tour never lose it, and entering a blocked
   route brings it back. Secondary chat actions live in ⋮;
   nothing may be removed to slim a header.
@@ -331,7 +345,10 @@ updating must never be forced through onboarding.
   banner naming file + folder with Open/Share (never over
   the composer/nav/keyboard; re-shown across a shell
   rebuild while live); failure stays honest with retry;
-  fail-closed and unique-name rules unchanged. There is NO
+  fail-closed and unique-name rules unchanged. A known
+  Content-Length is verified against bytes written;
+  truncated = failure + partial deleted, never a saved
+  banner. There is NO
   page-callable save bridge and no arm window: the
   long-press probe resolves only the finger target (media /
   anchor / single-file button card — plain text in a

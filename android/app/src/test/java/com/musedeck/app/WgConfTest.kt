@@ -302,6 +302,22 @@ class WgConfTest {
     }
 
     @Test
+    fun `hash config untuk deteksi duplikat`() {
+        val conf = validConf()
+        // CRLF + trailing whitespace is the same config.
+        assertEquals(
+            configHash(conf),
+            configHash(conf.replace("\n", "\r\n") + "\n\n")
+        )
+        // A different key is a different config.
+        assertTrue(
+            configHash(conf) !=
+                configHash(conf.replace(key(1), key(9)))
+        )
+        assertEquals(16, configHash(conf).length)
+    }
+
+    @Test
     fun `sanitasi nama akun dan profil`() {
         assertEquals("Akun 1", sanitizeName("  Akun   1  "))
         assertEquals("etc passwd", sanitizeName("../../etc/passwd"))

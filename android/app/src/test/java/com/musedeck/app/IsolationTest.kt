@@ -95,6 +95,39 @@ class IsolationTest {
     }
 
     @Test
+    fun `deteksi twin desktop endpoint dulu sebutan pertama menang`() {
+        // Endpoint terstruktur menang atas nama.
+        assertEquals(
+            "Asia/Singapore" to "en-SG",
+            detectLocation("Amsterdam", "sin-17.example.com")
+        )
+        // Sebutan pertama di nama = exit ("via" bukan exit).
+        assertEquals(
+            "Europe/Amsterdam" to "nl-NL",
+            detectLocation("Amsterdam via Singapore", null)
+        )
+        // Kata ambigu huruf kecil adalah prosa, bukan kode.
+        assertEquals(
+            "Europe/Amsterdam" to "nl-NL",
+            detectLocation("My VPN - Amsterdam", null)
+        )
+        assertEquals(
+            "Europe/Oslo" to "nb-NO",
+            detectLocation("NO-FREE#3", null)
+        )
+        assertEquals(
+            "America/Mexico_City" to "es-MX",
+            detectLocation("MX-FREE#2", null)
+        )
+        assertEquals(
+            "Asia/Bangkok" to "th-TH",
+            detectLocation("Bangkok node", null)
+        )
+        // "single" bukan Singapore.
+        assertNull(detectLocation("Single malt", null))
+    }
+
+    @Test
     fun `script memuat zona bahasa dan blokir geo webrtc`() {
         val script = isolationScript(
             EffectiveIsolation("Asia/Singapore", "en-SG"),
@@ -108,7 +141,7 @@ class IsolationTest {
         // Mic/kamera: prompt (dialog native memutuskan), bukan denied
         // palsu; geolocation tetap denied.
         assertTrue(script.contains("'camera', 'microphone'"))
-        assertTrue(script.contains("state: 'prompt'"))
+        assertTrue(script.contains("permissionStatus('prompt')"))
         assertTrue(script.contains("'geolocation', 'notifications'"))
         // Voice lane: TCP-only wrapper + AEC, konstruktor terkunci
         // defineProperty (non-writable, non-configurable) supaya

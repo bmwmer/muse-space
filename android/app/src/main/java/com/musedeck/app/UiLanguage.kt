@@ -531,6 +531,13 @@ private val CLEANED_MESSAGES: List<Triple<Regex, String, String>> = listOf(
             "apakah VPN aplikasi lain sedang aktif.",
         "The tunnel failed to start. Try again, or check " +
             "whether another VPN app is currently active."
+    ),
+    Triple(
+        Regex("""^truncated$"""),
+        "Unduhan terputus di tengah jalan (file tidak utuh), " +
+            "jadi tidak disimpan.",
+        "The download was cut off midway (incomplete file), " +
+            "so it was not saved."
     )
 )
 

@@ -65,17 +65,23 @@ fun navPendingForMove(
 /**
  * Keyboard decision. Opening the keyboard hides the nav so
  * the composer keeps the height; closing it restores the nav
- * ONLY when the keyboard was what hid it — a nav the user hid
- * by scrolling (or showed by hand while typing) stays as the
- * user left it.
+ * when the keyboard was what hid it — a nav the user hid by
+ * scrolling in Chat/Room (or showed by hand while typing)
+ * stays as the user left it. Menu tabs are the exception:
+ * they always keep the nav, so arriving on one while the
+ * keyboard was up with a scroll-hidden nav must still get
+ * the nav back when the keyboard closes, not stay stranded
+ * on a menu tab with no bottom bar.
  */
 fun navActionForKeyboard(
     imeVisible: Boolean,
     navVisible: Boolean,
-    hiddenByKeyboard: Boolean
+    hiddenByKeyboard: Boolean,
+    menuTab: Boolean = false
 ): NavAction = when {
     imeVisible && navVisible -> NavAction.HIDE
-    !imeVisible && !navVisible && hiddenByKeyboard ->
+    !imeVisible && !navVisible &&
+        (hiddenByKeyboard || menuTab) ->
         NavAction.SHOW
     else -> NavAction.KEEP
 }

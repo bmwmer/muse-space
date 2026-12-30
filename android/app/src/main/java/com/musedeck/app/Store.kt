@@ -40,8 +40,22 @@ data class Account(
     var folderId: String? = null
 )
 
-/** Profil VPN: metadata aman untuk UI. Isi .conf tidak ada di sini. */
-data class VpnProfile(val id: String, var name: String, val endpoint: String)
+/**
+ * Profil VPN: metadata aman untuk UI. Isi .conf tidak ada di
+ * sini; [configHash] hanya untuk deteksi duplikat (lihat
+ * configHash di WgConf.kt), kosong untuk profil lama yang
+ * belum di-backfill.
+ */
+data class VpnProfile(
+    val id: String,
+    var name: String,
+    var endpoint: String,
+    var configHash: String = ""
+)
+
+/** Config persis sama sudah terimpor sebagai profil lain. */
+class DuplicateProfileException(val existingName: String) :
+    Exception("duplicate profile: $existingName")
 
 /**
  * Penyimpanan lokal Muse Deck Android.
@@ -246,7 +260,8 @@ class Store(context: Context) {
                     VpnProfile(
                         id,
                         sanitizeName(o.optString("name"), "Profil VPN"),
-                        o.optString("endpoint", "")
+                        o.optString("endpoint", ""),
+                        o.optString("configHash", "")
                     )
                 )
             }
@@ -264,6 +279,7 @@ class Store(context: Context) {
                     .put("id", p.id)
                     .put("name", p.name)
                     .put("endpoint", p.endpoint)
+                    .put("configHash", p.configHash)
             )
         }
         prefs.edit().putString(KEY_PROFILES, arr.toString()).commit()
@@ -274,14 +290,55 @@ class Store(context: Context) {
      * Teks dienkripsi sebelum menyentuh disk.
      */
     fun addProfile(name: String, confText: String, endpointSummary: String): VpnProfile {
+        val hash = configHash(confText)
+        val profiles = loadProfiles()
+        // Duplicate detection (desktop parity): the exact same
+        // config must not mint a second profile. A healthy
+        // existing profile refuses the import; a profile whose
+        // stored config is gone/corrupt is healed in place
+        // (same id, selection kept) instead.
+        var backfilled = false
+        for (existing in profiles) {
+            if (existing.configHash.isEmpty()) {
+                existing.configHash = try {
+                    configHash(readConfText(existing.id))
+                } catch (_: Exception) {
+                    ""
+                }
+                if (existing.configHash.isNotEmpty()) {
+                    backfilled = true
+                }
+            }
+            if (existing.configHash != hash) continue
+            val healthy = try {
+                configHash(readConfText(existing.id)) == hash
+            } catch (_: Exception) {
+                false
+            }
+            if (healthy) {
+                if (backfilled) saveProfiles(profiles)
+                throw DuplicateProfileException(existing.name)
+            }
+            // Heal: rewrite the encrypted config under the
+            // same id; name/selection stay as the user left
+            // them.
+            writeSecretFile(
+                profileFile(existing.id),
+                Crypto.encrypt(keystoreKey(), confText)
+            )
+            existing.endpoint = endpointSummary
+            saveProfiles(profiles)
+            return existing
+        }
+        if (backfilled) saveProfiles(profiles)
         val profile = VpnProfile(
             id = UUID.randomUUID().toString(),
             name = sanitizeName(name, "Profil VPN"),
-            endpoint = endpointSummary
+            endpoint = endpointSummary,
+            configHash = hash
         )
         val blob = Crypto.encrypt(keystoreKey(), confText)
         writeSecretFile(profileFile(profile.id), blob)
-        val profiles = loadProfiles()
         profiles.add(profile)
         saveProfiles(profiles)
         return profile

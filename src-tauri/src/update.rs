@@ -381,7 +381,7 @@ pub fn launch_installer(package: &std::path::Path) -> Result<(), String> {
              mkdir -p \"$DEST\"; NAME=$(basename \"$APP\"); \
              rm -rf \"$DEST/.$NAME.new\"; cp -R \"$APP\" \"$DEST/.$NAME.new\" && \
              rm -rf \"$DEST/$NAME.old\" && \
-             { [ ! -e \"$DEST/$NAME\" ] || mv \"$DEST/$NAME\" \"$DEST/$NAME.old\"; } && \
+             {{ [ ! -e \"$DEST/$NAME\" ] || mv \"$DEST/$NAME\" \"$DEST/$NAME.old\"; }} && \
              mv \"$DEST/.$NAME.new\" \"$DEST/$NAME\" && rm -rf \"$DEST/$NAME.old\"; \
              hdiutil detach \"$M\" >/dev/null; \
              sleep 2; open \"$DEST/$NAME\"",

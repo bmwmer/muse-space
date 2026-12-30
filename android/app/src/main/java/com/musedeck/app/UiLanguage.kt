@@ -569,6 +569,15 @@ private val ERROR_TRANSLATIONS: List<Pair<Regex, String>> = listOf(
         "[Peer] has no $1.",
     Regex("""^\[Peer\] tidak punya Endpoint \(alamat server VPN\)\.$""") to
         "[Peer] has no Endpoint (VPN server address).",
+    Regex("""^Itu config OpenVPN \(\.ovpn\), bukan WireGuard\..*$""") to
+        "That is an OpenVPN config (.ovpn), not WireGuard. Muse Deck only " +
+        "supports WireGuard: generate/download a WireGuard .conf from your " +
+        "provider (Surfshark: Manual setup > WireGuard > generate a key pair " +
+        "first), then import that file.",
+    Regex("""^PrivateKey masih placeholder, bukan kunci asli\..*$""") to
+        "PrivateKey is a placeholder, not a real key. Generate a key pair in " +
+        "your provider's WireGuard setup first (Surfshark: Manual setup > " +
+        "WireGuard), then download and import the .conf again.",
     Regex("""^PrivateKey tidak valid \(harus base64 44 karakter, 32 byte\)\. Pastikan file \.conf utuh dari Config Generator\.$""") to
         "PrivateKey is invalid (must be 44-character base64, 32 bytes). " +
         "Make sure the .conf file from the Config Generator is complete.",

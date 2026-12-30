@@ -170,6 +170,24 @@ object WgConfParser {
         if (text.length > 64 * 1024) {
             throw WgConfException("File config terlalu besar (maks 64 KB).")
         }
+        // OpenVPN (.ovpn) file salah yang paling sering (unduhan manual
+        // Surfshark default OpenVPN): sebut namanya, jangan error kunci.
+        val lower = text.lowercase()
+        val ovpn = lower.lines().map { it.trim() }.any { l ->
+            l == "client" || l.startsWith("dev tun") || l.startsWith("dev tap") ||
+                l.startsWith("remote ") || l.startsWith("auth-user-pass") ||
+                l == "<ca>" || l == "<cert>" || l == "<key>" ||
+                l.startsWith("proto udp") || l.startsWith("proto tcp") ||
+                l.startsWith("cipher ") || l == "nobind" || l == "persist-key"
+        }
+        if (ovpn && !lower.contains("[interface]")) {
+            throw WgConfException(
+                "Itu config OpenVPN (.ovpn), bukan WireGuard. Muse Deck hanya " +
+                    "mendukung WireGuard: buat/unduh .conf WireGuard dari provider " +
+                    "(Surfshark: Manual setup > WireGuard > generate key pair dulu), " +
+                    "lalu impor file itu."
+            )
+        }
 
         val interfaces = mutableListOf<MutableMap<String, String>>()
         val peers = mutableListOf<MutableMap<String, String>>()
@@ -250,6 +268,17 @@ object WgConfParser {
 
         val privateKey = iface["privatekey"]
             ?: throw WgConfException("[Interface] tidak punya PrivateKey.")
+        val pkLower = privateKey.lowercase()
+        if (privateKey.contains('<') || privateKey.contains('>') ||
+            pkLower.contains("your") || pkLower.contains("replace") ||
+            pkLower.contains("placeholder") || pkLower.contains("privatekey")
+        ) {
+            throw WgConfException(
+                "PrivateKey masih placeholder, bukan kunci asli. Generate key pair " +
+                    "dulu di setup WireGuard provider (Surfshark: Manual setup > " +
+                    "WireGuard), lalu unduh dan impor .conf-nya lagi."
+            )
+        }
         if (!isValidKey(privateKey)) {
             throw WgConfException(
                 "PrivateKey tidak valid (harus base64 44 karakter, 32 byte). " +

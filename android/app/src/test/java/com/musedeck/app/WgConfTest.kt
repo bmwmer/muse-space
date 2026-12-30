@@ -28,6 +28,16 @@ class WgConfTest {
     """.trimIndent()
 
     @Test
+    fun `openvpn dan placeholder disebut jelas`() {
+        val ovpn = "client\ndev tun\nproto udp\nremote x 1194\nauth-user-pass\n<ca>\nx\n</ca>"
+        val e = assertThrows(WgConfException::class.java) { WgConfParser.parse(ovpn) }
+        assertTrue(e.message!!.contains("OpenVPN"))
+        val ph = validConf().replace(key(1), "<your-private-key>")
+        val e2 = assertThrows(WgConfException::class.java) { WgConfParser.parse(ph) }
+        assertTrue(e2.message!!.contains("placeholder"))
+    }
+
+    @Test
     fun `parse config valid ala Windscribe`() {
         val conf = WgConfParser.parse(validConf())
         assertEquals("au-syd.windscribe.com", conf.peer.endpoint.host)

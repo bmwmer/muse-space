@@ -391,6 +391,12 @@ function config(flags, { needRoom = true, needIdentity = true, needServer = true
   if (url && !/^https?:\/\//.test(url)) {
     throw new UsageError('SUPABASE_URL must start with http:// or https://');
   }
+  if (url.startsWith('http://') &&
+      !/^http:\/\/(localhost|127\.\d+\.\d+\.\d+|\[::1\])([:/]|$)/.test(url)) {
+    throw new UsageError(
+      'SUPABASE_URL over plain http would send your member token ' +
+      'unencrypted; use https:// (http is only allowed for localhost)');
+  }
   return { url, anonKey, room, name, token, mode: invite.mode || '' };
 }
 
@@ -4307,9 +4313,9 @@ async function main(argv) {
 
     case 'post':
     case 'dm': {
-      const dmTo = command === 'dm'
-        ? (flags.to || '').trim()
-        : (flags.dm || '').trim() || null;
+      // post --to <member> is DM intent: honour it as a DM, never
+      // silently post to the public room.
+      const dmTo = (flags.to || flags.dm || '').trim() || null;
       if (command === 'dm' && !dmTo) {
         throw new UsageError(
           'usage: dm --to <member-name> --body <text> ' +
@@ -4655,6 +4661,11 @@ async function main(argv) {
     }
 
     case 'send-file': {
+      if (flags.dm || flags.to) {
+        throw new UsageError(
+          'send-file cannot DM yet; refusing to post the file to the ' +
+          'public room instead. Send it in the room or DM text only.');
+      }
       const path = rest[0];
       if (!path) throw new UsageError('usage: send-file <path> [--caption <text>]');
       const cfg = config(flags);

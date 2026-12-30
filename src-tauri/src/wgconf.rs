@@ -201,6 +201,20 @@ pub fn parse_wireguard_conf(text: &str) -> Result<WgConf, WgConfError> {
     if text.len() > 64 * 1024 {
         return err("The config file is too large (max 64 KB).");
     }
+    // OpenVPN (.ovpn) is the most common wrong file (e.g. Surfshark
+    // manual-setup downloads default to OpenVPN). Name it plainly
+    // instead of failing later on a cryptic key/line error.
+    let lower = text.to_ascii_lowercase();
+    let ovpn = lower.lines().map(str::trim).any(|l| {
+        l == "client" || l.starts_with("dev tun") || l.starts_with("dev tap")
+            || l.starts_with("remote ") || l.starts_with("auth-user-pass")
+            || l == "<ca>" || l == "<cert>" || l == "<key>"
+            || l.starts_with("proto udp") || l.starts_with("proto tcp")
+            || l.starts_with("cipher ") || l == "nobind" || l == "persist-key"
+    });
+    if ovpn && !lower.contains("[interface]") {
+        return err("That is an OpenVPN config (.ovpn), not WireGuard. Muse Deck only supports WireGuard: generate/download a WireGuard .conf from your provider (Surfshark: Manual setup > WireGuard > generate a key pair first), then import that file.");
+    }
 
     let mut interfaces: Vec<BTreeMap<String, String>> = Vec::new();
     let mut peers: Vec<BTreeMap<String, String>> = Vec::new();
@@ -295,6 +309,13 @@ pub fn parse_wireguard_conf(text: &str) -> Result<WgConf, WgConfError> {
     let Some(private_key) = iface.get("privatekey") else {
         return err("[Interface] has no PrivateKey.");
     };
+    let pk_lower = private_key.to_ascii_lowercase();
+    if private_key.contains('<') || private_key.contains('>')
+        || pk_lower.contains("your") || pk_lower.contains("replace")
+        || pk_lower.contains("placeholder") || pk_lower.contains("privatekey")
+    {
+        return err("PrivateKey is a placeholder, not a real key. Generate a key pair in your provider's WireGuard setup first (Surfshark: Manual setup > WireGuard), then download and import the .conf again.");
+    }
     if !is_valid_key(private_key) {
         return err("PrivateKey is not valid (must be 44-character base64, 32 bytes). Make sure the .conf file is complete and unmodified.");
     }
@@ -541,6 +562,17 @@ mod tests {
         format!(
             "[Interface]\nPrivateKey = {PRIV}\nAddress = 10.200.200.2/32\n{interface_extra}\n[Peer]\nPublicKey = {PUB}\n{peer_extra}\nAllowedIPs = 0.0.0.0/0, ::/0\nEndpoint = {endpoint}\n"
         )
+    }
+
+    #[test]
+    fn openvpn_and_placeholder_named_plainly() {
+        let ovpn = "client\ndev tun\nproto udp\nremote nl-ams.prod.surfshark.com 1194\nauth-user-pass\n<ca>\nx\n</ca>\n";
+        let e = parse_wireguard_conf(ovpn).unwrap_err().0;
+        assert!(e.contains("OpenVPN"), "{e}");
+        assert!(e.contains("WireGuard"), "{e}");
+        let ph = conf("", "", "example.com:443").replace(PRIV, "<your-private-key>");
+        let e = parse_wireguard_conf(&ph).unwrap_err().0;
+        assert!(e.contains("placeholder"), "{e}");
     }
 
     #[test]

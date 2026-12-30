@@ -263,3 +263,24 @@ touched and critical surfaces. Verify note:
   entry time. Physical-device proof NOT done — see the
   recorded waiver in docs/verify.md (Dre ordered the
   release; unproven items named there, not claimed).
+
+## 2026-12-30 sweep (post-v0.5.5, no release)
+- Escaped: Surfshark OpenVPN .ovpn import failed with cryptic
+  PrivateKey error. Why missed: charter tested wrong-file shape
+  generically, not provider OpenVPN/placeholder shapes. Fix:
+  parsers name OpenVPN + placeholder key plainly (EN/ID),
+  regression wgconf-import-error + WgConfTest + Rust unit.
+- CLI post --to silently posted DM intent to public room;
+  send-file --dm ignored. Fix: --to is DM, send-file refuses.
+- CLI token over plain http non-loopback. Fix: https required.
+- Invalid/duplicate profileId shared zero browser profile.
+  Fix: sanitize mints fresh ids.
+- macOS updater deleted old app before copy proven. Fix:
+  stage .new, swap, rollback copy kept until swap succeeds.
+- Room task list capped at oldest 200; lock_room false-success
+  on deleted room. Fix: newest 200, lock raises.
+- Backup caps rejected own >100-account backup. Fix: caps raised.
+- Regression: tests/qa-sweep-2026-12-30.test.mjs.
+- Video quota tracking: NOT built — no proven Usage source
+  (AGENTS.md: no per-account quota numbers without stable
+  source). Needs a real Usage screen showing video quota.

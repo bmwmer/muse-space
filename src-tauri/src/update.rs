@@ -378,9 +378,13 @@ pub fn launch_installer(package: &std::path::Path) -> Result<(), String> {
             "M=$(mktemp -d); hdiutil attach -nobrowse -mountpoint \"$M\" {} >/dev/null && \
              APP=$(ls -d \"$M\"/*.app | head -1) && [ -n \"$APP\" ] && \
              DEST=/Applications; [ -w \"$DEST\" ] || DEST=\"$HOME/Applications\"; \
-             mkdir -p \"$DEST\"; rm -rf \"$DEST/$(basename \"$APP\")\"; \
-             cp -R \"$APP\" \"$DEST/\"; hdiutil detach \"$M\" >/dev/null; \
-             sleep 2; open \"$DEST/$(basename \"$APP\")\"",
+             mkdir -p \"$DEST\"; NAME=$(basename \"$APP\"); \
+             rm -rf \"$DEST/.$NAME.new\"; cp -R \"$APP\" \"$DEST/.$NAME.new\" && \
+             rm -rf \"$DEST/$NAME.old\" && \
+             { [ ! -e \"$DEST/$NAME\" ] || mv \"$DEST/$NAME\" \"$DEST/$NAME.old\"; } && \
+             mv \"$DEST/.$NAME.new\" \"$DEST/$NAME\" && rm -rf \"$DEST/$NAME.old\"; \
+             hdiutil detach \"$M\" >/dev/null; \
+             sleep 2; open \"$DEST/$NAME\"",
             sh_quote(package)
         );
         std::process::Command::new("sh")

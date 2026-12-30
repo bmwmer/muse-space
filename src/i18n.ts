@@ -2174,7 +2174,7 @@ function stripTechnicalTail(text: string): string {
  *  sentence is safe to keep for an English UI; an Indonesian UI
  *  gets the plain actionable equivalent instead of raw English. */
 const WGCONF_ERROR =
-  /^(The config (file is (empty|too large)|must have exactly one)|Section \[.+\] is not recognized|Line \d+ is not a "Key = value"|".+" is rejected for safety|Key ".+" (appears twice|in \[(Interface|Peer)\] is not recognized)|\[(Interface|Peer)\] has no|(PrivateKey|PublicKey|PresharedKey) is not valid|(Address|AllowedIPs) (".+" (is not a valid IP\/CIDR address|has a non-numeric prefix)|is empty)|That file is too large to be a WireGuard \.conf|DNS ".+" is not valid|MTU must be a number|Endpoint (must look like|host ".+" is not valid|port is (not a number|outside))|IPv6 endpoint must look like|The IPv6 address in Endpoint is not valid|PersistentKeepalive must be a number)/;
+  /^(That is an OpenVPN config|PrivateKey is a placeholder|The config (file is (empty|too large)|must have exactly one)|Section \[.+\] is not recognized|Line \d+ is not a "Key = value"|".+" is rejected for safety|Key ".+" (appears twice|in \[(Interface|Peer)\] is not recognized)|\[(Interface|Peer)\] has no|(PrivateKey|PublicKey|PresharedKey) is not valid|(Address|AllowedIPs) (".+" (is not a valid IP\/CIDR address|has a non-numeric prefix)|is empty)|That file is too large to be a WireGuard \.conf|DNS ".+" is not valid|MTU must be a number|Endpoint (must look like|host ".+" is not valid|port is (not a number|outside))|IPv6 endpoint must look like|The IPv6 address in Endpoint is not valid|PersistentKeepalive must be a number)/;
 const WGCONF_DUPLICATE =
   /^This exact config (?:is already imported as|already belongs to) “([^”\n]{1,80})”\./;
 

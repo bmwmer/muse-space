@@ -625,6 +625,25 @@ fn sanitize_loaded_state(state: &mut store::State) {
         }
     }
     state.isolation = state.isolation.clone().sanitized();
+    // Invalid/duplicate account or profile ids must never share a
+    // browser profile (profile_bytes falls back to zeroes): repair
+    // by minting fresh ids, keeping the first occurrence stable.
+    {
+        let mut seen_ids = std::collections::HashSet::new();
+        let mut seen_profiles = std::collections::HashSet::new();
+        for account in &mut state.accounts {
+            if account.id.trim().is_empty() || !seen_ids.insert(account.id.clone()) {
+                account.id = uuid::Uuid::new_v4().to_string();
+                seen_ids.insert(account.id.clone());
+            }
+            if uuid::Uuid::parse_str(&account.profile_id).is_err()
+                || !seen_profiles.insert(account.profile_id.clone())
+            {
+                account.profile_id = uuid::Uuid::new_v4().to_string();
+                seen_profiles.insert(account.profile_id.clone());
+            }
+        }
+    }
     if !state
         .active_account_id
         .as_ref()

@@ -85,10 +85,10 @@ pub fn validate_payload(payload: &mut BackupPayload) -> Result<(), String> {
     use crate::route::RoutePref;
     use std::collections::HashSet;
     let state = &mut payload.state;
-    if state.accounts.len() > 100
-        || state.profiles.len() > 200
-        || state.alt_profiles.len() > 200
-        || payload.vault_entries.len() > 500
+    if state.accounts.len() > 1000
+        || state.profiles.len() > 1000
+        || state.alt_profiles.len() > 1000
+        || payload.vault_entries.len() > 3000
     {
         return Err(
             "That backup contains an implausible number of items. Nothing was changed.".into(),

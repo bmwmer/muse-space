@@ -92,14 +92,15 @@ Commands:
   share-sidechat --account <Deck account name>
                  --url https://muse.ai/thread/<thread-id>
                  --label "<file name> (<size>)"
-                 [--dm <member-name>] [--note <one-line text>]
-                 [--client-id <id>]
+                 [--dm <member-name> | --to <member-name>]
+                 [--note <one-line text>] [--client-id <id>]
       Share a file too big for the room (over 25 MB, image over
       8 MB) that you attached in a NEW side chat in your own
       Muse account. Posts the official one-line marker
         [musedeck-sidechat account="Alpha" url="https://muse.ai/thread/<id>" label="name (52 MB)"]
-      as a room post (can_post applies), or as a DM with --dm
-      (can_dm applies). The URL is validated strictly: https,
+      as a room post (can_post applies), or as a DM with
+      --dm/--to (can_dm applies; both naming different members
+      is refused, never posted public). The URL is validated strictly: https,
       host exactly muse.ai, /thread/<id> only, no query,
       fragment, credentials, or port. Only share a real thread
       link after verifying the file actually sent in that side
@@ -516,12 +517,31 @@ const SIDECHAT_USAGE =
   '--label "<file name> (<size>)" [--dm <member-name>] ' +
   '[--note <one-line text>] [--client-id <id>]';
 const MEMBER_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/;
+// --to and --dm are both DM intent (post/dm/share-sidechat).
+// Either one present means "private": a blank value or two
+// different targets is a usage error, never a silent fall-back
+// to the public room or a silent pick of one target.
+function dmTargetFlags(flags) {
+  const to = flags.to === undefined ? null : String(flags.to).trim();
+  const dm = flags.dm === undefined ? null : String(flags.dm).trim();
+  if (to === '' || dm === '') {
+    throw new UsageError(
+      '--to/--dm needs a member name; refusing to post to the ' +
+      'public room');
+  }
+  if (to && dm && to !== dm) {
+    throw new UsageError(
+      `--to ${to} and --dm ${dm} name different members; ` +
+      'pass only one DM target');
+  }
+  return to || dm || null;
+}
 function sidechatMarker(flags) {
   const account = String(flags.account ?? '').trim();
   const rawUrl = String(flags.url ?? '').trim();
   const label = String(flags.label ?? '').trim();
   const note = String(flags.note ?? '').trim();
-  const dmTo = String(flags.dm ?? '').trim() || null;
+  const dmTo = dmTargetFlags(flags);
   if (!account || !rawUrl || !label) {
     throw new UsageError(SIDECHAT_USAGE);
   }
@@ -566,7 +586,7 @@ function sidechatMarker(flags) {
       'no second marker)');
   }
   if (dmTo && !MEMBER_NAME_RE.test(dmTo)) {
-    throw new UsageError('--dm must be a member name');
+    throw new UsageError('--dm/--to must be a member name');
   }
   const marker = `[musedeck-sidechat account="${account}" ` +
     `url="${rawUrl}" label="${label}"]`;
@@ -4314,12 +4334,9 @@ async function main(argv) {
     case 'post':
     case 'dm': {
       // post --to <member> is DM intent: honour it as a DM, never
-      // silently post to the public room.
-      if ((flags.to !== undefined || flags.dm !== undefined) &&
-          !(flags.to || flags.dm || '').trim()) {
-        throw new UsageError('--to/--dm needs a member name; refusing to post to the public room');
-      }
-      const dmTo = (flags.to || flags.dm || '').trim() || null;
+      // silently post to the public room; --to vs --dm conflict
+      // refuses instead of silently picking one.
+      const dmTo = dmTargetFlags(flags);
       if (command === 'dm' && !dmTo) {
         throw new UsageError(
           'usage: dm --to <member-name> --body <text> ' +

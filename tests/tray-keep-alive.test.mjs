@@ -93,7 +93,7 @@ for (const flag of [
 }
 // Native poke: monitor loop drives it, gates respected.
 assert.match(lib, /fn poke_auto_approve_keep_alive/);
-assert.match(lib, /keep_alive_poke_due\(visible, minimized, locked, traffic_allowed\)/);
+assert.match(lib, /keep_alive_poke_due\(\s*visible,\s*minimized,\s*locked,\s*traffic_allowed,/);
 assert.match(lib, /tick\.is_multiple_of\(3\) \{\s*poke_auto_approve_keep_alive/);
 assert.match(lib, /webview\.eval\(autoapprove::poke_script\(\)\)/);
 assert.match(autoapprove, /pub fn poke_script\(\)/);

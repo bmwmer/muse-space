@@ -8,9 +8,11 @@
 //! Honest limits (also in the README): this is an initialization
 //! script, so it covers the JS-visible signals (Intl, Date,
 //! navigator.language, geolocation, RTCPeerConnection). Voice calls
-//! run ICE-TCP only (see voice_tcp.js): UDP candidates, STUN, and
-//! UDP TURN are stripped so media cannot bypass the route over UDP,
-//! while dictation and calls keep working. It cannot
+//! run ICE-TCP only on desktop (see voice_tcp.js): UDP candidates,
+//! STUN, and UDP TURN are stripped so media cannot bypass the route
+//! over UDP, while dictation and calls keep working. The full-block
+//! opt-out also denies the microphone natively (lib.rs), dictation
+//! included, in every frame. It cannot
 //! change the timezone stored server-side on the Muse account itself,
 //! the Accept-Language header on macOS/Linux (Windows gets
 //! --accept-lang at startup), or hardware/screen fingerprint signals,

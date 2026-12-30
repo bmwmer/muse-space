@@ -94,11 +94,32 @@ class WgConfTest {
 
     @Test
     fun `runtime conf dns harus resolver ip bukan hostname atau loopback`() {
-        // Provider DNS IP is preserved.
+        // Provider in-tunnel private/CGNAT/ULA DNS rides the
+        // tunnel and is kept, as is a public resolver.
         val kept = WgConfParser.buildRuntimeConf(
             WgConfParser.parse(validConf()), "com.musedeck.app"
         )
         assertTrue(kept.contains("DNS = 10.64.0.1"))
+        for (dns in listOf(
+            "10.2.0.1", // Proton
+            "10.255.255.1", // Windscribe
+            "172.16.0.1",
+            "192.168.1.1",
+            "100.64.0.1", // CGNAT
+            "fd00::1", // ULA
+            "162.252.172.57"
+        )) {
+            val runtime = WgConfParser.buildRuntimeConf(
+                WgConfParser.parse(
+                    validConf().replace("DNS = 10.64.0.1", "DNS = $dns")
+                ),
+                "com.musedeck.app"
+            )
+            assertTrue(
+                "DNS $dns harus dipertahankan",
+                runtime.contains("DNS = $dns\n")
+            )
+        }
 
         // No DNS line, hostname-only (a search domain to the
         // WireGuard parser, not a resolver), and loopback-only
@@ -108,7 +129,17 @@ class WgConfTest {
             "",
             "DNS = dns.example.com\n",
             "DNS = 127.0.0.1\n",
-            "DNS = 0.0.0.0, ::1\n"
+            "DNS = 0.0.0.0, ::1\n",
+            "DNS = ::\n",
+            "DNS = 169.254.1.1\n",
+            "DNS = 224.0.0.1\n",
+            "DNS = 255.255.255.255\n",
+            "DNS = 192.0.2.1\n",
+            "DNS = 198.51.100.1\n",
+            "DNS = 203.0.113.1\n",
+            "DNS = fe80::1\n",
+            "DNS = ff02::1\n",
+            "DNS = 2001:db8::1\n"
         )) {
             val text = validConf().replace("DNS = 10.64.0.1\n", dnsLine)
             val runtime = WgConfParser.buildRuntimeConf(
@@ -121,11 +152,12 @@ class WgConfTest {
         }
 
         // Hostname beside a real resolver: hostname dropped,
-        // resolver kept.
+        // in-tunnel private resolver kept.
         val mixed = WgConfParser.buildRuntimeConf(
             WgConfParser.parse(
                 validConf().replace(
-                    "DNS = 10.64.0.1", "DNS = example.com, 10.64.0.1"
+                    "DNS = 10.64.0.1",
+                    "DNS = example.com, 10.64.0.1"
                 )
             ),
             "com.musedeck.app"
@@ -133,7 +165,26 @@ class WgConfTest {
         assertTrue(mixed.contains("DNS = 10.64.0.1"))
         assertFalse(mixed.contains("example.com"))
 
-        // IPv6-only interface gets an IPv6 fallback resolver.
+        // Family mismatch: v6 resolver on a v4-only interface
+        // is dropped for the v4 fallback.
+        val mismatched = WgConfParser.buildRuntimeConf(
+            WgConfParser.parse(
+                validConf()
+                    .replace(
+                        "Address = 10.64.0.2/32, fd00::2/128",
+                        "Address = 10.64.0.2/32"
+                    )
+                    .replace(
+                        "DNS = 10.64.0.1",
+                        "DNS = 2606:4700:4700::1111"
+                    )
+            ),
+            "com.musedeck.app"
+        )
+        assertTrue(mismatched.contains("DNS = 1.1.1.1"))
+
+        // IPv6-only interface: the v4 provider resolver is
+        // family-mismatched, so it gets an IPv6 fallback.
         val v6Only = WgConfParser.buildRuntimeConf(
             WgConfParser.parse(
                 validConf()
@@ -141,7 +192,6 @@ class WgConfTest {
                         "Address = 10.64.0.2/32, fd00::2/128",
                         "Address = fd00::2/128"
                     )
-                    .replace("DNS = 10.64.0.1\n", "")
             ),
             "com.musedeck.app"
         )

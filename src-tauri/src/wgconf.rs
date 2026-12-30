@@ -384,6 +384,36 @@ pub fn summarize(parsed: &WgConf) -> ConfSummary {
     }
 }
 
+/// A resolver the runtime may use. Provider in-tunnel private
+/// DNS (e.g. Proton 10.2.0.1, Mullvad 10.64.0.1, Windscribe
+/// 10.255.255.1), CGNAT and ULA resolvers are kept: their
+/// queries ride the tunnel and that is the intended resolver.
+/// Only addresses that can never be a tunnel-side resolver are
+/// dropped: loopback, unspecified, link-local, multicast,
+/// broadcast and documentation ranges.
+fn usable_resolver(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            !v4.is_loopback()
+                && !v4.is_unspecified()
+                && !v4.is_link_local()
+                && !v4.is_multicast()
+                && !v4.is_broadcast()
+                && !v4.is_documentation()
+        }
+        IpAddr::V6(v6) => {
+            !v6.is_loopback()
+                && !v6.is_unspecified()
+                && !v6.is_unicast_link_local()
+                && !v6.is_multicast()
+                && v6
+                    .to_ipv4_mapped()
+                    .is_none_or(|v4| usable_resolver(IpAddr::V4(v4)))
+                && !(v6.segments()[0] == 0x2001 && v6.segments()[1] == 0x0db8)
+        }
+    }
+}
+
 /// Generate a wireproxy config: userspace WireGuard exposed as a SOCKS5
 /// proxy bound to localhost only. `CheckAlive` feeds wireproxy's `/readyz`
 /// health endpoint.
@@ -398,18 +428,32 @@ pub fn build_wireproxy_conf(parsed: &WgConf, socks_port: u16) -> Result<String, 
     // DNS must never fall back to the system resolver: wireproxy
     // without DNS uses the OS resolver, so lookups would leave
     // over the real connection while the IP probe still proves
-    // "connected". Keep IP-literal resolvers only (hostname /
-    // search-domain entries are not resolvers), drop loopback,
-    // and inject a public resolver when nothing usable remains
-    // (queries ride the tunnel). Mirrors Android runtimeDnsServers.
+    // "connected". Keep IP-literal resolvers whose family the
+    // interface can source, including provider in-tunnel
+    // private/CGNAT/ULA DNS (10.2.0.1, 10.64.0.1,
+    // 10.255.255.1): those ride the tunnel and are intended.
+    // Hostname/search-domain entries are not resolvers, and
+    // only loopback, unspecified, link-local, multicast,
+    // broadcast, documentation and family-mismatched entries
+    // are dropped — a resolver the interface cannot source
+    // leaves the tunnel DNS-less. When nothing usable
+    // remains, inject a public resolver (queries ride the
+    // tunnel). Mirrors Android runtimeDnsServers.
+    let has_ipv4_addr = parsed.interface.address.iter().any(|a| !a.contains(':'));
+    let has_ipv6_addr = parsed.interface.address.iter().any(|a| a.contains(':'));
     let usable_dns: Vec<&str> = parsed
         .interface
         .dns
         .iter()
         .map(|d| d.as_str())
         .filter(|d| {
-            d.parse::<IpAddr>()
-                .is_ok_and(|ip| !ip.is_loopback() && !ip.is_unspecified())
+            d.parse::<IpAddr>().is_ok_and(|ip| {
+                usable_resolver(ip)
+                    && match ip {
+                        IpAddr::V4(_) => has_ipv4_addr,
+                        IpAddr::V6(_) => has_ipv6_addr,
+                    }
+            })
         })
         .collect();
     if usable_dns.is_empty() {
@@ -573,8 +617,81 @@ mod tests {
             assert!(summarize(&parsed).full_tunnel);
             let out = build_wireproxy_conf(&parsed, 25344).unwrap();
             assert!(out.contains("PersistentKeepalive = 25"));
+            // In-tunnel private provider resolver is kept:
+            // its queries ride the tunnel, as intended.
             assert!(out.contains("DNS = 10.2.0.1"));
         }
+    }
+
+    #[test]
+    fn dns_keeps_in_tunnel_private_and_drops_unusable_resolvers() {
+        // Provider in-tunnel private/CGNAT DNS rides the tunnel
+        // and is kept, as is a public resolver.
+        for dns in [
+            "10.2.0.1",     // Proton
+            "10.64.0.1",    // Mullvad
+            "10.255.255.1", // Windscribe
+            "172.16.0.1",
+            "192.168.1.1",
+            "100.64.0.1", // CGNAT
+            "162.252.172.57",
+        ] {
+            let parsed =
+                parse_wireguard_conf(&conf(&format!("DNS = {dns}"), "", "example.com:443"))
+                    .unwrap();
+            let out = build_wireproxy_conf(&parsed, 25344).unwrap();
+            assert!(out.contains(&format!("DNS = {dns}\n")), "{dns}: {out}");
+        }
+        // Only loopback, unspecified, link-local, multicast,
+        // broadcast, documentation and family-mismatched
+        // entries fall back to the injected public resolver.
+        for dns in [
+            "127.0.0.1",
+            "0.0.0.0",
+            "169.254.1.1",
+            "224.0.0.1",
+            "255.255.255.255",
+            "192.0.2.1",
+            "198.51.100.1",
+            "203.0.113.1",
+            // Family mismatch: v6 resolver, v4-only interface.
+            "2606:4700:4700::1111",
+            "fd00::1",
+        ] {
+            let parsed =
+                parse_wireguard_conf(&conf(&format!("DNS = {dns}"), "", "example.com:443"))
+                    .unwrap();
+            let out = build_wireproxy_conf(&parsed, 25344).unwrap();
+            assert!(out.contains("DNS = 1.1.1.1\n"), "{dns}: {out}");
+        }
+        // IPv6 categories need an interface that can source v6,
+        // otherwise the family check masks them. ULA is kept;
+        // loopback, unspecified, link-local, multicast and
+        // documentation fall back.
+        let dual = |dns: &str| {
+            format!(
+                "[Interface]\nPrivateKey = {PRIV}\nAddress = 10.64.0.2/32, fd00::2/128\nDNS = {dns}\n[Peer]\nPublicKey = {PUB}\nAllowedIPs = 0.0.0.0/0, ::/0\nEndpoint = example.com:443\n"
+            )
+        };
+        for dns in ["fd00::1", "fc00:bbbb:bbbb:bb01::1", "2606:4700:4700::1111"] {
+            let parsed = parse_wireguard_conf(&dual(dns)).unwrap();
+            let out = build_wireproxy_conf(&parsed, 25344).unwrap();
+            assert!(out.contains(&format!("DNS = {dns}\n")), "{dns}: {out}");
+        }
+        for dns in ["::1", "::", "fe80::1", "ff02::1", "2001:db8::1"] {
+            let parsed = parse_wireguard_conf(&dual(dns)).unwrap();
+            let out = build_wireproxy_conf(&parsed, 25344).unwrap();
+            assert!(out.contains("DNS = 1.1.1.1\n"), "{dns}: {out}");
+        }
+        // Family mismatch the other way: v4 resolver on a
+        // v6-only interface gets the v6 fallback.
+        let v6_only = dual("10.2.0.1").replace(
+            "Address = 10.64.0.2/32, fd00::2/128",
+            "Address = fd00::2/128",
+        );
+        let parsed = parse_wireguard_conf(&v6_only).unwrap();
+        let out = build_wireproxy_conf(&parsed, 25344).unwrap();
+        assert!(out.contains("DNS = 2606:4700:4700::1111\n"), "{out}");
     }
 
     #[test]

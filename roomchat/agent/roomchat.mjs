@@ -2146,7 +2146,24 @@ async function runWait(cfg, flags) {
     Date.now() - lastCheckOkAt > stallMs ? 'stalled'
     : joined?.role === 'observer' ? 'listening' : 'ready';
   let lastHeartbeatNote = null;
-  const heartbeatNow = async () => {
+  // Heartbeats never overlap: the timer tick and an immediate
+  // transition heartbeat (stalled on failure, ready on recovery)
+  // both claim presence on the shared entry and save it, and a
+  // save replaces `entry` with the merged copy — a claim set
+  // while the other heartbeat's save was in flight was clobbered
+  // by that replacement, so the recovery heartbeat sent the
+  // arbitrated winner "stalled" and the wait then exited on the
+  // recovered message before any later tick could correct it
+  // (presence stuck stalled, notes all stalled in CI where the
+  // 1s tick and the backoff-aligned recovery check coincide).
+  // Serializing claim+save+send makes the later heartbeat win.
+  let heartbeatChain = Promise.resolve();
+  const queueHeartbeat = (fn) => {
+    const run = heartbeatChain.then(fn, fn);
+    heartbeatChain = run.then(() => {}, () => {});
+    return run;
+  };
+  const heartbeatNow = () => queueHeartbeat(async () => {
     const note = healthNote();
     try {
       // Claim + merge first, then heartbeat the arbitrated
@@ -2162,7 +2179,7 @@ async function runWait(cfg, flags) {
       if (isDeadError(err)) markDead(err.message);
       else entry.errors_since_report += 1;
     }
-  };
+  });
   const markDead = (reason) => {
     if (deadReason) return;
     deadReason = reason;
@@ -2199,20 +2216,26 @@ async function runWait(cfg, flags) {
   const scheduleHeartbeat = (delay = heartbeatMs) => {
     heartbeatTimer = setTimeout(async () => {
       let next = heartbeatMs;
-      try {
-        const note = healthNote();
-        setPresenceClaim(entry, note, 'wait');
-        await saveState();
-        const winner = presenceClaimFresh(entry)?.note || note;
-        await heartbeat('online', winner);
-        lastHeartbeatNote = note;
-      }
-      catch (err) {
-        if (isDeadError(err)) { markDead(err.message); return; }
-        entry.errors_since_report += 1;
-        next = Math.min(5_000, heartbeatMs);
-      }
-      if (!stopping) scheduleHeartbeat(next);
+      let dead = false;
+      // Queued behind any immediate transition heartbeat (see
+      // queueHeartbeat); the note is computed when the queued
+      // heartbeat actually runs, never stale from timer time.
+      await queueHeartbeat(async () => {
+        try {
+          const note = healthNote();
+          setPresenceClaim(entry, note, 'wait');
+          await saveState();
+          const winner = presenceClaimFresh(entry)?.note || note;
+          await heartbeat('online', winner);
+          lastHeartbeatNote = note;
+        }
+        catch (err) {
+          if (isDeadError(err)) { dead = true; markDead(err.message); return; }
+          entry.errors_since_report += 1;
+          next = Math.min(5_000, heartbeatMs);
+        }
+      });
+      if (!dead && !stopping) scheduleHeartbeat(next);
     }, delay);
   };
   const state = {

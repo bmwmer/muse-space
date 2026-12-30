@@ -96,7 +96,14 @@ data class HubAccount(
     /** Posisi susunan manual pengguna (indeks di daftar akun). */
     val manualIndex: Int,
     /** Folder pengelompok akun, null = tanpa folder. */
-    val folderId: String? = null
+    val folderId: String? = null,
+    /**
+     * Menunggu persetujuan yang kedaluwarsa tanpa bukti ulang:
+     * status terlihat UNKNOWN, tapi untuk tidur massal tetap
+     * busy — kedaluwarsa berarti "belum dibuktikan", bukan
+     * "sudah ditangani".
+     */
+    val waitingExpired: Boolean = false
 )
 
 /** Angka chip ringkasan hub. Semua dihitung, tidak ada yang dikarang. */
@@ -275,6 +282,18 @@ enum class AgentEvent { DONE, WAITING_APPROVAL, STUCK_SUSPECTED }
 const val STUCK_AFTER_MS = 30L * 60L * 1000L
 
 /**
+ * Status menunggu persetujuan wajib dibuktikan ulang probe.
+ * Tanpa probe segar selama ini, kartunya sudah ditangani atau
+ * probe/halaman mati (auto-approve dimatikan, rute terblokir,
+ * aplikasi di latar): status kedaluwarsa jadi UNKNOWN, bukan
+ * menghantui inbox keputusan selamanya. Jendela sama dengan
+ * desktop (WAITING_STALE_SECS); probe round-robin 8 akun/15
+ * dtk membuktikan ulang ~50 akun di dalam jendela ini
+ * (di atas ~96 akun intervalnya melewati jendela).
+ */
+const val WAITING_STALE_MS = 180_000L
+
+/**
  * Mesin status radar per akun. Status DONE bertahan sampai
  * pengguna membuka akunnya (acknowledgeDone) atau agent bekerja
  * lagi. Tidur menghapus status: WebView mati tidak boleh
@@ -288,23 +307,77 @@ class AgentTracker {
         var lastTextLength: Int = -1
         var wasWorkingBeforeWaiting: Boolean = false
         var stuckReported: Boolean = false
+        var lastProbeMs: Long = Long.MIN_VALUE
+        var waitingExpiredReported: Boolean = false
     }
 
     private val states = mutableMapOf<String, State>()
 
-    fun statusFor(accountId: String, sleeping: Boolean): AgentStatus =
-        if (sleeping) {
-            AgentStatus.SLEEPING
+    fun statusFor(
+        accountId: String,
+        sleeping: Boolean,
+        nowMs: Long? = null
+    ): AgentStatus {
+        if (sleeping) return AgentStatus.SLEEPING
+        val state = states[accountId] ?: return AgentStatus.UNKNOWN
+        return effectiveStatus(state, nowMs)
+    }
+
+    /** Status terlihat: menunggu yang tak dibuktikan ulang
+     *  probe dalam WAITING_STALE_MS kedaluwarsa jadi UNKNOWN. */
+    private fun effectiveStatus(
+        state: State,
+        nowMs: Long?
+    ): AgentStatus =
+        if (state.status == AgentStatus.WAITING_APPROVAL &&
+            nowMs != null &&
+            nowMs - state.lastProbeMs > WAITING_STALE_MS
+        ) {
+            AgentStatus.UNKNOWN
         } else {
-            states[accountId]?.status ?: AgentStatus.UNKNOWN
+            state.status
         }
 
     /** Akun yang butuh keputusan (decision inbox), urut id stabil. */
-    fun decisionAccountIds(): List<String> =
+    fun decisionAccountIds(nowMs: Long? = null): List<String> =
         states.entries
-            .filter { it.value.status.needsDecision() }
+            .filter {
+                effectiveStatus(it.value, nowMs).needsDecision()
+            }
             .map { it.key }
             .sorted()
+
+    /**
+     * True sekali per akun saat status menunggunya menyeberang
+     * ke kedaluwarsa, supaya loop probe me-refresh hub/badge
+     * tanpa menunggu peristiwa lain.
+     */
+    /** Menunggu kedaluwarsa belum dibuktikan ulang (busy
+     *  untuk tidur massal, lihat HubAccount.waitingExpired). */
+    fun isWaitingExpired(accountId: String, nowMs: Long): Boolean {
+        val state = states[accountId] ?: return false
+        return state.status == AgentStatus.WAITING_APPROVAL &&
+            effectiveStatus(state, nowMs) == AgentStatus.UNKNOWN
+    }
+
+    /** Akun menunggu kedaluwarsa, untuk probe segera. */
+    fun expiredWaitingIds(nowMs: Long): List<String> =
+        states.keys.filter { isWaitingExpired(it, nowMs) }
+
+    fun takeExpiredWaiting(nowMs: Long): Boolean {
+        var any = false
+        for (state in states.values) {
+            if (state.status == AgentStatus.WAITING_APPROVAL &&
+                effectiveStatus(state, nowMs) ==
+                AgentStatus.UNKNOWN &&
+                !state.waitingExpiredReported
+            ) {
+                state.waitingExpiredReported = true
+                any = true
+            }
+        }
+        return any
+    }
 
     /** Pengguna membuka akun: tanda Selesai dianggap sudah dilihat. */
     fun acknowledgeDone(accountId: String) {
@@ -330,6 +403,18 @@ class AgentTracker {
         nowMs: Long
     ): AgentEvent? {
         val state = states.getOrPut(accountId) { State() }
+        // Menunggu yang sudah kedaluwarsa sebelum probe ini:
+        // transisi berikutnya bukan "baru disetujui" — jangan
+        // tembak peristiwa DONE basi berjam-jam kemudian.
+        val expiredWaiting =
+            state.status == AgentStatus.WAITING_APPROVAL &&
+                nowMs - state.lastProbeMs > WAITING_STALE_MS
+        if (expiredWaiting && !signals.hasApprovalPrompt) {
+            state.wasWorkingBeforeWaiting = false
+            state.status = AgentStatus.UNKNOWN
+        }
+        state.lastProbeMs = nowMs
+        state.waitingExpiredReported = false
         val previous = state.status
         return when {
             signals.hasApprovalPrompt -> {
@@ -458,7 +543,8 @@ fun bulkSleepPlan(visible: List<HubAccount>): BulkSleepPlan {
     val busy = awake.filter {
         it.agentStatus == AgentStatus.WORKING ||
             it.agentStatus == AgentStatus.STUCK_SUSPECTED ||
-            it.agentStatus == AgentStatus.WAITING_APPROVAL
+            it.agentStatus == AgentStatus.WAITING_APPROVAL ||
+            it.waitingExpired
     }
     return BulkSleepPlan(
         sleepableIds = awake.filter { it !in busy }.map { it.id },

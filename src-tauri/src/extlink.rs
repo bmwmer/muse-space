@@ -10,7 +10,12 @@
 //! same-origin path (the page has no IPC), exactly like the
 //! account-switch shortcut signal. The shell validates the target and
 //! hands it to the OS browser. Internal muse.ai / auth links are
-//! untouched, and only http/https ever leaves the app.
+//! untouched, and only http/https ever leaves the app. Connector /
+//! MCP OAuth authorize URLs (provider host, `redirect_uri` back to
+//! muse.ai) also stay in-app — popup or main frame — so the
+//! callback lands in the account session on the VPN route instead
+//! of the system browser (issue #5; Android twin in
+//! ExternalLinks.kt).
 
 use tauri::Url;
 
@@ -92,8 +97,94 @@ pub fn navigation_outcome(url: &Url, test_home_active: bool) -> NavigationOutcom
     }
     match url.host_str() {
         Some(host) if is_in_app_host(host) => NavigationOutcome::AllowInApp,
+        // Connector/MCP authorize: the callback must complete in
+        // the account session, so the provider page loads in-app
+        // (main frame or auth popup) instead of being denied here
+        // or thrown to the system browser by the signal/new-window
+        // paths (issue #5).
+        _ if is_oauth_authorize_url(url) => NavigationOutcome::AllowInApp,
         _ => NavigationOutcome::Deny,
     }
+}
+
+/// An OAuth authorize URL for a connector/MCP provider: https to
+/// an outside host whose `redirect_uri` returns to muse.ai (or a
+/// subdomain) with authorize parameters (`client_id` /
+/// `response_type` / `code_challenge`), or a well-known authorize
+/// path with such a `redirect_uri`. Every `redirect_uri` present
+/// must return to muse.ai — one pointing elsewhere refuses the
+/// whole URL. Twin of `ExternalLinks.isOAuthAuthorizeUrl` and the
+/// init-script `isOAuthAuthorize` below; keep all three in sync.
+pub fn is_oauth_authorize_url(url: &Url) -> bool {
+    if url.scheme() != "https" || !url.username().is_empty() || url.password().is_some() {
+        return false;
+    }
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    if is_private_or_loopback_host(host) {
+        return false;
+    }
+    let mut redirects = 0usize;
+    let mut has_authorize_param = false;
+    for (name, value) in url.query_pairs() {
+        match name.as_ref() {
+            "redirect_uri" => {
+                redirects += 1;
+                let Ok(target) = Url::parse(&value) else {
+                    return false;
+                };
+                if target.scheme() != "https"
+                    || !target.username().is_empty()
+                    || target.password().is_some()
+                {
+                    return false;
+                }
+                let Some(target_host) = target.host_str() else {
+                    return false;
+                };
+                let target_host = target_host.to_ascii_lowercase();
+                let target_host = target_host.strip_suffix('.').unwrap_or(&target_host);
+                if target_host != "muse.ai" && !target_host.ends_with(".muse.ai") {
+                    return false;
+                }
+            }
+            "client_id" | "response_type" | "code_challenge" if !value.is_empty() => {
+                has_authorize_param = true;
+            }
+            _ => {}
+        }
+    }
+    if redirects == 0 {
+        return false;
+    }
+    has_authorize_param || is_authorize_path(url.path())
+}
+
+/// Well-known authorize paths: `/oauth/authorize`, `/oauth2/auth`,
+/// `/oauth2/v2/auth`, `/authorize`, `/auth/authorize` (as path
+/// segments, anywhere in the path).
+fn is_authorize_path(path: &str) -> bool {
+    let segments: Vec<String> = path
+        .split('/')
+        .filter(|segment| !segment.is_empty())
+        .map(|segment| segment.to_ascii_lowercase())
+        .collect();
+    let is_version = |segment: &str| {
+        segment.len() > 1
+            && segment.starts_with('v')
+            && segment[1..].chars().all(|c| c.is_ascii_digit())
+    };
+    segments.iter().enumerate().any(|(i, segment)| {
+        let next = segments.get(i + 1).map(String::as_str);
+        let after_next = segments.get(i + 2).map(String::as_str);
+        segment == "authorize"
+            || (segment == "auth" && next == Some("authorize"))
+            || (matches!(segment.as_str(), "oauth" | "oauth2")
+                && (matches!(next, Some("authorize") | Some("auth"))
+                    || (next.is_some_and(is_version)
+                        && matches!(after_next, Some("authorize") | Some("auth")))))
+    })
 }
 
 /// A URL may be handed to the system browser only when it is plain
@@ -106,6 +197,11 @@ pub fn external_target(url: &Url) -> Option<String> {
     }
     let host = url.host_str()?;
     if is_in_app_host(host) || is_private_or_loopback_host(host) {
+        return None;
+    }
+    // Connector/MCP authorize stays in-app (issue #5): even a
+    // forged external-link signal must not throw it out.
+    if is_oauth_authorize_url(url) {
         return None;
     }
     Some(url.to_string())
@@ -121,7 +217,11 @@ fn is_private_or_loopback_host(host: &str) -> bool {
         .and_then(|h| h.strip_suffix(']'))
         .unwrap_or(&host)
         .to_string();
-    if host == "localhost" || host.ends_with(".localhost") || host.ends_with(".local") {
+    if host == "localhost"
+        || host.ends_with(".localhost")
+        || host.ends_with(".local")
+        || host.ends_with(".internal")
+    {
         return true;
     }
     match host.parse::<std::net::IpAddr>() {
@@ -196,14 +296,63 @@ pub fn init_script() -> &'static str {
   var IN_APP = ['muse.ai','accounts.google.com','facebook.com',
     'appleid.apple.com','login.microsoftonline.com','meta.com',
     'instagram.com','metaaiusercontent.com'];
+  function isInAppHost(host) {
+    host = String(host || '').toLowerCase().replace(/\.+$/, '');
+    for (var i = 0; i < IN_APP.length; i++) {
+      if (host === IN_APP[i] || host.endsWith('.' + IN_APP[i])) return true;
+    }
+    return false;
+  }
+  function isOAuthAuthorize(u) {
+    // Connector/MCP login: a provider authorize URL whose
+    // redirect_uri returns to muse.ai must stay in-app, or the
+    // callback lands in the system browser without the account
+    // session / VPN route (issue #5). Twin of
+    // ExternalLinks.isOAuthAuthorizeUrl / extlink.rs
+    // is_oauth_authorize_url — keep all three in sync.
+    if (u.protocol !== 'https:' || u.username || u.password) return false;
+    var host = u.hostname.toLowerCase().replace(/\.+$/, '');
+    if (!host || host === 'localhost' || host.endsWith('.localhost') ||
+        host.endsWith('.local') || host.endsWith('.internal')) return false;
+    var ip = host.match(/^(\d+)\.(\d+)\.(\d+)\.(\d+)$/);
+    if (ip) {
+      var a = +ip[1], b = +ip[2];
+      if (a === 10 || a === 127 || a === 0 ||
+          (a === 172 && b >= 16 && b <= 31) ||
+          (a === 192 && b === 168) || (a === 169 && b === 254) ||
+          (a === 100 && b >= 64 && b <= 127)) return false;
+    }
+    if (host.indexOf(':') >= 0 && (host === '::1' ||
+        host.indexOf('fe80:') === 0 || host.indexOf('fc') === 0 ||
+        host.indexOf('fd') === 0)) return false;
+    var redirects = u.searchParams.getAll('redirect_uri');
+    if (!redirects.length) return false;
+    for (var i = 0; i < redirects.length; i++) {
+      try {
+        var r = new URL(redirects[i]);
+        var rh = r.hostname.toLowerCase().replace(/\.+$/, '');
+        if (r.protocol !== 'https:' || r.username || r.password ||
+            (rh !== 'muse.ai' && !rh.endsWith('.muse.ai'))) return false;
+      } catch (e) { return false; }
+    }
+    if (u.searchParams.get('client_id') ||
+        u.searchParams.get('response_type') ||
+        u.searchParams.get('code_challenge')) return true;
+    return /(^|\/)(oauth2?\/(v[0-9]+\/)?(authorize|auth)|authorize|auth\/authorize)(\/|$)/.test(u.pathname.toLowerCase());
+  }
+  // Only in-app pages signal external links. On a provider page
+  // (connector/MCP authorize popup) intercepting clicks would
+  // dead-end or throw the flow to the system browser; native
+  // navigation handling owns those pages.
+  if (!isInAppHost(location.hostname) &&
+      location.hostname !== '127.0.0.1' &&
+      location.hostname !== 'localhost') return;
   function isExternal(raw) {
     try {
       var u = new URL(raw, location.href);
       if (u.protocol !== 'http:' && u.protocol !== 'https:') return null;
-      var host = u.hostname.toLowerCase().replace(/\.$/, '');
-      for (var i = 0; i < IN_APP.length; i++) {
-        if (host === IN_APP[i] || host.endsWith('.' + IN_APP[i])) return null;
-      }
+      if (isInAppHost(u.hostname)) return null;
+      if (isOAuthAuthorize(u)) return null;
       return u.href;
     } catch (e) { return null; }
   }
@@ -399,5 +548,74 @@ mod tests {
         let signal = url("https://muse.ai/__muse-deck-external/https%3A%2F%2Fmuse.ai%2Fchat");
         assert!(is_signal(&signal));
         assert_eq!(parse_signal(&signal), None);
+    }
+
+    #[test]
+    fn oauth_authorize_stays_in_app() {
+        // Issue #5: connector/MCP login was thrown to the system
+        // browser, losing the account session / VPN route. A
+        // provider authorize URL returning to muse.ai loads
+        // in-app (popup or main frame) and never leaves via the
+        // external signal either.
+        let authorize = "https://provider.example/oauth/authorize?client_id=abc&response_type=code&redirect_uri=https%3A%2F%2Fmuse.ai%2Fapi%2Fcallback";
+        assert!(is_oauth_authorize_url(&url(authorize)));
+        assert_eq!(
+            navigation_outcome(&url(authorize), false),
+            NavigationOutcome::AllowInApp
+        );
+        assert_eq!(external_target(&url(authorize)), None);
+        // Subdomain callback + code_challenge alone is enough.
+        assert!(is_oauth_authorize_url(&url(
+            "https://auth.provider.example/authorize?code_challenge=xyz&redirect_uri=https%3A%2F%2Fwww.muse.ai%2Fcb"
+        )));
+        // Well-known authorize path + muse.ai redirect_uri, no
+        // other authorize parameter.
+        for raw in [
+            "https://provider.example/oauth/authorize?redirect_uri=https%3A%2F%2Fmuse.ai%2Fcb",
+            "https://provider.example/oauth2/v2/auth?redirect_uri=https%3A%2F%2Fmuse.ai%2Fcb",
+            "https://provider.example/authorize?redirect_uri=https%3A%2F%2Fmuse.ai%2Fcb",
+            // A domain starting with fc is not a private IPv6.
+            "https://fc.provider.example/oauth/authorize?client_id=abc&redirect_uri=https%3A%2F%2Fmuse.ai%2Fcb",
+        ] {
+            assert!(is_oauth_authorize_url(&url(raw)), "{raw}");
+        }
+        // The init script must not signal authorize URLs, and
+        // must not intercept clicks on the provider page itself.
+        let script = init_script();
+        assert!(script.contains("isOAuthAuthorize"));
+        assert!(script.contains("if (isOAuthAuthorize(u)) return null;"));
+        assert!(script.contains("!isInAppHost(location.hostname)"));
+    }
+
+    #[test]
+    fn non_oauth_external_still_denied_or_opened() {
+        for raw in [
+            "https://provider.example/login?next=/home",
+            // redirect_uri elsewhere / look-alike / plain http.
+            "https://provider.example/oauth/authorize?client_id=abc&redirect_uri=https%3A%2F%2Fevil.example%2Fcb",
+            "https://provider.example/oauth/authorize?client_id=abc&redirect_uri=https%3A%2F%2Fmuse.ai.evil.example%2Fcb",
+            "https://provider.example/oauth/authorize?client_id=abc&redirect_uri=http%3A%2F%2Fmuse.ai%2Fcb",
+            // Two redirect_uris, one elsewhere: refuse both.
+            "https://provider.example/oauth/authorize?client_id=abc&redirect_uri=https%3A%2F%2Fmuse.ai%2Fcb&redirect_uri=https%3A%2F%2Fevil.example%2Fcb",
+            // Empty client_id + non-authorize path.
+            "https://provider.example/start?client_id=&redirect_uri=https%3A%2F%2Fmuse.ai%2Fcb",
+            // Plain http / userinfo / private host.
+            "http://provider.example/oauth/authorize?client_id=abc&redirect_uri=https%3A%2F%2Fmuse.ai%2Fcb",
+            "https://user@provider.example/oauth/authorize?client_id=abc&redirect_uri=https%3A%2F%2Fmuse.ai%2Fcb",
+            "https://192.168.1.1/oauth/authorize?client_id=abc&redirect_uri=https%3A%2F%2Fmuse.ai%2Fcb",
+            "https://localhost/oauth/authorize?client_id=abc&redirect_uri=https%3A%2F%2Fmuse.ai%2Fcb",
+        ] {
+            assert!(!is_oauth_authorize_url(&url(raw)), "{raw}");
+            assert_eq!(
+                navigation_outcome(&url(raw), false),
+                NavigationOutcome::Deny,
+                "{raw}"
+            );
+        }
+        // A plain external link still opens via the signal.
+        assert_eq!(
+            external_target(&url("https://github.com/moccalatte/muse-deck")),
+            Some("https://github.com/moccalatte/muse-deck".to_string())
+        );
     }
 }

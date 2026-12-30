@@ -300,7 +300,10 @@ data class ApprovalCard(
     val site: String,
     val summary: String,
     /** 3 = Always allow (standing grant); mode ALL tetap mengkliknya, mode lama tidak. */
-    val rank: Int = 3
+    val rank: Int = 3,
+    /** Generasi halaman saat laporan: naik saat opt-out/Stop,
+     *  klik antrean generasi lama menolak saat mendarat. */
+    val generation: Long = 0
 ) {
     /**
      * Bersihkan laporan halaman: ringkasan terbatas tanpa kontrol;
@@ -580,8 +583,18 @@ data class PendingApprovalCard(
     val destructive: Boolean = false,
     /** Rank tombol Allow laporan asli; evaluasi ulang memakainya. */
     val rank: Int = 3,
-    val firstSeenMs: Long
+    val firstSeenMs: Long,
+    val generation: Long = 0
 )
+
+/** Bagian konten fingerprint (sebelum instance id): keadaan
+ *  clicked native memakai kunci ini supaya kartu identik yang
+ *  dibuat ulang berbagi entri clicked sampai kedaluwarsa. */
+fun autoApproveContentKey(fingerprint: String): String =
+    fingerprint.substringBefore('-')
+
+/** Umur entri clicked, halaman + native sama. */
+const val AUTO_APPROVE_CLICKED_TTL_MS = 60_000L
 
 /** Satu auto-klik, dicatat sesudah halaman mengonfirmasi klik. */
 data class AutoApproveLogEntry(
@@ -663,15 +676,91 @@ private val PAGE_CORE = """
     return result;
   }
 
+  function styleOf(el) {
+    if (scanMemo && scanMemo.style && scanMemo.style.has(el)) {
+      return scanMemo.style.get(el);
+    }
+    var style = getComputedStyle(el);
+    if (scanMemo && scanMemo.style) scanMemo.style.set(el, style);
+    return style;
+  }
+
   function visibleNow(el) {
     if (!el || el.disabled) return false;
     if (el.getAttribute && el.getAttribute('aria-disabled') === 'true') return false;
     if (!el.getClientRects || !el.getClientRects().length) return false;
     var rect = el.getBoundingClientRect();
     if (rect.width < 8 || rect.height < 8) return false;
-    var style = getComputedStyle(el);
-    return style.display !== 'none' && style.visibility !== 'hidden' &&
-      Number(style.opacity) !== 0;
+    // Must intersect the viewport: an off-screen card (below
+    // the fold, scrolled away, parked off-canvas) is not a
+    // card the user is being shown.
+    var viewW = (typeof window !== 'undefined' && window.innerWidth) ||
+      document.documentElement.clientWidth || 0;
+    var viewH = (typeof window !== 'undefined' && window.innerHeight) ||
+      document.documentElement.clientHeight || 0;
+    if (viewW > 0 && viewH > 0 &&
+        (rect.right <= 0 || rect.bottom <= 0 ||
+         rect.left >= viewW || rect.top >= viewH)) return false;
+    var style = styleOf(el);
+    if (style.display === 'none' || style.visibility === 'hidden' ||
+        Number(style.opacity) === 0 ||
+        style.pointerEvents === 'none') return false;
+    // Ancestors can hide or clip what the element itself
+    // claims: opacity 0, pointer-events none, display none,
+    // or an overflow clip that cuts the button out entirely.
+    var node = el.parentElement;
+    for (var depth = 0; node && depth < 16; depth++) {
+      var ancestor = styleOf(node);
+      if (ancestor.display === 'none' ||
+          ancestor.visibility === 'hidden' ||
+          Number(ancestor.opacity) === 0 ||
+          ancestor.pointerEvents === 'none') return false;
+      if ((ancestor.overflow === 'hidden' ||
+           ancestor.overflowX === 'hidden' ||
+           ancestor.overflowY === 'hidden') &&
+          node.getBoundingClientRect) {
+        var clip = node.getBoundingClientRect();
+        if (rect.right <= clip.left || rect.left >= clip.right ||
+            rect.bottom <= clip.top || rect.top >= clip.bottom) {
+          return false;
+        }
+      }
+      if (node === document.body) break;
+      node = node.parentElement;
+    }
+    return true;
+  }
+
+  // Clicked state with expiry, keyed by full fingerprint
+  // (content + instance) and by content alone. A recreated
+  // identical card (new element, new instance) inside the
+  // window is the same card re-rendered, not a new approval:
+  // the content entry blocks a quick double-click. After the
+  // window, the next identical item is clickable again, and
+  // an in-place reused container (same instance, never gone)
+  // unsticks instead of stalling forever.
+  var CLICKED_TTL_MS = 60000;
+  function contentKey(fingerprint) {
+    return 'c:' + String(fingerprint).split('-')[0];
+  }
+  function clickedFresh(map, fingerprint, now) {
+    var entries = [map[fingerprint], map[contentKey(fingerprint)]];
+    for (var i = 0; i < entries.length; i++) {
+      var at = entries[i];
+      if (at === true) return true;
+      if (typeof at === 'number' && now - at < CLICKED_TTL_MS) {
+        return true;
+      }
+    }
+    return false;
+  }
+  function markClicked(map, fingerprint, now) {
+    map[fingerprint] = now;
+    map[contentKey(fingerprint)] = now;
+  }
+  function clearClicked(map, fingerprint) {
+    delete map[fingerprint];
+    delete map[contentKey(fingerprint)];
   }
 
   function label(el) {
@@ -830,7 +919,8 @@ private val PAGE_CORE = """
     var prevMemo = scanMemo;
     scanMemo = (typeof WeakMap === 'function') ? {
       visible: new WeakMap(), label: new WeakMap(),
-      buttons: new WeakMap(), text: new WeakMap()
+      buttons: new WeakMap(), text: new WeakMap(),
+      style: new WeakMap()
     } : null;
     try {
       return findCardsInner();
@@ -842,6 +932,13 @@ private val PAGE_CORE = """
   function findCardsInner() {
     var allButtons = document.querySelectorAll('button, [role="button"]');
     var cards = [];
+    // Card cap rotates: a newer card evicts the oldest held
+    // one instead of the scan breaking at ten, so a fresh
+    // approval is never starved behind stale cards.
+    function pushCard(card) {
+      if (cards.length >= 10) cards.shift();
+      cards.push(card);
+    }
     // Scan window: approval cards sit at the END of a long
     // standby transcript, so the 600-button cap takes the
     // last 600, not the first. Marked roots are always
@@ -858,7 +955,10 @@ private val PAGE_CORE = """
     try {
       var roots = allButtons.length > 600
         ? document.querySelectorAll(MARKER) : [];
-      for (var r = 0; r < roots.length && r < 20; r++) {
+      // Newest marked roots first: the cap must not starve a
+      // fresh card behind twenty stale roots in history.
+      for (var r = roots.length - 1, taken = 0;
+           r >= 0 && taken < 20; r--, taken++) {
         var rb = buttonsIn(roots[r]);
         for (var q = 0; q < rb.length; q++) pushBtn(rb[q]);
       }
@@ -935,14 +1035,13 @@ private val PAGE_CORE = """
         }
         var rootText = textOf(markedRoot);
         if (rootText.length < 10 || rootText.length > 4000) continue;
-        cards.push({
+        pushCard({
           container: markedRoot,
           allowBtn: bestBtn,
           rank: bestRank,
           text: rootText,
           fingerprint: fingerprint(rootText + '|' + rootButtons.length + '|' + rootDenies + '|' + rootDisabled) + '-' + instanceId(markedRoot)
         });
-        if (cards.length >= 10) break;
         continue;
       }
       var node = allowBtn.parentElement;
@@ -995,8 +1094,7 @@ private val PAGE_CORE = """
         if (rank < cards[existing].rank) cards[existing] = entry;
         continue;
       }
-      cards.push(entry);
-      if (cards.length >= 10) break;
+      pushCard(entry);
     }
     return cards;
   }
@@ -1098,28 +1196,34 @@ $BRIDGE_SEND
     for (var i = 0; i < cards.length; i++) {
       var card = cards[i];
       stillPresent[card.fingerprint] = true;
-      if (window.__museDeckAutoApproveClicked[card.fingerprint]) continue;
+      if (clickedFresh(window.__museDeckAutoApproveClicked, card.fingerprint, now)) continue;
       var last = lastSentAt[card.fingerprint] || 0;
       // Re-report a card that is still waiting every 20s, so a
       // trust change, unlock, or route restore takes effect
       // without a page reload. Rust deduplicates.
       if (now - last < 20000) continue;
       lastSentAt[card.fingerprint] = now;
+      var generation = 0;
+      try {
+        generation = parseInt(
+          localStorage.getItem('__museDeckAutoApproveGen') || '0', 10) || 0;
+      } catch (e) {}
       queue.push(['card', {
         fingerprint: card.fingerprint,
         site: siteIn(card.text),
         rank: card.rank,
+        generation: generation,
         summary: card.text.slice(0, 4000)
       }]);
     }
     for (var fp in present) {
       if (!stillPresent[fp]) {
         queue.push(['gone', { fingerprint: fp }]);
-        // Gone means that card instance ended: forget its
-        // clicked/throttle state so an identical repeat card
-        // later is reported and clicked again instead of
-        // stalling on the old fingerprint forever.
-        delete window.__museDeckAutoApproveClicked[fp];
+        // Gone means that card instance ended. Throttle state
+        // is forgotten, but clicked state is kept until its
+        // expiry: an identical card recreated inside the
+        // window is a re-render, not a new approval, while
+        // one arriving after expiry reports and clicks afresh.
         delete lastSentAt[fp];
       }
     }
@@ -1183,7 +1287,13 @@ fun autoApproveUpdateScript(enabled: Boolean): String {
     val forget = if (enabled) {
         ""
     } else {
-        "window.__museDeckAutoApproveClicked = {}; "
+        // Bump the generation too: a click script already
+        // queued with the pre-toggle generation must refuse
+        // when it lands after this update.
+        "window.__museDeckAutoApproveClicked = {}; " +
+            "localStorage.setItem('__museDeckAutoApproveGen', " +
+            "String((parseInt(localStorage.getItem(" +
+            "'__museDeckAutoApproveGen') || '0', 10) || 0) + 1)); "
     }
     return "try { var h = location.hostname.toLowerCase(); " +
         "if (h === 'muse.ai' || h.endsWith('.muse.ai')) { " +
@@ -1193,6 +1303,19 @@ fun autoApproveUpdateScript(enabled: Boolean): String {
         "window.__museDeckAutoApproveScan(); " +
         "} } catch (e) {}"
 }
+
+/**
+ * Bump generasi saat Stop keep-alive: script klik yang antre
+ * dengan generasi sebelum Stop harus menolak saat mendarat.
+ * Bendera nyala tidak disentuh.
+ */
+fun autoApproveBumpGenerationScript(): String =
+    "try { var h = location.hostname.toLowerCase(); " +
+        "if (h === 'muse.ai' || h.endsWith('.muse.ai')) { " +
+        "localStorage.setItem('__museDeckAutoApproveGen', " +
+        "String((parseInt(localStorage.getItem(" +
+        "'__museDeckAutoApproveGen') || '0', 10) || 0) + 1)); " +
+        "} } catch (e) {}"
 
 /**
  * Script klik yang dievaluasi Kotlin sesudah keputusan.
@@ -1208,7 +1331,8 @@ fun autoApproveClickScript(
     fingerprint: String,
     summary: String,
     readOnlyGuard: Boolean = false,
-    approveAll: Boolean = false
+    approveAll: Boolean = false,
+    generation: Long = 0
 ): String {
     val fpJson = jsonQuote(fingerprint)
     val probeJson = jsonQuote(summary.take(120))
@@ -1227,7 +1351,7 @@ $BRIDGE_SEND
   var approveAll = $approveAll;
   var target = $fpJson;
   var probe = $probeJson;
-  if (window.__museDeckAutoApproveClicked[target]) return;
+  if (clickedFresh(window.__museDeckAutoApproveClicked, target, Date.now())) return;
   var cards;
   try { cards = findCards(); } catch (e) { return; }
   for (var i = 0; i < cards.length; i++) {
@@ -1240,10 +1364,15 @@ $BRIDGE_SEND
     if (!approveAll && readOnlyGuard && WRITE.test(card.text.toLowerCase())) break;
     try {
       if (localStorage.getItem('__museDeckAutoApprove') !== '1') break;
+      // Generation token: an opt-out/lock/Stop bump landing
+      // between the report and this click invalidates it.
+      var generation = parseInt(
+        localStorage.getItem('__museDeckAutoApproveGen') || '0', 10) || 0;
+      if (generation !== $generation) break;
     } catch (e) { break; }
-    window.__museDeckAutoApproveClicked[target] = true;
+    markClicked(window.__museDeckAutoApproveClicked, target, Date.now());
     try { card.allowBtn.click(); } catch (e) {
-      window.__museDeckAutoApproveClicked[target] = false;
+      clearClicked(window.__museDeckAutoApproveClicked, target);
       break;
     }
     send('clicked', { fingerprint: target });

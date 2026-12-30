@@ -12,7 +12,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
-const lib = readFileSync(join(root, "src-tauri/src/lib.rs"), "utf8");
+const lib = readFileSync(join(root, "src-tauri/src/lib.rs"), "utf8").replaceAll("\r\n", "\n");
 const extlink = readFileSync(join(root, "src-tauri/src/extlink.rs"), "utf8");
 
 let passed = 0;

@@ -150,7 +150,9 @@ function runFinder(body) {
   assert.equal(cards.length, 1);
   assert.equal(cards[0].allowBtn, send);
   assert.ok(counts.innerText <= 10, `innerText ${counts.innerText}`);
-  assert.ok(counts.gcs <= 4, `getComputedStyle ${counts.gcs}`);
+  // Ancestor visibility (opacity/clipping) adds one memoized
+  // style read per unique ancestor: still O(1), not per button.
+  assert.ok(counts.gcs <= 6, `getComputedStyle ${counts.gcs}`);
   assert.ok(counts.qsaNodes <= 1000, `qsaNodes ${counts.qsaNodes}`);
   ok(`transcript500+marked cheap ${JSON.stringify(counts)}`);
 }

@@ -120,9 +120,11 @@ class DownloadFilesTest {
                 ".wordprocessingml.document",
             extToMime("docx")
         )
-        val long = "a".repeat(140) + ".png"
+        // Cap is 200 UTF-8 bytes (desktop parity), extension
+        // kept: a name over the cap is cut to exactly 200.
+        val long = "a".repeat(240) + ".png"
         val safe = safeDownloadFileName(long)
-        assertEquals(120, safe.length)
+        assertEquals(200, safe.length)
         assertTrue(safe.endsWith(".png"))
         assertEquals(
             "foto é.png",
@@ -194,5 +196,37 @@ class DownloadFilesTest {
         assertTrue(failEn.contains("Downloads"))
         assertTrue(failEn.contains("network failed"))
         assertTrue(failEn.contains("not saved"))
+    }
+
+    @Test
+    fun namingParityDescriptiveAndGeneric() {
+        // file2026/image1 are meaningful (desktop parity).
+        assertEquals("file2026.pdf", meaningfulDownloadName("file2026.pdf"))
+        assertEquals("image1.png", meaningfulDownloadName("image1.png"))
+        // Long descriptive names are not opaque hashes.
+        assertEquals(
+            "QuarterlyWarehouseInventoryReportFinalVersion.pdf",
+            meaningfulDownloadName(
+                "QuarterlyWarehouseInventoryReportFinalVersion.pdf"
+            )
+        )
+        // Embedded counter between readable runs is descriptive
+        // too; a random interleaved token stays opaque.
+        assertEquals(
+            "quarterlyreport2026final.pdf",
+            meaningfulDownloadName("quarterlyreport2026final.pdf")
+        )
+        assertNull(
+            meaningfulDownloadName("xK9f2mQ8pL4nR7tV3wZ6yB1cD5.png")
+        )
+        // Generic header must not override meaningful attr.
+        assertEquals(
+            "laporan-akhir.pdf",
+            preferredDownloadName("laporan-akhir.pdf", "download.pdf")
+        )
+        assertEquals(
+            "laporan-akhir.pdf",
+            preferredDownloadName("download.pdf", "laporan-akhir.pdf")
+        )
     }
 }

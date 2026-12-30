@@ -271,15 +271,18 @@ function assertTcpOnlySdp(sdp, label) {
   };
   emit(UDP_HOST);
   emit(TCP_ACTIVE);
+  // Local TCP passive host advertises a reachable LAN
+  // endpoint: dropped on desktop too (direction-aware; the
+  // remote passive VIP still passes via addIceCandidate).
   emit(TCP_PASSIVE);
   emit(null);
-  assert.deepEqual(seen, [TCP_ACTIVE, TCP_PASSIVE, null],
-    "onicecandidate: UDP dropped, TCP + end kept");
-  assert.deepEqual(listened, [TCP_ACTIVE, TCP_PASSIVE, null],
-    "addEventListener: UDP dropped, TCP + end kept");
+  assert.deepEqual(seen, [TCP_ACTIVE, null],
+    "onicecandidate: UDP + local passive host dropped, TCP active + end kept");
+  assert.deepEqual(listened, [TCP_ACTIVE, null],
+    "addEventListener: UDP + local passive host dropped, TCP active + end kept");
   pc.removeEventListener("icecandidate", listener);
   emit(TCP_ACTIVE);
-  assert.equal(listened.length, 3, "removeEventListener unwraps");
+  assert.equal(listened.length, 2, "removeEventListener unwraps");
 
   assertTcpOnlySdp((await pc.createOffer()).sdp, "createOffer");
   assertTcpOnlySdp((await pc.createAnswer()).sdp, "createAnswer");
@@ -857,12 +860,16 @@ assert.doesNotMatch(i18n, /WebRTC stays blocked/);
 assert.doesNotMatch(mainKt, /WebRTC stays blocked|WebRTC tetap diblokir/);
 ok("copy: voice call TCP-only EN/ID, tour + announcement both platforms");
 
-// README attributes released work to v0.5.3, and the
-// residual embedded-frame limit is stated honestly.
-assert.match(readme, /New in \*\*v0\.5\.3\*\*: auto-approve approves \*\*ALL\*\*/);
-assert.match(readme, /New in \*\*v0\.5\.3\*\*: auto-approve approves/);
+// README attributes released work honestly: v0.5.4 is the
+// headline (voice calls included), and auto-approve ALL stays
+// credited to v0.5.3, not re-announced as new. The residual
+// embedded-frame limit is stated honestly.
+assert.match(readme, /New in \*\*v0\.5\.4\*\*:/);
+assert.match(readme, /voice\ncalls work/);
+assert.match(readme, /Since v0\.5\.3:\nauto-approve approves \*\*ALL\*\*/);
+assert.doesNotMatch(readme, /New in \*\*v0\.5\.4\*\*: auto-approve approves/);
 assert.match(readme, /embedded frame on macOS\/Linux/);
 assert.match(i18n, /embedded frame on macOS\/Linux/);
-ok("README v0.5.3 attribution honest; residual frame limit in copy");
+ok("README v0.5.4 attribution honest; residual frame limit in copy");
 
 console.log(`\nALL ${passed} CHECKS PASSED`);

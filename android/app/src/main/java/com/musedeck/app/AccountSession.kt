@@ -170,17 +170,36 @@ fun safeDownloadFileName(raw: String?): String {
     val cleaned = (raw ?: "")
         .substringAfterLast('/')
         .substringAfterLast('\\')
-        .replace(Regex("[\\u0000-\\u001f\\u007f/:*?\"<>|]"), "_")
+        // Bidi/format controls spoof the visible extension;
+        // desktop sanitize strips the same set.
+        .replace(
+            Regex(
+                "[\\u0000-\\u001f\\u007f/:*?\"<>|\\u00ad" +
+                    "\\u200b-\\u200f\\u202a-\\u202e" +
+                    "\\u2060-\\u2064\\ufeff]"
+            ), "_"
+        )
         .trim()
         .trim('.')
         .trim()
-    if (cleaned.length <= 120) return cleaned.ifEmpty { "download" }
-    // Nama panjang dipotong di batang, ekstensi dipertahankan:
-    // memotong membabi buta membuang ".png" dan file mendarat
-    // tanpa ekstensi. Pasangan surrogate tidak dibelah.
+    // Cap by UTF-8 bytes (200, desktop parity), not chars:
+    // filesystems limit a name component to 255 bytes and a
+    // multibyte name can exceed that at far fewer chars. The
+    // extension and a " (n)" dedupe suffix keep their room;
+    // surrogate pairs are never split.
+    if (cleaned.toByteArray(Charsets.UTF_8).size <= 200) {
+        return cleaned.ifEmpty { "download" }
+    }
     val (stem, ext) = splitDownloadName(cleaned)
     val suffix = ext?.let { ".$it" } ?: ""
-    var cut = stem.take(120 - suffix.length).trimEnd()
+    val budget = 200 - suffix.toByteArray(Charsets.UTF_8).size
+    var cut = stem
+    while (cut.isNotEmpty() &&
+        cut.toByteArray(Charsets.UTF_8).size > budget
+    ) {
+        cut = cut.dropLast(1)
+    }
+    cut = cut.trimEnd('.', ' ')
     if (cut.isNotEmpty() && cut.last().isHighSurrogate()) {
         cut = cut.dropLast(1)
     }

@@ -218,10 +218,10 @@ class UiLanguageTest {
 
     @Test
     fun `tour memuat project room-supabase dan sisa token`() {
-        // 11 langkah first-run, 11 langkah yang-baru; sorotan
+        // 12 langkah first-run, 12 langkah yang-baru; sorotan
         // tiap langkah menunjuk layar yang disebut teksnya.
-        assertEquals(11, TOUR_STEP_COUNT)
-        assertEquals(11, WHATS_NEW_STEP_COUNT)
+        assertEquals(12, TOUR_STEP_COUNT)
+        assertEquals(12, WHATS_NEW_STEP_COUNT)
         assertEquals(
             listOf(
                 TourTarget.CHAT_ROUTE,
@@ -235,6 +235,8 @@ class UiLanguageTest {
                 TourTarget.PRIVACY_ROUTE,
                 // Keep-alive: switch-nya sendiri di Setelan.
                 TourTarget.SETTINGS_KEEPALIVE,
+                // Ekspor/impor file sesi: menu akun di daftar Akun.
+                TourTarget.ACCOUNTS_LIST,
                 TourTarget.SETTINGS
             ),
             (0 until TOUR_STEP_COUNT).map { firstRunTourTarget(it) }
@@ -253,7 +255,9 @@ class UiLanguageTest {
                 TourTarget.PRIVACY_ROUTE,
                 TourTarget.ACCOUNTS_LIST,
                 // Keep-alive: switch-nya sendiri di Setelan.
-                TourTarget.SETTINGS_KEEPALIVE
+                TourTarget.SETTINGS_KEEPALIVE,
+                // Ekspor/impor file sesi: menu akun di daftar Akun.
+                TourTarget.ACCOUNTS_LIST
             ),
             (0 until WHATS_NEW_STEP_COUNT).map {
                 whatsNewTourTarget(it)
@@ -264,8 +268,11 @@ class UiLanguageTest {
         assertEquals(TourTarget.SETTINGS, firstRunTourTarget(99))
         assertEquals(TourTarget.CHAT_ROUTE, whatsNewTourTarget(-1))
         assertEquals(
-            TourTarget.SETTINGS_KEEPALIVE, whatsNewTourTarget(99)
+            TourTarget.ACCOUNTS_LIST, whatsNewTourTarget(99)
         )
+        // Pengguna yang sudah melihat tour 0.5.3 melihat langkah
+        // ekspor/impor file sesi sekali lagi.
+        assertTrue(shouldShowWhatsNew(true, false, "0.5.3"))
         // Pengguna yang sudah melihat tour 0.4.0/0.4.1
         // melihat langkah baru (mode tanpa VPN/proxy)
         // sekali lagi.
@@ -337,5 +344,121 @@ class UiLanguageTest {
         assertFalse(shouldShowWhatsNew(false, false, null))
         // Onboarding belum beres: jangan tumpuk tour.
         assertFalse(shouldShowWhatsNew(true, true, null))
+    }
+
+    @Test
+    fun `kartu tour tidak menutupi targetnya`() {
+        // Layar 1000px, kartu+margin 420px.
+        // Target di atas (chip rute): kartu di bawah.
+        assertEquals(
+            TourCardPlacement.BOTTOM,
+            tourCardPlacement(60, 120, 1000, 420)
+        )
+        // Target di bawah (tombol Tambah akun di footer):
+        // kartu pindah ke atas, target terlihat.
+        assertEquals(
+            TourCardPlacement.TOP,
+            tourCardPlacement(880, 940, 1000, 420)
+        )
+        // Target tengah: sisi lebih lapang yang dipilih.
+        assertEquals(
+            TourCardPlacement.BOTTOM,
+            tourCardPlacement(300, 360, 1000, 420)
+        )
+        assertEquals(
+            TourCardPlacement.TOP,
+            tourCardPlacement(640, 700, 1000, 420)
+        )
+        // Target setinggi halaman: kartu di bawah, isi atas
+        // halaman terlihat.
+        assertEquals(
+            TourCardPlacement.BOTTOM,
+            tourCardPlacement(0, 1000, 1000, 420)
+        )
+        // Ukuran belum terukur: bawaan bawah, tidak crash.
+        assertEquals(
+            TourCardPlacement.BOTTOM,
+            tourCardPlacement(0, 0, 0, 0)
+        )
+    }
+
+    @Test
+    fun `target tour digulir masuk pita bebas kartu`() {
+        // Kartu di bawah menempati 580..1000: target 700..760
+        // harus naik 180px supaya utuh di atas kartu.
+        assertEquals(180, tourScrollDelta(700, 760, 0, 580))
+        // Sudah di dalam pita: tidak digeser.
+        assertEquals(0, tourScrollDelta(100, 160, 0, 580))
+        // Kartu di atas menempati 0..420: target 300..360
+        // harus turun (delta negatif) ke bawah kartu.
+        assertEquals(-120, tourScrollDelta(300, 360, 420, 1000))
+        // Target lebih tinggi dari pita: ratakan tepi atasnya.
+        assertEquals(200, tourScrollDelta(200, 900, 0, 580))
+        assertEquals(0, tourScrollDelta(0, 100, 500, 500))
+    }
+
+    @Test
+    fun `tata letak kartu tour landscape dan sempit`() {
+        // Landscape 1600x800: panel samping, lebar maks 45%
+        // overlay (bukan selebar penuh), tinggi hampir penuh.
+        val landscape = tourCardLayout(
+            overlayWidth = 1600, overlayHeight = 800,
+            targetLeft = 100, targetTop = 100,
+            targetRight = 500, targetBottom = 300,
+            cardHeight = 500,
+            marginPx = 24, minCardWidthPx = 560,
+            maxCardWidthPx = 840
+        )
+        assertEquals(TourCardPlacement.RIGHT, landscape.placement)
+        assertEquals(720, landscape.cardWidth)
+        assertTrue(landscape.cardWidth < 1600 - 48)
+        assertEquals(800 - 48, landscape.maxCardHeight)
+        // Target di kanan: kartu di kiri.
+        assertEquals(
+            TourCardPlacement.LEFT,
+            tourCardLayout(
+                1600, 800, 1100, 100, 1500, 300, 500,
+                24, 560, 840
+            ).placement
+        )
+        // Target selebar halaman: kartu di kanan, awal bacaan
+        // di kiri yang terlihat tidak tertutup.
+        assertEquals(
+            TourCardPlacement.RIGHT,
+            tourCardLayout(
+                1600, 800, 0, 0, 1600, 800, 500,
+                24, 560, 840
+            ).placement
+        )
+        // Portrait sempit 800x1600: atas/bawah, lebar overlay
+        // minus margin dijepit maks, tinggi maks 45% overlay.
+        val portrait = tourCardLayout(
+            overlayWidth = 800, overlayHeight = 1600,
+            targetLeft = 40, targetTop = 80,
+            targetRight = 760, targetBottom = 200,
+            cardHeight = 900,
+            marginPx = 24, minCardWidthPx = 560,
+            maxCardWidthPx = 1120
+        )
+        assertEquals(TourCardPlacement.BOTTOM, portrait.placement)
+        assertEquals(800 - 48, portrait.cardWidth)
+        assertEquals(1600 * 45 / 100, portrait.maxCardHeight)
+        // Target setinggi halaman di portrait: kartu di bawah,
+        // bagian atas halaman yang terlihat bebas.
+        assertEquals(
+            TourCardPlacement.BOTTOM,
+            tourCardLayout(
+                800, 1600, 0, 0, 800, 1600, 900,
+                24, 560, 1120
+            ).placement
+        )
+        // Target di bawah di portrait: kartu di atas.
+        assertEquals(
+            TourCardPlacement.TOP,
+            tourCardLayout(
+                800, 1600, 40, 1400, 760, 1520, 600,
+                24, 560, 1120
+            ).placement
+        )
     }
 }

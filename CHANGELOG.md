@@ -3,6 +3,76 @@
 All notable changes to Muse Deck. Release downloads and checksums are on
 [GitHub Releases](https://github.com/moccalatte/muse-deck/releases).
 
+## v0.5.4
+
+- **Downloads fixed: any file, .zip included** — saving a file
+  Muse made works for every file type and keeps its real name
+  and extension. In-page blob downloads are staged by the app
+  and then saved for real (desktop + Android) instead of
+  vanishing or landing nameless; duplicate/finished records no
+  longer finalize the wrong download. On Android, long-press a
+  photo or video to save it, and a visible ⬇ Downloads button
+  in the header opens your downloaded files.
+- **Space pages load again** — published Muse Space pages open
+  in-app instead of going blank: the app's helper scripts
+  (radar/auto-approve/autofill/external-link) are top-frame +
+  https only, so they cannot navigate a Space frame away, and
+  Space links stay in-app.
+- **Voice call fixed on Android and desktop** — calls connect
+  with working audio on both, dictation included. On Android,
+  call media rides the full VPN tunnel (UDP included) while
+  the VPN is on, so it cannot leak around the route; with no
+  VPN it exits direct and your real IP is visible. Desktop
+  media stays TCP-only (UDP blocked) and may go direct, so the
+  media server can see your real IP — DWYOR. The Privacy
+  full-block toggle stops calls completely and also blocks
+  dictation (the microphone itself is denied natively, also
+  while the route is not proven). Echo cancellation stays on;
+  a call drops when the route changes, the app locks, or the
+  account sleeps.
+- **Keep-alive (opt-in, off by default)** — desktop can hide
+  to the tray on close instead of quitting, and Android can
+  run a foreground service with a permanent notification and
+  a Stop button; either way auto-approve keeps approving in
+  the background. It costs battery/RAM while it runs; tray
+  Quit (desktop) / notification Stop (Android) turns it fully
+  off. No tray icon means close still quits — never an
+  invisible app.
+- **Encrypted session export/import** — move one account's
+  signed-in session between devices (desktop ↔ Android, same
+  file format both ways) as a password-encrypted file from
+  the account menu: PBKDF2-HMAC-SHA256 (600k) + AES-256-GCM,
+  import previews the source account before applying, and a
+  partial failure rolls back. The file plus its password are
+  a sign-in key — never share them; a forgotten password
+  cannot be recovered.
+- **Tour no longer covers its target** — tour cards sit
+  beside the element they explain on desktop and Android.
+- **No more stuck "waiting approval"** — a handled approval
+  card no longer leaves the account in the decision inbox:
+  disabled transcript buttons never count as a live prompt,
+  and the waiting status must be re-proven or it expires and
+  clears itself.
+- **DNS never falls back to your system resolver** — desktop
+  WireGuard DNS stays inside the tunnel; unusable entries
+  (loopback, unspecified, link-local, multicast, broadcast,
+  documentation ranges, or address-family mismatches) drop to
+  an injected public fallback resolver instead of leaking to
+  the system resolver, while provider in-tunnel resolvers
+  (private/CGNAT/ULA, e.g. Proton/Mullvad/Windscribe) are
+  kept. Android mirrors the same rules.
+- **Auto-approve invisible-card guard** — a card that is not
+  actually visible (display/visibility/opacity hidden, clipped
+  by an ancestor, or off-viewport) is never auto-clicked, on
+  desktop or Android; clicked-state also expires so an
+  identical repeat card is decided afresh.
+- **Attach & microphone fixes** — desktop drag-drop attach
+  and file picking reach the page again; Android's file
+  chooser no longer fails uploads with
+  `ERR_UPLOAD_FILE_CHANGED`, its microphone can start for
+  WebRTC, and macOS ships the mic/camera usage strings +
+  entitlements.
+
 ## v0.5.3
 
 - **Account rotation no longer freezes** — auto-approve scans

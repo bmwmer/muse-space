@@ -472,4 +472,71 @@ class AccountHubTest {
             AgentStatus.WORKING, tracker.statusFor("a", false)
         )
     }
+
+    @Test
+    fun `menunggu basi kedaluwarsa tanpa probe segar`() {
+        val tracker = AgentTracker()
+        tracker.onProbe(
+            "a", signals(stop = true, approval = true), 0L
+        )
+        assertEquals(
+            AgentStatus.WAITING_APPROVAL,
+            tracker.statusFor("a", false, WAITING_STALE_MS)
+        )
+        // Kartu ditangani saat probe mati / auto-approve
+        // dimatikan: status tak boleh menghantui inbox.
+        val staleAt = WAITING_STALE_MS + 1L
+        assertEquals(
+            AgentStatus.UNKNOWN,
+            tracker.statusFor("a", false, staleAt)
+        )
+        assertTrue(tracker.decisionAccountIds(staleAt).isEmpty())
+        assertTrue(tracker.isWaitingExpired("a", staleAt))
+        assertEquals(
+            listOf("a"), tracker.expiredWaitingIds(staleAt)
+        )
+        // Kedaluwarsa tetap busy untuk tidur massal.
+        val plan = bulkSleepPlan(
+            listOf(
+                hub(
+                    "a", "A",
+                    agentStatus = AgentStatus.UNKNOWN
+                ).copy(waitingExpired = true)
+            )
+        )
+        assertTrue(plan.sleepableIds.isEmpty())
+        assertEquals(listOf("a"), plan.skippedBusyIds)
+        assertTrue(tracker.takeExpiredWaiting(staleAt))
+        assertTrue(!tracker.takeExpiredWaiting(staleAt + 1L))
+        // Probe hidup lagi tanpa prompt: bukan peristiwa
+        // DONE basi, status jujurnya idle.
+        assertNull(
+            tracker.onProbe("a", signals(), staleAt + 15_000L)
+        )
+        assertEquals(
+            AgentStatus.IDLE,
+            tracker.statusFor("a", false, staleAt + 15_000L)
+        )
+        // Prompt yang masih hidup dibuktikan ulang probe:
+        // tidak kedaluwarsa, tidak mengulang peristiwa.
+        tracker.onProbe(
+            "a",
+            signals(stop = true, approval = true),
+            staleAt + 30_000L
+        )
+        assertNull(
+            tracker.onProbe(
+                "a",
+                signals(stop = true, approval = true),
+                staleAt + 30_000L + WAITING_STALE_MS
+            )
+        )
+        assertEquals(
+            AgentStatus.WAITING_APPROVAL,
+            tracker.statusFor(
+                "a", false,
+                staleAt + 30_000L + WAITING_STALE_MS
+            )
+        )
+    }
 }

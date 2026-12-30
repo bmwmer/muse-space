@@ -139,10 +139,60 @@ fun splitDownloadName(name: String): Pair<String, String?> {
 }
 
 private fun isGenericStem(stem: String): Boolean {
-    val trimmed = stem.lowercase().trimEnd { c ->
-        c.isDigit() || c in "_- ()"
-    }
+    // Desktop parity: `download`, `download__1`, `download (2)`,
+    // `file-3` are dedupe junk, but digits glued to the word
+    // (`file2026`, `image1`) are part of a real name.
+    val lower = stem.lowercase()
+    val base = lower.trimEnd { c -> c.isDigit() || c in "_- ()" }
+    val suffix = lower.substring(base.length)
+    val trimmed = if (suffix.isEmpty() ||
+        suffix.first() in "_- ("
+    ) base else lower
     return trimmed in GENERIC_STEMS
+}
+
+/** Readable word structure (camelCase runs, separator-joined
+ *  words, or vowel-balanced letter runs around a trailing or
+ *  embedded counter) is descriptive, not an opaque token,
+ *  however long. Mirrors desktop `looks_descriptive`. */
+private fun looksDescriptive(stem: String): Boolean {
+    fun vowelBalanced(word: String): Boolean {
+        val letters = word.count { it.isLetter() }
+        if (letters < 3) return false
+        val vowels = word.count { it.lowercaseChar() in "aeiou" }
+        return vowels * 5 >= letters && vowels * 5 <= letters * 3
+    }
+    val segments = stem.split('-', '_').filter { it.isNotEmpty() }
+    if (segments.size >= 3 &&
+        segments.count { vowelBalanced(it) } >= 2
+    ) return true
+    val words = mutableListOf<String>()
+    val current = StringBuilder()
+    var previousLower = false
+    for (c in stem) {
+        if (c.isUpperCase() && previousLower &&
+            current.isNotEmpty()
+        ) {
+            words.add(current.toString())
+            current.clear()
+        }
+        previousLower = c.isLowerCase()
+        if (c.isLetterOrDigit()) current.append(c)
+    }
+    if (current.isNotEmpty()) words.add(current.toString())
+    if (words.size >= 3 &&
+        words.count { vowelBalanced(it) } >= 2
+    ) return true
+    // Readable letter runs around a counter
+    // (`quarterlyreport2026final` = `quarterlyreport` +
+    // `final`): every run vowel-balanced, letters totalling a
+    // real name. Random tokens interleave one/two-letter runs
+    // with single digits and fail the vowel balance.
+    val letterRuns = stem.split(Regex("[^\\p{L}]+"))
+        .filter { it.isNotEmpty() }
+    return letterRuns.isNotEmpty() &&
+        letterRuns.sumOf { it.length } >= 12 &&
+        letterRuns.all { vowelBalanced(it) }
 }
 
 private fun isOpaqueToken(stem: String): Boolean {
@@ -153,7 +203,8 @@ private fun isOpaqueToken(stem: String): Boolean {
     if (hexish && stem.length >= 16) return true
     return stem.length >= 24 && !stem.contains(' ') &&
         stem.all { it.isLetterOrDigit() || it == '-' || it == '_' } &&
-        stem.any { it.isDigit() } && stem.any { it.isLetter() }
+        stem.any { it.isDigit() } && stem.any { it.isLetter() } &&
+        !looksDescriptive(stem)
 }
 
 /** The suggested name when it means something, else null. */
@@ -166,6 +217,21 @@ fun meaningfulDownloadName(raw: String?): String? {
     }
     return name
 }
+
+/**
+ * Which suggested name wins: a meaningful `download` attribute
+ * (the name the page chose for the user) is never overridden by
+ * a generic Content-Disposition name (`download.bin`); a
+ * meaningful header name still beats a generic attribute.
+ */
+fun preferredDownloadName(
+    attributeName: String?,
+    headerName: String?
+): String? =
+    meaningfulDownloadName(attributeName)
+        ?: meaningfulDownloadName(headerName)
+        ?: attributeName?.takeIf { it.isNotBlank() }
+        ?: headerName?.takeIf { it.isNotBlank() }
 
 /** Filename from Content-Disposition (RFC 5987 wins). */
 fun contentDispositionFileName(header: String?): String? {

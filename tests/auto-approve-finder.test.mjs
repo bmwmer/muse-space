@@ -564,7 +564,8 @@ ok("money/destructive action labels EN+ID found on marked cards");
   sandbox.__scan(true);
   assert.equal(sent.filter(([k]) => k === "card").length, 1, "first report");
   const fp = sent[0][1].fingerprint;
-  sandbox.__museDeckAutoApproveClicked[fp] = true;
+  sandbox.__museDeckAutoApproveClicked[fp] = Date.now();
+  sandbox.__museDeckAutoApproveClicked["c:" + fp.split("-")[0]] = Date.now();
   sandbox.__scan(true);
   assert.equal(sent.filter(([k]) => k === "card").length, 1,
     "clicked card not re-reported while present");
@@ -576,17 +577,23 @@ ok("money/destructive action labels EN+ID found on marked cards");
     "changed combined text re-reports");
   assert.ok(sent.some(([k, p]) => k === "gone" && p.fingerprint === fp),
     "old fingerprint reported gone");
-  assert.equal(sandbox.__museDeckAutoApproveClicked[fp], undefined,
-    "gone clears clicked state");
-  // Card disappears entirely, then an identical card returns:
-  // it must report (and be clickable) again immediately.
+  assert.equal(typeof sandbox.__museDeckAutoApproveClicked[fp], "number",
+    "gone keeps clicked state until expiry");
+  // Identical card recreated inside the clicked window: no
+  // re-report (double-click guard). After expiry it reports.
   body.children = [];
   sandbox.__scan(true);
-  addCard("Allow Muse to open example.com and send the summary?");
+  addCard("Allow Muse to open example.com?");
+  sandbox.__scan(true);
+  assert.equal(sent.filter(([k]) => k === "card").length, 2,
+    "identical repeat inside clicked window held");
+  sandbox.__museDeckAutoApproveClicked[fp] = Date.now() - 61000;
+  sandbox.__museDeckAutoApproveClicked["c:" + fp.split("-")[0]] =
+    Date.now() - 61000;
   sandbox.__scan(true);
   assert.equal(sent.filter(([k]) => k === "card").length, 3,
-    "identical repeat after gone re-reports");
-  ok("scan: gone clears clicked/throttle, repeat + combined change re-report");
+    "identical repeat after clicked expiry re-reports");
+  ok("scan: gone keeps clicked until expiry, then repeat re-reports");
 }
 
 // 22. Always-allow synonyms are rank 3 standing grants, never

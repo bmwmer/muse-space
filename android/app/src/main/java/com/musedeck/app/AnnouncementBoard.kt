@@ -1,7 +1,7 @@
 package com.musedeck.app
 
 /**
- * Papan pengumuman v0.5.3 (announcement board).
+ * Papan pengumuman v0.5.4 (announcement board).
  *
  * Sengaja TIDAK digerbangi penanda "sudah dilihat" tersimpan
  * (beda dengan tour "Yang baru" di UiLanguage.kt): papan tampil
@@ -14,7 +14,7 @@ package com.musedeck.app
  * desktop: src/announcement.ts + copy di src/i18n.ts — id dan
  * isi jaga tetap sinkron (tests/announcement-board.test.mjs).
  */
-const val ANNOUNCEMENT_VERSION = "0.5.3"
+const val ANNOUNCEMENT_VERSION = "0.5.4"
 
 /** Tautan gabung komunitas, dibuka di browser sistem. */
 const val ANNOUNCEMENT_JOIN_URL = "https://lynk.id/morphosis"
@@ -35,6 +35,62 @@ data class AnnouncementSection(
 )
 
 val ANNOUNCEMENT_SECTIONS: List<AnnouncementSection> = listOf(
+    AnnouncementSection(
+        id = "v054",
+        titleId = "Baru & diperbaiki di v0.5.4",
+        titleEn = "New & fixed in v0.5.4",
+        items = listOf(
+            AnnouncementItem(
+                id = "downloads-fixed",
+                titleId = "Unduhan beres: file apa pun, termasuk .zip",
+                titleEn = "Downloads fixed: any file, .zip included",
+                bodyId = "Menyimpan file buatan Muse sekarang beres untuk jenis file apa pun — termasuk .zip — dan menjaga nama serta ekstensi aslinya. Unduhan yang hanya ada di dalam halaman (unduhan blob) ditampung dulu oleh aplikasi lalu disimpan sungguhan, bukan hilang atau jadi file tanpa nama. Di Android, tekan lama foto atau video untuk menyimpannya, dan tombol ⬇ Unduhan di header membuka file yang sudah kamu unduh — tidak perlu lagi mengubek Setelan.",
+                bodyEn = "Saving a file Muse made now works for any file type — .zip included — and keeps its real name and extension. Downloads that only exist inside the page (blob downloads) are staged by the app and then saved for real, instead of vanishing or landing as a nameless file. On Android, long-press a photo or video to save it, and the ⬇ Downloads button in the header opens your downloaded files — no more digging through Settings."
+            ),
+            AnnouncementItem(
+                id = "space-loads",
+                titleId = "Halaman Space bisa dibuka lagi",
+                titleEn = "Space pages load again",
+                bodyId = "Halaman Space Muse yang diterbitkan bisa dibuka lagi di dalam aplikasi, tidak blank lagi: script pembantu aplikasi tidak lagi jalan di dalam frame Space, dan link Space tetap di dalam aplikasi, tidak diperlakukan sebagai link luar.",
+                bodyEn = "Published Muse Space pages open inside the app again instead of going blank: the app's own helper scripts no longer run inside Space frames, and a Space link stays in-app instead of being treated as an outside link."
+            ),
+            AnnouncementItem(
+                id = "voice-call-fixed",
+                titleId = "Panggilan suara beres di Android dan desktop",
+                titleEn = "Voice call fixed on Android and desktop",
+                bodyId = "Panggilan suara tersambung dengan audio yang jalan di Android dan desktop, dan dikte juga bisa. Rute yang jujur: di Android, media panggilan lewat tunnel VPN penuh (termasuk UDP) selagi VPN nyala, jadi tidak bisa bocor di luar jalur; tanpa VPN media keluar langsung dan IP aslimu terlihat. Media desktop hanya TCP (UDP diblokir) dan bisa langsung, jadi server media bisa melihat IP aslimu — DWYOR. Saklar blokir penuh di Privasi menghentikan panggilan sepenuhnya dan juga memblokir dikte (mikrofonnya sendiri ditolak). Peredam gema tetap nyala, dan panggilan putus saat jalur berubah, aplikasi terkunci, atau akun tidur.",
+                bodyEn = "Voice calls connect with working audio on Android and desktop, and dictation works too. Honest routing: on Android, call media rides the full VPN tunnel (UDP included) while the VPN is on, so it cannot leak around the route; with no VPN it exits direct and your real IP is visible. Desktop media is TCP-only (UDP blocked) and may go direct, so the media server can see your real IP — DWYOR. The full-block toggle in Privacy stops calls completely and also blocks dictation (the microphone itself is denied). Echo cancellation stays on, and a call drops when the route changes, the app locks, or the account sleeps."
+            ),
+            AnnouncementItem(
+                id = "keep-alive",
+                titleId = "Keep-alive: auto-approve tetap jalan (opt-in)",
+                titleEn = "Keep-alive: auto-approve keeps running (opt-in)",
+                bodyId = "Opt-in baru, mati secara bawaan: di desktop, menutup jendela bisa menyembunyikan Muse Deck ke tray, bukan keluar; di Android, foreground service dengan notifikasi permanen (ada tombol Stop) menjaganya tetap jalan. Di keduanya auto-approve tetap menyetujui di latar belakang. Ini memakai baterai dan RAM selagi jalan — keluar sepenuhnya lewat Quit di menu tray (desktop) atau Stop di notifikasi (Android) kapan pun kamu mau benar-benar mati.",
+                bodyEn = "New opt-in, off by default: on desktop, closing the window can hide Muse Deck to the tray instead of quitting; on Android, a foreground service with a permanent notification (with a Stop button) keeps it running. Either way auto-approve keeps approving in the background. It costs battery and RAM while it runs — quit fully from the tray menu's Quit (desktop) or the notification's Stop (Android) whenever you want it really off."
+            ),
+            AnnouncementItem(
+                id = "session-transfer",
+                titleId = "Ekspor/impor sesi terenkripsi",
+                titleEn = "Encrypted session export/import",
+                bodyId = "Pindahkan sesi login satu akun antar perangkatmu — desktop ke Android dan sebaliknya — sebagai file terenkripsi kata sandi, dari menu akun. Impor menunjukkan akun asalnya sebelum apa pun diterapkan. Perlakukan file plus kata sandinya seperti kunci login: jangan pernah dibagikan, dan kata sandi yang lupa tidak bisa dipulihkan.",
+                bodyEn = "Move one account's signed-in session between your devices — desktop to Android and back — as a password-encrypted file, from the account menu. Import shows which account it came from before anything is applied. Treat the file plus its password like a sign-in key: never share them, and a forgotten password cannot be recovered."
+            ),
+            AnnouncementItem(
+                id = "tour-placement",
+                titleId = "Panduan tidak lagi menutupi targetnya",
+                titleEn = "The tour no longer covers its target",
+                bodyId = "Kartu panduan sekarang duduk di samping hal yang ditunjuknya, bukan menutupinya, di desktop dan Android — tombol atau panel yang dijelaskan selalu kelihatan.",
+                bodyEn = "Tour cards now sit beside the thing they point at instead of covering it, on desktop and Android — you can always see the button or panel being explained."
+            ),
+            AnnouncementItem(
+                id = "stale-waiting",
+                titleId = "Tidak lagi macet di “menunggu persetujuan”",
+                titleEn = "No more stuck “waiting approval”",
+                bodyId = "Kartu persetujuan yang sudah ditangani tidak lagi membuat akun macet menampilkan “menunggu persetujuan”: tombol nonaktif di transkrip tidak dihitung sebagai prompt hidup, dan status menunggu harus dibuktikan ulang atau ia bersih sendiri.",
+                bodyEn = "An approval card that was already handled no longer leaves the account stuck showing “waiting approval”: disabled buttons in the transcript don't count as a live prompt, and the waiting status has to be re-proven or it clears itself."
+            )
+        )
+    ),
     AnnouncementSection(
         id = "room",
         titleId = "Roomchat, jauh lebih lengkap",
@@ -154,10 +210,10 @@ val ANNOUNCEMENT_SECTIONS: List<AnnouncementSection> = listOf(
             ),
             AnnouncementItem(
                 id = "voice-call",
-                titleId = "Panggilan suara, hanya TCP (UDP diblokir)",
-                titleEn = "Voice call, TCP-only (UDP blocked)",
-                bodyId = "Dikte dan panggilan suara sekarang bisa dipakai saat VPN nyala: media panggilan hanya TCP dan UDP diblokir, jadi tidak bisa bocor di luar jalur lewat UDP, dan peredam gema tetap nyala. Media TCP desktop bisa langsung dan server media bisa melihat IP aslimu; di Android media lewat tunnel saat VPN nyala — DWYOR. Saklar blokir penuh ada di Privasi di kedua platform, dan panggilan putus saat jalur berubah, aplikasi terkunci, atau akun tidur.",
-                bodyEn = "Dictation and voice call now work with the VPN on: call media is TCP-only and UDP is blocked, so it cannot leak around the route over UDP, and echo cancellation stays on. Desktop TCP media may go direct and the media server can see your real IP; on Android media rides the tunnel when the VPN is on — DWYOR. A full-block toggle lives in Privacy on both platforms, and a call drops when the route changes, the app locks, or the account sleeps."
+                titleId = "Panggilan suara lewat tunnel",
+                titleEn = "Voice call through the tunnel",
+                bodyId = "Dikte dan panggilan suara sekarang bisa dipakai saat VPN nyala: media panggilan di Android lewat tunnel VPN penuh (termasuk UDP), jadi tidak bisa bocor di luar jalur; tanpa VPN media keluar langsung dan IP aslimu terlihat, dan peredam gema tetap nyala. Media desktop hanya TCP dan bisa langsung dan server media bisa melihat IP aslimu; di Android media lewat tunnel saat VPN nyala — DWYOR. Saklar blokir penuh ada di Privasi di kedua platform, dan panggilan putus saat jalur berubah, aplikasi terkunci, atau akun tidur.",
+                bodyEn = "Dictation and voice call now work with the VPN on: on Android call media rides the full VPN tunnel (UDP included), so it cannot leak around the route; with no VPN it exits direct and your real IP is visible, and echo cancellation stays on. Desktop media is TCP-only and may go direct and the media server can see your real IP; on Android media rides the tunnel when the VPN is on — DWYOR. A full-block toggle lives in Privacy on both platforms, and a call drops when the route changes, the app locks, or the account sleeps."
             ),
             AnnouncementItem(
                 id = "no-freeze",

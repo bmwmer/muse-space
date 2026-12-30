@@ -69,10 +69,10 @@ fun onboardingStage(
 
 /** Jumlah langkah tour onboarding (termasuk Project, room/
  *  Supabase, sisa token, dan keep-alive latar). */
-const val TOUR_STEP_COUNT = 11
+const val TOUR_STEP_COUNT = 12
 
 /** Jumlah langkah tour "Yang baru". */
-const val WHATS_NEW_STEP_COUNT = 11
+const val WHATS_NEW_STEP_COUNT = 12
 
 /**
  * Elemen nyata yang ditunjuk tiap langkah tour. Pemetaan
@@ -105,6 +105,8 @@ fun firstRunTourTarget(step: Int): TourTarget = when (
     // Keep-alive: switch-nya sendiri di Setelan, bukan
     // seluruh halaman Setelan.
     9 -> TourTarget.SETTINGS_KEEPALIVE
+    // Ekspor/impor file sesi: menu akun di daftar Akun.
+    10 -> TourTarget.ACCOUNTS_LIST
     else -> TourTarget.SETTINGS
 }
 
@@ -130,7 +132,180 @@ fun whatsNewTourTarget(step: Int): TourTarget = when (
     9 -> TourTarget.ACCOUNTS_LIST
     // Keep-alive: switch-nya sendiri di Setelan, bukan
     // seluruh halaman Setelan.
-    else -> TourTarget.SETTINGS_KEEPALIVE
+    10 -> TourTarget.SETTINGS_KEEPALIVE
+    // Ekspor/impor file sesi: menu akun di daftar Akun.
+    else -> TourTarget.ACCOUNTS_LIST
+}
+
+/** Sisi layar tempat kartu tour ditaruh. */
+enum class TourCardPlacement { TOP, BOTTOM, LEFT, RIGHT }
+
+/**
+ * Kartu tour tidak boleh menutupi target yang ditunjuknya:
+ * kartu ditaruh di bawah hanya bila seluruh kartu muat di
+ * bawah target, di atas hanya bila muat di atas target; bila
+ * dua-duanya tidak muat (target setinggi halaman), sisi dengan
+ * ruang lebih besar yang dipilih supaya bagian target yang
+ * terlihat paling banyak. [cardHeight] termasuk margin kartu.
+ */
+fun tourCardPlacement(
+    targetTop: Int,
+    targetBottom: Int,
+    overlayHeight: Int,
+    cardHeight: Int
+): TourCardPlacement {
+    if (overlayHeight <= 0 || cardHeight <= 0) {
+        return TourCardPlacement.BOTTOM
+    }
+    val spaceAbove = targetTop.coerceAtLeast(0)
+    val spaceBelow = (overlayHeight - targetBottom).coerceAtLeast(0)
+    val fitsBelow = spaceBelow >= cardHeight
+    val fitsAbove = spaceAbove >= cardHeight
+    return when {
+        fitsBelow && !fitsAbove -> TourCardPlacement.BOTTOM
+        fitsAbove && !fitsBelow -> TourCardPlacement.TOP
+        fitsBelow && fitsAbove ->
+            // Dua-duanya muat: kartu di sisi yang lebih lapang
+            // menjauh dari target (target di paruh atas -> kartu
+            // di bawah, dan sebaliknya).
+            if (spaceBelow >= spaceAbove) {
+                TourCardPlacement.BOTTOM
+            } else {
+                TourCardPlacement.TOP
+            }
+        else ->
+            if (spaceAbove > spaceBelow) {
+                TourCardPlacement.TOP
+            } else {
+                TourCardPlacement.BOTTOM
+            }
+    }
+}
+
+/** Hasil tata letak kartu tour untuk satu langkah. */
+data class TourCardLayout(
+    val placement: TourCardPlacement,
+    /** Lebar kartu (px), tidak pernah selebar penuh overlay. */
+    val cardWidth: Int,
+    /**
+     * Tinggi kartu maksimum (px). Atas/bawah: 45% tinggi
+     * overlay; kiri/kanan (landscape): hampir setinggi
+     * overlay. Isi di dalam kartu yang di-scroll, tombol
+     * selalu terlihat.
+     */
+    val maxCardHeight: Int
+)
+
+/**
+ * Tata letak kartu tour:
+ * - Landscape (overlay lebih lebar dari tinggi): kartu panel
+ *   samping selebar maks 45% overlay (dijepit min/max),
+ *   ditaruh kiri/kanan — sisi yang muat / lebih lapang, dan
+ *   untuk target selebar halaman di sisi berlawanan pusat
+ *   target supaya bagian target yang terlihat (awal bacaan)
+ *   tidak tertutup.
+ * - Portrait/sempit: kartu atas/bawah selebar overlay minus
+ *   margin (dijepit lebar maks), tinggi maks 45% overlay,
+ *   sisi dipilih [tourCardPlacement]; target setinggi
+ *   halaman -> kartu di bawah, bagian atas target yang
+ *   terlihat tetap bebas.
+ * Semua ukuran px; pemanggil memberi margin/min/max dari dp.
+ */
+fun tourCardLayout(
+    overlayWidth: Int,
+    overlayHeight: Int,
+    targetLeft: Int,
+    targetTop: Int,
+    targetRight: Int,
+    targetBottom: Int,
+    cardHeight: Int,
+    marginPx: Int,
+    minCardWidthPx: Int,
+    maxCardWidthPx: Int
+): TourCardLayout {
+    val safeMargin = marginPx.coerceAtLeast(0)
+    val availableWidth = (overlayWidth - 2 * safeMargin)
+        .coerceAtLeast(0)
+    if (overlayWidth > overlayHeight && overlayHeight > 0) {
+        val cardWidth = minOf(
+            availableWidth,
+            maxOf(
+                minCardWidthPx,
+                overlayWidth * 45 / 100
+            ).coerceAtMost(maxCardWidthPx)
+        ).coerceAtLeast(0)
+        val occupied = cardWidth + 2 * safeMargin
+        val spaceLeft = targetLeft.coerceAtLeast(0)
+        val spaceRight = (overlayWidth - targetRight)
+            .coerceAtLeast(0)
+        val fullWidthTarget =
+            targetRight - targetLeft >= overlayWidth * 4 / 5
+        val placement = when {
+            fullWidthTarget -> {
+                // Kartu di sisi berlawanan pusat target;
+                // target selebar halaman -> kanan, awal
+                // bacaan di kiri tetap terlihat.
+                val center = (targetLeft + targetRight) / 2
+                if (center > overlayWidth / 2) {
+                    TourCardPlacement.LEFT
+                } else {
+                    TourCardPlacement.RIGHT
+                }
+            }
+            spaceLeft >= occupied && spaceRight < occupied ->
+                TourCardPlacement.LEFT
+            spaceRight >= occupied && spaceLeft < occupied ->
+                TourCardPlacement.RIGHT
+            spaceLeft > spaceRight -> TourCardPlacement.LEFT
+            else -> TourCardPlacement.RIGHT
+        }
+        return TourCardLayout(
+            placement = placement,
+            cardWidth = cardWidth,
+            maxCardHeight = (overlayHeight - 2 * safeMargin)
+                .coerceAtLeast(0)
+        )
+    }
+    val cardWidth = minOf(availableWidth, maxCardWidthPx)
+        .coerceAtLeast(0)
+    val maxCardHeight = if (overlayHeight > 0) {
+        overlayHeight * 45 / 100
+    } else {
+        0
+    }
+    val fullPageTarget = overlayHeight > 0 &&
+        targetBottom - targetTop >= overlayHeight * 4 / 5
+    val placement = if (fullPageTarget) {
+        // Bagian atas halaman yang terlihat bebas; kartu di
+        // bawah menutup hanya bagian bawahnya.
+        TourCardPlacement.BOTTOM
+    } else {
+        tourCardPlacement(
+            targetTop, targetBottom, overlayHeight,
+            minOf(cardHeight, maxCardHeight) + 2 * safeMargin
+        )
+    }
+    return TourCardLayout(placement, cardWidth, maxCardHeight)
+}
+
+/**
+ * Geseran scroll (px, positif = konten naik) supaya target
+ * masuk pita layar yang tidak tertutup kartu tour
+ * ([bandTop]..[bandBottom] dalam koordinat overlay). Target
+ * lebih tinggi dari pita diratakan ke tepi atas pita.
+ */
+fun tourScrollDelta(
+    targetTop: Int,
+    targetBottom: Int,
+    bandTop: Int,
+    bandBottom: Int
+): Int = when {
+    bandBottom <= bandTop -> 0
+    targetBottom - targetTop >= bandBottom - bandTop ->
+        targetTop - bandTop
+    targetTop < bandTop -> targetTop - bandTop
+    targetBottom > bandBottom -> targetBottom - bandBottom
+    else -> 0
 }
 
 /**
@@ -156,10 +331,10 @@ fun tourTopicStepIndices(topic: TourTopic): List<Int> = when (topic) {
 }
 
 /** Versi tour "Yang baru" Android saat ini.
- *  Naik ke 0.4.2: langkah mode tanpa VPN/proxy baru —
- *  pengguna lama (termasuk yang sudah melihat 0.4.1)
+ *  Naik ke 0.5.4: langkah ekspor/impor file sesi baru —
+ *  pengguna lama (termasuk yang sudah melihat 0.5.3)
  *  melihatnya sekali lagi. */
-const val WHATS_NEW_VERSION = "0.5.3"
+const val WHATS_NEW_VERSION = "0.5.4"
 
 /**
  * Tour "Yang baru" sekali tampil untuk pengguna lama hasil
@@ -441,6 +616,12 @@ private val ERROR_TRANSLATIONS: List<Pair<Regex, String>> = listOf(
         "The cookie JSON could not be read.",
     Regex("""^Entri cookie JSON ke-(\d+) rusak\.$""") to
         "Cookie JSON entry $1 is damaged.",
+    Regex("""^SameSite cookie "(.+)" tidak valid\.$""") to
+        "Invalid SameSite for cookie \"$1\".",
+    Regex("""^Masa berlaku cookie "(.+)" tidak valid\.$""") to
+        "Invalid expiry for cookie \"$1\".",
+    Regex("""^Teks cookie terlalu besar\.$""") to
+        "The cookie text is too large.",
     Regex("""^Gagal menyambung\.$""") to "Failed to connect.",
     Regex("""^format tidak dikenal$""") to "unknown format",
     Regex("""^alasan tidak dikenal$""") to "unknown reason"

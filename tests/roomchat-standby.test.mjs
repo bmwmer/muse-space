@@ -360,17 +360,53 @@ assert.ok(JSON.stringify(stateJson).includes("room-a") &&
 ok("(6) multi-room: per-room cursor/state, rooms never clobber each other");
 
 // --- (7a) watchdog: transient check errors, honest heartbeat ------
+// Poll-driven, not wall-clock: the outage lasts until the stall
+// episode is actually observed (stalled heartbeats + watchdog
+// re-join), however slow the runner spawns the wait. A fixed
+// fail window raced both spawn speed (window over before the
+// first check: no stall at all) and the 1s heartbeat tick
+// aligning with the backoff-timed recovery check.
 grant("wd", "alpha", "t-wd");
 const wd = room("wd");
-wd.failCheckUntil = Date.now() + 3500;
+wd.failCheckUntil = Infinity;
 postLocal("wd", "dre", "setelah badai");
-const w1 = await waitJson(
-  ["wait", "--after", "0", "--interval", "1", "--timeout", "25",
+const wdWait = spawnWait(
+  ["wait", "--after", "0", "--interval", "1", "--timeout", "60",
    "--heartbeat-interval", "1", "--state", join(tmp, "wd.json")],
-  { env: envFor("wd", "alpha", { ...bigReport,
-      ROOMCHAT_STALL_SECONDS: "2", ROOMCHAT_RPC_TIMEOUT_MS: "800" }) });
+  envFor("wd", "alpha", { ...bigReport,
+    ROOMCHAT_STALL_SECONDS: "2", ROOMCHAT_RPC_TIMEOUT_MS: "800" }));
+{
+  const t0 = Date.now();
+  while (!(wd.joins >= 2 &&
+      wd.notes.filter((n) => n === "stalled").length >= 2)) {
+    assert.ok(wdWait.alive(),
+      `wait died during outage: notes=${wd.notes} joins=${wd.joins}`);
+    assert.ok(Date.now() - t0 < 30000,
+      `no stall episode observed: notes=${wd.notes} joins=${wd.joins}`);
+    await sleep(100);
+  }
+}
+assert.ok(!wd.notes.includes("ready"),
+  `ready claimed while deaf: ${wd.notes}`);
+wd.failCheckUntil = 0; // outage over: next check recovers
+const wdRun = await Promise.race([
+  wdWait.done,
+  sleep(30000).then(() => { wdWait.p.kill("SIGKILL"); return null; }),
+]);
+assert.ok(wdRun, `wait never recovered: notes=${wd.notes} joins=${wd.joins}`);
+assert.equal(wdRun.code, 0, wdRun.out + wdRun.err);
+const w1 = JSON.parse(wdRun.out);
 assert.equal(w1.type, "message");
 assert.equal(w1.messages.at(-1).body, "setelah badai");
+// The recovery heartbeat is sent before the message exit, but
+// its RPC may still be in flight when the process ends: poll
+// for arrival instead of asserting on a racy snapshot.
+{
+  const t0 = Date.now();
+  while (!wd.notes.includes("ready") && Date.now() - t0 < 5000) {
+    await sleep(100);
+  }
+}
 assert.ok(wd.notes.includes("ready"), `notes: ${wd.notes}`);
 assert.ok(wd.notes.includes("stalled"),
   `heartbeat must stop claiming ready while deaf: ${wd.notes}`);

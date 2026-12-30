@@ -149,10 +149,13 @@ for (const [name, text] of [["rust", rust], ["kotlin", kotlin]]) {
       text.indexOf("ALLOW.test(text)) return 1"),
     `${name} always rank before allow rank`,
   );
+  // Gone keeps clicked state until expiry (recreated card
+  // inside the window must not double-click).
   assert.ok(
-    text.includes("delete window.__museDeckAutoApproveClicked[fp]"),
-    `${name} gone clears clicked`,
+    !/gone[\s\S]{0,200}delete window\.__museDeckAutoApproveClicked/.test(text),
+    `${name} gone keeps clicked until expiry`,
   );
+  assert.ok(text.includes("clickedFresh"), `${name} clicked expiry`);
   assert.ok(text.includes("delete lastSentAt[fp]"), `${name} gone clears throttle`);
   assert.ok(!text.includes("rank >= 3) break"), `${name} no rank>=3 click gate`);
   assert.ok(!text.includes("rank >= 3) {"), `${name} no rank>=3 decide gate`);
@@ -259,11 +262,11 @@ ok(`i18n EN/ID complete for ${approveKeys.length} auto-approve keys`);
 // is checked at report time; (5) gates/opt-out re-checked
 // immediately before the click eval.
 {
-  // (1) Desktop Gone + forget remove clicked; Android twins.
-  assert.match(lib, /Signal::Gone\(fingerprint\) => \{[\s\S]{0,900}auto_approve_clicked\.lock\(\)\.unwrap\(\)\.remove\(&key\)/);
+  // (1) Gone keeps clicked until expiry; forget removes it.
+  assert.ok(!/Signal::Gone\(fingerprint\) => \{[\s\S]{0,900}auto_approve_clicked\.lock\(\)\.unwrap\(\)\.remove/.test(lib), "gone keeps clicked until expiry");
   assert.match(lib, /fn forget_auto_approve[\s\S]{0,700}auto_approve_clicked/);
-  assert.match(mainActivity, /"gone" -> \{[\s\S]{0,500}clickedAutoApprove\.remove\(key\)/);
-  assert.match(mainActivity, /fun forgetAutoApprove[\s\S]{0,500}clickedAutoApprove\.removeAll/);
+  assert.ok(!/"gone" -> \{[\s\S]{0,500}clickedAutoApprove\.remove/.test(mainActivity), "android gone keeps clicked");
+  assert.match(mainActivity, /fun forgetAutoApprove[\s\S]{0,500}clickedAutoApprove\.keys\.removeAll/);
   // Page twins: off-scan and toggle-off push forget clicked.
   for (const [name, text] of [["rust", rust], ["kotlin", kotlin]]) {
     assert.ok(

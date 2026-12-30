@@ -6,6 +6,7 @@ import {
   chimeChoiceFromStorage, copyTextToClipboard, initRoomchat, playChime,
 } from "./roomchat";
 import { shouldShowWhatsNew, WHATS_NEW_VERSION } from "./whatsnew";
+import { placeTourCardRect, spotlightRect, tourRect, visibleIntersection } from "./tour-placement";
 import { ANNOUNCEMENT_JOIN_URL, ANNOUNCEMENT_SECTIONS } from "./announcement";
 import {
   chatMatchesFilter,
@@ -41,6 +42,9 @@ interface Account {
    *  "stuck" is derived and labelled as a guess in the UI). */
   agentStatus?: unknown;
   agent_status?: unknown;
+  /** Waiting-approval stopped being re-proven: bulk sleep
+   *  skips it like a live wait. */
+  waitingExpired?: boolean;
   /** Unix seconds when the current agent status began. */
   statusSince?: number | null;
   /** Usage from the account's own Muse Usage screen; null
@@ -1211,6 +1215,22 @@ function showModal(options: ModalOptions) {
   };
   document.onkeydown = (event) => {
     if (event.key === "Escape") dismiss();
+    // Enter in a dialog field submits, like the modal's own input
+    // always did — password fields in bodyHtml (session export/
+    // import) must not be dead keys. Textareas keep Enter for
+    // new lines; buttons/selects keep their native behaviour.
+    if (event.key === "Enter") {
+      const target = event.target as HTMLElement | null;
+      if (
+        target instanceof HTMLInputElement &&
+        modal.contains(target) &&
+        !["checkbox", "radio", "button", "submit", "file"].includes(target.type)
+      ) {
+        event.preventDefault();
+        ok.click();
+        return;
+      }
+    }
     if (event.key === "Tab") {
       // Keep Tab inside the dialog (aria-modal promise).
       const focusables = Array.from(
@@ -2253,7 +2273,8 @@ function idleTargets(snap: Snapshot): Account[] {
   return snap.accounts.filter((account) => {
     if (account.sleeping || account.id === snap.activeAccountId) return false;
     const kind = agentStatusFor(snap, account)?.kind;
-    return kind !== "working" && kind !== "waiting-approval" && kind !== "stuck";
+    return !account.waitingExpired && kind !== "working" &&
+      kind !== "waiting-approval" && kind !== "stuck";
   });
 }
 
@@ -2304,7 +2325,8 @@ async function bulkSetSleeping(sleeping: boolean) {
     // approval (room standby): that kills its turn silently.
     const busy = targets.filter((account) => {
       const kind = agentStatusFor(snapshot!, account)?.kind;
-      return kind === "working" || kind === "waiting-approval" ||
+      return account.waitingExpired === true ||
+        kind === "working" || kind === "waiting-approval" ||
         kind === "stuck";
     });
     if (busy.length > 0) {
@@ -4942,7 +4964,12 @@ function showCookieModal(account: Account) {
       ${account.hasStoredCookie ? `<div class="row-gap">
         <button id="cookie-apply-stored" class="btn btn-secondary" type="button">${t("cookieApplyStored")}</button>
         <button id="cookie-remove" class="btn btn-danger" type="button">${t("cookieRemove")}</button>
-      </div>` : ""}`,
+      </div>` : ""}
+      <p class="modal-error">${t("cookieSessionWarning")}</p>
+      <div class="row-gap">
+        <button id="cookie-export-session" class="btn btn-secondary" type="button">${t("cookieExportSession")}</button>
+        <button id="cookie-import-session" class="btn btn-secondary" type="button">${t("cookieImportSession")}</button>
+      </div>`,
     okLabel: t("cookieImportApply"),
     onOk: async () => {
       const paste = $<HTMLTextAreaElement>("cookie-paste").value;
@@ -4950,6 +4977,112 @@ function showCookieModal(account: Account) {
       await invoke("import_cookie", { accountId: account.id, paste });
       toast(t("cookieApplied"));
     },
+  });
+  document.getElementById("cookie-export-session")?.addEventListener("click", () => {
+    showModal({
+      title: t("cookieExportSessionTitle", { name: account.name }),
+      wide: true,
+      bodyHtml: `
+        <p class="modal-error">${t("cookieSessionWarning")}</p>
+        <p>${t("cookieExportSessionBody")}</p>
+        <label class="field-label" for="session-password">${t("cookieSessionPassword")}</label>
+        <input id="session-password" type="password" autocomplete="new-password" />
+        <label class="field-label" for="session-password-confirm">${t("cookieSessionPasswordConfirm")}</label>
+        <input id="session-password-confirm" type="password" autocomplete="new-password" />`,
+      okLabel: t("chooseFileExport"),
+      onOk: async () => {
+        const passwordEl = $<HTMLInputElement>("session-password");
+        const confirmEl = $<HTMLInputElement>("session-password-confirm");
+        try {
+          if ([...passwordEl.value].length < 12) throw t("cookieSessionPasswordShort");
+          if ([...passwordEl.value].length > 1024) throw t("cookieSessionPasswordLong");
+          if (passwordEl.value !== confirmEl.value) {
+            throw t("cookieSessionPasswordMismatch");
+          }
+          // Only the password crosses to Rust; cookie values are
+          // read, encrypted and written natively, never here.
+          const written = await invoke<boolean>("export_session_file", {
+            accountId: account.id,
+            password: passwordEl.value,
+            lang: uiLanguage(),
+          });
+          if (!written) return false; // save dialog cancelled: nothing written
+          toast(t("cookieSessionExported"));
+        } finally {
+          passwordEl.value = "";
+          confirmEl.value = "";
+        }
+      },
+    });
+  });
+  document.getElementById("cookie-import-session")?.addEventListener("click", () => {
+    showModal({
+      title: t("cookieImportSessionTitle", { name: account.name }),
+      wide: true,
+      bodyHtml: `
+        <p class="modal-error">${t("cookieSessionWarning")}</p>
+        <p>${t("cookieImportSessionBody")}</p>
+        <label class="field-label" for="session-password">${t("cookieSessionPassword")}</label>
+        <input id="session-password" type="password" autocomplete="current-password" />`,
+      okLabel: t("chooseFileImport"),
+      onOk: async () => {
+        const passwordEl = $<HTMLInputElement>("session-password");
+        try {
+          if ([...passwordEl.value].length < 12) throw t("cookieSessionPasswordShort");
+          if ([...passwordEl.value].length > 1024) throw t("cookieSessionPasswordLong");
+          // Phase one only picks + decrypts natively and parks the
+          // cookies there; all that crosses back is the source
+          // account name + cookie count for the confirmation.
+          const preview = await invoke<{
+            token: string;
+            accountName: string;
+            cookieCount: number;
+          } | null>("preview_session_import", {
+            accountId: account.id,
+            password: passwordEl.value,
+            lang: uiLanguage(),
+          });
+          if (!preview) return false; // file picker cancelled: nothing changed
+          showModal({
+            title: t("cookieSessionConfirmTitle"),
+            wide: true,
+            bodyHtml: `
+              <p class="modal-error">${t("cookieSessionWarning")}</p>
+              <p>${t("cookieSessionConfirmBody", {
+                source: escapeHtml(preview.accountName),
+                count: preview.cookieCount,
+                target: escapeHtml(account.name),
+              })}</p>`,
+            okLabel: t("cookieSessionConfirmApply"),
+            onOk: async () => {
+              try {
+                await invoke<boolean>("apply_session_import", {
+                  accountId: account.id,
+                  token: preview.token,
+                  lang: uiLanguage(),
+                });
+              } catch (error) {
+                // The token is one-time and already consumed:
+                // say the import starts over instead of leaving a
+                // dead Import button to discover it.
+                throw t("cookieSessionApplyRetry", {
+                  error: plainErrorText(error),
+                });
+              }
+              toast(t("cookieSessionImported"));
+            },
+            onCancel: async () => {
+              // Drop the parked cookies natively; nothing applied.
+              await invoke("cancel_session_import", {
+                token: preview.token,
+              }).catch(() => {});
+            },
+          });
+        } finally {
+          passwordEl.value = "";
+        }
+      },
+    });
   });
   document.getElementById("cookie-apply-stored")?.addEventListener("click", async () => {
     try {
@@ -5900,7 +6033,8 @@ interface TourStep {
 const TOUR_STEPS: TourStep[] = [
   { target: null, titleKey: "tourWelcomeTitle", bodyKey: "tourWelcomeBody" },
   { target: "#rail", titleKey: "drawerStepTitle", bodyKey: "drawerStepBody", panel: "accounts" },
-  { target: ".accounts", titleKey: "tourAccountsTitle", bodyKey: "tourAccountsBody", panel: "accounts" },
+  { target: "#panel-accounts .panel-head", fallbackTarget: "#add-account", titleKey: "tourAccountsTitle", bodyKey: "tourAccountsBody", panel: "accounts" },
+  { target: "#account-list .account-menu-btn", fallbackTarget: "#add-account", titleKey: "tourSessionTitle", bodyKey: "tourSessionBody", panel: "accounts" },
   { target: "#no-vpn-row", titleKey: "tourNoVpnTitle", bodyKey: "tourNoVpnBody", panel: "accounts" },
   {
     target: "#decision-bell",
@@ -5993,7 +6127,8 @@ const TOUR_STEPS: TourStep[] = [
 
 // Existing users updating see this once (see whatsnew.ts); new
 // users get the regular tour instead. It points at the compact
-// account column, radar/inbox, weekly tokens, Projects and Room
+// account column, the session-file step, radar/inbox, weekly
+// tokens, Projects and Room
 // (setup included) on top of the stability/privacy audit —
 // updating users must meet Room/Project/token here, not only
 // first-run users in the regular tour. Topic steps reuse the
@@ -6001,7 +6136,8 @@ const TOUR_STEPS: TourStep[] = [
 const WHATS_NEW_STEPS: TourStep[] = [
   { target: null, titleKey: "whatsNewTitle", bodyKey: "whatsNewBody" },
   { target: "#rail", titleKey: "drawerStepTitle", bodyKey: "drawerStepBody", panel: "accounts" },
-  { target: ".accounts", titleKey: "whatsNewHubTitle", bodyKey: "whatsNewHubBody", panel: "accounts" },
+  { target: "#panel-accounts .panel-head", fallbackTarget: "#add-account", titleKey: "whatsNewHubTitle", bodyKey: "whatsNewHubBody", panel: "accounts" },
+  { target: "#account-list .account-menu-btn", fallbackTarget: "#add-account", titleKey: "tourSessionTitle", bodyKey: "tourSessionBody", panel: "accounts" },
   { target: "#no-vpn-row", titleKey: "whatsNewNoVpnTitle", bodyKey: "whatsNewNoVpnBody", panel: "accounts" },
   { target: "#decision-bell", titleKey: "whatsNewInboxTitle", bodyKey: "whatsNewInboxBody", panel: "accounts" },
   { target: "#decision-bell", titleKey: "whatsNewApproveAllTitle", bodyKey: "whatsNewApproveAllBody", panel: "accounts" },
@@ -6078,62 +6214,209 @@ let tourPrevSidebar: { pref: boolean; drawer: boolean } | null = null;
 let tourPrevPanel: PanelId | null = null;
 let tourReturnFocus: HTMLElement | null = null;
 
-/** The element a step can honestly point at: its target when it
- *  is really on screen, else its fallback, else null (centred
- *  card). A 0x0/hidden target — no account rows yet, an empty
- *  member list — must never get a spotlight in the corner. */
-function visibleTourTarget(step: TourStep): HTMLElement | null {
+/** The elements a step can honestly point at, with the selector
+ *  that found each: its target when it is really on screen, else
+ *  its fallback. A 0x0/hidden target — no account rows yet, an
+ *  empty member list — must never get a spotlight in the corner. */
+function tourTargetCandidates(
+  step: TourStep,
+): Array<{ el: HTMLElement; selector: string }> {
+  const candidates: Array<{ el: HTMLElement; selector: string }> = [];
   for (const selector of [step.target, step.fallbackTarget]) {
     if (!selector) continue;
     const el = document.querySelector<HTMLElement>(selector);
-    if (!el) continue;
+    if (!el || candidates.some((candidate) => candidate.el === el)) continue;
     const rect = el.getBoundingClientRect();
     if (el.getClientRects().length > 0 && rect.width > 0 && rect.height > 0) {
-      return el;
+      candidates.push({ el, selector });
     }
+  }
+  return candidates;
+}
+
+/** Rects of ancestors that clip this element (scroll/hidden
+ *  containers): the visible part of the target ends at their
+ *  folds, so the spotlight and the card scoring must too. An
+ *  axis that does not clip contributes an unbounded side. */
+function tourAncestorClips(el: HTMLElement) {
+  const clips = [];
+  for (let node = el.parentElement; node; node = node.parentElement) {
+    const style = getComputedStyle(node);
+    const clipX = ["hidden", "auto", "scroll", "clip"].includes(style.overflowX);
+    const clipY = ["hidden", "auto", "scroll", "clip"].includes(style.overflowY);
+    if (!clipX && !clipY) continue;
+    const box = node.getBoundingClientRect();
+    clips.push(
+      tourRect(
+        clipX ? box.left : -1e9,
+        clipY ? box.top : -1e9,
+        clipX ? box.width : 2e9,
+        clipY ? box.height : 2e9,
+      ),
+    );
+  }
+  return clips;
+}
+
+/** Scroll only the containers between the target and the window,
+ *  and only as far as needed: a target below a panel's fold comes
+ *  to the panel's bottom edge, one above it to the top, and a
+ *  target taller than its container aligns its top (its start is
+ *  the part being explained). scrollIntoView({block:"center"})
+ *  centred the target in the window instead, which put large
+ *  targets under wherever the card then landed and scrolled
+ *  containers that did not need it. */
+function scrollTourTargetIntoView(el: HTMLElement) {
+  const pad = 8;
+  for (let node = el.parentElement; node; node = node.parentElement) {
+    const style = getComputedStyle(node);
+    const rect = el.getBoundingClientRect();
+    const box = node.getBoundingClientRect();
+    if (
+      (style.overflowY === "auto" || style.overflowY === "scroll") &&
+      node.scrollHeight > node.clientHeight
+    ) {
+      if (rect.height >= box.height || rect.top < box.top + pad) {
+        node.scrollTop += rect.top - box.top - pad;
+      } else if (rect.bottom > box.bottom - pad) {
+        node.scrollTop += rect.bottom - box.bottom + pad;
+      }
+    }
+    const afterY = el.getBoundingClientRect();
+    if (
+      (style.overflowX === "auto" || style.overflowX === "scroll") &&
+      node.scrollWidth > node.clientWidth
+    ) {
+      if (afterY.width >= box.width || afterY.left < box.left + pad) {
+        node.scrollLeft += afterY.left - box.left - pad;
+      } else if (afterY.right > box.right - pad) {
+        node.scrollLeft += afterY.right - box.right + pad;
+      }
+    }
+  }
+}
+
+let tourAnchorSig = "";
+let tourAnchorRunning = false;
+
+interface TourChosenTarget {
+  selector: string;
+  visible: ReturnType<typeof visibleIntersection>;
+  spot: ReturnType<typeof spotlightRect>;
+}
+
+/** The target this step actually points at right now: the first
+ *  candidate with a visible (viewport + ancestor-clipped) part.
+ *  With `scroll`, each candidate is first scrolled into its
+ *  container's view. The anchor loop re-derives this exact choice
+ *  — signing a different candidate than the one chosen would
+ *  reposition forever or never. */
+function chooseTourTarget(step: TourStep, scroll: boolean): TourChosenTarget | null {
+  for (const { el, selector } of tourTargetCandidates(step)) {
+    if (scroll) scrollTourTargetIntoView(el);
+    const rect = el.getBoundingClientRect();
+    const clips = tourAncestorClips(el);
+    const raw = tourRect(rect.left, rect.top, rect.width, rect.height);
+    const visible = visibleIntersection(
+      raw,
+      window.innerWidth,
+      window.innerHeight,
+      clips,
+    );
+    if (!visible) continue;
+    const spot = spotlightRect(raw, window.innerWidth, window.innerHeight, 6, clips);
+    return { selector, visible, spot };
   }
   return null;
 }
 
-/** Place the card beside the spotlight: right, left, below,
- *  above — first side that fits. Room targets are wide/full-page
- *  and Projects is a 340px column, so right-or-bottom (the old
- *  rule) covered the very button being explained. When nothing
- *  fits (narrow window), bottom-centre, clamped on screen. */
-function placeTourCard(card: HTMLElement, rect: DOMRect | null) {
-  const margin = 16;
-  const gap = 18;
+function tourAnchorSignature(step: TourStep, scroll: boolean): string {
+  const card = $("tour-card");
+  const chosen = chooseTourTarget(step, scroll);
+  const base = `${window.innerWidth},${window.innerHeight},${card.offsetWidth},${card.offsetHeight}`;
+  if (!chosen?.visible) return `none,${base}`;
+  const v = chosen.visible;
+  return [
+    chosen.selector,
+    Math.round(v.left), Math.round(v.top),
+    Math.round(v.width), Math.round(v.height),
+    base,
+  ].join(",");
+}
+
+/** Point the spotlight at the step's target and place the card
+ *  where it covers none of it (tour-placement.ts scores every
+ *  candidate by covered area; the scored rect is the padded
+ *  spotlight, so the card does not sit on the outline either).
+ *  Re-queried on every call: a snapshot render may have rebuilt
+ *  the row/card being pointed at. With `scroll`, the target is
+ *  first scrolled into its container's view; without, this only
+ *  re-anchors. */
+function positionTour(step: TourStep, scroll: boolean) {
+  const spotlight = $("tour-spotlight");
+  const card = $("tour-card");
   const cardW = card.offsetWidth || Math.min(360, window.innerWidth - 32);
   const cardH = card.offsetHeight;
-  const clampX = (x: number) =>
-    Math.max(margin, Math.min(x, window.innerWidth - cardW - margin));
-  const clampY = (y: number) =>
-    Math.max(margin, Math.min(y, window.innerHeight - cardH - margin));
-  if (!rect) {
-    card.style.left = `${clampX((window.innerWidth - cardW) / 2)}px`;
-    card.style.top = `${clampY((window.innerHeight - cardH) / 2)}px`;
+  const chosen = chooseTourTarget(step, scroll);
+  if (chosen?.visible) {
+    const spot = chosen.spot;
+    if (spot) {
+      spotlight.style.display = "block";
+      spotlight.style.left = `${spot.left}px`;
+      spotlight.style.top = `${spot.top}px`;
+      spotlight.style.width = `${spot.width}px`;
+      spotlight.style.height = `${spot.height}px`;
+    } else {
+      spotlight.style.display = "none";
+    }
+    const placement = placeTourCardRect({
+      viewportWidth: window.innerWidth,
+      viewportHeight: window.innerHeight,
+      cardWidth: cardW,
+      cardHeight: cardH,
+      target: spot ?? chosen.visible,
+    });
+    card.style.left = `${placement.x}px`;
+    card.style.top = `${placement.y}px`;
+    tourAnchorSig = tourAnchorSignature(step, false);
     return;
   }
-  const placements: Array<{ fits: boolean; x: number; y: number }> = [
-    { fits: rect.right + gap + cardW <= window.innerWidth - margin, x: rect.right + gap, y: clampY(rect.top) },
-    { fits: rect.left - gap - cardW >= margin, x: rect.left - gap - cardW, y: clampY(rect.top) },
-    { fits: rect.bottom + gap + cardH <= window.innerHeight - margin, x: clampX(rect.left), y: rect.bottom + gap },
-    { fits: rect.top - gap - cardH >= margin, x: clampX(rect.left), y: rect.top - gap - cardH },
-  ];
-  const placement = placements.find((p) => p.fits) ?? {
-    x: clampX((window.innerWidth - cardW) / 2),
-    y: clampY(window.innerHeight - cardH - margin),
-  };
+  // No visible target: centred card, no spotlight in a corner.
+  spotlight.style.display = "none";
+  const placement = placeTourCardRect({
+    viewportWidth: window.innerWidth,
+    viewportHeight: window.innerHeight,
+    cardWidth: cardW,
+    cardHeight: cardH,
+    target: null,
+  });
   card.style.left = `${placement.x}px`;
   card.style.top = `${placement.y}px`;
+  tourAnchorSig = tourAnchorSignature(step, false);
+}
+
+/** Keep the spotlight/card glued to the target while the tour is
+ *  open: snapshot renders, panel switches and font/layout shifts
+ *  move targets after the step renders, and a stale spotlight
+ *  dims the wrong element while the card covers the real one.
+ *  One rAF check per frame, repositioning only on real movement
+ *  of the chosen target. */
+function tourAnchorLoop() {
+  if (tourIndex < 0) {
+    tourAnchorRunning = false;
+    return;
+  }
+  const step = activeTourSteps()[tourIndex];
+  if (step && tourAnchorSignature(step, false) !== tourAnchorSig) {
+    positionTour(step, false);
+  }
+  requestAnimationFrame(tourAnchorLoop);
 }
 
 function renderTourStep() {
   const steps = activeTourSteps();
   const step = steps[tourIndex];
   if (!step) return;
-  const spotlight = $("tour-spotlight");
-  const card = $("tour-card");
   const sliceTotal = Math.max(1, tourEndIndex - tourStartIndex);
   const sliceN = tourIndex - tourStartIndex + 1;
   $("tour-title").textContent = t(step.titleKey);
@@ -6159,40 +6442,19 @@ function renderTourStep() {
       details.open = true;
     }
   }
-  const target = visibleTourTarget(step);
-  if (target) {
-    // Instant scroll: smooth scrolling a long sidebar took longer
-    // than the positioning timer, so the spotlight landed on the
-    // wrong place.
-    target.scrollIntoView({ block: "center", behavior: "auto" });
-  }
+  // Position synchronously after scrolling (measuring forces the
+  // layout, so the rect is current), then once more after two
+  // frames for anything the panel switch/details opening settles
+  // asynchronously. The anchor loop covers later movement; a
+  // fast Next/Back must not let this step's frame reposition the
+  // card for a step that is no longer showing.
+  positionTour(step, true);
   const scheduledIndex = tourIndex;
-  window.setTimeout(() => {
-    // A fast Next/Back (or Skip) must not let this step's timer
-    // reposition the card for a step that is no longer showing.
-    if (tourIndex !== scheduledIndex) return;
-    // Re-query: a snapshot render may have rebuilt the row/card
-    // the step points at while the timer was pending.
-    const current = visibleTourTarget(step);
-    if (current) {
-      const rect = current.getBoundingClientRect();
-      const pad = 6;
-      // Clamp to the viewport: a target taller/wider than the
-      // window (opened Supabase setup, member list) keeps a
-      // visible outline instead of running off every edge.
-      const left = Math.max(4, rect.left - pad);
-      const top = Math.max(4, rect.top - pad);
-      spotlight.style.display = "block";
-      spotlight.style.left = `${left}px`;
-      spotlight.style.top = `${top}px`;
-      spotlight.style.width = `${Math.max(0, Math.min(rect.width + pad * 2, window.innerWidth - left - 4))}px`;
-      spotlight.style.height = `${Math.max(0, Math.min(rect.height + pad * 2, window.innerHeight - top - 4))}px`;
-      placeTourCard(card, rect);
-    } else {
-      spotlight.style.display = "none";
-      placeTourCard(card, null);
-    }
-  }, 50);
+  requestAnimationFrame(() => {
+    requestAnimationFrame(() => {
+      if (tourIndex === scheduledIndex) positionTour(step, true);
+    });
+  });
 }
 
 async function endTour() {
@@ -6292,8 +6554,10 @@ function tourKeys(event: KeyboardEvent) {
 }
 
 function tourResize() {
-  // Re-anchor spotlight/card after a window resize mid-tour.
-  if (tourIndex >= 0) renderTourStep();
+  // Re-anchor spotlight/card after a window resize mid-tour; the
+  // target may have fallen out of its container's view.
+  const step = activeTourSteps()[tourIndex];
+  if (tourIndex >= 0 && step) positionTour(step, true);
 }
 
 function startTour(
@@ -6328,6 +6592,10 @@ function startTour(
   document.addEventListener("keydown", tourKeys);
   window.addEventListener("resize", tourResize);
   renderTourStep();
+  if (!tourAnchorRunning) {
+    tourAnchorRunning = true;
+    requestAnimationFrame(tourAnchorLoop);
+  }
   $("tour-next").focus();
 }
 

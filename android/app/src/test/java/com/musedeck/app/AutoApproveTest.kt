@@ -536,7 +536,10 @@ class AutoApproveTest {
         // Turning on never clears the clicked set; turning off
         // forgets it (native forget twin), and a scan that finds
         // the feature off forgets clicked/throttle too, so a
-        // repeat card after Gone/sleep/toggle re-reports.
+        // repeat card after sleep/toggle re-reports. Gone keeps
+        // clicked state until its expiry (a recreated identical
+        // card inside the window is a re-render, not a new
+        // approval) and only forgets the report throttle.
         assertFalse(update.contains("__museDeckAutoApproveClicked = {}"))
         val updateOff = autoApproveUpdateScript(enabled = false)
         assertTrue(updateOff.contains("__museDeckAutoApprove', '0'"))
@@ -544,11 +547,13 @@ class AutoApproveTest {
         assertTrue(
             init.contains("window.__museDeckAutoApproveClicked = {};")
         )
-        assertTrue(
+        assertFalse(
             init.contains(
                 "delete window.__museDeckAutoApproveClicked[fp]"
             )
         )
+        assertTrue(init.contains("delete lastSentAt[fp]"))
+        assertTrue(init.contains("clickedFresh"))
         // Always-allow synonyms are standing grants, and long
         // numbers are fingerprint meaning (never masked). The
         // bridge cap fits a full 4000-char escaped summary.
@@ -593,13 +598,13 @@ class AutoApproveTest {
         )
         assertTrue(
             clickAll.contains(
-                "if (window.__museDeckAutoApproveClicked[target]) return;"
+                "if (clickedFresh(window.__museDeckAutoApproveClicked, target, Date.now())) return;"
             )
         )
         assertTrue(init.contains("hatch-inline-approval-card"))
         assertTrue(init.contains("ACTION_ALLOW"))
         assertTrue(
-            click.contains("__museDeckAutoApproveClicked[target] = true")
+            click.contains("markClicked(window.__museDeckAutoApproveClicked, target")
         )
         for (keyword in AUTO_APPROVE_CHECKOUT_KEYWORDS) {
             assertTrue("page script missing $keyword", init.contains(keyword))

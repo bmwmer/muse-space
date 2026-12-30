@@ -29,6 +29,68 @@ object ExternalLinks {
         "metaaiusercontent.com"
     )
 
+    /**
+     * Dokumen Space Muse adalah iframe blob: di dalam
+     * muse.ai (origin opak, sandbox); about:blank/srcdoc dan
+     * data: adalah dokumen awal/tertanam halaman. Membatalkan
+     * navigasi subframe ini membuat Space gagal dimuat.
+     *
+     * Ketat: hanya SUBFRAME yang boleh — tidak pernah frame
+     * utama, tidak pernah popup. blob: hanya bila origin
+     * dalamnya muse.ai/subdomainnya atau
+     * metaaiusercontent.com/subdomainnya (domain Space
+     * terbit); about: hanya blank/srcdoc; data: hanya
+     * subframe. Semua bentuk lain ditolak di tempat (tidak
+     * dilempar ke browser sistem).
+     *
+     * Catatan paritas desktop: extlink.rs (navigation_outcome)
+     * mengizinkan about:/data:/blob: di frame mana pun karena
+     * callback desktop tidak membedakan frame; Android punya
+     * isForMainFrame, jadi Android sengaja lebih ketat.
+     */
+    fun allowInAppDocument(
+        rawUrl: String?,
+        isMainFrame: Boolean,
+        isPopup: Boolean
+    ): Boolean {
+        if (rawUrl.isNullOrEmpty() || isMainFrame || isPopup) {
+            return false
+        }
+        val scheme = rawUrl.substringBefore(':', "")
+            .lowercase()
+        val rest = rawUrl.substringAfter(':', "")
+        return when (scheme) {
+            "blob" -> {
+                // blob:https://muse.ai/<uuid> — origin dalam
+                // harus https muse.ai / metaaiusercontent.
+                val inner = try {
+                    URI(rest)
+                } catch (e: Exception) {
+                    return false
+                }
+                if (inner.scheme?.lowercase() != "https") {
+                    return false
+                }
+                val host = inner.host?.lowercase()
+                    ?.trimEnd('.') ?: return false
+                host == "muse.ai" || host.endsWith(".muse.ai") ||
+                    host == "metaaiusercontent.com" ||
+                    host.endsWith(".metaaiusercontent.com")
+            }
+            "about" -> {
+                val target = rest.substringBefore('#')
+                    .substringBefore('?').lowercase()
+                target == "blank" || target == "srcdoc"
+            }
+            "data" -> rest.isNotEmpty()
+            else -> false
+        }
+    }
+
+    /** Skema dokumen tertanam yang ditolak di luar subframe. */
+    fun isEmbeddedDocumentScheme(scheme: String?): Boolean =
+        scheme?.lowercase() in setOf("about", "data", "blob")
+
     fun isInAppHost(host: String?): Boolean {
         if (host == null) return false
         // "muse.ai." (titik akar FQDN) adalah host yang sama; tanpa
@@ -36,6 +98,76 @@ object ExternalLinks {
         val h = host.lowercase().trimEnd('.')
         return IN_APP_HOSTS.any { h == it || h.endsWith(".$it") }
     }
+
+    /**
+     * OAuth authorize URL penyedia connector/MCP: https ke host
+     * luar dengan `redirect_uri` yang kembali ke muse.ai (atau
+     * subdomainnya) dan parameter authorize (client_id /
+     * response_type / code_challenge), atau path authorize yang
+     * dikenal dengan redirect_uri seperti itu. URL ini TIDAK
+     * boleh dilempar ke browser sistem: callback-nya harus
+     * mendarat di sesi akun + rute VPN yang sama, di popup /
+     * frame utama dalam aplikasi (issue #5). Semua redirect_uri
+     * harus ke muse.ai — satu saja ke host lain, tolak.
+     * Kembaran: isOAuthAuthorize di initScript di bawah dan
+     * is_oauth_authorize_url di extlink.rs; jaga ketiganya sinkron.
+     */
+    fun isOAuthAuthorizeUrl(raw: String?): Boolean {
+        if (raw.isNullOrEmpty()) return false
+        val uri = try {
+            URI(raw)
+        } catch (e: Exception) {
+            return false
+        }
+        if (uri.scheme?.lowercase() != "https") return false
+        if (uri.userInfo != null) return false
+        val host = uri.host ?: return false
+        if (isPrivateOrLoopbackHost(host)) return false
+        val params = mutableMapOf<String, MutableList<String>>()
+        val query = uri.rawQuery ?: return false
+        for (pair in query.split('&')) {
+            if (pair.isEmpty()) continue
+            val name = try {
+                URLDecoder.decode(pair.substringBefore('='), "UTF-8")
+            } catch (e: Exception) {
+                return false
+            }
+            val value = try {
+                URLDecoder.decode(
+                    pair.substringAfter('=', ""), "UTF-8"
+                )
+            } catch (e: Exception) {
+                return false
+            }
+            params.getOrPut(name) { mutableListOf() }.add(value)
+        }
+        val redirects = params["redirect_uri"] ?: return false
+        if (redirects.isEmpty()) return false
+        for (redirect in redirects) {
+            val target = try {
+                URI(redirect)
+            } catch (e: Exception) {
+                return false
+            }
+            if (target.scheme?.lowercase() != "https") return false
+            if (target.userInfo != null) return false
+            val targetHost = target.host?.lowercase()
+                ?.trimEnd('.') ?: return false
+            if (targetHost != "muse.ai" &&
+                !targetHost.endsWith(".muse.ai")
+            ) return false
+        }
+        if (listOf("client_id", "response_type", "code_challenge")
+                .any { name -> params[name]?.any { it.isNotEmpty() } == true }
+        ) return true
+        val path = (uri.rawPath ?: "").lowercase()
+        return OAUTH_AUTHORIZE_PATH.containsMatchIn(path)
+    }
+
+    private val OAUTH_AUTHORIZE_PATH = Regex(
+        "(^|/)(oauth2?/(v[0-9]+/)?(authorize|auth)" +
+            "|authorize|auth/authorize)(/|$)"
+    )
 
     /** URL safe to hand to the system browser, or null to refuse. */
     fun externalTarget(raw: String): String? {
@@ -47,6 +179,9 @@ object ExternalLinks {
         val scheme = uri.scheme?.lowercase()
         if (scheme != "http" && scheme != "https") return null
         if (isInAppHost(uri.host)) return null
+        // Authorize connector/MCP tetap di aplikasi (issue #5):
+        // sinyal tautan eksternal pun tidak boleh melemparnya.
+        if (isOAuthAuthorizeUrl(raw)) return null
         val host = uri.host ?: return null
         if (isPrivateOrLoopbackHost(host)) return null
         return raw
@@ -54,7 +189,8 @@ object ExternalLinks {
 
     private fun isPrivateOrLoopbackHost(raw: String): Boolean {
         val host = raw.lowercase().trimEnd('.').trim('[', ']')
-        if (host == "localhost" || host.endsWith(".local") ||
+        if (host == "localhost" || host.endsWith(".localhost") ||
+            host.endsWith(".local") ||
             host.endsWith(".internal") || host == "::1"
         ) return true
         val parts = host.split(".").map { it.toIntOrNull() }
@@ -64,8 +200,10 @@ object ExternalLinks {
                 (a == 172 && b in 16..31) || (a == 192 && b == 168) ||
                 (a == 169 && b == 254) || (a == 100 && b in 64..127)
         }
-        return host.startsWith("fe80:") || host.startsWith("fc") ||
-            host.startsWith("fd")
+        // Awalan fc/fd/fe80 hanya untuk literal IPv6: domain
+        // biasa seperti fc.example.com bukan alamat privat.
+        return host.contains(':') && (host.startsWith("fe80:") ||
+            host.startsWith("fc") || host.startsWith("fd"))
     }
 
     fun isSignalPath(path: String?): Boolean =
@@ -103,14 +241,63 @@ object ExternalLinks {
   var IN_APP = ['muse.ai','accounts.google.com','www.google.com',
     'facebook.com','appleid.apple.com','login.microsoftonline.com',
     'meta.com','instagram.com','metaaiusercontent.com'];
+  function isInAppHost(host) {
+    host = String(host || '').toLowerCase().replace(/\.+$/, '');
+    for (var i = 0; i < IN_APP.length; i++) {
+      if (host === IN_APP[i] || host.endsWith('.' + IN_APP[i])) return true;
+    }
+    return false;
+  }
+  function isOAuthAuthorize(u) {
+    // Connector/MCP login: a provider authorize URL whose
+    // redirect_uri returns to muse.ai must stay in-app, or the
+    // callback lands in the system browser without the account
+    // session / VPN route (issue #5). Twin of
+    // ExternalLinks.isOAuthAuthorizeUrl / extlink.rs
+    // is_oauth_authorize_url — keep all three in sync.
+    if (u.protocol !== 'https:' || u.username || u.password) return false;
+    var host = u.hostname.toLowerCase().replace(/\.+$/, '');
+    if (!host || host === 'localhost' || host.endsWith('.localhost') ||
+        host.endsWith('.local') || host.endsWith('.internal')) return false;
+    var ip = host.match(/^(\d+)\.(\d+)\.(\d+)\.(\d+)$/);
+    if (ip) {
+      var a = +ip[1], b = +ip[2];
+      if (a === 10 || a === 127 || a === 0 ||
+          (a === 172 && b >= 16 && b <= 31) ||
+          (a === 192 && b === 168) || (a === 169 && b === 254) ||
+          (a === 100 && b >= 64 && b <= 127)) return false;
+    }
+    if (host.indexOf(':') >= 0 && (host === '::1' ||
+        host.indexOf('fe80:') === 0 || host.indexOf('fc') === 0 ||
+        host.indexOf('fd') === 0)) return false;
+    var redirects = u.searchParams.getAll('redirect_uri');
+    if (!redirects.length) return false;
+    for (var i = 0; i < redirects.length; i++) {
+      try {
+        var r = new URL(redirects[i]);
+        var rh = r.hostname.toLowerCase().replace(/\.+$/, '');
+        if (r.protocol !== 'https:' || r.username || r.password ||
+            (rh !== 'muse.ai' && !rh.endsWith('.muse.ai'))) return false;
+      } catch (e) { return false; }
+    }
+    if (u.searchParams.get('client_id') ||
+        u.searchParams.get('response_type') ||
+        u.searchParams.get('code_challenge')) return true;
+    return /(^|\/)(oauth2?\/(v[0-9]+\/)?(authorize|auth)|authorize|auth\/authorize)(\/|$)/.test(u.pathname.toLowerCase());
+  }
+  // Only in-app pages signal external links. On a provider page
+  // (connector/MCP authorize popup) intercepting clicks would
+  // dead-end or throw the flow to the system browser; native
+  // navigation handling owns those pages.
+  if (!isInAppHost(location.hostname) &&
+      location.hostname !== '127.0.0.1' &&
+      location.hostname !== 'localhost') return;
   function isExternal(raw) {
     try {
       var u = new URL(raw, location.href);
       if (u.protocol !== 'http:' && u.protocol !== 'https:') return null;
-      var host = u.hostname.toLowerCase().replace(/\.+$/, '');
-      for (var i = 0; i < IN_APP.length; i++) {
-        if (host === IN_APP[i] || host.endsWith('.' + IN_APP[i])) return null;
-      }
+      if (isInAppHost(u.hostname)) return null;
+      if (isOAuthAuthorize(u)) return null;
       return u.href;
     } catch (e) { return null; }
   }

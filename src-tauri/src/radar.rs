@@ -36,6 +36,15 @@ pub const SIGNAL_PREFIX: &str = "/__muse-deck-agent/";
 /// runs are silent on the page); thirty is the honest floor.
 pub const STUCK_AFTER_SECS: u64 = 1800;
 
+/// A waiting-approval status must be re-proven by the page
+/// (it re-sends the signal every 30s while the prompt is up).
+/// Without a fresh signal for this long the prompt is gone or
+/// the page/probe died — card handled, auto-approve toggled
+/// off, route blocked — and the status expires to unknown
+/// instead of ghosting in the decision inbox forever. The
+/// Android tracker uses the same window (WAITING_STALE_MS).
+pub const WAITING_STALE_SECS: u64 = 180;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum AgentStatus {
@@ -163,11 +172,17 @@ struct Entry {
     /// The derived stuck state was already pushed to the shell, so
     /// the monitor loop does not re-emit every tick.
     stuck_reported: bool,
+    /// The derived waiting expiry was already pushed, same idea.
+    waiting_expired_reported: bool,
 }
 
 impl Entry {
     fn view(&self, now: u64) -> (AgentStatus, Option<u64>) {
-        if self.status == AgentStatus::Working
+        if self.status == AgentStatus::WaitingApproval
+            && now.saturating_sub(self.last_change_at) > WAITING_STALE_SECS
+        {
+            (AgentStatus::Unknown, None)
+        } else if self.status == AgentStatus::Working
             && now.saturating_sub(self.last_change_at) > STUCK_AFTER_SECS
         {
             (
@@ -222,6 +237,7 @@ impl Tracker {
             status_since: now,
             last_change_at: now,
             stuck_reported: false,
+            waiting_expired_reported: false,
         });
         let next = match signal {
             PageSignal::Usage { .. } => unreachable!("handled above"),
@@ -235,12 +251,14 @@ impl Tracker {
             entry.status_since = now;
             entry.last_change_at = now;
             entry.stuck_reported = false;
+            entry.waiting_expired_reported = false;
         } else if signal != PageSignal::WorkingQuiet {
             // Same status, but the page is visibly changing
             // (streaming heartbeat): the stuck clock restarts and
             // the working-since time is preserved.
             entry.last_change_at = now;
             entry.stuck_reported = false;
+            entry.waiting_expired_reported = false;
         }
         self.view(account_id, now) != before
     }
@@ -290,15 +308,46 @@ impl Tracker {
         }
         any
     }
+
+    /// True once per account when its waiting-approval status
+    /// crosses into derived expiry, so the monitor loop pushes
+    /// a snapshot and the inbox/badge clear without waiting for
+    /// an unrelated event.
+    /// True when the account's waiting status exists but has
+    /// expired unproven. Bulk sleep / clean-up must still treat
+    /// it as busy: expiry means "not re-proven", not "handled",
+    /// and sleeping it would kill a possibly-live card.
+    pub fn is_expired_waiting(&self, account_id: &str, now: u64) -> bool {
+        self.entries.get(account_id).is_some_and(|entry| {
+            entry.status == AgentStatus::WaitingApproval
+                && entry.view(now).0 == AgentStatus::Unknown
+        })
+    }
+
+    pub fn take_expired_waiting(&mut self, now: u64) -> bool {
+        let mut any = false;
+        for entry in self.entries.values_mut() {
+            if entry.status == AgentStatus::WaitingApproval
+                && entry.view(now).0 == AgentStatus::Unknown
+                && !entry.waiting_expired_reported
+            {
+                entry.waiting_expired_reported = true;
+                any = true;
+            }
+        }
+        any
+    }
 }
 
 /// Init script for account webviews. Classifies the page every two
 /// seconds:
-/// - waiting-approval: an approve/allow + deny/reject button pair
-///   (English or Indonesian), or an explicit approval phrase in a
-///   dialog/alert region. A lone word in chat history is not
-///   enough — the pair/phrase requirement keeps false positives
-///   down.
+/// - waiting-approval: an enabled approve/allow + deny/reject
+///   button pair (English or Indonesian; a handled card's
+///   disabled buttons are history), or an explicit approval
+///   phrase in a dialog/alert region. A lone word in chat
+///   history is not enough — the pair/phrase requirement keeps
+///   false positives down. Re-sent every 30s while up; Rust
+///   expires it after WAITING_STALE_SECS without a re-proof.
 /// - working: a visible Stop button, aria-busy, a progress bar, a
 ///   typing/streaming indicator, or a status region announcing
 ///   thinking/working. Required on two consecutive scans so a
@@ -341,6 +390,7 @@ pub fn init_script() -> &'static str {
   var lastMutation = Date.now();
   var lastScanAt = 0;
   var lastHeartbeat = 0;
+  var lastWaitingSentAt = 0;
   var mutationAtHeartbeat = 0;
 
   var usageTimer = null;
@@ -377,6 +427,12 @@ pub fn init_script() -> &'static str {
 
   function visible(el) {
     if (!el || !el.getClientRects || !el.getClientRects().length) return false;
+    // A handled approval card stays in the transcript with its
+    // buttons disabled; that pair is history, not a live prompt.
+    if (el.disabled) return false;
+    if (el.getAttribute && el.getAttribute('aria-disabled') === 'true') {
+      return false;
+    }
     var style = getComputedStyle(el);
     return style.display !== 'none' && style.visibility !== 'hidden' &&
       Number(style.opacity) !== 0;
@@ -711,7 +767,16 @@ pub fn init_script() -> &'static str {
     try { raw = classify(); } catch (e) { return; }
     if (raw === 'waiting-approval') {
       pendingWorking = 0; pendingNone = 0; wasBusy = true;
-      send('waiting-approval');
+      // Heartbeat: Rust expires a waiting status that stops
+      // being re-proven, so re-send while the prompt is up
+      // (send() alone dedupes repeats away).
+      if (scanNow - lastWaitingSentAt >= 30000) {
+        lastWaitingSentAt = scanNow;
+        lastSent = 'waiting-approval';
+        location.assign('/__muse-deck-agent/waiting-approval');
+      } else {
+        send('waiting-approval');
+      }
       return;
     }
     if (raw === 'working') {
@@ -749,8 +814,19 @@ pub fn init_script() -> &'static str {
     else if (lastSent !== 'done' && lastSent !== 'idle') send('idle');
   }
 
+  // Native poke: while the window is hidden/minimized the
+  // page timers may be suspended (WebKit) regardless of the
+  // auto-approve flag, so the monitor loop drives this scan
+  // from its own clock to keep the waiting heartbeat honest.
+  window.__museDeckRadarPoke = function () { scan(); };
   setInterval(scan, 2000);
 })();"#
+}
+
+/// Eval script the monitor loop uses to poke the radar scan
+/// from native code (see `__museDeckRadarPoke` above).
+pub fn poke_script() -> &'static str {
+    "if (window.__museDeckRadarPoke) window.__museDeckRadarPoke();"
 }
 
 #[cfg(test)]
@@ -957,6 +1033,31 @@ mod tests {
         assert_eq!(tracker.view("a1", 450), (AgentStatus::Idle, Some(450)));
         // Accounts are independent.
         assert_eq!(tracker.view("a2", 450), (AgentStatus::Unknown, None));
+    }
+
+    #[test]
+    fn waiting_approval_expires_without_reproof() {
+        let mut tracker = Tracker::default();
+        assert!(tracker.apply("a", PageSignal::WaitingApproval, 100));
+        assert_eq!(
+            tracker.view("a", 100 + WAITING_STALE_SECS).0,
+            AgentStatus::WaitingApproval
+        );
+        // Card handled while the page stopped reporting: the
+        // status expires instead of ghosting in the inbox.
+        let stale = 100 + WAITING_STALE_SECS + 1;
+        assert_eq!(tracker.view("a", stale).0, AgentStatus::Unknown);
+        assert!(tracker.take_expired_waiting(stale));
+        assert!(!tracker.take_expired_waiting(stale + 1));
+        // A heartbeat re-proof revives it, and expiry re-arms.
+        tracker.apply("a", PageSignal::WaitingApproval, stale + 10);
+        assert_eq!(
+            tracker.view("a", stale + 10).0,
+            AgentStatus::WaitingApproval
+        );
+        let stale2 = stale + 10 + WAITING_STALE_SECS + 1;
+        assert_eq!(tracker.view("a", stale2).0, AgentStatus::Unknown);
+        assert!(tracker.take_expired_waiting(stale2));
     }
 
     #[test]

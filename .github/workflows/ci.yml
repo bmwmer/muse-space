@@ -80,6 +80,9 @@ jobs:
         with:
           workspaces: src-tauri
       - run: npm ci
+      - name: Check external navigation on Windows
+        if: runner.os == 'Windows'
+        run: node tests/external-navigation.test.mjs
       - run: node scripts/fetch-wireproxy.mjs ${{ matrix.target }}
       - run: node scripts/fetch-xray.mjs ${{ matrix.target }}
       - name: Build installers

@@ -84,4 +84,221 @@ class ExternalLinksTest {
         // Ketukan sungguhan di halaman luar tetap membuka tautan.
         assertTrue(ExternalLinks.shouldOpenSignal("evil.example", true))
     }
+
+    @Test
+    fun spaceBlobDocumentSubframeOnly() {
+        // Dokumen Space Muse adalah iframe blob: di dalam
+        // muse.ai; membatalkan navigasi subframe-nya membuat
+        // Space gagal dimuat. Hanya subframe, hanya origin
+        // dalam muse.ai/metaaiusercontent.
+        assertTrue(
+            ExternalLinks.allowInAppDocument(
+                "blob:https://muse.ai/9f2c-space",
+                isMainFrame = false, isPopup = false
+            )
+        )
+        assertTrue(
+            ExternalLinks.allowInAppDocument(
+                "blob:https://www.muse.ai/9f2c",
+                isMainFrame = false, isPopup = false
+            )
+        )
+        assertTrue(
+            ExternalLinks.allowInAppDocument(
+                "blob:https://cf.metaaiusercontent.com/9f2c",
+                isMainFrame = false, isPopup = false
+            )
+        )
+        // Frame utama dan popup selalu ditolak.
+        assertFalse(
+            ExternalLinks.allowInAppDocument(
+                "blob:https://muse.ai/9f2c",
+                isMainFrame = true, isPopup = false
+            )
+        )
+        assertFalse(
+            ExternalLinks.allowInAppDocument(
+                "blob:https://muse.ai/9f2c",
+                isMainFrame = false, isPopup = true
+            )
+        )
+        // Origin dalam asing / opak / bukan https ditolak.
+        for (bad in listOf(
+            "blob:https://evil.example/9f2c",
+            "blob:https://muse.ai.evil.example/9f2c",
+            "blob:null/9f2c",
+            "blob:file:///etc/passwd",
+            "blob:http://muse.ai/9f2c",
+            "blob:",
+            "javascript:alert(1)",
+            "file:///etc/passwd",
+            "intent://scan/#Intent;scheme=zxing;end",
+            "https://muse.ai/chat"
+        )) {
+            assertFalse(
+                bad,
+                ExternalLinks.allowInAppDocument(
+                    bad, isMainFrame = false, isPopup = false
+                )
+            )
+        }
+        // about: hanya blank/srcdoc, hanya subframe.
+        assertTrue(
+            ExternalLinks.allowInAppDocument(
+                "about:blank", isMainFrame = false, isPopup = false
+            )
+        )
+        assertTrue(
+            ExternalLinks.allowInAppDocument(
+                "about:srcdoc", isMainFrame = false, isPopup = false
+            )
+        )
+        assertFalse(
+            ExternalLinks.allowInAppDocument(
+                "about:blank", isMainFrame = true, isPopup = false
+            )
+        )
+        assertFalse(
+            ExternalLinks.allowInAppDocument(
+                "about:config", isMainFrame = false, isPopup = false
+            )
+        )
+        // data: hanya subframe.
+        assertTrue(
+            ExternalLinks.allowInAppDocument(
+                "data:text/html,hi",
+                isMainFrame = false, isPopup = false
+            )
+        )
+        assertFalse(
+            ExternalLinks.allowInAppDocument(
+                "data:text/html,hi",
+                isMainFrame = true, isPopup = false
+            )
+        )
+        assertFalse(
+            ExternalLinks.allowInAppDocument(
+                "data:text/html,hi",
+                isMainFrame = false, isPopup = true
+            )
+        )
+        // Domain Space terbit tetap di dalam aplikasi.
+        assertTrue(
+            ExternalLinks.isInAppHost("cf.metaaiusercontent.com")
+        )
+        assertNull(
+            ExternalLinks.externalTarget(
+                "https://cf.metaaiusercontent.com/space"
+            )
+        )
+    }
+
+    @Test
+    fun oauthAuthorizeStaysInApp() {
+        // Issue #5: login connector/MCP dilempar ke browser
+        // sistem (Firefox), sesi/IP hilang. Authorize penyedia
+        // dengan redirect_uri kembali ke muse.ai tetap di
+        // aplikasi: popup, frame utama, dan sinyal pun menolak
+        // melemparnya keluar.
+        val authorize = "https://provider.example/oauth/authorize" +
+            "?client_id=abc&response_type=code" +
+            "&redirect_uri=https%3A%2F%2Fmuse.ai%2Fapi%2Fcallback"
+        assertTrue(ExternalLinks.isOAuthAuthorizeUrl(authorize))
+        assertNull(ExternalLinks.externalTarget(authorize))
+        val signal = ExternalLinks.SIGNAL_PREFIX +
+            URLEncoder.encode(authorize, "UTF-8")
+        assertNull(ExternalLinks.parseSignal(signal))
+        // Subdomain muse.ai + code_challenge saja cukup.
+        assertTrue(
+            ExternalLinks.isOAuthAuthorizeUrl(
+                "https://auth.provider.example/authorize" +
+                    "?code_challenge=xyz&code_challenge_method=S256" +
+                    "&redirect_uri=https%3A%2F%2Fwww.muse.ai%2Fcb"
+            )
+        )
+        // Path authorize dikenal + redirect_uri muse.ai, tanpa
+        // parameter authorize lain.
+        for (raw in listOf(
+            "https://provider.example/oauth/authorize" +
+                "?redirect_uri=https%3A%2F%2Fmuse.ai%2Fcb",
+            "https://provider.example/oauth2/v2/auth" +
+                "?redirect_uri=https%3A%2F%2Fmuse.ai%2Fcb",
+            "https://provider.example/authorize" +
+                "?redirect_uri=https%3A%2F%2Fmuse.ai%2Fcb",
+            // Domain berawalan fc bukan alamat privat IPv6.
+            "https://fc.provider.example/oauth/authorize" +
+                "?client_id=abc" +
+                "&redirect_uri=https%3A%2F%2Fmuse.ai%2Fcb"
+        )) {
+            assertTrue(raw, ExternalLinks.isOAuthAuthorizeUrl(raw))
+        }
+        // Script halaman tidak boleh menyinyalkan authorize, dan
+        // tidak mengintersepsi klik di halaman penyedia.
+        assertTrue(
+            ExternalLinks.initScript.contains("isOAuthAuthorize")
+        )
+        assertTrue(
+            ExternalLinks.initScript.contains(
+                "if (isOAuthAuthorize(u)) return null;"
+            )
+        )
+        assertTrue(
+            ExternalLinks.initScript.contains(
+                "!isInAppHost(location.hostname)"
+            )
+        )
+    }
+
+    @Test
+    fun nonOauthExternalStillLeaves() {
+        // Bukan authorize connector: tetap browser sistem.
+        for (raw in listOf(
+            "https://github.com/moccalatte/muse-deck/releases",
+            // Login penyedia tanpa redirect_uri ke muse.ai.
+            "https://provider.example/login?next=/home",
+            // redirect_uri ke host lain / mirip muse.ai.
+            "https://provider.example/oauth/authorize" +
+                "?client_id=abc&redirect_uri=" +
+                "https%3A%2F%2Fevil.example%2Fcb",
+            "https://provider.example/oauth/authorize" +
+                "?client_id=abc&redirect_uri=" +
+                "https%3A%2F%2Fmuse.ai.evil.example%2Fcb",
+            // redirect_uri muse.ai tapi http, bukan https.
+            "https://provider.example/oauth/authorize" +
+                "?client_id=abc&redirect_uri=" +
+                "http%3A%2F%2Fmuse.ai%2Fcb",
+            // Dua redirect_uri, satu ke host lain: tolak semua.
+            "https://provider.example/oauth/authorize" +
+                "?client_id=abc" +
+                "&redirect_uri=https%3A%2F%2Fmuse.ai%2Fcb" +
+                "&redirect_uri=https%3A%2F%2Fevil.example%2Fcb",
+            // client_id kosong + path bukan authorize.
+            "https://provider.example/start?client_id=" +
+                "&redirect_uri=https%3A%2F%2Fmuse.ai%2Fcb",
+            // Authorize http / ber-userinfo / host privat.
+            "http://provider.example/oauth/authorize" +
+                "?client_id=abc" +
+                "&redirect_uri=https%3A%2F%2Fmuse.ai%2Fcb",
+            "https://user@provider.example/oauth/authorize" +
+                "?client_id=abc" +
+                "&redirect_uri=https%3A%2F%2Fmuse.ai%2Fcb",
+            "https://192.168.1.1/oauth/authorize" +
+                "?client_id=abc" +
+                "&redirect_uri=https%3A%2F%2Fmuse.ai%2Fcb",
+            "https://localhost/oauth/authorize" +
+                "?client_id=abc" +
+                "&redirect_uri=https%3A%2F%2Fmuse.ai%2Fcb"
+        )) {
+            assertFalse(raw, ExternalLinks.isOAuthAuthorizeUrl(raw))
+        }
+        assertEquals(
+            "https://github.com/moccalatte/muse-deck/releases",
+            ExternalLinks.externalTarget(
+                "https://github.com/moccalatte/muse-deck/releases"
+            )
+        )
+        assertFalse(ExternalLinks.isOAuthAuthorizeUrl(null))
+        assertFalse(ExternalLinks.isOAuthAuthorizeUrl(""))
+        assertFalse(ExternalLinks.isOAuthAuthorizeUrl("bukan url"))
+    }
 }

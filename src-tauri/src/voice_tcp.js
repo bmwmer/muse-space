@@ -137,7 +137,20 @@ function installVoiceTcp(isBlocked, gumGate, allowUdp) {
       var at = tokens.indexOf('tcptype');
       return at >= 0 && (tokens[at + 1] || '').toLowerCase() === 'active';
     }
-    return isTcpCandidate(candidate);
+    // Desktop TCP-only lane, direction-aware like Android: a
+    // LOCAL TCP host candidate that is not tcptype active
+    // (passive/so) advertises the LAN address as a reachable
+    // endpoint and never passes. The local active candidate
+    // (outbound connect, discard port) and every remote
+    // candidate (the media server's passive VIP) still pass,
+    // so the ICE-TCP pair survives.
+    if (!isTcpCandidate(candidate)) return false;
+    if (isRemote) return true;
+    if (candidateType(candidate) !== 'host') return true;
+    var localTokens = String(candidate).trim().split(/\s+/);
+    var localAt = localTokens.indexOf('tcptype');
+    return localAt >= 0 &&
+      (localTokens[localAt + 1] || '').toLowerCase() === 'active';
   }
   // srflx/relay candidates carry raddr/rport = the LAN address
   // they were gathered from. ICE does not need it, and the

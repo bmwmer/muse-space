@@ -83,11 +83,15 @@ pub fn release_destination(path: &Path) {
 /// reservation release all key off this record instead. Linux
 /// registers the download handler on the shared WebContext, so
 /// one download can also fire `Requested`/`Finished` once per
-/// webview ever created on that context; duplicates are folded
-/// here (same URL re-requested within a blink reuses the first
-/// destination, extra `Finished` events find no record).
+/// webview ever created on that context; only a repeat with the
+/// same account, URL and suggested name inside a blink is folded
+/// as that duplicate handler event. Anything else is a distinct
+/// request and reserves its own destination, so two downloads of
+/// the same URL never write over each other.
 struct RequestedDownload {
     url: String,
+    account: Option<String>,
+    name: Option<String>,
     destination: PathBuf,
     at: std::time::Instant,
 }
@@ -98,36 +102,86 @@ fn requested() -> &'static std::sync::Mutex<Vec<RequestedDownload>> {
     REQUESTED.get_or_init(|| std::sync::Mutex::new(Vec::new()))
 }
 
-/// Destination already chosen for this URL a moment ago (duplicate
-/// handler invocation), if any.
-pub fn recent_destination(url: &str) -> Option<PathBuf> {
+/// Destination already chosen a moment ago for the same
+/// account+URL+suggested name (duplicate handler invocation), if
+/// any. A different account or name is a distinct request even
+/// for the same URL and must reserve its own destination.
+pub fn recent_destination(url: &str, account: Option<&str>, name: Option<&str>) -> Option<PathBuf> {
     let guard = requested().lock().unwrap();
     guard
         .iter()
         .rev()
-        .find(|r| r.url == url && r.at.elapsed() < std::time::Duration::from_millis(750))
+        .find(|r| {
+            r.url == url
+                && r.account.as_deref() == account
+                && r.name.as_deref() == name
+                && r.at.elapsed() < std::time::Duration::from_millis(750)
+        })
         .map(|r| r.destination.clone())
 }
 
-pub fn note_requested(url: &str, destination: &Path) {
+pub fn note_requested(url: &str, account: Option<&str>, name: Option<&str>, destination: &Path) {
     let mut guard = requested().lock().unwrap();
     // Prune records whose Finished never arrived (webview closed
     // mid-download) so names are not burned for the process life.
-    guard.retain(|r| r.at.elapsed() < std::time::Duration::from_secs(3600));
+    // A slow download can legitimately run for hours, though: a
+    // record whose partial file was touched recently is in flight
+    // and is never pruned, however old the request is.
+    guard.retain(|r| {
+        r.at.elapsed() < std::time::Duration::from_secs(6 * 3600)
+            || std::fs::metadata(&r.destination)
+                .and_then(|m| m.modified())
+                .is_ok_and(|mtime| {
+                    mtime
+                        .elapsed()
+                        .is_ok_and(|age| age < std::time::Duration::from_secs(600))
+                })
+    });
     guard.push(RequestedDownload {
         url: url.to_string(),
+        account: account.map(str::to_string),
+        name: name.map(str::to_string),
         destination: destination.to_path_buf(),
         at: std::time::Instant::now(),
     });
 }
 
-/// Consume the oldest outstanding record for this URL (or the one
-/// matching `path` when the engine reports it).
-pub fn take_finished(url: &str, path: Option<&Path>) -> Option<PathBuf> {
+/// Consume the record a `Finished` event belongs to: the one
+/// matching `path` when the engine reports it, else a record for
+/// this URL. With several same-URL downloads in flight and no
+/// path, the oldest record is NOT assumed to be the finisher —
+/// finalizing or deleting another download's partial is worse
+/// than waiting: prefer a destination that exists on disk (the
+/// least recently modified one, since a still-writing partial
+/// keeps a fresh mtime), and when none exists yet, consume
+/// nothing so the real finisher can still match later. A single
+/// outstanding record is always consumed, file or not.
+pub fn take_finished(url: &str, path: Option<&Path>, success: bool) -> Option<PathBuf> {
     let mut guard = requested().lock().unwrap();
-    let index = path
-        .and_then(|p| guard.iter().position(|r| r.destination == p))
-        .or_else(|| guard.iter().position(|r| r.url == url))?;
+    if let Some(index) = path.and_then(|p| guard.iter().position(|r| r.destination == p)) {
+        return Some(guard.remove(index).destination);
+    }
+    let candidates: Vec<usize> = guard
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| r.url == url)
+        .map(|(index, _)| index)
+        .collect();
+    let index = match candidates.len() {
+        0 => return None,
+        1 => candidates[0],
+        _ => {
+            let _ = success;
+            candidates
+                .into_iter()
+                .filter(|&index| guard[index].destination.is_file())
+                .min_by_key(|&index| {
+                    std::fs::metadata(&guard[index].destination)
+                        .and_then(|m| m.modified())
+                        .unwrap_or(std::time::SystemTime::UNIX_EPOCH)
+                })?
+        }
+    };
     Some(guard.remove(index).destination)
 }
 
@@ -294,6 +348,77 @@ fn is_opaque_token(stem: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
         && stem.chars().any(|c| c.is_ascii_digit())
         && stem.chars().any(|c| c.is_ascii_alphabetic())
+        && !looks_descriptive(stem)
+}
+
+/// A long name built from readable words is descriptive, not an
+/// opaque token, however long it is: camelCase word runs
+/// (`QuarterlyReport2026Final`), separator-joined words
+/// (`quarterly-report-2026-final`), or vowel-balanced letter
+/// runs around a counter, trailing or embedded
+/// (`quarterlyreport2026`, `quarterlyreport2026final`).
+/// Random tokens fail all three: their case flips every letter
+/// or two, their segments are vowel-starved, and their digits
+/// interleave single letters instead of sitting between words.
+fn looks_descriptive(stem: &str) -> bool {
+    fn vowel_balanced(word: &str) -> bool {
+        let letters = word.chars().filter(|c| c.is_ascii_alphabetic()).count();
+        if letters < 3 {
+            return false;
+        }
+        let vowels = word
+            .chars()
+            .filter(|c| matches!(c.to_ascii_lowercase(), 'a' | 'e' | 'i' | 'o' | 'u'))
+            .count();
+        vowels * 5 >= letters && vowels * 5 <= letters * 3
+    }
+    // Separator-joined words.
+    let segments: Vec<&str> = stem
+        .split(['-', '_'])
+        .filter(|segment| !segment.is_empty())
+        .collect();
+    if segments.len() >= 3
+        && segments
+            .iter()
+            .filter(|segment| vowel_balanced(segment))
+            .count()
+            >= 2
+    {
+        return true;
+    }
+    // CamelCase word runs: split before each uppercase that
+    // follows a lowercase letter or digit.
+    let mut words: Vec<String> = Vec::new();
+    let mut current = String::new();
+    let mut previous_lower = false;
+    for c in stem.chars() {
+        if c.is_ascii_uppercase() && previous_lower && !current.is_empty() {
+            words.push(std::mem::take(&mut current));
+        }
+        previous_lower = c.is_ascii_lowercase();
+        if c.is_ascii_alphanumeric() {
+            current.push(c);
+        }
+    }
+    if !current.is_empty() {
+        words.push(current);
+    }
+    if words.len() >= 3 && words.iter().filter(|word| vowel_balanced(word)).count() >= 2 {
+        return true;
+    }
+    // Readable letter runs around a counter: every run is a
+    // vowel-balanced word-length run and the letters add up to
+    // a real name (`quarterlyreport2026final` splits into
+    // `quarterlyreport` + `final`). A random token's runs are
+    // one or two letters between single digits, so they fail
+    // the vowel balance (which needs at least three letters).
+    let letter_runs: Vec<&str> = stem
+        .split(|c: char| !c.is_ascii_alphabetic())
+        .filter(|run| !run.is_empty())
+        .collect();
+    !letter_runs.is_empty()
+        && letter_runs.iter().map(|run| run.len()).sum::<usize>() >= 12
+        && letter_runs.iter().all(|run| vowel_balanced(run))
 }
 
 /// Best filename a URL itself offers: a `filename`-style query value
@@ -551,7 +676,10 @@ fn sniff(head: &[u8]) -> Option<Kind> {
     if starts(b"%PDF-") {
         return Some(kind("pdf", "document", &[]));
     }
-    if starts(&[b'P', b'K', 0x03, 0x04]) {
+    if starts(&[b'P', b'K', 0x03, 0x04])
+        || starts(&[b'P', b'K', 0x05, 0x06])
+        || starts(&[b'P', b'K', 0x07, 0x08])
+    {
         // Office documents, e-books, and app packages are ZIP
         // containers; their own extensions already describe them.
         return Some(kind(
@@ -846,12 +974,64 @@ mod tests {
         // the record is the source of truth, consumed once.
         let url = "https://muse.ai/blob-tracking-test";
         let dest = PathBuf::from("/tmp/muse-deck-tracking/Card final Kaggle");
-        note_requested(url, &dest);
-        assert_eq!(recent_destination(url), Some(dest.clone()));
-        assert_eq!(take_finished(url, None), Some(dest));
+        note_requested(url, Some("acct-a"), Some("Card final Kaggle"), &dest);
+        assert_eq!(
+            recent_destination(url, Some("acct-a"), Some("Card final Kaggle")),
+            Some(dest.clone())
+        );
+        // A different account or name is a distinct request, not
+        // a duplicate handler event: no shared destination.
+        assert_eq!(
+            recent_destination(url, Some("acct-b"), Some("Card final Kaggle")),
+            None
+        );
+        assert_eq!(recent_destination(url, Some("acct-a"), Some("Other")), None);
+        assert_eq!(take_finished(url, None, true), Some(dest));
         // Duplicate Finished finds nothing and stays silent.
-        assert_eq!(take_finished(url, None), None);
-        assert_eq!(recent_destination(url), None);
+        assert_eq!(take_finished(url, None, true), None);
+        assert_eq!(
+            recent_destination(url, Some("acct-a"), Some("Card final Kaggle")),
+            None
+        );
+    }
+
+    #[test]
+    fn finished_without_path_never_consumes_other_in_flight() {
+        // Two same-URL downloads in flight, neither file landed
+        // yet: a path-less Finished must not finalize/delete the
+        // oldest record on a guess.
+        let url = "https://muse.ai/concurrent-same-url";
+        let first = PathBuf::from("/tmp/muse-deck-nope-1/report.pdf");
+        let second = PathBuf::from("/tmp/muse-deck-nope-2/report.pdf");
+        note_requested(url, Some("a"), Some("report.pdf"), &first);
+        note_requested(url, Some("b"), Some("report.pdf"), &second);
+        assert_eq!(take_finished(url, None, true), None);
+        assert_eq!(take_finished(url, None, false), None);
+        // Path-bearing Finished still consumes exactly its own.
+        assert_eq!(take_finished(url, Some(&second), true), Some(second));
+        assert_eq!(take_finished(url, None, true), Some(first));
+    }
+
+    #[test]
+    fn long_descriptive_names_are_not_opaque() {
+        for name in [
+            "QuarterlyReport2026FinalVersion.pdf",
+            "quarterly-report-2026-final-version.pdf",
+            "quarterlyreport2026final.pdf",
+            "file2026.pdf",
+            "image1.png",
+        ] {
+            assert!(meaningful(name).is_some(), "{name} should be kept");
+        }
+        // Random tokens stay opaque.
+        assert!(meaningful("xK9f2mQ8pL4nR7tV3wZ6yB1cD5.png").is_none());
+    }
+
+    #[test]
+    fn empty_zip_is_sniffed() {
+        // End-of-central-directory only: a valid empty archive.
+        let head = [b'P', b'K', 0x05, 0x06, 0, 0, 0, 0];
+        assert_eq!(sniff(&head).map(|k| k.ext), Some("zip"));
     }
 
     #[test]

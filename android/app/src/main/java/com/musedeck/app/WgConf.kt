@@ -342,25 +342,94 @@ object WgConfParser {
      * "connected". So non-resolver entries are dropped here and,
      * when nothing usable remains, a public resolver is injected
      * (its queries ride the full tunnel below, so it never sees
-     * the real IP). The family follows the interface address: an
-     * IPv6-only interface cannot source queries to an IPv4
-     * resolver.
+     * the real IP). Provider in-tunnel private/CGNAT/ULA DNS
+     * (Proton 10.2.0.1, Mullvad 10.64.0.1, Windscribe
+     * 10.255.255.1) is kept: it rides the full tunnel and is
+     * the intended resolver. Only loopback, unspecified,
+     * link-local, multicast, broadcast, documentation and
+     * family-mismatched entries are dropped.
+     * Mirrors desktop usable_resolver.
      */
     private fun runtimeDnsServers(conf: WgConf): List<String> {
+        val hasIpv4Address = conf.iface.address.any { !it.contains(':') }
+        val hasIpv6Address = conf.iface.address.any { it.contains(':') }
         val usable = conf.iface.dns.filter { entry ->
-            isIp(entry) && !isLoopbackOrUnspecified(entry)
+            isUsableResolver(entry) &&
+                if (entry.contains(':')) hasIpv6Address
+                else hasIpv4Address
         }
         if (usable.isNotEmpty()) return usable
-        val hasIpv4Address = conf.iface.address.any { !it.contains(':') }
         return listOf(
             if (hasIpv4Address) "1.1.1.1" else "2606:4700:4700::1111"
         )
     }
 
-    private fun isLoopbackOrUnspecified(ip: String): Boolean {
+    private fun isUsableResolver(ip: String): Boolean {
         val v = ip.trim().lowercase()
-        return v == "0.0.0.0" || v == "::" || v == "::1" ||
-            v.startsWith("127.")
+        if (isIpv4(v)) {
+            val o = v.split(".").map { it.toInt() }
+            // Private (10/8, 172.16/12, 192.168/16) and CGNAT
+            // (100.64/10) stay: provider in-tunnel DNS.
+            return o[0] != 127 && // loopback
+                v != "0.0.0.0" && // unspecified
+                !(o[0] == 169 && o[1] == 254) && // link-local
+                o[0] !in 224..239 && // multicast
+                v != "255.255.255.255" && // broadcast
+                !v.startsWith("192.0.2.") && // documentation
+                !v.startsWith("198.51.100.") &&
+                !v.startsWith("203.0.113.")
+        }
+        if (!isIpv6(v)) return false
+        val g = expandIpv6Groups(v) ?: return false
+        if (g.all { it == 0 }) return false // unspecified
+        if (g.dropLast(1).all { it == 0 } && g.last() == 1) {
+            return false // loopback
+        }
+        if (g[0] in 0xfe80..0xfebf) return false // link-local
+        if (g[0] in 0xff00..0xffff) return false // multicast
+        if (g[0] == 0x2001 && g[1] == 0x0db8) {
+            return false // documentation
+        }
+        // ULA (fc00::/7) stays: provider in-tunnel DNS.
+        // IPv4-mapped: judge the embedded v4 address.
+        if (g.take(5).all { it == 0 } && g[5] == 0xffff) {
+            return isUsableResolver(
+                "${g[6] shr 8}.${g[6] and 0xff}." +
+                    "${g[7] shr 8}.${g[7] and 0xff}"
+            )
+        }
+        return true
+    }
+
+    /** Eight 16-bit groups of a valid IPv6 literal, or null. */
+    private fun expandIpv6Groups(v: String): List<Int>? {
+        var s = v
+        if (s.contains('.')) {
+            // IPv4 tail counts as the last two groups.
+            val tail = s.substringAfterLast(':')
+            if (!isIpv4(tail)) return null
+            val o = tail.split(".").map { it.toInt() }
+            s = s.substringBeforeLast(':') +
+                ":${((o[0] shl 8) or o[1]).toString(16)}" +
+                ":${((o[2] shl 8) or o[3]).toString(16)}"
+        }
+        fun groups(part: String): List<Int>? =
+            if (part.isEmpty()) emptyList()
+            else part.split(":").map {
+                it.toIntOrNull(16) ?: return null
+            }
+        val halves = s.split("::")
+        val expanded = when (halves.size) {
+            1 -> groups(halves[0])
+            2 -> {
+                val left = groups(halves[0]) ?: return null
+                val right = groups(halves[1]) ?: return null
+                if (left.size + right.size >= 8) return null
+                left + List(8 - left.size - right.size) { 0 } + right
+            }
+            else -> return null
+        }
+        return expanded?.takeIf { it.size == 8 }
     }
 
     /**

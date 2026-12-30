@@ -534,12 +534,12 @@ const STRINGS: Record<string, { en: string; id: string }> = {
   geoFake: { en: "Fake — VPN city", id: "Palsu — kota VPN" },
   geoSystem: { en: "System — real location", id: "Sistem — lokasi asli" },
   blockVoiceCall: {
-    en: "Block voice call completely (dictation still works)",
-    id: "Blokir panggilan suara sepenuhnya (dikte tetap bisa)",
+    en: "Block voice call completely (microphone off, dictation included)",
+    id: "Blokir panggilan suara sepenuhnya (mikrofon mati, termasuk dikte)",
   },
   voiceCallNote: {
-    en: "Dictation and voice call are on: call media is TCP-only and UDP is blocked, so it cannot leak around the route over UDP. Desktop TCP media may go direct, so the media server can see your real IP — DWYOR. Tick the full block above to stop calls entirely. Honest limit: an embedded frame on macOS/Linux that does not receive the isolation script keeps native WebRTC, so this is not a hard guarantee inside such frames. A call drops when the route changes, the app locks, or the account sleeps.",
-    id: "Dikte dan panggilan suara nyala: media panggilan hanya lewat TCP dan UDP diblokir, jadi tidak bisa bocor di luar jalur lewat UDP. Media TCP desktop bisa langsung, jadi server media bisa melihat IP aslimu — DWYOR. Centang blokir penuh di atas untuk menghentikan panggilan sepenuhnya. Batas jujur: frame tertanam di macOS/Linux yang tidak menerima script isolasi tetap memakai WebRTC asli, jadi ini bukan jaminan keras di dalam frame seperti itu. Panggilan putus saat jalur berubah, aplikasi terkunci, atau akun tidur.",
+    en: "Dictation and voice call are on: call media is TCP-only and UDP is blocked, so it cannot leak around the route over UDP. Desktop TCP media may go direct, so the media server can see your real IP — DWYOR. Tick the full block above to stop calls entirely: the microphone itself is then denied natively in every frame, dictation included, and the same native denial applies while the route is not proven. Honest limit: an embedded frame on macOS/Linux that does not receive the isolation script keeps native WebRTC, so this is not a hard guarantee inside such frames. A call drops when the route changes, the app locks, or the account sleeps.",
+    id: "Dikte dan panggilan suara nyala: media panggilan hanya lewat TCP dan UDP diblokir, jadi tidak bisa bocor di luar jalur lewat UDP. Media TCP desktop bisa langsung, jadi server media bisa melihat IP aslimu — DWYOR. Centang blokir penuh di atas untuk menghentikan panggilan sepenuhnya: mikrofonnya sendiri lalu ditolak secara native di semua frame, termasuk dikte, dan penolakan native yang sama berlaku selagi rute belum terbukti. Batas jujur: frame tertanam di macOS/Linux yang tidak menerima script isolasi tetap memakai WebRTC asli, jadi ini bukan jaminan keras di dalam frame seperti itu. Panggilan putus saat jalur berubah, aplikasi terkunci, atau akun tidur.",
   },
   micCamera: { en: "Microphone & camera", id: "Mikrofon & kamera" },
   micCameraNote: {
@@ -958,6 +958,11 @@ const STRINGS: Record<string, { en: string; id: string }> = {
     en: "Add as many Muse accounts as you like. Each keeps its own separate login — click to switch; switching never changes your IP. Search, filter, sort and pin favourites to the top, sleep idle accounts to save RAM, and use the … button for the full account sheet.",
     id: "Tambah akun Muse sebanyak yang kamu mau. Tiap akun login-nya terpisah — klik untuk berpindah; berpindah tidak mengubah IP-mu. Cari, saring, urutkan, pin favorit ke atas, tidurkan akun yang idle untuk hemat RAM, dan pakai tombol … untuk lembar akun penuh.",
   },
+  tourSessionTitle: { en: "Move a session with a file", id: "Pindahkan sesi pakai file" },
+  tourSessionBody: {
+    en: "Open an account's menu (\u2026) > Cookie to export or import its session as one password-encrypted file — handy for signing the same account in on another device without typing credentials again. The file plus its password is a sign-in key: never share them, and a forgotten password cannot be recovered.",
+    id: "Buka menu akun (\u2026) > Cookie untuk mengekspor atau mengimpor sesinya sebagai satu file terenkripsi password — berguna untuk memasukkan akun yang sama di perangkat lain tanpa mengetik kredensial lagi. File plus password-nya adalah kunci masuk: jangan pernah dibagikan, dan password yang lupa tidak bisa dipulihkan.",
+  },
   tourImportTitle: { en: "Import a VPN profile", id: "Impor profil VPN" },
   tourImportBody: {
     en: "Download a WireGuard .conf file from your VPN provider (Windscribe, Proton free, Surfshark and more — tap “How to get a .conf” for steps), then import it here. It is stored encrypted on this device only.",
@@ -1238,6 +1243,66 @@ const STRINGS: Record<string, { en: string; id: string }> = {
     en: "Stored cookie deleted from this device and this account.",
     id: "Cookie tersimpan dihapus dari perangkat ini dan akun ini.",
   },
+  cookieExportSession: { en: "Export session file", id: "Ekspor file sesi" },
+  cookieImportSession: { en: "Import session file", id: "Impor file sesi" },
+  cookieSessionWarning: {
+    en: "A session file is a sign-in key for this account, locked with a password you choose. Anyone with the file and its password can sign in as you — never share either. If you forget the password there is no recovery: the file cannot be opened.",
+    id: "File sesi adalah kunci masuk akun ini, dikunci password pilihanmu. Siapa pun yang punya file dan password-nya bisa masuk sebagai kamu — jangan pernah membagikan keduanya. Kalau password-nya lupa, tidak ada pemulihan: file-nya tidak bisa dibuka.",
+  },
+  cookieExportSessionTitle: {
+    en: "Export session file for \u201c{name}\u201d",
+    id: "Ekspor file sesi untuk \u201c{name}\u201d",
+  },
+  cookieImportSessionTitle: {
+    en: "Import session file for \u201c{name}\u201d",
+    id: "Impor file sesi untuk \u201c{name}\u201d",
+  },
+  cookieExportSessionBody: {
+    en: "This saves this account's current Muse session into one encrypted file, so you can import it on another device or account without signing in again. Choose a password of at least 12 characters — you will need it to import, and it cannot be recovered if forgotten. Never share the file or the password: together they are a sign-in key.",
+    id: "Ini menyimpan sesi Muse akun ini saat ini ke satu file terenkripsi, supaya bisa kamu impor di perangkat atau akun lain tanpa masuk lagi. Pilih password minimal 12 karakter — password itu dibutuhkan saat impor, dan tidak bisa dipulihkan kalau lupa. Jangan pernah membagikan file atau password-nya: keduanya bersama adalah kunci masuk.",
+  },
+  cookieImportSessionBody: {
+    en: "Choose a session file exported from Muse Deck and type its password. The app then shows which account the file came from and asks before replacing this account's session with it. Only import your own session file — it is a sign-in key, so never accept or share one. A forgotten password cannot be recovered.",
+    id: "Pilih file sesi yang diekspor dari Muse Deck lalu ketik password-nya. Aplikasi lalu menunjukkan file itu berasal dari akun mana dan bertanya sebelum mengganti sesi akun ini dengannya. Impor hanya file sesimu sendiri — file itu kunci masuk, jadi jangan pernah menerima atau membagikannya. Password yang lupa tidak bisa dipulihkan.",
+  },
+  cookieSessionConfirmTitle: {
+    en: "Replace this account's session?",
+    id: "Ganti sesi akun ini?",
+  },
+  cookieSessionConfirmBody: {
+    en: "This file holds the session of “{source}” ({count} cookies). Importing signs “{target}” in with that session and replaces its current stored session; other Muse cookies in this account are cleared. Only continue if this is your own session file — never accept one from someone else.",
+    id: "File ini berisi sesi “{source}” ({count} cookie). Mengimpor akan memasukkan “{target}” dengan sesi itu dan mengganti sesi tersimpannya saat ini; cookie Muse lain di akun ini dibersihkan. Lanjutkan hanya kalau ini file sesimu sendiri — jangan pernah menerima dari orang lain.",
+  },
+  cookieSessionConfirmApply: {
+    en: "Import into this account",
+    id: "Impor ke akun ini",
+  },
+  cookieSessionApplyRetry: {
+    en: "{error} Start the import again from the Cookie menu.",
+    id: "{error} Mulai impor lagi dari menu Cookie.",
+  },
+  cookieSessionPassword: { en: "Session-file password", id: "Password file sesi" },
+  cookieSessionPasswordConfirm: { en: "Repeat the password", id: "Ulangi password-nya" },
+  cookieSessionPasswordShort: {
+    en: "Use at least 12 characters for the session-file password.",
+    id: "Pakai minimal 12 karakter untuk password file sesi.",
+  },
+  cookieSessionPasswordMismatch: {
+    en: "The two passwords do not match. Type them again.",
+    id: "Kedua password tidak sama. Ketik ulang.",
+  },
+  cookieSessionPasswordLong: {
+    en: "That session-file password is too long (at most 1024 characters).",
+    id: "Password file sesi itu terlalu panjang (maksimal 1024 karakter).",
+  },
+  cookieSessionExported: {
+    en: "Encrypted session file saved. Keep it and its password private — never share them.",
+    id: "File sesi terenkripsi tersimpan. Jaga file dan password-nya tetap pribadi — jangan pernah dibagikan.",
+  },
+  cookieSessionImported: {
+    en: "Session imported into this account. The page is reloading if the route allows it.",
+    id: "Sesi diimpor ke akun ini. Halaman dimuat ulang kalau jalurnya mengizinkan.",
+  },
   downloadFolder: { en: "Download folder", id: "Folder unduhan" },
   downloadFolderDefault: {
     en: "System Downloads folder",
@@ -1432,8 +1497,8 @@ const STRINGS: Record<string, { en: string; id: string }> = {
   whatsNewSkip: { en: "Skip", id: "Lewati" },
   whatsNewTitle: { en: "What's new", id: "Yang baru" },
   whatsNewBody: {
-    en: "Room & broadcast is now its own full page: numbered Supabase setup with Save + Test connection, and the agent stream in one chat box. This short tour also covers weekly tokens and Projects — skip any time, it will not show again.",
-    id: "Room & broadcast sekarang halaman penuh sendiri: setup Supabase bernomor dengan Simpan + Tes koneksi, dan stream agen dalam satu kotak chat. Panduan singkat ini juga membahas token mingguan dan Project — lewati kapan saja, tidak akan tampil lagi.",
+    en: "New: move an account's session between devices with one password-encrypted session file (account menu > Cookie) — never share the file or its password, they are a sign-in key. Room & broadcast is also its own full page now. This short tour covers both, plus weekly tokens and Projects — skip any time, it will not show again.",
+    id: "Baru: pindahkan sesi akun antarperangkat pakai satu file sesi terenkripsi password (menu akun > Cookie) — jangan pernah membagikan file atau password-nya, keduanya kunci masuk. Room & broadcast juga sekarang halaman penuh sendiri. Panduan singkat ini membahas keduanya, plus token mingguan dan Project — lewati kapan saja, tidak akan tampil lagi.",
   },
   whatsNewApproveAllTitle: {
     en: "Auto-approve ALL, on by default (DWYOR)",
@@ -1478,14 +1543,50 @@ const STRINGS: Record<string, { en: string; id: string }> = {
     en: "That is it — same app, fewer surprises. The full list is in the changelog on GitHub.",
     id: "Itu saja — aplikasi yang sama, lebih sedikit kejutan. Daftar lengkapnya ada di changelog di GitHub.",
   },
-  // Announcement board (v0.5.3) — shown on every launch, closing
+  // Announcement board (v0.5.4) — shown on every launch, closing
   // only hides it for the session (see announcement.ts). The
   // Android twin copy lives in AnnouncementBoard.kt; keep in sync.
-  announcementOpen: { en: "What's new in v0.5.3", id: "Yang baru di v0.5.3" },
-  announcementTitle: { en: "Welcome to Muse Deck v0.5.3", id: "Selamat datang di Muse Deck v0.5.3" },
+  announcementOpen: { en: "What's new in v0.5.4", id: "Yang baru di v0.5.4" },
+  announcementTitle: { en: "Welcome to Muse Deck v0.5.4", id: "Selamat datang di Muse Deck v0.5.4" },
   announcementIntro: {
-    en: "Auto-approve now approves ALL recognised cards by default (DWYOR) — no trust list, no waiting cards. Voice call, no-freeze rotation and Linux arm64 are new too; everything from v0.5.0 is still below.",
-    id: "Auto-approve sekarang menyetujui SEMUA kartu yang dikenali secara bawaan (DWYOR) — tanpa daftar percaya, tanpa kartu menunggu. Panggilan suara, rotasi tanpa freeze, dan Linux arm64 juga baru; semua dari v0.5.0 tetap ada di bawah ini.",
+    en: "Downloads (any file, .zip included), Space pages and voice calls are fixed; keep-alive and encrypted session export/import are new; and the tour no longer covers what it points at. Everything from v0.5.3 is still below — including auto-approve ALL by default (DWYOR).",
+    id: "Unduhan (file apa pun, termasuk .zip), halaman Space, dan panggilan suara sudah beres; keep-alive dan ekspor/impor sesi terenkripsi itu baru; dan panduan tidak lagi menutupi yang ditunjuknya. Semua dari v0.5.3 tetap ada di bawah ini — termasuk auto-approve ALL secara bawaan (DWYOR).",
+  },
+  announcementSectionV054: { en: "New & fixed in v0.5.4", id: "Baru & diperbaiki di v0.5.4" },
+  announcementDownloadsFixedTitle: { en: "Downloads fixed: any file, .zip included", id: "Unduhan beres: file apa pun, termasuk .zip" },
+  announcementDownloadsFixedBody: {
+    en: "Saving a file Muse made now works for any file type — .zip included — and keeps its real name and extension. Downloads that only exist inside the page (blob downloads) are staged by the app and then saved for real, instead of vanishing or landing as a nameless file. On Android, long-press a photo or video to save it, and the ⬇ Downloads button in the header opens your downloaded files — no more digging through Settings.",
+    id: "Menyimpan file buatan Muse sekarang beres untuk jenis file apa pun — termasuk .zip — dan menjaga nama serta ekstensi aslinya. Unduhan yang hanya ada di dalam halaman (unduhan blob) ditampung dulu oleh aplikasi lalu disimpan sungguhan, bukan hilang atau jadi file tanpa nama. Di Android, tekan lama foto atau video untuk menyimpannya, dan tombol ⬇ Unduhan di header membuka file yang sudah kamu unduh — tidak perlu lagi mengubek Setelan.",
+  },
+  announcementSpaceLoadsTitle: { en: "Space pages load again", id: "Halaman Space bisa dibuka lagi" },
+  announcementSpaceLoadsBody: {
+    en: "Published Muse Space pages open inside the app again instead of going blank: the app's own helper scripts no longer run inside Space frames, and a Space link stays in-app instead of being treated as an outside link.",
+    id: "Halaman Space Muse yang diterbitkan bisa dibuka lagi di dalam aplikasi, tidak blank lagi: script pembantu aplikasi tidak lagi jalan di dalam frame Space, dan link Space tetap di dalam aplikasi, tidak diperlakukan sebagai link luar.",
+  },
+  announcementVoiceFixedTitle: { en: "Voice call fixed on Android and desktop", id: "Panggilan suara beres di Android dan desktop" },
+  announcementVoiceFixedBody: {
+    en: "Voice calls connect with working audio on Android and desktop, and dictation works too. Honest routing: on Android, call media rides the full VPN tunnel (UDP included) while the VPN is on, so it cannot leak around the route; with no VPN it exits direct and your real IP is visible. Desktop media is TCP-only (UDP blocked) and may go direct, so the media server can see your real IP — DWYOR. The full-block toggle in Privacy stops calls completely and also blocks dictation (the microphone itself is denied). Echo cancellation stays on, and a call drops when the route changes, the app locks, or the account sleeps.",
+    id: "Panggilan suara tersambung dengan audio yang jalan di Android dan desktop, dan dikte juga bisa. Rute yang jujur: di Android, media panggilan lewat tunnel VPN penuh (termasuk UDP) selagi VPN nyala, jadi tidak bisa bocor di luar jalur; tanpa VPN media keluar langsung dan IP aslimu terlihat. Media desktop hanya TCP (UDP diblokir) dan bisa langsung, jadi server media bisa melihat IP aslimu — DWYOR. Saklar blokir penuh di Privasi menghentikan panggilan sepenuhnya dan juga memblokir dikte (mikrofonnya sendiri ditolak). Peredam gema tetap nyala, dan panggilan putus saat jalur berubah, aplikasi terkunci, atau akun tidur.",
+  },
+  announcementKeepAliveTitle: { en: "Keep-alive: auto-approve keeps running (opt-in)", id: "Keep-alive: auto-approve tetap jalan (opt-in)" },
+  announcementKeepAliveBody: {
+    en: "New opt-in, off by default: on desktop, closing the window can hide Muse Deck to the tray instead of quitting; on Android, a foreground service with a permanent notification (with a Stop button) keeps it running. Either way auto-approve keeps approving in the background. It costs battery and RAM while it runs — quit fully from the tray menu's Quit (desktop) or the notification's Stop (Android) whenever you want it really off.",
+    id: "Opt-in baru, mati secara bawaan: di desktop, menutup jendela bisa menyembunyikan Muse Deck ke tray, bukan keluar; di Android, foreground service dengan notifikasi permanen (ada tombol Stop) menjaganya tetap jalan. Di keduanya auto-approve tetap menyetujui di latar belakang. Ini memakai baterai dan RAM selagi jalan — keluar sepenuhnya lewat Quit di menu tray (desktop) atau Stop di notifikasi (Android) kapan pun kamu mau benar-benar mati.",
+  },
+  announcementSessionTransferTitle: { en: "Encrypted session export/import", id: "Ekspor/impor sesi terenkripsi" },
+  announcementSessionTransferBody: {
+    en: "Move one account's signed-in session between your devices — desktop to Android and back — as a password-encrypted file, from the account menu. Import shows which account it came from before anything is applied. Treat the file plus its password like a sign-in key: never share them, and a forgotten password cannot be recovered.",
+    id: "Pindahkan sesi login satu akun antar perangkatmu — desktop ke Android dan sebaliknya — sebagai file terenkripsi kata sandi, dari menu akun. Impor menunjukkan akun asalnya sebelum apa pun diterapkan. Perlakukan file plus kata sandinya seperti kunci login: jangan pernah dibagikan, dan kata sandi yang lupa tidak bisa dipulihkan.",
+  },
+  announcementTourPlacementTitle: { en: "The tour no longer covers its target", id: "Panduan tidak lagi menutupi targetnya" },
+  announcementTourPlacementBody: {
+    en: "Tour cards now sit beside the thing they point at instead of covering it, on desktop and Android — you can always see the button or panel being explained.",
+    id: "Kartu panduan sekarang duduk di samping hal yang ditunjuknya, bukan menutupinya, di desktop dan Android — tombol atau panel yang dijelaskan selalu kelihatan.",
+  },
+  announcementStaleWaitingTitle: { en: "No more stuck “waiting approval”", id: "Tidak lagi macet di “menunggu persetujuan”" },
+  announcementStaleWaitingBody: {
+    en: "An approval card that was already handled no longer leaves the account stuck showing “waiting approval”: disabled buttons in the transcript don't count as a live prompt, and the waiting status has to be re-proven or it clears itself.",
+    id: "Kartu persetujuan yang sudah ditangani tidak lagi membuat akun macet menampilkan “menunggu persetujuan”: tombol nonaktif di transkrip tidak dihitung sebagai prompt hidup, dan status menunggu harus dibuktikan ulang atau ia bersih sendiri.",
   },
   announcementSectionRoom: { en: "Roomchat, much more capable", id: "Roomchat, jauh lebih lengkap" },
   announcementBothActiveTitle: { en: "Both-active standby", id: "Standby both-active" },
@@ -1595,8 +1696,8 @@ const STRINGS: Record<string, { en: string; id: string }> = {
   announcementJoinGroup: { en: "Join WhatsApp group ↗", id: "Gabung grup WhatsApp ↗" },
   announcementClose: { en: "Close", id: "Tutup" },
   announcementEveryLaunchNote: {
-    en: "This board shows every time you open Muse Deck v0.5.3. Closing it only hides it for now — reopen it any time with the megaphone button in the left rail.",
-    id: "Papan ini tampil tiap kamu membuka Muse Deck v0.5.3. Menutupnya hanya menyembunyikan untuk sekarang — buka lagi kapan saja lewat tombol megafon di rail kiri.",
+    en: "This board shows every time you open Muse Deck v0.5.4. Closing it only hides it for now — reopen it any time with the megaphone button in the left rail.",
+    id: "Papan ini tampil tiap kamu membuka Muse Deck v0.5.4. Menutupnya hanya menyembunyikan untuk sekarang — buka lagi kapan saja lewat tombol megafon di rail kiri.",
   },
   tourOfferToast: {
     en: "New here? Take the tour in App, backup & lock — or set your app language there.",

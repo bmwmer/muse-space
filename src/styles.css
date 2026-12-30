@@ -744,7 +744,9 @@ html[data-theme="dark"] #status-route.route-fail { color: var(--danger); }
   position: fixed; border-radius: 12px; pointer-events: none;
   box-shadow: 0 0 0 9999px rgba(0,0,0,0.55);
   border: 3px solid var(--accent);
-  transition: all 240ms var(--ease-out);
+  /* No position animation — an animated spotlight/card slides
+     across (and covers) the target between steps; placement is
+     computed to avoid the target and must land there at once. */
 }
 #tour-card {
   position: fixed; width: min(360px, calc(100vw - 32px));
@@ -753,7 +755,18 @@ html[data-theme="dark"] #status-route.route-fail { color: var(--danger); }
   overflow-y: auto; overscroll-behavior: contain;
   background: var(--surface); color: var(--ink);
   border-radius: 18px; padding: 18px; box-shadow: var(--shadow-float);
-  transition: all 240ms var(--ease-out);
+}
+/* Narrow/short windows: a compact card that scrolls internally.
+   At the 380x520 minimum a full-size card cannot avoid covering
+   the accounts column it points at; 300x220 leaves a free strip
+   beside/below the small step targets. */
+@media (max-width: 760px), (max-height: 600px) {
+  #tour-card {
+    width: min(300px, calc(100vw - 32px));
+    max-height: min(220px, calc(100vh - 32px));
+    max-height: min(220px, calc(100dvh - 32px));
+    padding: 14px;
+  }
 }
 #tour-card h3 { font-size: 1rem; margin: 7px 0 5px; letter-spacing: -0.01em; overflow-wrap: anywhere; }
 #tour-body { color: var(--ink-2); font-size: 0.8125rem; line-height: 1.5; overflow-wrap: anywhere; }

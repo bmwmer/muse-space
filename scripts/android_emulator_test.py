@@ -1013,12 +1013,13 @@ def main():
         found = find(xml, contains="musedeck-dummy")
         if found is not None:
             break
-        root_btn = (
-            find(xml, desc="Show roots")
-            or find(xml, text="Downloads")
-            or find(xml, text="Documents")
-            or find(xml, desc="Open navigation drawer")
-        )
+        root_btn = None
+        for kwargs in ({"desc": "Show roots"}, {"text": "Downloads"},
+                       {"text": "Documents"},
+                       {"desc": "Open navigation drawer"}):
+            root_btn = find(xml, **kwargs)
+            if root_btn is not None:
+                break
         if root_btn is None:
             # Picker mungkin masih memuat; beri waktu, jangan langsung gagal.
             time.sleep(2)
@@ -1026,7 +1027,9 @@ def main():
         tap_node(root_btn)
         time.sleep(1.5)
         xml = dump_ui()
-        target = find(xml, text="Downloads") or find(xml, text="Documents")
+        target = find(xml, text="Downloads")
+        if target is None:
+            target = find(xml, text="Documents")
         if target is not None and find(xml, contains="musedeck-dummy") is None:
             tap_node(target)
             time.sleep(1.5)

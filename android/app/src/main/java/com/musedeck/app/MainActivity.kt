@@ -521,6 +521,8 @@ class MainActivity : AppCompatActivity() {
     private var bottomNavVisible: Boolean = true
     private var navHiddenByKeyboard: Boolean = false
     private var imeVisible: Boolean = false
+    // Akumulator arah scroll untuk auto-hide footer di tab Chat/Room.
+    private var navScrollAccum: Int = 0
     private var wasRouteBlocked: Boolean = false
     private var bellBadge: TextView? = null
     private lateinit var manageProfilesButton: Button
@@ -2616,7 +2618,7 @@ class MainActivity : AppCompatActivity() {
         val nav = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             setBackgroundColor(card)
-            setPadding(dp(4), dp(6), dp(4), dp(6))
+            setPadding(dp(2), dp(3), dp(2), dp(3))
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
@@ -2637,12 +2639,12 @@ class MainActivity : AppCompatActivity() {
                 setImageResource(iconRes)
                 scaleType = ImageView.ScaleType.CENTER_INSIDE
                 layoutParams = FrameLayout.LayoutParams(
-                    dp(22), dp(22), Gravity.CENTER
+                    dp(20), dp(20), Gravity.CENTER
                 )
             }
             // 6 tab: label sedikit lebih kecil supaya
             // "Setelan"/"Settings" tetap utuh di HP sempit.
-            val labelView = label(text, 11f, bold = true).apply {
+            val labelView = label(text, 10f, bold = true).apply {
                 gravity = Gravity.CENTER
                 isSingleLine = true
                 ellipsize = null
@@ -2651,29 +2653,29 @@ class MainActivity : AppCompatActivity() {
                 // "Settings"/"Setelan" mid-word.
                 androidx.core.widget.TextViewCompat
                     .setAutoSizeTextTypeUniformWithConfiguration(
-                        this, 9, 11, 1,
+                        this, 8, 10, 1,
                         android.util.TypedValue
                             .COMPLEX_UNIT_SP
                     )
             }
             val pill = FrameLayout(this).apply {
                 layoutParams = FrameLayout.LayoutParams(
-                    dp(44), dp(28), Gravity.CENTER_HORIZONTAL
+                    dp(40), dp(24), Gravity.CENTER_HORIZONTAL
                 )
                 addView(iconView)
             }
             val inner = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
                 gravity = Gravity.CENTER
-                setPadding(dp(2), dp(4), dp(2), dp(2))
-                minimumHeight = dp(56)
+                setPadding(dp(2), dp(2), dp(2), dp(1))
+                minimumHeight = dp(44)
                 addView(pill)
                 addView(
                     labelView,
                     LinearLayout.LayoutParams(
                         ViewGroup.LayoutParams.WRAP_CONTENT,
                         ViewGroup.LayoutParams.WRAP_CONTENT
-                    ).apply { topMargin = dp(2) }
+                    ).apply { topMargin = dp(1) }
                 )
             }
             val item = FrameLayout(this).apply {
@@ -2690,7 +2692,12 @@ class MainActivity : AppCompatActivity() {
                         ViewGroup.LayoutParams.WRAP_CONTENT
                     )
                 )
-                setOnClickListener { showTab(tab) }
+                setOnClickListener {
+                    performHapticFeedback(
+                        android.view.HapticFeedbackConstants.KEYBOARD_TAP
+                    )
+                    showTab(tab)
+                }
             }
             if (tab == DeckTab.ACCOUNTS ||
                 tab == DeckTab.PROJECTS
@@ -2698,13 +2705,13 @@ class MainActivity : AppCompatActivity() {
                 // Badge jumlah (Akun & Project) menempel ke pill ikon
                 // di kanan-atas, tidak lagi melayang di lebar kolom.
                 val badge = label(
-                    "", 9.5f, bold = true, color = Color.WHITE
+                    "", 9f, bold = true, color = Color.WHITE
                 ).apply {
                     gravity = Gravity.CENTER
                     background = roundedBg(accent, 8)
                     setPadding(dp(4), 0, dp(4), 0)
-                    minWidth = dp(16)
-                    minHeight = dp(16)
+                    minWidth = dp(15)
+                    minHeight = dp(15)
                     layoutParams = FrameLayout.LayoutParams(
                         ViewGroup.LayoutParams.WRAP_CONTENT,
                         ViewGroup.LayoutParams.WRAP_CONTENT,
@@ -2743,6 +2750,31 @@ class MainActivity : AppCompatActivity() {
         navHiddenByKeyboard = !visible && byKeyboard
         bottomNav?.visibility =
             if (visible) View.VISIBLE else View.GONE
+    }
+
+    /**
+     * Scroll halaman aktif: turun > 28dp sembunyikan footer,
+     * naik > 16dp tampilkan lagi. Diabaikan saat keyboard
+     * terbuka (urusan IME) dan di tab menu non-Chat/Room.
+     */
+    private fun onActiveWebScroll(dy: Int) {
+        if (imeVisible) return
+        if (currentTab != DeckTab.CHAT && currentTab != DeckTab.ROOM) return
+        if (dy > 0) {
+            if (navScrollAccum < 0) navScrollAccum = 0
+            navScrollAccum += dy
+            if (navScrollAccum >= dp(28) && bottomNavVisible) {
+                setBottomNavVisible(false)
+                navScrollAccum = 0
+            }
+        } else if (dy < 0) {
+            if (navScrollAccum > 0) navScrollAccum = 0
+            navScrollAccum += dy
+            if (-navScrollAccum >= dp(16) && !bottomNavVisible) {
+                setBottomNavVisible(true)
+                navScrollAccum = 0
+            }
+        }
     }
 
     /**
@@ -3334,7 +3366,7 @@ class MainActivity : AppCompatActivity() {
         val header = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(4), dp(2), dp(4), dp(2))
+            setPadding(dp(4), dp(1), dp(4), dp(1))
             minimumHeight = dp(48)
         }
         // 320dp at font scale 2.0: the account name was the
@@ -18188,7 +18220,12 @@ class MainActivity : AppCompatActivity() {
 
     @SuppressLint("SetJavaScriptEnabled")
     private fun createWebView(accountId: String): WebView {
-        val web = WebView(this)
+        val web = DeckWebView(this)
+        // Auto-hide footer saat membaca ke bawah, muncul lagi saat
+        // scroll naik (hanya untuk WebView aktif di Chat/Room).
+        web.onScrollDirection = { dy ->
+            if (activeWebView() === web) onActiveWebScroll(dy)
+        }
         // Profil HARUS dipasang sebelum API lain menyentuh WebView ini.
         if (WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)) {
             WebViewCompat.setProfile(web, profileName(accountId))

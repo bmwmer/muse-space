@@ -110,6 +110,27 @@ for (const file of [androidWorkflow, emulatorWorkflow, androidReleaseWorkflow]) 
 }
 ok("fork workflows manual-only, no stale VPN-dep fetch");
 
+// 9b. Fork UX: footer auto-hide on WebView scroll, slim footer, CSS gap.
+assert.equal(
+  exists("../android/app/src/main/java/com/musedeck/app/DeckWebView.kt"),
+  true,
+);
+assert.match(main, /onScrollDirection\?\.invoke\(dy\)|onScrollDirection\(\)\.invoke\(dy\)/);
+assert.match(main, /private fun onActiveWebScroll\(dy: Int\)/);
+assert.match(main, /museCompactCssJs/);
+assert.match(main, /musedeck-compact/);
+assert.match(main, /private fun showAccountSwitcher\(\)/);
+assert.match(main, /R\.drawable\.ic_nav_chat/);
+assert.match(main, /minimumHeight = dp\(44\)/);
+for (const ic of ["chat", "accounts", "projects", "room", "privacy", "settings"]) {
+  assert.equal(
+    exists(`../android/app/src/main/res/drawable/ic_nav_${ic}.xml`),
+    true,
+    `vector icon ${ic} missing`,
+  );
+}
+ok("footer scroll auto-hide, slim footer, vector icons, gap CSS, quick switch present");
+
 // 10. Upstream v0.5.5 layout stays (slim header, auto-hide bottom nav).
 assert.match(main, /setBottomNavVisible/);
 assert.match(main, /auto-hide|auto hide|autohide/i);

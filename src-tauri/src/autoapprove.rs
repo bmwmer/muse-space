@@ -1334,19 +1334,68 @@ const PAGE_CORE: &str = r#"
     if (style.display === 'none' || style.visibility === 'hidden' ||
         Number(style.opacity) === 0 ||
         style.pointerEvents === 'none') return false;
-    // Ancestors can still hide what the element claims via
-    // display none or opacity 0 (neither can be overridden
-    // by the child). Overflow clipping is scroll position,
-    // not hiding, so it does not veto either.
-    var node = el.parentElement;
-    for (var depth = 0; node && depth < 16; depth++) {
-      var ancestor = styleOf(node);
-      if (ancestor.display === 'none' ||
-          Number(ancestor.opacity) === 0) return false;
+    // Ancestors can still hide or disable what the element
+    // claims: display none and opacity 0 cannot be overridden
+    // by the child, and neither can aria-hidden or inert --
+    // a card in an aria-hidden collapsed panel or an inert
+    // background (modal open) is not reachable by the user,
+    // so auto-approve must not click it either. A descendant
+    // aria-hidden=false does not re-show the subtree.
+    // Overflow clipping alone is scroll position, not hiding:
+    // a below-fold card in a large or scrollable clip still
+    // clicks. Only a collapsed non-scrollable clip vetoes
+    // (see collapsedClip).
+    var node = el;
+    while (node) {
+      if (node.inert === true) return false;
+      if (node.getAttribute) {
+        var ariaHidden = node.getAttribute('aria-hidden');
+        if (ariaHidden === 'true' || ariaHidden === true) return false;
+        var inertAttr = node.getAttribute('inert');
+        if (inertAttr !== null && inertAttr !== undefined &&
+            inertAttr !== false) return false;
+      }
+      if (node !== el) {
+        var ancestor = styleOf(node);
+        if (ancestor.display === 'none' ||
+            Number(ancestor.opacity) === 0) return false;
+        if (collapsedClip(node, ancestor, rect)) return false;
+      }
       if (node === document.body) break;
       node = node.parentElement;
     }
     return true;
+  }
+
+  // A collapsed panel clips with overflow hidden/clip and a
+  // box smaller than the button itself (height 0, max-height
+  // 0, 0fr row): the button cannot fit, let alone be read or
+  // clicked. A scrollable clip (auto/scroll) or a clip box at
+  // least the button's size is a scroller the card sits below
+  // the fold of, which stays clickable per the rule above.
+  function collapsedClip(node, style, rect) {
+    function clips(axis) {
+      var value = style[axis];
+      if (value === undefined || value === '') value = style.overflow;
+      return value === 'hidden' || value === 'clip';
+    }
+    var clipX = clips('overflowX');
+    var clipY = clips('overflowY');
+    if (!clipX && !clipY) return false;
+    if (!node.getBoundingClientRect) return false;
+    var box = node.getBoundingClientRect();
+    if (!box) return false;
+    if (clipY && typeof box.height === 'number' &&
+        box.height < rect.height &&
+        typeof box.top === 'number' && typeof box.bottom === 'number' &&
+        typeof rect.top === 'number' && typeof rect.bottom === 'number' &&
+        (rect.top < box.top || rect.bottom > box.bottom)) return true;
+    if (clipX && typeof box.width === 'number' &&
+        box.width < rect.width &&
+        typeof box.left === 'number' && typeof box.right === 'number' &&
+        typeof rect.left === 'number' && typeof rect.right === 'number' &&
+        (rect.left < box.left || rect.right > box.right)) return true;
+    return false;
   }
 
   // Clicked state with expiry, keyed by full fingerprint

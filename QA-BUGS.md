@@ -455,3 +455,27 @@ touched and critical surfaces. Verify note:
   untouched by camera release, AEC still merged).
 - Status: fixed in tree, local commit only; physical-device
   proof still owed (docs/verify.md gate).
+
+## 2026-12-30 verifier sweep-aa2 (I5/I2, no release)
+- I5 auto-approve visibleNow ignored aria-hidden/inert
+  ancestors: a card in a collapsed panel or inert background
+  was clicked though unreachable. Fix both twins: any
+  aria-hidden=true or inert (attr or property) on button or
+  ancestor vetoes, walk to body (no 16-level cap); overflow
+  clip alone still does not veto (below-fold/scrollable
+  cards click, sweep-aa kept) — only a collapsed
+  non-scrollable clip smaller than the button vetoes.
+  Why missed: sweep-aa removed clip/viewport vetoes wholesale
+  and no probe covered semantic hiding.
+- I2 pending getUserMedia({audio,video}) at account switch
+  leaked the other kind: rejecting lane stopped only its own
+  tracks and the stream never reached the other lane. Fix:
+  rejecting lane stops ALL tracks (getTracks, falling back to
+  audio+video lists) in camera lane (isolation.rs +
+  Isolation.kt) and voice lane (voice_tcp.js twin), modern +
+  legacy forms. Live release still stops only its own kind.
+  Why missed: pending probes used single-kind streams.
+- Regression: tests/qa-verifier-sweep-aa2.test.mjs (red
+  first: aria-hidden ancestor clicked, pending audio leaked;
+  behavioural both twins).
+- Status: fixed in tree, local commit only; no push/release.

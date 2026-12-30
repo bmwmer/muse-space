@@ -32,9 +32,6 @@ const i18n = read("../src/i18n.ts");
 const indexHtml = read("../index.html");
 const announcementTs = read("../src/announcement.ts");
 const readme = read("../README.md");
-const announcementKt = read(
-  "../android/app/src/main/java/com/musedeck/app/AnnouncementBoard.kt",
-);
 
 // The Android copy of the wrapper must be byte-identical to the
 // desktop file (one lane, two embeddings, no drift).
@@ -853,7 +850,8 @@ for (const phrase of [
 }
 assert.match(i18n, /announcementVoiceCallTitle/);
 assert.match(announcementTs, /"voice-call"/);
-assert.match(announcementKt, /id = "voice-call"/);
+// Fork removed the Android announcement board; desktop still carries it.
+assert.match(announcementTs, /item\("voice-call"/);
 assert.match(mainTs, /tourVoiceTitle/);
 assert.match(mainTs, /whatsNewVoiceTitle/);
 assert.doesNotMatch(i18n, /WebRTC stays blocked/);

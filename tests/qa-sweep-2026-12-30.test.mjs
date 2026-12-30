@@ -7,7 +7,7 @@ const root = join(new URL(".", import.meta.url).pathname, "..");
 const read = (p) => readFileSync(join(root, p), "utf8");
 const cli = read("roomchat/agent/roomchat.mjs");
 assert.match(cli, /post --to <member> is DM intent/);
-assert.match(cli, /const dmTo = \(flags\.to \|\| flags\.dm/);
+assert.match(cli, /const dmTo = dmTargetFlags\(flags\)/);
 assert.match(cli, /send-file cannot DM yet; refusing to post/);
 assert.match(cli, /plain http would send your member token/);
 assert.match(read("src-tauri/src/wgconf.rs"), /That is an OpenVPN config/);

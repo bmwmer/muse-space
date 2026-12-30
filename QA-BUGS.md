@@ -332,3 +332,27 @@ touched and critical surfaces. Verify note:
 - Status: fixed in tree, local commit only; physical-device
   proof (background WebView rects/idle behaviour, real
   below-fold card) still owed (docs/verify.md gate).
+## 2026-12-30 sweep worker B (roomchat/CLI, no release)
+- share-sidechat --to ignored -> marker leaked to public room;
+  --to/--dm naming different members silently picked one.
+  Fix: shared dmTargetFlags (blank/conflict refuse, same ok).
+- ai-worker member token + AI key/extra headers over plain
+  http non-loopback (daemon twin too). Fix: https-or-loopback
+  for secrets; no-key LAN endpoint stays allowed.
+- Android room poll died permanently when returning to the tab
+  busy/loading (repost gated), and retained old owner's poll
+  kept firing next to the new page. Fix: schedulePoll/
+  stopPolling, finally-reschedule, destroy/adoption stop.
+- Room >1000 messages: initial load paged from oldest, wrong
+  window. Fix: schema roomchat_check p_latest + head, desktop/
+  Android initial load uses it, old-schema fallback paging.
+- Anon key unbounded room creation. Fix: schema bound
+  10 rooms/hour + 1000 total per project, advisory-locked.
+- Invite URL loose on all four parsers (host/duplicates/
+  fragment/unknown params/secret anon/invalid-url fallback).
+  Fix: one strict shape CLI/ai-worker/desktop/Android.
+- Regression: tests/roomchat-sweep-2026-12-30.test.mjs (each
+  seen red first; live-PG latest window + rate bound) +
+  RoomchatTest loose-invite cases. TS typecheck green after
+  npm ci --offline. Physical device + Kotlin compile (no
+  Android SDK here) unproven.

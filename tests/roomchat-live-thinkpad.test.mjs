@@ -61,7 +61,11 @@ assert.ok(room.includes("memberRemoving.add(name)"), "busy set before RPC");
 assert.ok(previewRule.includes("max-height: 65%"), "preview capped, actions pinned");
 assert.ok(i18n.includes("kartu Room yang dibuka"), "ID current-room card name");
 assert.ok(i18n.includes("kartu Member"), "ID members card name");
-assert.equal((joinBlock.match(/announce\(t\("roomBadInvite"\)\)/g) ?? []).length, 2,
-  "both bad-invite branches announce");
+// Strict invite parser merged the two bad-invite branches
+// (unparseable / wrong shape) into one announce.
+assert.equal((joinBlock.match(/announce\(t\("roomBadInvite"\)\)/g) ?? []).length, 1,
+  "bad-invite branch announces");
+assert.ok(joinBlock.includes("parseInviteLink(link)"),
+  "join goes through the strict invite parser");
 
 console.log("roomchat-live-thinkpad: 5/5 + verifier PASS");

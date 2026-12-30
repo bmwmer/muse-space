@@ -146,41 +146,78 @@ data class ParsedInvite(
 /**
  * Parse an invite link people actually paste: the full
  * musedeck://room?... link, possibly wrapped in surrounding text
- * or whitespace from a chat app. Returns null when room/token are
- * missing. Pure string work (no android.net.Uri) so it is testable.
+ * or whitespace from a chat app. Strict shape, shared with the
+ * CLI/ai-worker/desktop parsers: exact musedeck://room host, no
+ * fragment, only known params, never duplicated (first-vs-last
+ * wins differed per platform), sane field shapes, server url
+ * usable as-is, never a secret key as anon. Returns null on any
+ * deviation. Pure string work (no android.net.Uri), testable.
  */
 fun parseInviteLink(raw: String): ParsedInvite? {
     val text = raw.trim()
     if (text.isEmpty()) return null
     // If the link was pasted inside a sentence, take the link part.
     val start = text.indexOf("musedeck://")
-    val link = if (start >= 0) {
-        text.substring(start).takeWhile { !it.isWhitespace() }
-            .trimEnd(')', ']', '}', '>', '.', ',', ';', '"', '\'')
-    } else {
-        text
+    if (start < 0) return null
+    val link = text.substring(start).takeWhile { !it.isWhitespace() }
+        .trimEnd(')', ']', '}', '>', '.', ',', ';', '"', '\'')
+    if (!link.startsWith("musedeck://room?") ||
+        link.contains('#')
+    ) {
+        return null
     }
-    val queryStart = link.indexOf('?')
-    if (queryStart < 0) return null
+    val known = setOf(
+        "room", "name", "token", "url", "anon", "title", "mode"
+    )
     val params = mutableMapOf<String, String>()
-    for (pair in link.substring(queryStart + 1).split('&')) {
-        if (pair.isEmpty()) continue
+    for (pair in link.substringAfter('?').split('&')) {
+        if (pair.isEmpty()) return null
         val eq = pair.indexOf('=')
-        if (eq < 0) continue
-        val key = urlDecode(pair.substring(0, eq)).trim().lowercase(Locale.US)
-        val value = urlDecode(pair.substring(eq + 1)).trim()
-        if (key.isNotEmpty()) params[key] = value
+        if (eq <= 0) return null
+        val key = pair.substring(0, eq)
+        if (key !in known || key in params) return null
+        params[key] = urlDecode(pair.substring(eq + 1))
     }
     val room = params["room"].orEmpty()
     val token = params["token"].orEmpty()
-    if (room.isEmpty() || token.isEmpty()) return null
+    val name = params["name"].orEmpty()
+    val url = params["url"].orEmpty()
+    val anon = params["anon"].orEmpty()
+    val title = params["title"].orEmpty()
+    val mode = params["mode"].orEmpty()
+    if (!room.matches(Regex("^[a-z0-9][a-z0-9-]{0,62}$"))) {
+        return null
+    }
+    if (name.isNotEmpty() && !isValidMemberName(name)) return null
+    if (token.isEmpty() || token.length > 512 ||
+        token.any { it.code < 0x20 || it.code == 0x7f }
+    ) {
+        return null
+    }
+    if (title.length > 200) return null
+    if (mode.isNotEmpty() &&
+        mode !in setOf("both", "fast", "saver")
+    ) {
+        return null
+    }
+    if (anon.length > 4096 ||
+        (anon.isNotEmpty() && isSecretSupabaseKey(anon))
+    ) {
+        return null
+    }
+    if (url.isNotEmpty() &&
+        (url.any { it.isWhitespace() || it == '?' || it == '#' } ||
+            normalizeSupabaseUrl(url).isNullOrEmpty())
+    ) {
+        return null
+    }
     return ParsedInvite(
         room = room,
         token = token,
-        name = params["name"].orEmpty(),
-        url = params["url"].orEmpty(),
-        anon = params["anon"].orEmpty(),
-        title = params["title"].orEmpty()
+        name = name,
+        url = url,
+        anon = anon,
+        title = title
     )
 }
 

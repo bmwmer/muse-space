@@ -81,6 +81,30 @@ class RoomchatTest {
     }
 
     @Test
+    fun `loose invite links are rejected`() {
+        val good = "musedeck://room?room=r1&name=Sari&token=rc_1" +
+            "&url=https%3A%2F%2Fabcd.supabase.co&anon=sb_publishable_x"
+        assertEquals("r1", parseInviteLink(good)?.room)
+        // Wrong host, fragment, duplicate/unknown params, bad
+        // shapes, secret key as anon, unusable server url.
+        assertNull(parseInviteLink(
+            good.replace("musedeck://room", "musedeck://evil")))
+        assertNull(parseInviteLink("$good#frag"))
+        assertNull(parseInviteLink("$good&room=other"))
+        assertNull(parseInviteLink("$good&admin=1"))
+        assertNull(parseInviteLink(
+            good.replace("room=r1", "room=R1!")))
+        assertNull(parseInviteLink(
+            good.replace("anon=sb_publishable_x",
+                "anon=sb_secret_x")))
+        assertNull(parseInviteLink(
+            good.replace("https%3A%2F%2Fabcd.supabase.co",
+                "http%3A%2F%2F203.0.113.9")))
+        assertNull(parseInviteLink(
+            "room=r1&token=rc_1"))
+    }
+
+    @Test
     fun `member names are free but cleaned to server rules`() {
         assertEquals("Budi-Santoso", normalizeMemberName("Budi Santoso"))
         assertEquals("sari_2", normalizeMemberName("  sari_2  "))

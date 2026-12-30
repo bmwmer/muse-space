@@ -103,13 +103,82 @@ const numEnv = (name, fallback, min, max) => {
     ? Math.min(max, Math.max(min, v)) : fallback;
 };
 
+// Plain http is loopback-only for anything carrying a secret:
+// the member token rides every room RPC, and AI_API_KEY /
+// AI_EXTRA_HEADERS ride every model call. A no-key LAN model
+// endpoint over http stays allowed (documented home setup);
+// putting a key on it does not.
+const isLoopbackHost = (host) =>
+  host === "localhost" || host.endsWith(".localhost") ||
+  host === "::1" || /^127\.\d+\.\d+\.\d+$/.test(host);
+const httpNonLoopback = (raw) => {
+  try {
+    const u = new URL(raw);
+    return u.protocol === "http:" && !isLoopbackHost(u.hostname);
+  } catch { return false; }
+};
+// Strict invite-link shape, shared by every parser (CLI,
+// ai-worker, desktop, Android — keep in sync): exact
+// musedeck://room host, no credentials/port/path/fragment, only
+// known params, never duplicated, sane field shapes, server
+// url https-or-loopback with no userinfo/query/fragment, and
+// never a secret/service_role key riding as the anon key.
+const INVITE_KEYS = new Set(
+  ["room", "name", "token", "url", "anon", "title", "mode"]);
+function isSecretKey(key) {
+  const k = String(key || "").trim();
+  if (k.startsWith("sb_secret_")) return true;
+  const parts = k.split(".");
+  if (parts.length === 3) {
+    try {
+      const payload = JSON.parse(Buffer.from(
+        parts[1].replace(/-/g, "+").replace(/_/g, "/"),
+        "base64").toString("utf8"));
+      if (payload?.role === "service_role") return true;
+    } catch { /* not a readable JWT */ }
+  }
+  return false;
+}
+function parseInviteLinkStrict(link) {
+  let u;
+  try { u = new URL(link); } catch { return null; }
+  if (u.protocol !== "musedeck:" || u.hostname !== "room" ||
+      u.username || u.password || u.port || u.pathname ||
+      u.hash) return null;
+  const params = {};
+  for (const [key, value] of u.searchParams) {
+    if (!INVITE_KEYS.has(key) || key in params) return null;
+    params[key] = value;
+  }
+  const { room = "", name = "", token = "", url = "",
+    anon = "", title = "", mode = "" } = params;
+  if (!/^[a-z0-9][a-z0-9-]{0,62}$/.test(room)) return null;
+  if (name && !/^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/.test(name)) {
+    return null;
+  }
+  if (!token || token.length > 512 ||
+      /[\u0000-\u001f\u007f]/.test(token)) return null;
+  if (title.length > 200) return null;
+  if (mode && !["both", "fast", "saver"].includes(mode)) return null;
+  if (anon && (anon.length > 4096 || isSecretKey(anon))) return null;
+  if (url) {
+    let s;
+    try { s = new URL(url); } catch { return null; }
+    if (!/^https?:$/.test(s.protocol) || s.username ||
+        s.password || s.search || s.hash ||
+        (s.pathname !== "" && s.pathname !== "/") ||
+        httpNonLoopback(url)) return null;
+  }
+  return { room, name, token, url, anon, title, mode };
+}
+
 // Invite may arrive as a file the owner saved, not an env var:
 // extract the musedeck:// link, or read env-format lines. Errors
 // never echo the invite/file: it carries the member token.
 function inviteFromFile(path) {
   const text = readFileSync(path, "utf8");
-  const link = text.match(/musedeck:\/\/room\?[^\s"'<>)\]]+/);
-  if (link) return link[0];
+  const link = text.match(/musedeck:\/\/[^\s"'<>)\]]+/);
+  if (link) return link[0].replace(/[.,;]+$/, "");
   const env = {};
   for (const line of text.split(/\r?\n/)) {
     const m = line.match(/^\s*(?:export\s+)?([A-Z][A-Z0-9_]*)\s*=\s*(.*)$/);
@@ -128,18 +197,18 @@ try {
     (process.env.ROOM_INVITE_FILE
       ? inviteFromFile(process.env.ROOM_INVITE_FILE) : "");
   if (!raw) fail2("need ROOM_INVITE or ROOM_INVITE_FILE, AI_BASE_URL, AI_MODEL (AI_API_KEY if endpoint requires)");
-  invite = new URL(raw);
+  invite = parseInviteLinkStrict(raw.trim());
+  if (!invite) throw new Error("strict invite");
 } catch (e) {
   if (e?.code === "ENOENT") fail2("ROOM_INVITE_FILE not found");
   fail2("ROOM_INVITE is not a valid invite link (check the copied setup text)");
 }
-const q = invite.searchParams;
 const cfg = {
-  url: (q.get("url") || "").trim().replace(/\/+$/, ""),
-  anon: q.get("anon") || "",
-  room: q.get("room") || "",
-  name: q.get("name") || "",
-  token: q.get("token") || "",
+  url: invite.url.trim().replace(/\/+$/, ""),
+  anon: invite.anon,
+  room: invite.room,
+  name: invite.name,
+  token: invite.token,
 };
 // Normalise the endpoint: owners paste whatever their gateway UI
 // shows — base with/without trailing slash, or the full
@@ -200,12 +269,24 @@ try {
   const u = new URL(cfg.url);
   if (!/^https?:$/.test(u.protocol)) throw new Error("scheme");
 } catch { fail2("invite link has an invalid server url"); }
+if (httpNonLoopback(cfg.url)) {
+  fail2("invite server url is plain http to a non-loopback host: " +
+    "the member token would travel unencrypted; use https " +
+    "(http is only allowed for localhost)");
+}
 if (!ai.base || !ai.model || /[\r\n]/.test(ai.model)) {
   fail2("need AI_BASE_URL (http(s) base URL, no key in the URL) and AI_MODEL");
 }
 if (ai.headers === null) {
   fail2("AI_EXTRA_HEADERS must be a JSON object of header " +
     "name/value strings (no Authorization/Content-Type override)");
+}
+if (httpNonLoopback(ai.base) &&
+    (ai.key || Object.keys(ai.headers).length > 0)) {
+  fail2("AI_API_KEY/AI_EXTRA_HEADERS over plain http to a " +
+    "non-loopback AI_BASE_URL would send the key unencrypted; " +
+    "use https, a loopback endpoint, or drop the key for a " +
+    "no-key LAN endpoint");
 }
 // Path candidates: owners copy whatever their endpoint shows,
 // with or without the /v1 segment. The configured base is

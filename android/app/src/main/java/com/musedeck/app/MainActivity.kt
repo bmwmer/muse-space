@@ -1999,6 +1999,11 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        // Room UI poll belongs to this activity's page only:
+        // retained or not, it must not keep firing from a dead
+        // owner next to the next activity's page (double poll).
+        // Room notifications run in RoomNotifyEngine, untouched.
+        activeRoomPage?.stopPolling()
         mediaDialog?.dismiss()
         mediaDialog = null
         pendingMedia?.request?.deny()
@@ -2170,6 +2175,9 @@ class MainActivity : AppCompatActivity() {
         retainedSession = null
         val owner = retained.owner
         if (owner === this) return null
+        // Belt and braces: the old owner's room poll stops here
+        // even if its onDestroy path was bypassed.
+        owner.activeRoomPage?.stopPolling()
         // 1. Warisi keadaan rute + monitor owner.
         vpnState = owner.vpnState
         lastDirectIp = owner.lastDirectIp
@@ -4598,15 +4606,50 @@ class MainActivity : AppCompatActivity() {
         private val pollHandler = Handler(Looper.getMainLooper())
         private val pollRunnable = object : Runnable {
             override fun run() {
-                if (overlay == null ||
-                    currentTab != DeckTab.ROOM
-                ) return
-                val room = currentRoom()
-                if (room != null && !busy && !loading) {
-                    refreshDetail(room, silent = true, initial = false)
+                try {
+                    if (overlay != null &&
+                        currentTab == DeckTab.ROOM &&
+                        activeRoomPage === this@RoomPage &&
+                        !isDestroyed
+                    ) {
+                        val room = currentRoom()
+                        if (room != null && !busy && !loading) {
+                            refreshDetail(
+                                room, silent = true,
+                                initial = false
+                            )
+                        }
+                    }
+                } finally {
+                    // Always reschedule while eligible: a busy/
+                    // loading tick, a hidden tab, or a throw in
+                    // refresh must never kill the poll for good.
+                    // schedulePoll itself checks eligibility, so
+                    // a closed page / dead owner stays stopped.
+                    schedulePoll()
                 }
-                pollHandler.postDelayed(this, 6000L)
             }
+        }
+
+        /** (Re)arm the 6s poll iff this page is the live owner
+         *  on screen. Idempotent: removes before posting, so
+         *  double-arming cannot double the poll. */
+        private fun schedulePoll() {
+            pollHandler.removeCallbacks(pollRunnable)
+            if (overlay != null &&
+                currentTab == DeckTab.ROOM &&
+                activeRoomPage === this &&
+                !isDestroyed
+            ) {
+                pollHandler.postDelayed(pollRunnable, 6000L)
+            }
+        }
+
+        /** Owner teardown (activity destroy / adoption): the
+         *  retained old owner's page must not keep polling
+         *  next to the new activity's page. */
+        fun stopPolling() {
+            pollHandler.removeCallbacks(pollRunnable)
         }
 
         fun show() {
@@ -4668,11 +4711,13 @@ class MainActivity : AppCompatActivity() {
 
         fun setTabVisible(visible: Boolean) {
             backCallback?.isEnabled = visible
-            pollHandler.removeCallbacks(pollRunnable)
             if (visible) {
                 // Back on screen: this room counts as seen
                 // again, and stale data refreshes now, not
-                // at the next 6s poll.
+                // at the next 6s poll. The poll re-arms
+                // unconditionally: gating the repost on
+                // busy/loading (or a room being open) killed
+                // it permanently when returning mid-action.
                 RoomNotifyRuntime.openRoomSlug = openSlug
                 RoomNotifyRuntime.openDmPeer = activeDmPeer
                 val room = currentRoom()
@@ -4680,9 +4725,10 @@ class MainActivity : AppCompatActivity() {
                     !busy && !loading
                 ) {
                     refreshDetail(room, silent = true, initial = false)
-                    pollHandler.postDelayed(pollRunnable, 6000L)
                 }
+                schedulePoll()
             } else {
+                stopPolling()
                 // Off screen: new messages must notify again,
                 // never be swallowed as "being viewed".
                 RoomNotifyRuntime.openRoomSlug = null
@@ -4735,7 +4781,7 @@ class MainActivity : AppCompatActivity() {
         fun prefillJoin(link: String) {
             captureDrafts()
             invalidateRefresh()
-            pollHandler.removeCallbacks(pollRunnable)
+            stopPolling()
             openSlug = null
             RoomNotifyRuntime.openRoomSlug = null
             RoomNotifyRuntime.openDmPeer = null
@@ -6176,8 +6222,7 @@ class MainActivity : AppCompatActivity() {
             advancedOpen = false
             persistAll()
             render(scrollTop = true)
-            pollHandler.removeCallbacks(pollRunnable)
-            pollHandler.postDelayed(pollRunnable, 6000L)
+            schedulePoll()
             refreshDetail(room, silent = false, initial = true)
         }
 
@@ -6203,7 +6248,7 @@ class MainActivity : AppCompatActivity() {
                 mediaProgress = ""
             }
             invalidateRefresh()
-            pollHandler.removeCallbacks(pollRunnable)
+            stopPolling()
             openSlug = null
             openDmPeers.clear()
             activeDmPeer = null
@@ -6220,7 +6265,7 @@ class MainActivity : AppCompatActivity() {
             // key (token inside) is scrubbed by persistAll, never
             // rewritten for older builds.
             persistAll()
-            pollHandler.removeCallbacks(pollRunnable)
+            stopPolling()
             RoomNotifyRuntime.openRoomSlug = null
             RoomNotifyRuntime.openDmPeer = null
             if (activeRoomPage === this) activeRoomPage = null
@@ -7125,8 +7170,21 @@ class MainActivity : AppCompatActivity() {
                 )
                 return
             }
-            val url = normalizeSupabaseUrl(invite.url)
-                ?.ifEmpty { sharedUrl } ?: sharedUrl
+            // Present-but-invalid invite url is a bad link, never
+            // a silent fall-back to the saved server (the token
+            // would go to a room/server the link did not name).
+            val inviteUrl = normalizeSupabaseUrl(invite.url)
+            if (invite.url.isNotEmpty() && inviteUrl.isNullOrEmpty()) {
+                setStatus(
+                    s(
+                        "✗ Link undangan ini memuat Supabase URL yang tidak bisa dipakai. Tempel link undangan utuh dari pemilik room.",
+                        "✗ This invite link carries an unusable Supabase URL. Paste the full invite link from the room owner."
+                    ),
+                    error = true
+                )
+                return
+            }
+            val url = inviteUrl?.ifEmpty { sharedUrl } ?: sharedUrl
             val anon = invite.anon.ifEmpty { sharedAnon }
             if (url.isEmpty() || anon.isEmpty()) {
                 setupExpanded = true
@@ -13340,7 +13398,7 @@ class MainActivity : AppCompatActivity() {
                     RoomNotifyEngine.removeRoomState(
                         this@MainActivity, room.slug
                     )
-                    pollHandler.removeCallbacks(pollRunnable)
+                    stopPolling()
                     persistAll()
                     announce(
                         s(
@@ -13378,7 +13436,7 @@ class MainActivity : AppCompatActivity() {
                     RoomNotifyEngine.removeRoomState(
                         this@MainActivity, room.slug
                     )
-                    pollHandler.removeCallbacks(pollRunnable)
+                    stopPolling()
                     persistAll()
                     announce(
                         s(
@@ -13411,7 +13469,7 @@ class MainActivity : AppCompatActivity() {
             RoomNotifyEngine.removeRoomState(
                 this@MainActivity, room.slug
             )
-            pollHandler.removeCallbacks(pollRunnable)
+            stopPolling()
             persistAll()
             setStatus(
                 if (leftServer) {
@@ -13489,6 +13547,7 @@ class MainActivity : AppCompatActivity() {
                 var newMembers: JSONArray? = null
                 var newTasks: JSONArray? = null
                 val fetched = mutableListOf<JSONObject>()
+                var fetchedHead = 0L
                 try {
                     // 1) Room info (new RPC), join as old fallback.
                     val (infoCode, infoRaw) = postRpcRaw(
@@ -13548,12 +13607,54 @@ class MainActivity : AppCompatActivity() {
                         } else if (!silent && failure == null) {
                             failure = taskCode to taskRaw
                         }
-                        // 4) Messages: first load pages from the
-                        // start and keeps the latest window; later
-                        // loads are incremental by id.
+                        // 4) Messages: first load asks the server
+                        // for the LATEST window (p_latest) — paging
+                        // forward from 0 showed the oldest 1000 in
+                        // big rooms and the real latest trickled
+                        // in over later polls. Old schema (404 on
+                        // the unknown param) falls back to paging.
+                        // Later loads are incremental by id.
                         var cursor = if (wantInitial) 0L else afterId
+                        var latestDone = false
+                        if (wantInitial) {
+                            val latestBody = authBody(room)
+                                .put("p_after_id", 0)
+                                .put("p_limit", 200)
+                                .put("p_latest", true)
+                                .toString()
+                            val (latestCode, latestRaw) =
+                                postRpcRaw(
+                                    base, anon,
+                                    "roomchat_check", latestBody
+                                )
+                            if (latestCode in 200..299) {
+                                val obj = try {
+                                    JSONObject(latestRaw)
+                                } catch (_: Exception) {
+                                    null
+                                }
+                                val arr = obj
+                                    ?.optJSONArray("messages")
+                                if (arr != null) {
+                                    for (i in 0 until arr.length()) {
+                                        arr.optJSONObject(i)
+                                            ?.let { fetched.add(it) }
+                                    }
+                                    fetchedHead = obj.optLong(
+                                        "last_message_id", 0L
+                                    )
+                                    latestDone = true
+                                }
+                            } else if (latestCode != 404 &&
+                                !silent && failure == null
+                            ) {
+                                failure = latestCode to latestRaw
+                                latestDone = true
+                            }
+                        }
                         val pages = if (wantInitial) 5 else 2
                         for (page in 0 until pages) {
+                            if (latestDone) break
                             val checkBody = authBody(room)
                                 .put("p_after_id", cursor)
                                 .put("p_limit", 200)
@@ -13717,6 +13818,12 @@ class MainActivity : AppCompatActivity() {
                         lastMessageId = messages
                             .maxOfOrNull { it.optLong("id", 0L) }
                             ?: lastMessageId
+                    }
+                    // Latest-window load: cursor lands on the
+                    // room head even if the newest rows are DMs
+                    // this member cannot see (fetched may lag it).
+                    if (wantInitial && fetchedHead > lastMessageId) {
+                        lastMessageId = fetchedHead
                     }
                     if (failure == null) {
                         detailLoaded = true

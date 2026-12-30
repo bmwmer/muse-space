@@ -1107,15 +1107,15 @@ export async function copyTextToClipboard(
 export function inviteFileContents(
   link: string, memberName: string, lang: string,
 ): { txt: string; env: string } | null {
-  let u: URL;
-  try { u = new URL(link); } catch { return null; }
-  const room = u.searchParams.get("room") || "";
-  const name = u.searchParams.get("name") || memberName;
-  const token = u.searchParams.get("token") || "";
-  const url = u.searchParams.get("url") || "";
-  const anon = u.searchParams.get("anon") || "";
+  const invite = parseInviteLink(link);
+  if (!invite) return null;
+  const room = invite.room;
+  const name = invite.name || memberName;
+  const token = invite.token;
+  const url = invite.url;
+  const anon = invite.anon;
   if (!room || !name || !token || !url || !anon) return null;
-  const mode = normalizeSetupMode(u.searchParams.get("mode"));
+  const mode = normalizeSetupMode(invite.mode);
   const q = (v: string) => `"${v.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
   const env = [
     "# Muse Deck roomchat invite — secret, keep private (chmod 600).",
@@ -1358,6 +1358,52 @@ export function isSecretKey(key: string): boolean {
     } catch { /* not a JWT we can read; length check still applies */ }
   }
   return false;
+}
+
+/** Strict invite-link shape, shared by every parser (CLI,
+ *  ai-worker, desktop, Android — keep in sync): exact
+ *  musedeck://room host, no credentials/port/path/fragment,
+ *  only known params, never duplicated (first-vs-last-wins
+ *  differed per platform), sane field shapes, and never a
+ *  secret/service_role key riding as the anon key. A url param
+ *  that is present but unusable is a bad invite, never a
+ *  silent fall-back to the saved server. */
+export interface ParsedInvite {
+  room: string; name: string; token: string;
+  url: string; anon: string; title: string; mode: string;
+}
+export function parseInviteLink(link: string): ParsedInvite | null {
+  let u: URL;
+  try { u = new URL(link.trim()); } catch { return null; }
+  if (u.protocol !== "musedeck:" || u.hostname !== "room" ||
+      u.username || u.password || u.port || u.pathname ||
+      u.hash) return null;
+  const known = new Set(
+    ["room", "name", "token", "url", "anon", "title", "mode"]);
+  const params: Record<string, string> = {};
+  for (const [key, value] of u.searchParams) {
+    if (!known.has(key) || key in params) return null;
+    params[key] = value;
+  }
+  const room = params.room || "";
+  const name = params.name || "";
+  const token = params.token || "";
+  const rawUrl = params.url || "";
+  const anon = params.anon || "";
+  const title = params.title || "";
+  const mode = params.mode || "";
+  if (!/^[a-z0-9][a-z0-9-]{0,62}$/.test(room)) return null;
+  if (name && !/^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/.test(name)) {
+    return null;
+  }
+  if (!token || token.length > 512 ||
+      /[\u0000-\u001f\u007f]/.test(token)) return null;
+  if (title.length > 200) return null;
+  if (mode && !["both", "fast", "saver"].includes(mode)) return null;
+  if (anon && (anon.length > 4096 || isSecretKey(anon))) return null;
+  const url = rawUrl ? normalizeSupabaseUrl(rawUrl) : "";
+  if (rawUrl && !url) return null;
+  return { room, name, token, url, anon, title, mode };
 }
 
 class RpcError extends Error {
@@ -3926,16 +3972,18 @@ export function initRoomchat(
 
   $("room-join").addEventListener("click", async () => {
     const link = input("room-join-link").value.trim();
-    let u: URL;
-    try { u = new URL(link); } catch { announce(t("roomBadInvite")); input("room-join-link").focus(); input("room-join-link").select(); return; }
-    const room = u.searchParams.get("room") || "";
-    const token = u.searchParams.get("token") || "";
-    const name = u.searchParams.get("name") || store.lastName;
-    if (u.protocol !== "musedeck:" || !room || !token || !name) {
+    const invite = parseInviteLink(link);
+    const room = invite?.room || "";
+    const token = invite?.token || "";
+    const name = invite?.name || store.lastName;
+    if (!invite || !room || !token || !name) {
       announce(t("roomBadInvite")); input("room-join-link").focus(); input("room-join-link").select(); return;
     }
-    const url = normalizeSupabaseUrl(u.searchParams.get("url") || "") || store.url;
-    const anon = u.searchParams.get("anon") || store.anon;
+    // Present-but-invalid url/anon already failed the parse;
+    // only an absent one falls back to the saved setup.
+    const url = invite.url || store.url;
+    const anon = invite.anon || store.anon;
+    if (isSecretKey(anon)) { announce(t("roomSecretKey")); return; }
     if (!url || !anon) { announce(t("roomNeedSupabase")); return; }
     // Snapshot so a bad link cannot leave a dead room in the list.
     const snapshot = JSON.stringify(store);
@@ -5330,9 +5378,40 @@ export function initRoomchat(
     pollBusy = true;
     const stillActive = () => active() === entry;
     try {
-      // Incremental: only messages after the last id we rendered,
-      // so a busy room never replays its first 50 forever.
-      for (let page = 0; page < 5; page++) {
+      // First load of a room asks for the LATEST window
+      // (p_latest): paging forward from 0 showed the oldest
+      // messages in big rooms and the real latest trickled in
+      // over later polls. Old schema 404s the unknown param;
+      // fall back to forward paging there. Later polls are
+      // incremental: only messages after the last id rendered.
+      let latestDone = false;
+      if (lastMessageId === 0 && channelCache.length === 0) {
+        try {
+          const checked = await rpc(store, "roomchat_check",
+            { ...auth(entry), p_after_id: 0, p_limit: 200,
+              p_latest: true }) as
+            { messages: RoomMessage[]; mode?: string;
+              closed?: boolean; last_message_id?: number };
+          if (!stillActive()) return;
+          appendMessages(entry, checked.messages || []);
+          ingestForNotify(entry, checked.messages || [], true);
+          // Cursor lands on the room head even when the newest
+          // rows are DMs this member cannot see.
+          if (typeof checked.last_message_id === "number" &&
+              checked.last_message_id > lastMessageId) {
+            lastMessageId = checked.last_message_id;
+          }
+          if (checked.mode && checked.mode !== entry.mode) { entry.mode = checked.mode; persist(); roomListSig = ""; }
+          if (checked.closed !== undefined && checked.closed !== entry.closed) {
+            entry.closed = checked.closed; persist(); roomListSig = "";
+          }
+          latestDone = true;
+        } catch (e) {
+          if (!isSchemaOutdated(e)) throw e;
+          schemaOutdated = true;
+        }
+      }
+      for (let page = 0; !latestDone && page < 5; page++) {
         const checked = await rpc(store, "roomchat_check",
           { ...auth(entry), p_after_id: lastMessageId, p_limit: 100 }) as
           { messages: RoomMessage[]; mode?: string; closed?: boolean };

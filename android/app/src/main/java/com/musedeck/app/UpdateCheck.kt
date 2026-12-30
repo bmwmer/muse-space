@@ -124,7 +124,7 @@ class UpdateFetchException(val kind: UpdateFetchError, message: String) :
     Exception(message)
 
 const val UPDATE_RELEASES_URL =
-    "https://api.github.com/repos/moccalatte/muse-deck/releases?per_page=20"
+    "https://api.github.com/repos/bmwmer/muse-space/releases?per_page=20"
 
 /**
  * Ambil daftar rilis. Harus dipanggil dari thread latar.

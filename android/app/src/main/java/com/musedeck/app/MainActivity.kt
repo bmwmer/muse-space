@@ -572,7 +572,7 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
     private var announcementDialog: AlertDialog? = null
     private var announcementRebuildDismiss: Boolean = false
 
-    private enum class TourMode { FIRST_RUN, REPLAY, WHATS_NEW }
+    private enum class TourMode { FIRST_RUN, REPLAY }
     private var rootFrame: FrameLayout? = null
     private var tourOverlay: FrameLayout? = null
     private var tourStepIndex = 0
@@ -4198,6 +4198,9 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
             s(
                 "Unduhan & folder", "Downloads & folder"
             ) to { showTab(DeckTab.FILES) },
+            s(
+                "Kelola sesi (ekspor / impor)", "Manage sessions (export / import)"
+            ) to { sessionManagerDialog() },
             s(
                 "Notifikasi VPN, download, agent, pesan room",
                 "VPN, download, agent, and room notifications"
@@ -18703,19 +18706,34 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
         "(function(){try{if(document.getElementById('musedeck-compact'))return;" +
             "var s=document.createElement('style');s.id='musedeck-compact';" +
             "s.textContent='a.flex.min-w-0.flex-1.cursor-pointer{height:42px!important;min-height:42px!important}'" +
-            "+'div.fixed.pointer-events-none:has(textarea){padding-bottom:var(--musedeck-nav-h,42px)!important}'" +
-            "+'nav.absolute.bottom-0{position:fixed!important;bottom:0!important;left:0!important;right:0!important;height:auto!important;min-height:0!important;padding-bottom:0!important}'" +
-            "+'nav.absolute.bottom-0 *{padding-bottom:0!important}';" +
+            "+'div.fixed:has(textarea){padding-bottom:var(--musedeck-nav-h,42px)!important}'" +
+            "+'div.flex.shrink-0.flex-col.py-3:has(textarea){padding-bottom:0!important}'" +
+            "+'nav.absolute.bottom-0,nav[class*=\"absolute\"][class*=\"bottom-0\"]{position:fixed!important;bottom:0!important;left:0!important;right:0!important;height:auto!important;min-height:0!important;padding-bottom:0!important}'" +
+            "+'nav.absolute.bottom-0 *,nav[class*=\"absolute\"][class*=\"bottom-0\"] *{padding-bottom:0!important}';" +
             "(document.head||document.documentElement).appendChild(s);" +
-            "var tries=0;" +
-            "function start(){var nav=document.querySelector('nav.absolute.bottom-0');" +
-            "if(!nav){if(tries++<30)setTimeout(start,400);return;}" +
-            "var sync=function(){var h=Math.round(nav.getBoundingClientRect().height);" +
-            "if(h>0)document.documentElement.style.setProperty('--musedeck-nav-h',h+'px')};" +
-            "sync();setTimeout(sync,700);setTimeout(sync,2000);" +
-            "if(window.ResizeObserver){try{new ResizeObserver(sync).observe(nav)}catch(e){}}" +
-            "window.addEventListener('resize',sync)}start()}catch(e){}})();"
-
+            "var seen=false,pend=false;" +
+            "function setV(v){document.documentElement.style.setProperty('--musedeck-nav-h',v+'px')}" +
+            "function findNav(){var n=document.querySelector('nav.absolute.bottom-0');" +
+            "if(n)return n;" +
+            "n=document.querySelector('nav[class*=\"absolute\"][class*=\"bottom-0\"]');" +
+            "if(n)return n;" +
+            "var a=document.querySelector('a.flex.min-w-0.flex-1.cursor-pointer');" +
+            "return a?a.closest('nav'):null}" +
+            "function sync(){" +
+            "var nav=findNav();if(!nav)return;" +
+            "var h=Math.round(nav.getBoundingClientRect().height);" +
+            "if(h<=0){if(seen)setV(0);return}seen=true;" +
+            "var base=h;setV(base);" +
+            "var ta=document.querySelector('textarea,[contenteditable=\"true\"]');" +
+            "if(ta){var slack=Math.round(nav.getBoundingClientRect().top-" +
+            "ta.getBoundingClientRect().bottom-6);" +
+            "if(slack>1)base=Math.max(0,h-slack)}setV(base)}" +
+            "function syncSoon(){if(pend)return;pend=true;" +
+            "setTimeout(function(){pend=false;sync()},250)}" +
+            "sync();var n=0;var iv=setInterval(function(){sync();if(++n>40)clearInterval(iv)},500);" +
+            "if(window.ResizeObserver){try{new ResizeObserver(syncSoon).observe(document.body)}catch(e){}}" +
+            "if(window.MutationObserver){try{new MutationObserver(syncSoon).observe(document.documentElement,{childList:true,subtree:true})}catch(e){}}" +
+            "window.addEventListener('resize',syncSoon)}catch(e){}})();"
 
     /**
      * Panggilan suara hanya saat tunnel CONNECTED + IP terbukti
@@ -19788,346 +19806,13 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
 
     private data class TourStep(val title: String, val body: String)
 
-    private fun tourSteps(): List<TourStep> =
-        if (tourMode == TourMode.WHATS_NEW) {
-            whatsNewSteps()
-        } else {
-            // Replay per topik mengiris langkah existing yang
-            // sama; progres/Back/Selesai mengikuti irisan ini.
-            val all = firstRunTourSteps()
-            tourStepIndices?.mapNotNull { all.getOrNull(it) }
-                ?.takeIf { it.isNotEmpty() } ?: all
-        }
-
-    /** Tour "Yang baru" sekali tampil untuk pengguna lama. */
-    private fun whatsNewSteps(): List<TourStep> = listOf(
-        TourStep(
-            s(
-                "Yang baru: rail menu kanan",
-                "What's new: right-side rail menu"
-            ),
-            s(
-                "Menu tab ada di rail kanan: ketuk tab kecil " +
-                    "\u2039 di tepi kanan layar — Chat, Akun, " +
-                    "Project, Room, Privasi, Setelan; rail " +
-                    "menutup sendiri \u00b13 dtk jadi halaman " +
-                    "Muse tetap lebar. Badge menunjukkan jumlah " +
-                    "akun dan projectmu. Di atas chat selalu " +
-                    "ada chip rute (yang dilingkari biru): " +
-                    "timezone, bahasa halaman, dan bukti IP. " +
-                    "Hijau hanya bila IP terbukti berganti " +
-                    "lewat VPN. Baru juga: ekspor/impor file " +
-                    "sesi terenkripsi dari menu akun (langkah " +
-                    "terakhir tour ini).",
-                "The tab menu lives in the right-side rail: " +
-                    "tap the small \u2039 tab at the right screen " +
-                    "edge — Chat, Accounts, Projects, Room, " +
-                    "Privacy, Settings; the rail closes itself " +
-                    "after ~3 s so the Muse page stays wide. " +
-                    "Badges show how many accounts and " +
-                    "projects you have. Above the chat there " +
-                    "is always a route chip (circled in blue): " +
-                    "timezone, page language, and IP proof. " +
-                    "Green only when the IP is proven changed " +
-                    "via the VPN. Also new: encrypted " +
-                    "session-file export/import from the " +
-                    "account menu (the last step of this " +
-                    "tour)."
-            )
-        ),
-        TourStep(
-            s(
-                "Yang baru: mode tanpa VPN/proxy",
-                "What's new: no VPN/proxy mode"
-            ),
-            s(
-                "Buka menu \u22ee (titik tiga) di kanan atas " +
-                    "header chat, lalu ketuk \"Mode tanpa " +
-                    "VPN/proxy\": nyalakan untuk memakai Muse " +
-                    "langsung dengan koneksi biasa, tanpa " +
-                    "VPN/proxy — sesudah peringatan, karena " +
-                    "IP aslimu jadi terlihat. Matikan lagi " +
-                    "untuk menyambungkan profil VPN " +
-                    "sebelumnya. Kartu kembarnya ada di tab " +
-                    "Privasi dan Akun. Selama VPN diinginkan, " +
-                    "fail-closed tetap selalu nyala.",
-                "Open the \u22ee (three-dot) menu at the top " +
-                    "right of the chat header, then tap \"No " +
-                    "VPN/proxy mode\": turn it on to use Muse " +
-                    "right away on your plain connection, " +
-                    "without VPN/proxy — after a warning, " +
-                    "because your real IP becomes visible. " +
-                    "Turn it off to reconnect your previous " +
-                    "VPN profile. Its twin card is in the " +
-                    "Privacy and Accounts tabs. While the " +
-                    "VPN is wanted, fail-closed stays always " +
-                    "on."
-            )
-        ),
-        TourStep(
-            s("Tab Project", "The Projects tab"),
-            s(
-                "Tab Project ini mengelompokkan side chat " +
-                    "dari semua akunmu per project. Ketuk " +
-                    "+ Project untuk membuat project, lalu " +
-                    "+ Side chat baru di dalamnya: chat baru " +
-                    "tersimpan ke project itu sendiri. " +
-                    "Tempel link untuk memasukkan side chat " +
-                    "yang sudah ada, dan catat keputusan di " +
-                    "catatan keputusan project.",
-                "This Projects tab groups side chats from " +
-                    "all your accounts by project. Tap " +
-                    "+ Project to create one, then + New " +
-                    "side chat inside it: the new chat saves " +
-                    "into that project by itself. Paste link " +
-                    "adds an existing side chat, and decision " +
-                    "notes keep what you decided and why."
-            )
-        ),
-        TourStep(
-            s(
-                "Akun ultra-compact bergrup PIN + A–Z",
-                "Ultra-compact accounts, PIN + A–Z groups"
-            ),
-            s(
-                "Layar Akun ini: judul + jumlah, cari dan chip " +
-                    "filter nempel di atas, grup PIN lalu huruf " +
-                    "A–Z, avatar berwarna, kode negara rute, " +
-                    "switch On/Off, dan tombol + Tambah akun + " +
-                    "Tidurkan idle di bawah. Barisnya hanya " +
-                    "ultra-compact — toggle kepadatan sudah " +
-                    "dihapus. Titik radar + lonceng keputusan " +
-                    "tetap ada; auto-approve ALL (DWYOR) " +
-                    "mengklik kartu persetujuan untukmu, " +
-                    "matikan dari menu akun bila tidak mau.",
-                "This Accounts screen: title + count, sticky " +
-                    "search and filter chips, PIN group then " +
-                    "A–Z letters, colored avatars, route country " +
-                    "code, On/Off switches, and + Add account + " +
-                    "Sleep idle at the bottom. Rows are " +
-                    "ultra-compact only — the density toggle is " +
-                    "gone. Radar dots + the decision bell stay; " +
-                    "auto-approve ALL (DWYOR) clicks approval " +
-                    "cards for you; turn it off from the " +
-                    "account menu if you do not want that."
-            )
-        ),
-        TourStep(
-            s(
-                "Auto-approve ALL bawaan (DWYOR)",
-                "Auto-approve ALL by default (DWYOR)"
-            ),
-            s(
-                "Auto-approve sekarang NYALA secara bawaan " +
-                    "dan approve ALL: setiap kartu persetujuan " +
-                    "di-approve sendiri — termasuk kirim, " +
-                    "posting, unggah, tulisan konektor, " +
-                    "hapus, pembayaran/checkout, dan Always " +
-                    "allow. Setiap klik tercatat. Tidak mau? " +
-                    "Matikan kapan saja dari menu akun di " +
-                    "daftar ini, Auto-approve, lalu Matikan " +
-                    "auto-approve. Akun yang sudah kamu " +
-                    "matikan tetap mati. DWYOR, risiko " +
-                    "tanggung sendiri.",
-                "Auto-approve is now ON by default and " +
-                    "approves ALL: every approval card " +
-                    "approves itself — including send, post, " +
-                    "upload, connector writes, delete, " +
-                    "payment/checkout, and Always allow. " +
-                    "Every click is logged. Do not want it? " +
-                    "Turn it off any time from an account's " +
-                    "menu in this list, Auto-approve, then " +
-                    "Turn off auto-approve. Accounts you " +
-                    "already turned off stay off. DWYOR."
-            )
-        ),
-        TourStep(
-            s(
-                "Room & broadcast lewat Supabase kamu",
-                "Room & broadcast via your Supabase"
-            ),
-            s(
-                "Tab Room di rail kanan berisi Room & broadcast: " +
-                    "ruang chat bersama untuk kamu dan " +
-                    "anggota/bot lain, berjalan di project " +
-                    "Supabase milikmu sendiri (gratis). Isi " +
-                    "Supabase URL + anon/publishable key dari " +
-                    "dashboard Supabase, jalankan schema.sql " +
-                    "roomchat sekali di SQL Editor, lalu buat " +
-                    "room atau gabung pakai link undangan. " +
-                    "Jangan pernah pakai secret/service_role " +
-                    "key. Lampiran room maks 25 MB per file " +
-                    "(gambar maks 8 MB); file lebih besar " +
-                    "kirim sebagai link Drive.",
-                "The Room tab in the right rail holds Room & broadcast: " +
-                    "a shared chat space for you and other " +
-                    "members/bots, running on your own " +
-                    "Supabase project (free). Fill in the " +
-                    "Supabase URL + anon/publishable key from " +
-                    "the Supabase dashboard, run the roomchat " +
-                    "schema.sql once in the SQL Editor, then " +
-                    "create a room or join with an invite " +
-                    "link. Never use the secret/service_role " +
-                    "key. Room attachments are up to 25 MB " +
-                    "each (images up to 8 MB); send bigger " +
-                    "files as a Drive link."
-            )
-        ),
-        TourStep(
-            s(
-                "Sisa token/kuota: cek di desktop",
-                "Remaining token/quota: check on desktop"
-            ),
-            s(
-                "Jujur saja: aplikasi Android ini tidak " +
-                    "menampilkan sisa token/kuota akun, dan " +
-                    "tidak mengarang angka — tidak ada jalur " +
-                    "resmi untuk membacanya dari sini. Menu " +
-                    "… akun lalu Info akun di daftar Akun ini " +
-                    "menyebut hal yang sama. Untuk angka " +
-                    "aslinya, buka Muse Deck desktop bagian " +
-                    "Usage, atau halaman akun Muse itu " +
-                    "sendiri.",
-                "Honestly: this Android app does not show " +
-                    "an account's remaining token/quota, and " +
-                    "it does not invent numbers — there is no " +
-                    "official way to read them from here. An " +
-                    "account's … menu, then Account info, on " +
-                    "this Accounts list says the same. For " +
-                    "the real numbers, open Muse Deck desktop " +
-                    "under Usage, or the Muse account page " +
-                    "itself."
-            )
-        ),
-        TourStep(
-            s("Privasi + Room + Setelan", "Privacy + Room + Settings"),
-            s(
-                "Tab Privasi berisi kartu rute, switch VPN, " +
-                    "impor .conf, fail-closed yang selalu nyala, " +
-                    "ringkasan akun/RAM, dan unduhan terakhir. " +
-                    "Daftar unduhan ada di Setelan > Unduhan & folder. Tab Setelan " +
-                    "berisi semua pengaturan lama, termasuk " +
-                    "Ulangi tour. Tour ini tidak tampil lagi.",
-                "The Privacy tab holds the route card, VPN " +
-                    "switch, .conf import, always-on fail-closed, " +
-                    "account/RAM summary, and the last download. " +
-                    "Your downloads live in Settings > Downloads & folder. The " +
-                    "Settings tab holds every old setting, " +
-                    "including Replay the tour. This tour will " +
-                    "not show again."
-            )
-        ),
-        TourStep(
-            s(
-                "Panggilan suara lewat tunnel",
-                "Voice call through the tunnel"
-            ),
-            s(
-                "Dikte dan panggilan suara bisa dipakai saat VPN " +
-                    "nyala: di Android media panggilan (termasuk UDP) " +
-                    "lewat tunnel VPN penuh supaya tidak bocor di " +
-                    "luar jalur, peredam gema tetap nyala. Tanpa VPN " +
-                    "media keluar langsung dan IP aslimu terlihat. Media " +
-                    "bisa keluar lewat tunnel atau langsung " +
-                    "tergantung rute dan server media melihat IP " +
-                    "asalnya — DWYOR. Blokir penuh ada di tab " +
-                    "Privasi, lalu Privasi / isolasi. Panggilan " +
-                    "putus saat rute berubah.",
-                "Dictation and voice call work with the VPN on: " +
-                    "call media rides the full VPN tunnel on Android " +
-                    "(UDP included) so it cannot leak around the " +
-                    "route, and echo cancellation stays on. With " +
-                    "no VPN it exits direct and your real IP is " +
-                    "visible. Media may exit through the tunnel or " +
-                    "direct depending on the route and the " +
-                    "media server sees that IP — DWYOR. The " +
-                    "full-block toggle is in the Privacy tab, " +
-                    "then Privacy / isolation. A call drops " +
-                    "when the route changes."
-            )
-        ),
-        TourStep(
-            s(
-                "Shortcut akun + balasan room",
-                "Account shortcuts + room replies"
-            ),
-            s(
-                "Menu akun sekarang punya Tambahkan ke layar " +
-                    "utama: satu ketuk dari launcher langsung " +
-                    "masuk akun itu. Di room, Balas mengutip " +
-                    "pesan yang tepat dan tombol skenario " +
-                    "(Brainstorm, Review, Rencana, Putuskan, " +
-                    "Serah terima) mengisi kotak pesan — " +
-                    "tidak langsung kirim.",
-                "The account menu now has Add to Home screen: " +
-                    "one tap from the launcher goes straight " +
-                    "into that account. In a room, Reply quotes " +
-                    "the exact message and scenario buttons " +
-                    "(Brainstorm, Review, Plan, Decide, " +
-                    "Handoff) fill the message box — they do " +
-                    "not send by themselves."
-            )
-        ),
-        TourStep(
-            s(
-                "Yang baru: tetap berjalan di latar",
-                "What's new: keep running in background"
-            ),
-            s(
-                "Auto-approve biasanya berhenti saat aplikasi " +
-                    "ditutup. Switch baru di tab Setelan ini, " +
-                    "\"Tetap berjalan di latar (keep-alive)\", " +
-                    "membuat akun yang bangun + auto-approve " +
-                    "tetap jalan sesudah aplikasi ditutup atau " +
-                    "di-swipe dari Recents, dengan notifikasi " +
-                    "permanen. Mati secara bawaan karena " +
-                    "memakai baterai + RAM (tiap akun bangun = " +
-                    "satu halaman hidup). Berhenti: matikan " +
-                    "switch-nya atau tombol Stop di " +
-                    "notifikasi; force-stop selalu " +
-                    "membunuhnya.",
-                "Auto-approve normally stops when the app is " +
-                    "closed. The new switch on this Settings " +
-                    "tab, \"Keep running in background " +
-                    "(keep-alive)\", keeps awake accounts + " +
-                    "auto-approve running after you close the " +
-                    "app or swipe it away from Recents, with " +
-                    "a permanent notification. Off by default " +
-                    "because it uses battery + RAM (each " +
-                    "awake account = one live page). Stop it " +
-                    "with the switch or the notification's " +
-                    "Stop button; force-stop always kills it."
-            )
-        )
-,
-        TourStep(
-            s(
-                "Yang baru: ekspor/impor file sesi terenkripsi",
-                "What's new: encrypted session export/import"
-            ),
-            s(
-                "Menu … akun di daftar Akun ini, lalu Cookie " +
-                    "sesi, sekarang punya Ekspor file sesi dan " +
-                    "Impor file sesi: pindahkan sesi login satu " +
-                    "akun ke perangkat/aplikasi Muse Deck lain " +
-                    "sebagai file terenkripsi kata sandi (min. " +
-                    "12 karakter). File + kata sandinya setara " +
-                    "kunci masuk akun — jangan pernah bagikan " +
-                    "keduanya, dan kata sandi yang lupa tidak " +
-                    "bisa dipulihkan.",
-                "An account's … menu on this Accounts list, " +
-                    "then Session cookies, now has Export " +
-                    "session file and Import session file: " +
-                    "move one account's sign-in session to " +
-                    "another device/Muse Deck app as a " +
-                    "password-encrypted file (min. 12 " +
-                    "characters). The file + its password are " +
-                    "equivalent to a sign-in key — never share " +
-                    "either, and a forgotten password cannot " +
-                    "be recovered."
-            )
-        )
-    )
+    private fun tourSteps(): List<TourStep> {
+        // Replay per topik mengiris langkah existing yang
+        // sama; progres/Back/Selesai mengikuti irisan ini.
+        val all = firstRunTourSteps()
+        return tourStepIndices?.mapNotNull { all.getOrNull(it) }
+            ?.takeIf { it.isNotEmpty() } ?: all
+    }
 
     private fun firstRunTourSteps(): List<TourStep> = listOf(
         TourStep(
@@ -20636,21 +20321,17 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
         // Tunjuk elemen nyata: tab berpindah mengikuti
         // langkah, kartu tour selalu di atas. Pemetaan
         // langkah -> target murni + teruji di UiLanguage.kt
-        // (firstRunTourTarget/whatsNewTourTarget) supaya
+        // (firstRunTourTarget) supaya
         // sorotan tidak menunjuk layar yang salah dari teksnya.
         clearTourHighlight()
-        val target = if (tourMode == TourMode.WHATS_NEW) {
-            whatsNewTourTarget(tourStepIndex)
-        } else {
-            // Irisan topik: posisi di irisan -> indeks asli,
-            // supaya sorotan menunjuk layar langkah itu
-            // (Room=Setelan, Project=tab Project,
-            // Token=daftar Akun), bukan langkah 0.
-            val originalIndex =
-                tourStepIndices?.getOrNull(tourStepIndex)
-                    ?: tourStepIndex
-            firstRunTourTarget(originalIndex)
-        }
+        // Irisan topik: posisi di irisan -> indeks asli,
+        // supaya sorotan menunjuk layar langkah itu
+        // (Room=Setelan, Project=tab Project,
+        // Token=daftar Akun), bukan langkah 0.
+        val originalIndex =
+            tourStepIndices?.getOrNull(tourStepIndex)
+                ?: tourStepIndex
+        val target = firstRunTourTarget(originalIndex)
         val targetView: View? = when (target) {
             TourTarget.CHAT_ROUTE -> {
                 showTab(DeckTab.CHAT)
@@ -23659,6 +23340,44 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
             }
             .setNegativeButton(s("Batal", "Cancel"), null)
             .show()
+    }
+
+    /**
+     * Pintasan Setelan: pilih akun lalu buka dialog Cookie sesi
+     * (impor/ekspor file sesi, hapus cookie). Satu akun langsung
+     * membuka dialognya.
+     */
+    private fun sessionManagerDialog() {
+        val list = accounts.toList()
+        if (list.isEmpty()) {
+            toast(
+                s(
+                    "Belum ada akun untuk dikelola sesinya.",
+                    "No accounts to manage sessions for yet."
+                )
+            )
+            return
+        }
+        if (list.size == 1) {
+            cookieDialog(list[0])
+            return
+        }
+        choiceDialog(
+            title = s("Kelola sesi", "Manage sessions"),
+            message = s(
+                "Pilih akun yang sesinya mau diekspor/diimpor. " +
+                    "File sesi terenkripsi kata sandi dan setara " +
+                    "kunci masuk akun — jangan dibagikan.",
+                "Choose the account whose session you want to " +
+                    "export/import. Session files are password-" +
+                    "encrypted and equivalent to a sign-in key — " +
+                    "never share them."
+            ),
+            choices = list.map {
+                it.name.ifBlank { s("Akun tanpa nama", "Unnamed account") }
+            },
+            negativeLabel = s("Tutup", "Close")
+        ) { which -> list.getOrNull(which)?.let { cookieDialog(it) } }
     }
 
     private fun accountMenuDialog(account: Account? = accounts.firstOrNull { it.id == activeAccountId }) {
@@ -28107,15 +27826,17 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
                     "Cek pembaruan membaca daftar rilis proyek; unduh & " +
                     "pasang hanya berjalan bila kamu menekan tombolnya " +
                     "dan checksum cocok. " +
-                    "Rilis ada di repo publik moccalatte/muse-deck, " +
-                    "satu pintu dengan desktop — aplikasi tidak " +
-                    "menanam token siapa pun.",
+                    "Rilis dibaca dari repo publik bmwmer/muse-space " +
+                    "(fork Android ini, terpisah dari rilis upstream " +
+                    "moccalatte/muse-deck) — aplikasi tidak menanam " +
+                    "token siapa pun.",
                 "Current version: ${BuildConfig.VERSION_NAME}. " +
                     "Update checks read the project's release list; " +
                     "download & install only runs when you tap it and " +
                     "the checksum matches. " +
-                    "Releases live in the public moccalatte/muse-deck " +
-                    "repo, the same door as desktop — the app embeds " +
+                    "Releases are read from the public bmwmer/muse-space " +
+                    "repo (this Android fork, separate from upstream " +
+                    "moccalatte/muse-deck releases) — the app embeds " +
                     "nobody's token."
             ),
             choices = choices,

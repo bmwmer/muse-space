@@ -791,7 +791,9 @@ def main():
     print("[ok] chat layar penuh + indikator rute + 6 tab", flush=True)
 
     # Nav auto-hide: swipe ke atas di chat menyembunyikan bar
-    # bawah dan memunculkan pil Menu; ketuk pil mengembalikan.
+    # bawah (sesudah jari lepas); tombol menu header tetap
+    # kelihatan dan mengembalikannya. Tidak ada pil melayang
+    # yang menutupi kotak tulis.
     adb("shell", "input", "swipe", str(screen_width() // 2),
         str(screen_height() * 3 // 4), str(screen_width() // 2),
         str(screen_height() // 4), "300")
@@ -799,10 +801,14 @@ def main():
     xml = dump_ui()
     assert find(xml, text="Setelan") is None, \
         "nav bawah harus sembunyi sesudah swipe ke atas"
-    pill, _ = wait_for("pil Menu muncul", contains="Menu")
-    tap_node(pill)
-    wait_for("nav kembali sesudah ketuk pil Menu", text="Setelan")
-    print("[ok] nav auto-hide + pil Menu", flush=True)
+    assert find(xml, contains="\u2303 Menu") is None, \
+        "tidak boleh ada pil Menu melayang di atas composer"
+    toggle, _ = wait_for("tombol menu header tetap tampil",
+                         desc="Menu bawah:")
+    tap_node(toggle)
+    wait_for("nav kembali sesudah ketuk menu header",
+             text="Setelan")
+    print("[ok] nav auto-hide + menu header", flush=True)
 
     # Layar Akun lewat tab: judul+jumlah, search+chip nempel,
     # grup A-Z, kode negara, footer + Tambah + Tidurkan idle.

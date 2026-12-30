@@ -56,6 +56,16 @@ for (const [name, text] of [["kotlin", approveKt], ["rust", approveRs]]) {
     `${name}: hidden gate unchanged`,
   );
 }
+assert.ok(
+  approveKt.includes("markedSignature") &&
+  approveRs.includes("markedSignature"),
+  "marked-card change bypasses the cap on both twins",
+);
+assert.ok(
+  !approveKt.includes("latency grows by <1.5s") &&
+  !approveRs.includes("latency grows by <1.5s"),
+  "no dishonest latency claim",
+);
 ok("auto-approve full scans capped at 3s while streaming");
 
 const touch = main.slice(

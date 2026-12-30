@@ -497,11 +497,15 @@ class MainActivity : AppCompatActivity() {
     // and the route is a small indicator in it (tap = full
     // detail + no-VPN toggle), never a chip row eating chat
     // height. The bottom nav auto-hides on scroll/keyboard;
-    // the header menu button and a floating "Menu" pill are
-    // the always-visible way back (ChromeNav.kt decisions).
+    // the header menu button (present on every tab) is the
+    // always-visible way back (ChromeNav.kt decisions). No
+    // floating pill: it overlaid the Chat/Room composer.
     private var routeIndicator: TextView? = null
     private var bottomNav: LinearLayout? = null
-    private var navRevealPill: Button? = null
+    // Small top-corner menu button shown only while the nav
+    // is hidden: always visible (keyboard up, header scrolled
+    // off on Room/menu tabs) and never over the composer.
+    private var navRevealButton: Button? = null
     private var bottomNavVisible: Boolean = true
     private var navHiddenByKeyboard: Boolean = false
     private var imeVisible: Boolean = false
@@ -2641,8 +2645,8 @@ class MainActivity : AppCompatActivity() {
      * line, then the WebView owns the screen. The 6-tab bottom
      * nav (Chat / Akun / Project / Room / Privasi / Setelan)
      * auto-hides on scroll and while the keyboard is up; the
-     * header menu button, the floating "Menu" pill and a
-     * scroll back up bring it back. Tab lain layar penuh
+     * header menu button (every tab) and a scroll back up
+     * bring it back. Tab lain layar penuh
      * sendiri; WebView/sesi/VPN tidak pernah dibangun ulang
      * hanya karena pindah tab atau nav sembunyi.
      */
@@ -2699,19 +2703,8 @@ class MainActivity : AppCompatActivity() {
                 )
             )
         }
-        // Floating way back while the nav is hidden: a small
-        // labelled pill, bottom-centre, above the gesture bar
-        // (frame padding) and never over the keyboard (hidden
-        // while typing; closing the keyboard restores the nav).
-        navRevealPill = smallButton("⌃ Menu") {
-            setBottomNavVisible(true)
-        }.apply {
-            textSize = 12f
-            setTextColor(ink)
-            background = roundedBg(card, 980, hairline)
-            minHeight = dp(48)
-            minWidth = dp(76)
-            setPadding(dp(14), dp(4), dp(14), dp(4))
+        navRevealButton = menuToggleButton().apply {
+            background = roundedBg(card, 14, hairline)
             contentDescription = s(
                 "Tampilkan menu bawah: Chat, Akun, Project, " +
                     "Room, Privasi, Setelan",
@@ -2719,13 +2712,15 @@ class MainActivity : AppCompatActivity() {
                     "Projects, Room, Privacy, Settings"
             )
             layoutParams = FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
-            ).apply { bottomMargin = dp(6) }
+                dp(48), dp(48),
+                Gravity.TOP or Gravity.END
+            ).apply {
+                topMargin = dp(54)
+                marginEnd = dp(6)
+            }
             visibility = View.GONE
         }
-        frame.addView(navRevealPill)
+        frame.addView(navRevealButton)
         rootFrame = frame
         ViewCompat.setOnApplyWindowInsetsListener(frame) { v, insets ->
             val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars())
@@ -2749,15 +2744,20 @@ class MainActivity : AppCompatActivity() {
                         false, byKeyboard = true
                     )
                     NavAction.SHOW -> setBottomNavVisible(true)
-                    NavAction.KEEP -> refreshNavPill()
+                    NavAction.KEEP -> Unit
                 }
             }
             insets
         }
         setContentView(frame)
         // A shell rebuild (language/theme/font) keeps the nav
-        // state the user left, pill included.
-        setBottomNavVisible(bottomNavVisible)
+        // state the user left, including WHY it is hidden: a
+        // keyboard-caused hide must still restore when the
+        // keyboard closes after the rebuild.
+        setBottomNavVisible(
+            bottomNavVisible,
+            byKeyboard = navHiddenByKeyboard
+        )
         updateActiveAccountLabel()
         showTab(currentTab)
         // Pelacakan yang sedang jalan harus tetap kelihatan
@@ -2863,9 +2863,10 @@ class MainActivity : AppCompatActivity() {
     /**
      * Show/hide the bottom nav. Hiding gives the page the full
      * height (the nav leaves the layout, pages expand); the
-     * floating Menu pill is the visible way back on every tab.
-     * [byKeyboard] remembers a keyboard-caused hide so closing
-     * the keyboard restores exactly that one.
+     * header menu button on every tab is the visible way back
+     * (nothing floats over the composer). [byKeyboard]
+     * remembers a keyboard-caused hide so closing the keyboard
+     * restores exactly that one.
      */
     private fun setBottomNavVisible(
         visible: Boolean,
@@ -2875,14 +2876,18 @@ class MainActivity : AppCompatActivity() {
         navHiddenByKeyboard = !visible && byKeyboard
         bottomNav?.visibility =
             if (visible) View.VISIBLE else View.GONE
-        refreshNavPill()
+        refreshNavReveal()
     }
 
-    /** Pill shows only while the nav is hidden and usable. */
-    private fun refreshNavPill() {
-        navRevealPill?.visibility = if (
-            !bottomNavVisible && !imeVisible &&
-            tourOverlay == null
+    /**
+     * The reveal button shows exactly while the nav is
+     * hidden (keyboard included) and no tour is running, so
+     * there is always a visible way back that never covers
+     * the composer at the bottom.
+     */
+    private fun refreshNavReveal() {
+        navRevealButton?.visibility = if (
+            !bottomNavVisible && tourOverlay == null
         ) {
             View.VISIBLE
         } else {
@@ -2890,28 +2895,76 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    /**
+     * Header menu toggle, identical on every tab: the visible
+     * way back whenever the bottom nav is hidden, including
+     * while the keyboard is up on menu tabs and Room. Fixed
+     * 40x48dp with the glyph sized in DIP so large font scale
+     * cannot push neighbouring header controls off-screen.
+     */
+    private fun menuToggleButton(): Button =
+        smallButton("☰") { toggleBottomNav() }.apply {
+            setTextSize(
+                android.util.TypedValue.COMPLEX_UNIT_DIP, 17f
+            )
+            setTextColor(ink)
+            background = roundedBg(Color.TRANSPARENT, 12)
+            minWidth = dp(40)
+            minimumWidth = dp(40)
+            minHeight = dp(48)
+            setPadding(dp(2), dp(2), dp(2), dp(2))
+            layoutParams = LinearLayout.LayoutParams(
+                dp(40), dp(48)
+            )
+            contentDescription = s(
+                "Menu bawah: tampilkan atau sembunyikan " +
+                    "Chat, Akun, Project, Room, Privasi, Setelan",
+                "Bottom menu: show or hide Chat, Accounts, " +
+                    "Projects, Room, Privacy, Settings"
+            )
+        }
+
+    /** Page title row with the header menu toggle first. */
+    private fun pageTitleRow(text: String): LinearLayout =
+        LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            addView(menuToggleButton())
+            addView(pageTitle(text).apply {
+                layoutParams = LinearLayout.LayoutParams(
+                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f
+                )
+            })
+        }
+
     /** Header menu button: toggle the bottom nav by hand. */
     private fun toggleBottomNav() {
         setBottomNavVisible(!bottomNavVisible)
     }
 
-    // Scroll observer state (one gesture at a time).
+    // Scroll observer state (one gesture at a time). The
+    // pending action is applied only on release: toggling
+    // the nav mid-gesture resizes the page under the finger.
     private var swipeStartX: Float = 0f
     private var swipeStartY: Float = 0f
     private var swipeActed: Boolean = false
+    private var swipePending: NavAction = NavAction.KEEP
 
     /**
      * Observe-only scroll detection for nav auto-hide: a
      * deliberate swipe up while reading Chat or Room hides
      * the nav; swipe down brings it back. Menu tabs
      * (Accounts/Projects/Privacy/Settings) keep the nav —
-     * there it is the primary wayfinding and their footers
-     * must never sit under the pill. Keyboard hiding applies
-     * everywhere. Never consumes the touch, never fires
-     * during the tour, and never while TalkBack touch
-     * exploration is on (its swipe gestures are navigation,
-     * not scrolling — the nav must stay put for
-     * screen-reader users).
+     * there it is the primary wayfinding. Keyboard hiding
+     * applies everywhere, and every tab header carries the
+     * menu toggle as the visible way back. Never consumes
+     * the touch, never fires during the tour, never while
+     * TalkBack touch exploration is on (its swipe gestures
+     * are navigation, not scrolling), and a second finger
+     * (pinch zoom) cancels tracking for the whole gesture.
+     * The toggle applies on ACTION_UP only, so the page
+     * never resizes in the middle of a gesture; a cancelled
+     * gesture applies nothing.
      */
     override fun dispatchTouchEvent(event: MotionEvent): Boolean {
         if (mainUiStarted && tourOverlay == null) {
@@ -2923,36 +2976,54 @@ class MainActivity : AppCompatActivity() {
                     // not tracked at all.
                     swipeStartX = event.x
                     swipeStartY = event.y
+                    swipePending = NavAction.KEEP
                     swipeActed = touchExplorationOn()
                 }
+                MotionEvent.ACTION_POINTER_DOWN -> {
+                    // Pinch/multi-touch: not a nav swipe. Stay
+                    // cancelled until every finger lifts.
+                    swipeActed = true
+                    swipePending = NavAction.KEEP
+                }
                 MotionEvent.ACTION_MOVE -> {
+                    if (!swipeActed && event.pointerCount > 1) {
+                        swipeActed = true
+                        swipePending = NavAction.KEEP
+                    }
                     if (!swipeActed) {
-                        val action = navActionForSwipe(
+                        swipePending = navPendingForMove(
+                            pending = swipePending,
                             dxPx = event.x - swipeStartX,
                             dyPx = event.y - swipeStartY,
                             thresholdPx = dp(72).toFloat()
                         )
-                        when (action) {
+                    }
+                }
+                MotionEvent.ACTION_UP -> {
+                    if (!swipeActed) {
+                        when (swipePending) {
                             NavAction.HIDE -> if (
                                 bottomNavVisible &&
                                 (currentTab == DeckTab.CHAT ||
                                     currentTab == DeckTab.ROOM)
                             ) {
                                 setBottomNavVisible(false)
-                                swipeActed = true
                             }
                             NavAction.SHOW -> if (
                                 !bottomNavVisible && !imeVisible
                             ) {
                                 setBottomNavVisible(true)
-                                swipeActed = true
                             }
                             NavAction.KEEP -> Unit
                         }
                     }
+                    swipeActed = false
+                    swipePending = NavAction.KEEP
                 }
-                MotionEvent.ACTION_UP,
-                MotionEvent.ACTION_CANCEL -> swipeActed = false
+                MotionEvent.ACTION_CANCEL -> {
+                    swipeActed = false
+                    swipePending = NavAction.KEEP
+                }
             }
         }
         return super.dispatchTouchEvent(event)
@@ -2974,9 +3045,9 @@ class MainActivity : AppCompatActivity() {
         currentTab = tab
         // Menu tabs always show the nav (auto-hide is a
         // Chat/Room reading behaviour; arriving via the bell,
-        // a shortcut or Back must not strand the user under
-        // the pill). Keyboard-hidden stays hidden until the
-        // keyboard closes.
+        // a shortcut or Back must not strand the user).
+        // Keyboard-hidden stays hidden until the keyboard
+        // closes; the header menu toggle stays visible.
         if (tab != DeckTab.CHAT && tab != DeckTab.ROOM &&
             !bottomNavVisible && !imeVisible
         ) {
@@ -3422,34 +3493,49 @@ class MainActivity : AppCompatActivity() {
         fun navButton(
             text: String, desc: String, action: () -> Unit
         ): Button = smallButton(text, action).apply {
-            textSize = 17f
+            // Icon glyph in DIP, not SP: at font scale 2.0 an
+            // SP glyph doubles and pushes the overflow button
+            // off a 320dp header. The content description
+            // carries the meaning for TalkBack.
+            setTextSize(
+                android.util.TypedValue.COMPLEX_UNIT_DIP, 17f
+            )
             setTextColor(ink)
             background = roundedBg(Color.TRANSPARENT, 12)
-            // 42x48dp: menu + back + reload + bell + overflow
-            // plus avatar, account name and the route
-            // indicator must fit a 360dp phone.
-            minWidth = dp(42)
-            minimumWidth = dp(42)
+            // Fixed 40x48dp x5 buttons + capped route
+            // indicator (72dp) + padding = 280dp, leaving
+            // >= 40dp for the ellipsized account name even
+            // at 320dp / font 2.0.
+            minWidth = dp(40)
+            minimumWidth = dp(40)
             minHeight = dp(48)
             setPadding(dp(2), dp(2), dp(2), dp(2))
+            layoutParams = LinearLayout.LayoutParams(
+                dp(40), dp(48)
+            )
             contentDescription = desc
         }
         // Menu: the always-visible way to show/hide the bottom
-        // nav by hand (auto-hide also returns via the Menu
-        // pill, scroll up, or closing the keyboard).
-        header.addView(navButton(
-            "☰",
-            s(
-                "Menu bawah: tampilkan atau sembunyikan " +
-                    "Chat, Akun, Project, Room, Privasi, Setelan",
-                "Bottom menu: show or hide Chat, Accounts, " +
-                    "Projects, Room, Privacy, Settings"
-            )
-        ) { toggleBottomNav() })
+        // nav by hand (auto-hide also returns via scroll up
+        // or closing the keyboard).
+        header.addView(menuToggleButton())
         activeAvatar = label("", 12f, bold = true, color = Color.WHITE)
             .apply {
                 gravity = Gravity.CENTER
+                setTextSize(
+                    android.util.TypedValue.COMPLEX_UNIT_DIP, 12f
+                )
                 layoutParams = LinearLayout.LayoutParams(dp(26), dp(26))
+                // Narrow phone: the avatar yields so the
+                // account name and every header control fit;
+                // the name itself stays.
+                visibility = if (
+                    resources.configuration.screenWidthDp < 400
+                ) {
+                    View.GONE
+                } else {
+                    View.VISIBLE
+                }
             }
         header.addView(activeAvatar)
         activeAccountLabel = label("", 15f, bold = true).apply {
@@ -3472,11 +3558,16 @@ class MainActivity : AppCompatActivity() {
         // Small route indicator: state always visible, detail
         // + no-VPN toggle one tap away (showRouteDetailDialog).
         routeIndicator = label("", 11f, bold = true).apply {
-            isSingleLine = true
+            // Wraps to two lines inside its cap at large font
+            // instead of pushing controls off the header; the
+            // warning words are never ellipsized away.
+            isSingleLine = false
+            maxLines = 2
             ellipsize = null
             gravity = Gravity.CENTER
             minHeight = dp(48)
-            setPadding(dp(8), dp(4), dp(8), dp(4))
+            maxWidth = dp(72)
+            setPadding(dp(6), dp(4), dp(6), dp(4))
             isClickable = true
             isFocusable = true
             // 320dp / font 2.0: shrink instead of pushing the
@@ -3534,7 +3625,7 @@ class MainActivity : AppCompatActivity() {
         // keputusanmu. Ketuk membuka Akun tersaring keputusan;
         // persetujuan tetap diklik di halaman akun itu.
         val bellFrame = FrameLayout(this).apply {
-            layoutParams = LinearLayout.LayoutParams(dp(42), dp(48))
+            layoutParams = LinearLayout.LayoutParams(dp(40), dp(48))
         }
         val bellButton = navButton(
             "🔔",
@@ -3803,7 +3894,7 @@ class MainActivity : AppCompatActivity() {
         content.addView(menuRow(s("← Kembali", "← Back")) {
             showTab(DeckTab.SETTINGS)
         })
-        content.addView(pageTitle(s("Unduhan & folder", "Downloads & folder")))
+        content.addView(pageTitleRow(s("Unduhan & folder", "Downloads & folder")))
         content.addView(
             label(
                 downloadFolderLabel() + "\n" + if (
@@ -3961,7 +4052,7 @@ class MainActivity : AppCompatActivity() {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(12), dp(6), dp(12), dp(20))
         }
-        content.addView(pageTitle(s("Privasi", "Privacy")))
+        content.addView(pageTitleRow(s("Privasi", "Privacy")))
         // Kartu rute: hijau hanya saat IP terverifikasi.
         routeCard = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -4321,7 +4412,7 @@ class MainActivity : AppCompatActivity() {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(12), dp(6), dp(12), dp(20))
         }
-        content.addView(pageTitle(s("Setelan", "Settings")))
+        content.addView(pageTitleRow(s("Setelan", "Settings")))
         // Keep-alive card: the one background switch, with its
         // cost and exits stated where the user flips it.
         val keepAliveCard = LinearLayout(this).apply {
@@ -6261,9 +6352,9 @@ class MainActivity : AppCompatActivity() {
         // ---------------- list screen ----------------
 
         private fun renderList() {
-            // Slim header: title only. Back = bottom nav /
-            // Menu pill / system Back, same as the other tabs.
-            content.addView(pageTitle("Room & broadcast"))
+            // Slim header: menu toggle + title, same as the
+            // other tabs (visible way back while typing).
+            content.addView(pageTitleRow("Room & broadcast"))
             content.addView(
                 wrapLabel(
                     s(
@@ -7626,14 +7717,30 @@ class MainActivity : AppCompatActivity() {
                 gravity = Gravity.CENTER_VERTICAL
             }
             titleRow.addView(
-                smallButton(s("← Daftar", "← Rooms")) { backToList() }
+                menuToggleButton().apply {
+                    layoutParams = LinearLayout.LayoutParams(
+                        dp(40), dp(48)
+                    )
+                }
+            )
+            titleRow.addView(
+                // Arrow only: toggle + back + title + Panel
+                // must fit 320dp at large font; the full
+                // meaning stays in the content description.
+                smallButton("←") { backToList() }
                     .apply {
+                        setTextSize(
+                            android.util.TypedValue
+                                .COMPLEX_UNIT_DIP, 17f
+                        )
+                        minWidth = dp(40)
+                        minimumWidth = dp(40)
+                        setPadding(dp(2), dp(2), dp(2), dp(2))
                         contentDescription =
                             s("← Daftar room", "← Room list")
                         layoutParams = LinearLayout.LayoutParams(
-                            ViewGroup.LayoutParams.WRAP_CONTENT,
-                            ViewGroup.LayoutParams.WRAP_CONTENT
-                        ).apply { marginEnd = dp(8) }
+                            dp(40), dp(48)
+                        ).apply { marginEnd = dp(4) }
                     }
             )
             titleRow.addView(
@@ -14004,6 +14111,7 @@ class MainActivity : AppCompatActivity() {
             isSingleLine = false
             ellipsize = null
         }
+        titleRow.addView(menuToggleButton())
         titleRow.addView(hubTitleText)
         hubSortButton = smallButton("") { hubSortDialog() }.apply {
             textSize = 13f
@@ -14408,8 +14516,18 @@ class MainActivity : AppCompatActivity() {
         projectsTitleText = label("", 20f, bold = true).apply {
             isSingleLine = false
             ellipsize = null
+            layoutParams = LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f
+            )
         }
-        content.addView(projectsTitleText)
+        content.addView(
+            LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                addView(menuToggleButton())
+                addView(projectsTitleText)
+            }
+        )
         content.addView(
             label(
                 s(
@@ -19801,8 +19919,8 @@ class MainActivity : AppCompatActivity() {
                     "● Diblokir tetap peringatan jelas), dan " +
                     "bar bawah 6 tab yang sembunyi sendiri " +
                     "saat kamu scroll atau mengetik. " +
-                    "Munculkan lagi lewat pil Menu di bawah, " +
-                    "tombol ☰ di header, atau scroll ke atas. " +
+                    "Munculkan lagi lewat tombol ☰ di header " +
+                    "(ada di semua tab), atau scroll ke atas. " +
                     "Aksi lain (maju, beranda, unduhan, yang " +
                     "baru) pindah ke menu ⋮. Baru juga: " +
                     "ekspor/impor file sesi terenkripsi dari " +
@@ -19813,9 +19931,9 @@ class MainActivity : AppCompatActivity() {
                     "the IP is proven changed; ● Real IP / " +
                     "● Blocked stay clear warnings), and the " +
                     "6-tab bottom bar hides itself while you " +
-                    "scroll or type. Bring it back with the " +
-                    "Menu pill at the bottom, the ☰ button " +
-                    "in the header, or by scrolling up. Other " +
+                    "scroll or type. Bring it back with " +
+                    "the ☰ button in the header (on every tab) " +
+                    "or by scrolling up. Other " +
                     "actions (forward, home, downloads, " +
                     "what's new) moved into the ⋮ menu. Also " +
                     "new: encrypted session-file export/import " +
@@ -20134,8 +20252,8 @@ class MainActivity : AppCompatActivity() {
                     "Privasi). Di bawah ada 6 tab: Chat, " +
                     "Akun, Project, Room, Privasi, Setelan — " +
                     "bar itu sembunyi saat kamu scroll atau " +
-                    "mengetik; munculkan lagi lewat pil Menu, " +
-                    "tombol ☰, atau scroll ke atas. Lonceng " +
+                    "mengetik; munculkan lagi lewat tombol ☰ " +
+                    "di header, atau scroll ke atas. Lonceng " +
                     "🔔 menghitung akun yang menunggu " +
                     "keputusanmu, dan ⋮ menampung maju, " +
                     "beranda, unduhan, dan yang baru.",
@@ -20150,11 +20268,11 @@ class MainActivity : AppCompatActivity() {
                     "Privacy tab). Below are 6 tabs: Chat, " +
                     "Accounts, Projects, Room, Privacy, " +
                     "Settings — that bar hides while you " +
-                    "scroll or type; bring it back with the " +
-                    "Menu pill, the ☰ button, or scrolling " +
-                    "up. The 🔔 bell counts accounts waiting " +
-                    "for your decision, and ⋮ holds forward, " +
-                    "home, downloads, and what's new."
+                    "scroll or type; bring it back with " +
+                    "the ☰ button in the header, or " +
+                    "scrolling up. The 🔔 bell counts accounts " +
+                    "waiting for your decision, and ⋮ holds " +
+                    "forward, home, downloads, and what's new."
             )
         ),
         TourStep(
@@ -20593,7 +20711,7 @@ class MainActivity : AppCompatActivity() {
         // The tour explains the bottom nav: never tour over a
         // hidden nav (auto-hide is also paused while touring).
         if (!bottomNavVisible) setBottomNavVisible(true)
-        refreshNavPill()
+        refreshNavReveal()
         val overlay = tourOverlay ?: return
         val steps = tourSteps()
         tourGeneration++

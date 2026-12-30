@@ -30,6 +30,35 @@ class ChromeNavTest {
     }
 
     @Test
+    fun pendingActionRecordsIntentUntilRelease() {
+        // Crossing the threshold records intent only; the
+        // activity applies it on ACTION_UP, never mid-gesture.
+        assertEquals(
+            NavAction.HIDE,
+            navPendingForMove(NavAction.KEEP, 0f, -80f, 72f)
+        )
+        // Small movement afterwards keeps the recorded intent.
+        assertEquals(
+            NavAction.HIDE,
+            navPendingForMove(NavAction.HIDE, 0f, -10f, 72f)
+        )
+        // Horizontal-dominant movement keeps it too.
+        assertEquals(
+            NavAction.HIDE,
+            navPendingForMove(NavAction.HIDE, 200f, -80f, 72f)
+        )
+        // Swiping back down past the threshold replaces it.
+        assertEquals(
+            NavAction.SHOW,
+            navPendingForMove(NavAction.HIDE, 0f, 80f, 72f)
+        )
+        assertEquals(
+            NavAction.KEEP,
+            navPendingForMove(NavAction.KEEP, 0f, -20f, 72f)
+        )
+    }
+
+    @Test
     fun keyboardHidesAndOnlyItsOwnHideRestores() {
         assertEquals(
             NavAction.HIDE,

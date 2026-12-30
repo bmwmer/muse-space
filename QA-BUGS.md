@@ -71,3 +71,47 @@ touched and critical surfaces. Verify note:
 - Status: fixed in tree; real A50 before/after numbers
   still owed by physical-device gate — do not claim
   measured fps/RAM until then.
+
+## 2026-12-30 — Verifier findings on clean-fullscreen chrome (escaped, basic)
+
+- Surface: Android chrome + auto-approve scan cap.
+  Severity: high (composer blocked, controls off-screen,
+  approval latency).
+- Repro / root causes (commit 350b4f4):
+  1. Floating "Menu" pill overlaid the bottom centre,
+     covering the Chat composer and Room composer/send.
+  2. Chat header overflowed 320dp at large font scale:
+     SP-sized icon glyphs doubled, avatar + uncapped route
+     indicator pushed ⋮ off the edge.
+  3. Nav toggled mid-gesture, resizing the page under the
+     finger; pinch/multi-touch could toggle it too.
+  4. Streaming scan cap (3s, both twins) delayed a newly
+     appearing approval card; the "<1.5s latency" claim was
+     dishonest (worst case ~3s + idle timeout) and desktop
+     was slowed for a low-end-phone reason.
+  5. Keyboard hid the nav on menu tabs/Room with no visible
+     way back (pill hidden while typing, ☰ only on Chat),
+     and a shell rebuild cleared the keyboard-hidden flag
+     so closing the keyboard no longer restored the nav.
+- Why missed: contract tests asserted the pill existed and
+  the cap existed, not composer clearance, 320dp/font-2.0
+  fit, gesture-end timing, card-appears latency, or
+  keyboard restore across rebuild.
+- Fix: pill deleted; ☰ in every tab header plus a small
+  top-corner ☰ shown only while the nav is hidden (never
+  over the composer, visible while typing / header scrolled
+  off); header fixed 40dp DIP-glyph buttons, route indicator
+  capped 72dp wrapping, avatar yields under 400dp; nav
+  toggle recorded during the gesture and applied on release,
+  pinch/multi-touch cancels tracking; marked-card signature
+  bypasses the streaming cap immediately on both twins,
+  unmarked worst case stated honestly; rebuild preserves
+  the keyboard-hidden flag.
+- Regression: `tests/android-fullscreen-chrome.test.mjs`
+  (no pill, ☰ every tab, 320dp budget, gesture-end, rebuild
+  restore), `ChromeNavTest.kt` pending-action cases,
+  `tests/auto-approve-perf.test.mjs` marked-card bypass
+  scenario, emulator nav step taps header menu, asserts no
+  pill. All seen red before the fix where applicable.
+- Status: fixed in tree, local commit only; CI/emulator and
+  physical-device proof still owed (docs/verify.md gate).

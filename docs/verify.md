@@ -40,7 +40,10 @@ explicitly waived by Dre, waiver recorded here.
 - [ ] Restart persistence: accounts, route mode, nav
       state, tour/what's-new once-only.
 - [ ] Narrow screen (360dp, 320dp), font 1.3/2.0,
-      landscape, keyboard open/close, gesture nav.
+      landscape, keyboard open/close (menu tabs + Room:
+      visible way back, restore after shell rebuild),
+      gesture nav (no resize mid-gesture, pinch guard),
+      composer never covered while nav hidden.
 - [ ] TalkBack: nav never auto-hides under touch
       exploration; every header control labelled.
 - [ ] Low-end (Galaxy A50 class, 1 account): scroll +

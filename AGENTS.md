@@ -292,8 +292,14 @@ updating must never be forced through onboarding.
   home is Privacy) — never a chip/toggle row over the chat or a
   pinned card over the account list. The bottom nav auto-hides
   on scroll in Chat/Room and while the keyboard is up, and
-  always has a visible way back (Menu pill, header ☰, scroll
-  up, keyboard close); menu tabs keep the nav, TalkBack touch
+  always has a visible way back (header ☰ on EVERY tab --
+  never a floating pill over the Chat/Room composer -- scroll
+  up, keyboard close, incl. after a shell rebuild while the
+  keyboard hid it); the toggle applies on gesture release,
+  never mid-gesture, and pinch/multi-touch cancels tracking;
+  header fits 320dp at font 2.0 (fixed 40dp DIP-glyph icon
+  buttons, capped route indicator, avatar yields); menu tabs
+  keep the nav, TalkBack touch
   exploration and the tour never lose it, and entering a blocked
   route brings it back. Secondary chat actions live in ⋮;
   nothing may be removed to slim a header.
@@ -302,7 +308,10 @@ updating must never be forced through onboarding.
   page probes read `textContent`, never whole-body/per-button
   `innerText`, and layout/visibility checks run only after a
   label match; auto-approve full scans cap at one per 3s
-  while streaming (both twins); touch observers do no
+  while streaming (both twins) BUT a changed marked-card
+  signature bypasses the cap at once -- a real approval card
+  is never delayed by it, and latency copy must state the
+  unmarked worst case honestly; touch observers do no
   service lookup per MOVE; keep-alive opt-in off by default;
   sleeping destroys the WebView. QA ledger `QA-BUGS.md` +
   verify note `docs/verify.md` are read first in qa_fix_loop

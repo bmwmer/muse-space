@@ -9,8 +9,9 @@ All notable changes to Muse Deck. Release downloads and checksums are on
   (menu, account, small route indicator, back/reload, decision
   bell, ⋮ overflow) instead of a header plus route-chip row
   plus no-VPN row; the 6-tab bottom bar auto-hides on scroll
-  and while typing, and returns via the floating Menu pill,
-  the header ☰, scrolling up, or closing the keyboard. The
+  and while typing, and returns via the header ☰ (present
+  on every tab, never floating over the composer), scrolling
+  up, or closing the keyboard. The
   route indicator stays honest (green ● VPN only when the IP
   is proven changed; ● Real IP / ● Blocked are clear
   warnings) and tapping it opens route details plus the
@@ -22,7 +23,9 @@ All notable changes to Muse Deck. Release downloads and checksums are on
   1 account): the 15s agent-radar probe no longer reads the
   whole transcript with `innerText` or layout-checks every
   button; auto-approve full scans cap at one per 3s while a
-  reply streams (desktop twin too); the nav swipe observer
+  reply streams, but a newly appearing marked approval card
+  bypasses the cap immediately on both platforms; the nav
+  swipe observer
   does no service lookup per touch move. Keep-alive stays
   opt-in off by default and sleeping an account still
   destroys its WebView.

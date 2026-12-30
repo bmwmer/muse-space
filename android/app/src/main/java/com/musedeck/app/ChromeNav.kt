@@ -42,6 +42,27 @@ fun navActionForSwipe(
 }
 
 /**
+ * Pending nav action during one touch gesture. The nav must
+ * never toggle mid-gesture: hiding/showing it resizes the
+ * page under the finger (WebView reflow, composer jump), so
+ * MOVE events only record intent here and the activity
+ * applies it once on release. Crossing back the other way
+ * replaces the pending action; small/horizontal movement
+ * keeps whatever was already recorded. A second finger
+ * (pinch) cancels the gesture in the activity before this
+ * is consulted again.
+ */
+fun navPendingForMove(
+    pending: NavAction,
+    dxPx: Float,
+    dyPx: Float,
+    thresholdPx: Float
+): NavAction {
+    val action = navActionForSwipe(dxPx, dyPx, thresholdPx)
+    return if (action == NavAction.KEEP) pending else action
+}
+
+/**
  * Keyboard decision. Opening the keyboard hides the nav so
  * the composer keeps the height; closing it restores the nav
  * ONLY when the keyboard was what hid it — a nav the user hid

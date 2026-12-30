@@ -5,6 +5,14 @@ All notable changes to Muse Deck. Release downloads and checksums are on
 
 ## v0.5.5
 
+- **Android: session-file import works again.** It always
+  failed with "Import failed, rolled back" — the verified
+  cookie injection waited for a callback Android only
+  delivers on a Looper thread, and the import thread has
+  none. The injection now runs on the main thread while the
+  import waits, with the same per-cookie verification and
+  rollback on a real rejection.
+
 - **Android downloads are one tap now.** Tapping Download in
   Muse's own media ⋮ menu, on a file card, or long-pressing a
   photo/video/file saves straight to the Gallery/Downloads

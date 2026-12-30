@@ -9,6 +9,37 @@ Exhaustive/release runs re-run the regression scenarios for
 touched and critical surfaces. Verify note:
 `docs/verify.md` (critical-surface checklist + gates).
 
+## 2026-12-30 — Android session import always rolled back (escaped, basic)
+
+- Surface: Android session-file import. Severity: high
+  (main flow, every import).
+- Repro: import a valid session file into an awake account;
+  after the confirm, always "Impor gagal, dikembalikan /
+  Cookie file sesi tidak bisa disuntikkan ke akun ini, jar
+  dikembalikan" — desktop-exported and Android-exported
+  files alike, host-only cookies included.
+- Root cause: `setCookieVerified` ran on the io executor
+  thread (no Looper) and latch-waited for the
+  `CookieManager.setCookie` callback, but Android delivers
+  that callback on the calling thread's Looper (only a null
+  callback is safe without one). The callback never arrived,
+  the 5s wait timed out as "rejected", and the import rolled
+  back every time.
+- Why missed: contract tests pinned that verified setCookie
+  existed, not which thread it ran on; no emulator/device run
+  exercised a real session import end to end.
+- Fix: `awaitVerifiedCookieSet` (CookieImport.kt) posts the
+  set to the main Looper while the io thread waits bounded;
+  import also `setAcceptCookie(true)` on the account profile
+  jar first (an awake-but-never-opened account's jar was
+  never touched by createWebView). Sleeping gate, per-cookie
+  verification, clear-variants, and rollback unchanged.
+- Regression: tests/session-import-looper.test.mjs (red
+  before, green after) + CookieImportTest await-helper cases
+  (poster-only delivery, rejection, timeout, throw paths).
+- Status: fixed in tree; physical-device import still
+  unproven until Dre retries on his phone.
+
 ## 2026-12-30 — Android chrome too cramped (escaped, basic)
 
 - Surface: Android Chat header/nav. Severity: high (main

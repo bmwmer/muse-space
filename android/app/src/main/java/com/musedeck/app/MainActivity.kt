@@ -26682,20 +26682,29 @@ class MainActivity : AppCompatActivity() {
      * reports whether the jar accepted the cookie. A silent
      * rejection (bad domain/path shape) must fail the import
      * into rollback, not claim success over a half-set jar.
-     * Called off the UI thread; bounded wait.
+     * Called off the UI thread; bounded wait. The set itself
+     * is posted to the main Looper: Android delivers the
+     * callback on the calling thread's Looper, and the io
+     * thread has none, so a direct call's callback never
+     * arrived and every import timed out into rollback
+     * (see awaitVerifiedCookieSet).
      */
     private fun setCookieVerified(
         manager: CookieManager, url: String, value: String
     ): Boolean {
-        val latch = java.util.concurrent.CountDownLatch(1)
-        var accepted = false
-        manager.setCookie(url, value) { ok ->
-            accepted = ok == true
-            latch.countDown()
-        }
-        return latch.await(
-            5, java.util.concurrent.TimeUnit.SECONDS
-        ) && accepted
+        val handler = Handler(Looper.getMainLooper())
+        return awaitVerifiedCookieSet(
+            postToLooperThread = { runnable ->
+                check(handler.post(runnable)) {
+                    "main looper unavailable"
+                }
+            },
+            setCookie = { callback ->
+                manager.setCookie(url, value) { ok ->
+                    callback(ok == true)
+                }
+            }
+        )
     }
 
     private fun applySessionImport(
@@ -26747,6 +26756,13 @@ class MainActivity : AppCompatActivity() {
                         }
                         return@execute
                     }
+                    // An awake account whose WebView was never
+                    // created this run (not the active one) has
+                    // a profile jar createWebView never touched;
+                    // make sure it accepts cookies before the
+                    // clear/inject, same as createWebView does.
+                    cookieManagerFor(account.id)
+                        .setAcceptCookie(true)
                     clearAbsentJarCookies(
                         account.id, payload.cookies,
                         previousStored, previousJar

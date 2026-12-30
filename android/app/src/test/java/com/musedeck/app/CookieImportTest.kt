@@ -242,4 +242,78 @@ class CookieImportTest {
             )
         }
     }
+
+    // Regression: session import always rolled back because the
+    // setCookie callback is delivered on the calling thread's
+    // Looper and the io thread has none. The set must run via
+    // the poster (main Looper in the app), never bare.
+    @Test
+    fun `set terverifikasi jalan lewat poster looper`() {
+        var posted = false
+        val ok = awaitVerifiedCookieSet(
+            postToLooperThread = { runnable ->
+                posted = true
+                Thread(runnable, "fake-looper").start()
+            },
+            setCookie = { callback ->
+                // Only the posted (Looper) thread may set: a bare
+                // call from this io-like thread never answers,
+                // exactly like Android without a Looper.
+                if (Thread.currentThread().name == "fake-looper") {
+                    callback(true)
+                }
+            },
+            timeoutMs = 2_000L
+        )
+        assertTrue(posted)
+        assertTrue(ok)
+    }
+
+    @Test
+    fun `set terverifikasi ditolak jar gagal`() {
+        val ok = awaitVerifiedCookieSet(
+            postToLooperThread = { runnable ->
+                Thread(runnable).start()
+            },
+            setCookie = { callback -> callback(false) },
+            timeoutMs = 2_000L
+        )
+        assertFalse(ok)
+    }
+
+    @Test
+    fun `set terverifikasi tanpa callback timeout gagal`() {
+        val started = System.currentTimeMillis()
+        val ok = awaitVerifiedCookieSet(
+            postToLooperThread = { runnable ->
+                Thread(runnable).start()
+            },
+            setCookie = { /* callback never arrives */ },
+            timeoutMs = 150L
+        )
+        assertFalse(ok)
+        assertTrue(System.currentTimeMillis() - started < 2_000L)
+    }
+
+    @Test
+    fun `set terverifikasi error set dan poster gagal cepat`() {
+        assertFalse(
+            awaitVerifiedCookieSet(
+                postToLooperThread = { runnable ->
+                    Thread(runnable).start()
+                },
+                setCookie = { throw IllegalStateException("jar") },
+                timeoutMs = 2_000L
+            )
+        )
+        assertFalse(
+            awaitVerifiedCookieSet(
+                postToLooperThread = {
+                    throw IllegalStateException("no looper")
+                },
+                setCookie = { callback -> callback(true) },
+                timeoutMs = 2_000L
+            )
+        )
+    }
 }

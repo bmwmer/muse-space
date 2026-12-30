@@ -233,4 +233,121 @@ assert.equal(radarOut, "1,1,1,10",
   "newest Stop/Allow/Deny beyond button 300 must be seen");
 ok("radar probe scans newest buttons, not first 300");
 
+// 11. Camera twin: desktop releases video tracks on account
+// switch (__museDeckReleaseCamera in isolation.rs) but Android
+// was mic-only, so a camera stream survived leaving the account
+// (light on, capturing in background). Android isolation must
+// track video tracks (modern + legacy getUserMedia, pending
+// requests killed by generation) under the voice wrapper, and
+// switchAccount must release camera alongside mic on the
+// account WebView and the popup.
+const switchFn = main.slice(
+  main.indexOf("private fun switchAccount("),
+  main.indexOf("private fun showAccount("),
+);
+assert.match(switchFn, /__museDeckReleaseCamera/,
+  "switchAccount releases camera, not just mic");
+assert.ok(
+  (switchFn.match(/evaluateJavascript\(/g) || []).length >= 2,
+  "camera release reaches account WebView and popup");
+assert.match(isolationKt, /__museDeckReleaseCamera/);
+assert.match(isolationKt, /getVideoTracks/);
+// Camera wrapper must install before the voice lane captures
+// getUserMedia as its original (desktop ordering), otherwise
+// the voice lockValue hides the camera wrapper.
+assert.ok(
+  isolationKt.indexOf("__museDeckReleaseCamera") <
+    isolationKt.indexOf("installVoiceTcp(function () { return !VOICE_ALLOWED; }"),
+  "camera lane installs before voice lane invocation");
+const camScript = scriptMatch[1]
+  .replace("$zone", "null")
+  .replace("$lang", "null")
+  .replace("$voiceAllowed", "true");
+const camProbe = `
+globalThis.window = globalThis;
+globalThis.Navigator = function () {};
+Object.defineProperties(Navigator.prototype, {
+  language: { get: () => "en-US", configurable: true },
+  languages: { get: () => ["en-US"], configurable: true },
+  geolocation: { configurable: true, get: () => ({
+    getCurrentPosition() {}, watchPosition() {}, clearWatch() {} }) },
+});
+Object.defineProperty(globalThis, "navigator", {
+  value: Object.create(Navigator.prototype),
+  configurable: true, writable: true,
+});
+navigator.permissions = { query: async () => ({ state: "granted" }) };
+const mkTrack = (kind) => ({
+  kind, stopped: false,
+  stop() { this.stopped = true; },
+  addEventListener() {},
+});
+const liveVideo = mkTrack("video");
+const liveAudio = mkTrack("audio");
+const pendingVideo = mkTrack("video");
+const legacyVideo = mkTrack("video");
+let call = 0;
+let seenConstraints = null;
+let resolvePending;
+globalThis.MediaDevices = function () {};
+MediaDevices.prototype.getUserMedia = function (constraints) {
+  call++;
+  seenConstraints = constraints;
+  if (call === 1) return Promise.resolve({
+    getVideoTracks: () => [liveVideo],
+    getAudioTracks: () => [liveAudio],
+  });
+  return new Promise((resolve) => {
+    resolvePending = () => resolve({
+      getVideoTracks: () => [pendingVideo],
+      getAudioTracks: () => [],
+    });
+  });
+};
+navigator.mediaDevices = Object.create(MediaDevices.prototype);
+navigator.getUserMedia = function (constraints, success) {
+  success({
+    getVideoTracks: () => [legacyVideo],
+    getAudioTracks: () => [],
+  });
+};
+${camScript}
+(async () => {
+  const out = {};
+  out.hasReleaseCamera = typeof window.__museDeckReleaseCamera;
+  await navigator.mediaDevices.getUserMedia({ audio: true, video: true });
+  out.aecMerged = !!(seenConstraints && seenConstraints.audio &&
+    seenConstraints.audio.echoCancellation);
+  const pending = navigator.mediaDevices.getUserMedia({ video: true });
+  window.__museDeckReleaseCamera();
+  out.liveVideoStopped = liveVideo.stopped;
+  out.liveAudioSurvivesCameraRelease = !liveAudio.stopped;
+  resolvePending();
+  out.pendingDenied = await pending.then(
+    () => false, (e) => e && e.name === "NotAllowedError");
+  out.pendingVideoStopped = pendingVideo.stopped;
+  // Legacy callback form after release: fresh generation, then
+  // a second release must stop its video track too.
+  await new Promise((res, rej) =>
+    navigator.getUserMedia({ video: true }, res, rej));
+  window.__museDeckReleaseCamera();
+  out.legacyVideoStopped = legacyVideo.stopped;
+  window.__museDeckReleaseMic();
+  out.liveAudioStoppedByMic = liveAudio.stopped;
+  console.log(JSON.stringify(out));
+})();
+`;
+const camOut = execFileSync("node", ["-e", camProbe], { encoding: "utf8" });
+assert.deepEqual(JSON.parse(camOut), {
+  hasReleaseCamera: "function",
+  aecMerged: true,
+  liveVideoStopped: true,
+  liveAudioSurvivesCameraRelease: true,
+  pendingDenied: true,
+  pendingVideoStopped: true,
+  legacyVideoStopped: true,
+  liveAudioStoppedByMic: true,
+});
+ok("camera tracks released on account switch (Android twin)");
+
 console.log(`qa-android-sweep-2026-12-30 PASS (${passed})`);

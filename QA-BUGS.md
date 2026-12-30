@@ -441,5 +441,17 @@ touched and critical surfaces. Verify note:
 - Regression: tests/qa-android-sweep-2026-12-30.test.mjs
   (red first, behavioural isolation + radar probes) +
   ChromeNavTest/IsolationTest/WgConfTest cases.
+- Camera twin (follow-up): desktop sweep C added
+  __museDeckReleaseCamera, Android stayed mic-only, so camera
+  tracks survived account switch (light on in background
+  account). Fix: exact camera lane mirrored into Isolation.kt
+  before the voice lane captures getUserMedia (modern + legacy
+  forms, generation kills pending requests); switchAccount
+  releases camera alongside mic on account WebView + popup.
+  Why missed: sweep C scoped the camera fix desktop-only and
+  no twin-parity check covered the release hooks.
+  Regression: qa-android-sweep section 11 (red first,
+  behavioural: live/pending/legacy video stopped, audio
+  untouched by camera release, AEC still merged).
 - Status: fixed in tree, local commit only; physical-device
   proof still owed (docs/verify.md gate).

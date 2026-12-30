@@ -17963,19 +17963,20 @@ class MainActivity : AppCompatActivity() {
             if (account?.sleeping == true) wakeAccount(account)
             return
         }
-        // Leaving an account releases its mic/call: a background
-        // track makes the next account's call fail
-        // NotReadableError ("close other apps" - it was us).
+        // Leaving an account releases its mic/call and camera:
+        // a background mic track makes the next account's call
+        // fail NotReadableError ("close other apps" - it was
+        // us), and a background camera keeps capturing (light
+        // on) in an account the user left.
+        val releaseMedia =
+            "if(window.__museDeckReleaseMic)" +
+                "window.__museDeckReleaseMic();" +
+                "if(window.__museDeckReleaseCamera)" +
+                "window.__museDeckReleaseCamera();"
         webViews[activeAccountId]?.evaluateJavascript(
-            "if(window.__museDeckReleaseMic)" +
-                "window.__museDeckReleaseMic();",
-            null
+            releaseMedia, null
         )
-        popupWebView?.evaluateJavascript(
-            "if(window.__museDeckReleaseMic)" +
-                "window.__museDeckReleaseMic();",
-            null
-        )
+        popupWebView?.evaluateJavascript(releaseMedia, null)
         activeAccountId = id
         accounts.firstOrNull { it.id == id }?.let {
             if (it.sleeping) it.sleeping = false

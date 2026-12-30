@@ -1046,8 +1046,8 @@ pub fn init_script(eff: &EffectiveIsolation) -> String {
   // wrapper (it captures this one as its original), track video
   // tracks, and stop them all on __museDeckReleaseCamera. The
   // generation bump also kills a camera request still pending
-  // at switch time when it resolves afterwards. The Android
-  // voice twin is untouched; this lane is desktop-only.
+  // at switch time when it resolves afterwards. Mirrored in
+  // Android Isolation.kt (same lane, before its voice lane).
   try {{
     var liveVideoTracks = new Set();
     var cameraGeneration = 0;

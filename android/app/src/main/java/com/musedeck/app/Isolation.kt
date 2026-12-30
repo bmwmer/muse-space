@@ -1429,6 +1429,103 @@ function installVoiceTcp(isBlocked, gumGate, allowUdp) {
         window.WebTransport = BlockedWebTransport;
       }
     } catch (e) {}
+    // --- Camera release (Android twin of desktop isolation.rs):
+    // the voice lane tracks only audio tracks, so a camera
+    // stream survived leaving the account (light on, capturing
+    // in a background account). Wrap getUserMedia *before* the
+    // voice lane installs its own wrapper (it captures this one
+    // as its original), track video tracks, and stop them all
+    // on __museDeckReleaseCamera. The generation bump also
+    // kills a camera request still pending at switch time when
+    // it resolves afterwards.
+    try {
+      var liveVideoTracks = new Set();
+      var cameraGeneration = 0;
+      function stopVideoTracks(tracks) {
+        tracks.forEach(function (track) {
+          liveVideoTracks.delete(track);
+          try { track.stop(); } catch (e) {}
+        });
+      }
+      function trackVideoStream(stream, generation) {
+        var tracks = [];
+        try { tracks = stream.getVideoTracks(); } catch (e) {}
+        if (generation !== cameraGeneration) {
+          stopVideoTracks(tracks);
+          var denied;
+          try {
+            denied = new DOMException('Permission denied', 'NotAllowedError');
+          } catch (e) {
+            denied = new Error('Permission denied');
+            denied.name = 'NotAllowedError';
+          }
+          throw denied;
+        }
+        tracks.forEach(function (track) {
+          liveVideoTracks.add(track);
+          if (track.addEventListener) {
+            track.addEventListener('ended', function () {
+              liveVideoTracks.delete(track);
+            });
+          }
+        });
+        return stream;
+      }
+      try {
+        Object.defineProperty(window, '__museDeckReleaseCamera', {
+          value: function () {
+            cameraGeneration++;
+            stopVideoTracks(Array.from(liveVideoTracks));
+          },
+          writable: false, configurable: false
+        });
+      } catch (e) {}
+      var camMediaDevices = navigator.mediaDevices;
+      var camProto = window.MediaDevices && window.MediaDevices.prototype;
+      var origCamGUM = (camProto && camProto.getUserMedia) ||
+        (camMediaDevices && camMediaDevices.getUserMedia);
+      if (typeof origCamGUM === 'function') {
+        var camWrapper = function (constraints) {
+          var generation = cameraGeneration;
+          return origCamGUM.call(
+            this && this.getUserMedia ? this : camMediaDevices,
+            constraints).then(function (stream) {
+            return trackVideoStream(stream, generation);
+          });
+        };
+        if (camProto) {
+          try { camProto.getUserMedia = camWrapper; } catch (e) {}
+        }
+        if (camMediaDevices) {
+          try { camMediaDevices.getUserMedia = camWrapper; } catch (e) {}
+        }
+      }
+      // Legacy callback form carries video the same way.
+      var camNavigatorProto = window.Navigator && window.Navigator.prototype;
+      ['getUserMedia', 'webkitGetUserMedia'].forEach(function (name) {
+        var legacy = (camNavigatorProto && camNavigatorProto[name]) ||
+          navigator[name];
+        if (typeof legacy !== 'function') return;
+        var legacyCamWrapper = function (constraints, success, error) {
+          var generation = cameraGeneration;
+          return legacy.call(navigator, constraints, function (stream) {
+            try {
+              trackVideoStream(stream, generation);
+            } catch (e) {
+              if (typeof error === 'function') error(e);
+              return;
+            }
+            if (typeof success === 'function') success(stream);
+          }, error);
+        };
+        if (camNavigatorProto && camNavigatorProto[name]) {
+          try { camNavigatorProto[name] = legacyCamWrapper; } catch (e) {}
+        }
+        if (navigator[name]) {
+          try { navigator[name] = legacyCamWrapper; } catch (e) {}
+        }
+      });
+    } catch (e) {}
     // Voice lane (snippet identik dengan desktop voice_tcp.js):
     // UDP tunnel + AEC saat rute mengizinkan, konstruktor melempar
     // saat diblokir. Konstruktor terkunci defineProperty di

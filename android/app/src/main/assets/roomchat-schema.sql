@@ -491,6 +491,9 @@ declare
   v_room public.rooms%rowtype;
 begin
   select * into v_room from public.rooms where id = p_room_id for update;
+  if not found then
+    raise exception 'roomchat: room no longer exists' using errcode = 'P0001';
+  end if;
   return v_room;
 end;
 $$;
@@ -2374,7 +2377,7 @@ begin
         join public.members cb on cb.id = tk.created_by_member_id
        where tk.room_id = a.room_id
          and (p_status is null or p_status = '' or tk.status = p_status)
-       order by tk.id asc
+       order by tk.id desc
        limit 200
     ) t;
 

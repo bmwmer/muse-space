@@ -575,7 +575,10 @@ def dismiss_announcement(timeout=12):
                 return False
             time.sleep(1.0)
             continue
-        node = find(xml, text="Tutup") or find(xml, text="Close")
+        # ElementTree node tanpa anak itu falsy: jangan pakai `or`.
+        node = find(xml, text="Tutup")
+        if node is None:
+            node = find(xml, text="Close")
         if node is not None:
             tap_node(node)
             print("[ok] papan pengumuman ditutup", flush=True)

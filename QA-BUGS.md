@@ -479,3 +479,32 @@ touched and critical surfaces. Verify note:
   first: aria-hidden ancestor clicked, pending audio leaked;
   behavioural both twins).
 - Status: fixed in tree, local commit only; no push/release.
+## 2026-12-30 sweep verifier minor (roomchat, no release)
+- Android room UI poll ran in the background forever:
+  schedulePoll never checked activityResumed, so a backgrounded
+  app refreshed the room every 6s indefinitely. Fix: poll
+  eligibility + tick gate on activityResumed, onPause cancels
+  the pending tick, onResume re-arms (resumePolling);
+  notifications stay RoomNotifyEngine's job.
+- Invite parsers diverged: uppercase scheme/host (opaque-host
+  URL parsing preserves host case, Android extraction was
+  case-sensitive, CLI/ai-worker invite-file extraction too)
+  and desktop rejecting self-hosted https non-supabase.co
+  server urls the other three accept. Fix: exact host "room"
+  case-insensitively on all four parsers + file extraction;
+  desktop normalizeSupabaseUrl accepts https to any real host
+  (http loopback only, no credentials/query/fragment/path).
+- CLI duplicate target flags (--to a --to b) were silent
+  last-wins: a DM/task/reply could land on the wrong target.
+  Fix: --to/--dm/--assignee/--designated/--account/--reply-to
+  refused when duplicated (even identical); other flags keep
+  last-wins. Help + SKILL.md say so.
+- Anon room bound copy promised "delete unused rooms" for a
+  project-wide hourly bound deleting cannot reliably fix.
+  Fix: honest copy (wait for the hour window; total frees
+  only when room owners delete their rooms), schema + Android
+  asset in sync.
+- Regression: tests/roomchat-sweep-2026-12-30.test.mjs
+  sections 11-14 (red first; live PG copy check) +
+  RoomchatTest uppercase/self-hosted cases. Kotlin compile +
+  physical device unproven (no Android SDK here).

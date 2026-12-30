@@ -32,6 +32,9 @@ musedeck://room?... invite link in it, or env-format KEY=value lines.
 An invite file beats ambient env; flags (--url, --anon-key, --room,
 --name) beat both. TOKEN is never a flag. Keep invite files chmod 600,
 one per room. Add --json to any command for machine-readable output.
+Target flags (--to, --dm, --assignee, --designated, --account,
+--reply-to) may be passed only once; a duplicate is refused
+instead of silently using the last value.
 
 Commands:
   create-room <slug> [title...] [--mode parallel|chain|single] [--name owner]
@@ -274,6 +277,13 @@ const KNOWN_FLAGS = new Set([...BOOLEAN_FLAGS,
   'name','note','reply-to','report-every','report-every-messages',
   'reason','report-every-minutes','report-every-seconds','report-file','role','to',
   'room','stall-seconds','state','status','timeout','title','url','watch']);
+// Flags that name WHO/WHAT a command targets. A duplicate
+// (--to Beta --to Gamma) used to be silent last-wins, so a DM,
+// task, or reply could land on the wrong person/message.
+// Refuse duplicates of these outright, even identical values:
+// pass each target flag only once. Other flags keep last-wins.
+const TARGET_FLAGS = new Set(
+  ['to', 'dm', 'assignee', 'designated', 'account', 'reply-to']);
 function parseArgs(argv) {
   const positional = [];
   const flags = {};
@@ -289,6 +299,11 @@ function parseArgs(argv) {
       const key = eq > 2 ? arg.slice(2, eq) : arg.slice(2);
       if (!KNOWN_FLAGS.has(key)) {
         throw new UsageError(`unknown flag --${key} (see --help)`);
+      }
+      if (TARGET_FLAGS.has(key) && key in flags) {
+        throw new UsageError(
+          `duplicate flag --${key}: pass --${key} only once ` +
+          '(refusing to guess which target you meant)');
       }
       if (BOOLEAN_FLAGS.has(key)) {
         if (eq > 2) {
@@ -323,7 +338,9 @@ class RpcError extends Error {}
 
 // Strict invite-link shape, shared by every parser (CLI,
 // ai-worker, desktop, Android — keep in sync): exact
-// musedeck://room host, no credentials/port/path/fragment, only
+// musedeck://room host (scheme/host case-insensitive:
+// opaque-host URL parsing preserves host case), no
+// credentials/port/path/fragment, only
 // known params, never duplicated (first-vs-last-wins differed
 // per platform: one link could join different rooms), sane
 // field shapes, server url https-or-loopback with no
@@ -348,7 +365,7 @@ function isSecretKey(key) {
 function parseInviteLinkStrict(link) {
   let u;
   try { u = new URL(link); } catch { return null; }
-  if (u.protocol !== 'musedeck:' || u.hostname !== 'room' ||
+  if (u.protocol !== 'musedeck:' || u.hostname.toLowerCase() !== 'room' ||
       u.username || u.password || u.port || u.pathname ||
       u.hash) return null;
   const params = {};
@@ -389,7 +406,7 @@ function parseInviteFile(path) {
   } catch {
     throw new UsageError(`cannot read invite file: ${path}`);
   }
-  const link = text.match(/musedeck:\/\/[^\s"'<>)\]]+/);
+  const link = text.match(/musedeck:\/\/[^\s"'<>)\]]+/i);
   if (link) {
     const parsed = parseInviteLinkStrict(
       link[0].replace(/[.,;]+$/, ''));

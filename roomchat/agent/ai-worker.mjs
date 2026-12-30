@@ -119,7 +119,9 @@ const httpNonLoopback = (raw) => {
 };
 // Strict invite-link shape, shared by every parser (CLI,
 // ai-worker, desktop, Android — keep in sync): exact
-// musedeck://room host, no credentials/port/path/fragment, only
+// musedeck://room host (scheme/host case-insensitive:
+// opaque-host URL parsing preserves host case), no
+// credentials/port/path/fragment, only
 // known params, never duplicated, sane field shapes, server
 // url https-or-loopback with no userinfo/query/fragment, and
 // never a secret/service_role key riding as the anon key.
@@ -142,7 +144,7 @@ function isSecretKey(key) {
 function parseInviteLinkStrict(link) {
   let u;
   try { u = new URL(link); } catch { return null; }
-  if (u.protocol !== "musedeck:" || u.hostname !== "room" ||
+  if (u.protocol !== "musedeck:" || u.hostname.toLowerCase() !== "room" ||
       u.username || u.password || u.port || u.pathname ||
       u.hash) return null;
   const params = {};
@@ -177,7 +179,7 @@ function parseInviteLinkStrict(link) {
 // never echo the invite/file: it carries the member token.
 function inviteFromFile(path) {
   const text = readFileSync(path, "utf8");
-  const link = text.match(/musedeck:\/\/[^\s"'<>)\]]+/);
+  const link = text.match(/musedeck:\/\/[^\s"'<>)\]]+/i);
   if (link) return link[0].replace(/[.,;]+$/, "");
   const env = {};
   for (const line of text.split(/\r?\n/)) {

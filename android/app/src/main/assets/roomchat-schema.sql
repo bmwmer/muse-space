@@ -909,7 +909,9 @@ $$;
 -- key as semi-secret for a roomchat project (do not publish it).
 -- Creation is bounded server-side so a leaked anon key cannot fill
 -- the database with rooms: at most 10 rooms created per hour and
--- 1000 rooms total per project (delete rooms to free the total).
+-- 1000 rooms total per project. The bounds are project-wide:
+-- the hourly one clears only as the hour window passes, and
+-- the total frees only when room owners delete their rooms.
 -- Normal owner use (a room now and then) never meets either bound;
 -- there is no per-caller identity to key on before a room exists,
 -- so the bound is project-wide by design.
@@ -943,13 +945,13 @@ begin
    where created_at > now() - interval '1 hour';
   if v_recent >= 10 then
     raise exception
-      'roomchat: too many rooms created in the last hour (rate limit 10/hour); wait or delete unused rooms'
+      'roomchat: too many rooms created in the last hour (rate limit 10/hour for this project); wait until the hour window passes, then try again'
       using errcode = '54000';
   end if;
   select count(*) into v_total from public.rooms;
   if v_total >= 1000 then
     raise exception
-      'roomchat: room limit for this project reached (1000); delete unused rooms first'
+      'roomchat: room limit for this project reached (1000); no new rooms until existing room owners delete their rooms (or use another project)'
       using errcode = '54000';
   end if;
   if exists (select 1 from public.rooms where slug = p_slug) then

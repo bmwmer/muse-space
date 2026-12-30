@@ -1633,7 +1633,9 @@ class MainActivity : AppCompatActivity() {
     /** A musedeck://room invite link from another app, or null. */
     private fun inviteLinkFromIntent(intent: Intent?): String? {
         val data = intent?.data ?: return null
-        if (data.scheme != "musedeck" || data.host != "room") {
+        if (!data.scheme.equals("musedeck", ignoreCase = true) ||
+            !data.host.equals("room", ignoreCase = true)
+        ) {
             return null
         }
         val link = data.toString()
@@ -1926,6 +1928,9 @@ class MainActivity : AppCompatActivity() {
         // Kembali ke aplikasi: cek pesan room sekarang juga,
         // tidak menunggu tick berkala berikutnya.
         if (mainUiStarted) triggerRoomNotifyCheck()
+        // Room UI poll was cancelled on pause; re-arm it now
+        // that activityResumed is true (no-op off the Room tab).
+        if (mainUiStarted) activeRoomPage?.resumePolling()
         // Status menunggu yang kedaluwarsa selagi di latar
         // dibuktikan ulang sekarang juga, bukan menunggu
         // giliran round-robin (kartu hidup tampil UNKNOWN dan
@@ -1942,6 +1947,11 @@ class MainActivity : AppCompatActivity() {
         flushSwitchSave()
         activityResumed = false
         RoomNotifyRuntime.activityResumed = false
+        // Room UI poll stops with the foreground: cancel the
+        // pending tick instead of refreshing unseen forever.
+        // onResume re-arms it; notifications keep running via
+        // RoomNotifyEngine.
+        activeRoomPage?.stopPolling()
         // Aplikasi ke latar: semua WebView pause (animasi/
         // geolokasi/media latar berhenti). Catatan jujur:
         // WebView.onPause tidak menghentikan timer JS halaman —
@@ -4633,7 +4643,7 @@ class MainActivity : AppCompatActivity() {
                     if (overlay != null &&
                         currentTab == DeckTab.ROOM &&
                         activeRoomPage === this@RoomPage &&
-                        !isDestroyed
+                        activityResumed && !isDestroyed
                     ) {
                         val room = currentRoom()
                         if (room != null && !busy && !loading) {
@@ -4648,24 +4658,36 @@ class MainActivity : AppCompatActivity() {
                     // loading tick, a hidden tab, or a throw in
                     // refresh must never kill the poll for good.
                     // schedulePoll itself checks eligibility, so
-                    // a closed page / dead owner stays stopped.
+                    // a closed page / dead owner stays stopped,
+                    // and a paused activity stays stopped until
+                    // onResume re-arms it (resumePolling).
                     schedulePoll()
                 }
             }
         }
 
         /** (Re)arm the 6s poll iff this page is the live owner
-         *  on screen. Idempotent: removes before posting, so
-         *  double-arming cannot double the poll. */
+         *  on screen AND the activity is resumed. This is a UI
+         *  poll: in the background it must not keep firing
+         *  network refreshes forever (room notifications are
+         *  RoomNotifyEngine's job, keep-alive included).
+         *  Idempotent: removes before posting, so double-arming
+         *  cannot double the poll. */
         private fun schedulePoll() {
             pollHandler.removeCallbacks(pollRunnable)
             if (overlay != null &&
                 currentTab == DeckTab.ROOM &&
                 activeRoomPage === this &&
-                !isDestroyed
+                activityResumed && !isDestroyed
             ) {
                 pollHandler.postDelayed(pollRunnable, 6000L)
             }
+        }
+
+        /** Activity back in the foreground: re-arm the poll
+         *  that onPause cancelled / schedulePoll refused. */
+        fun resumePolling() {
+            schedulePoll()
         }
 
         /** Owner teardown (activity destroy / adoption): the

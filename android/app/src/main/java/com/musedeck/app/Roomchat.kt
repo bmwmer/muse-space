@@ -168,8 +168,10 @@ data class ParsedInvite(
  * Parse an invite link people actually paste: the full
  * musedeck://room?... link, possibly wrapped in surrounding text
  * or whitespace from a chat app. Strict shape, shared with the
- * CLI/ai-worker/desktop parsers: exact musedeck://room host, no
- * fragment, only known params, never duplicated (first-vs-last
+ * CLI/ai-worker/desktop parsers: exact musedeck://room host
+ * (scheme/host case-insensitive, as every URL parser treats
+ * them; param names stay case-sensitive), no fragment, only
+ * known params, never duplicated (first-vs-last
  * wins differed per platform), sane field shapes, server url
  * usable as-is, never a secret key as anon. Returns null on any
  * deviation. Pure string work (no android.net.Uri), testable.
@@ -178,11 +180,13 @@ fun parseInviteLink(raw: String): ParsedInvite? {
     val text = raw.trim()
     if (text.isEmpty()) return null
     // If the link was pasted inside a sentence, take the link part.
-    val start = text.indexOf("musedeck://")
+    val start = text.indexOf("musedeck://", ignoreCase = true)
     if (start < 0) return null
     val link = text.substring(start).takeWhile { !it.isWhitespace() }
         .trimEnd(')', ']', '}', '>', '.', ',', ';', '"', '\'')
-    if (!link.startsWith("musedeck://room?") ||
+    if (!link.contains('?') ||
+        !link.substringBefore('?')
+            .equals("musedeck://room", ignoreCase = true) ||
         link.contains('#')
     ) {
         return null

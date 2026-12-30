@@ -40,8 +40,13 @@ data class Account(
     var folderId: String? = null
 )
 
-/** Profil VPN: metadata aman untuk UI. Isi .conf tidak ada di sini. */
-data class VpnProfile(val id: String, var name: String, val endpoint: String)
+/** Profil VPN: metadata aman untuk UI. Isi config tidak ada di sini. */
+data class VpnProfile(
+    val id: String,
+    var name: String,
+    val endpoint: String,
+    val kind: String = "wg"
+)
 
 /**
  * Penyimpanan lokal Muse Deck Android.
@@ -242,11 +247,15 @@ class Store(context: Context) {
                 val o = arr.optJSONObject(i) ?: continue
                 val id = o.optString("id", "")
                 if (id.isBlank() || result.any { it.id == id }) continue
+                val kind = o.optString("kind", "wg").takeIf {
+                    it == "wg" || it == "vless" || it == "ovpn"
+                } ?: "wg"
                 result.add(
                     VpnProfile(
                         id,
                         sanitizeName(o.optString("name"), "Profil VPN"),
-                        o.optString("endpoint", "")
+                        o.optString("endpoint", ""),
+                        kind
                     )
                 )
             }
@@ -264,6 +273,7 @@ class Store(context: Context) {
                     .put("id", p.id)
                     .put("name", p.name)
                     .put("endpoint", p.endpoint)
+                    .put("kind", p.kind)
             )
         }
         prefs.edit().putString(KEY_PROFILES, arr.toString()).commit()
@@ -273,11 +283,17 @@ class Store(context: Context) {
      * Simpan profil baru dari teks .conf yang SUDAH lolos parser.
      * Teks dienkripsi sebelum menyentuh disk.
      */
-    fun addProfile(name: String, confText: String, endpointSummary: String): VpnProfile {
+    fun addProfile(
+        name: String,
+        confText: String,
+        endpointSummary: String,
+        kind: String = "wg"
+    ): VpnProfile {
         val profile = VpnProfile(
             id = UUID.randomUUID().toString(),
             name = sanitizeName(name, "Profil VPN"),
-            endpoint = endpointSummary
+            endpoint = endpointSummary,
+            kind = if (kind == "wg" || kind == "vless" || kind == "ovpn") kind else "wg"
         )
         val blob = Crypto.encrypt(keystoreKey(), confText)
         writeSecretFile(profileFile(profile.id), blob)
@@ -285,6 +301,28 @@ class Store(context: Context) {
         profiles.add(profile)
         saveProfiles(profiles)
         return profile
+    }
+
+    /**
+     * Ganti isi config profil yang sudah ada (nama & id tetap). Teks baru
+     * sudah harus lolos parser/validator pemanggil dan dienkripsi sebelum
+     * menyentuh disk. Metadata jenis/endpoint ikut diperbarui.
+     */
+    fun replaceProfileContent(
+        id: String,
+        confText: String,
+        endpointSummary: String,
+        kind: String
+    ) {
+        val profiles = loadProfiles()
+        val index = profiles.indexOfFirst { it.id == id }
+        if (index < 0) throw WgConfException("Profil tidak ditemukan.")
+        val safeKind = if (kind == "wg" || kind == "vless" || kind == "ovpn") kind else "wg"
+        val blob = Crypto.encrypt(keystoreKey(), confText)
+        writeSecretFile(profileFile(id), blob)
+        val old = profiles[index]
+        profiles[index] = old.copy(endpoint = endpointSummary, kind = safeKind)
+        saveProfiles(profiles)
     }
 
     fun renameProfile(id: String, newName: String) {
@@ -311,7 +349,7 @@ class Store(context: Context) {
     fun readConfText(id: String): String {
         val file = profileFile(id)
         if (!file.exists()) {
-            throw WgConfException("File config profil ini hilang. Import ulang file .conf.")
+            throw WgConfException("File config profil ini hilang. Import ulang file profil VPN.")
         }
         return Crypto.decrypt(keystoreKey(), file.readText())
     }

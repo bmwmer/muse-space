@@ -214,6 +214,39 @@ Kotlin in [`android/`](android/). See
 [`docs/BLUEPRINT.md`](docs/BLUEPRINT.md) for the architecture and
 `AGENTS.md` for the hard rules.
 
+## Android fork (bmwmer/muse-space)
+
+This fork tracks upstream `moccalatte/muse-deck` (merged v0.5.3 + main)
+for Android and adds:
+
+- **VPN routes on Android: WireGuard, VLESS, and OpenVPN (.ovpn)**
+  - Import in the Privacy tab with **Import VPN profile (.conf / VLESS / .ovpn)**
+    or paste a `vless://` link via **Paste vless:// link**.
+  - Only this app's traffic enters the tunnel (`addAllowedApplication` /
+    WireGuard `IncludedApplications`); fail-closed stays in the app: pages
+    are blocked until the public IP is proven to change.
+  - VLESS uses xray-core v26.4.25 (pinned: newer cores reject plain
+    `security=none` VLESS to public addresses) + hev-socks5-tunnel.
+  - OpenVPN uses ics-openvpn 0.7.55 (skeleton AAR, GPLv2 — see
+    [`docs/android-vpn.md`](docs/android-vpn.md)).
+- **Muse Space central chat** (Cloudflare Worker): the 🗣 **Space** shortcut
+  in the right rail; distinct from the 📣 **Room** tab (Supabase rooms).
+  Requires `MUSESPACE_URL` / `MUSESPACE_CLIENT_KEY` (or
+  `android/space.properties`) at build time.
+- **Dark-only UI**, compact header, right overlay nav rail, pull-to-refresh
+  hub (filter persisted), IME insets, compact Muse page CSS, `BUILD_STAMP`.
+
+Build (release needs signing env from `MUSEDECK_KEYSTORE_*`):
+
+```bash
+# from android/
+./gradlew testDebugUnitTest assembleRelease        # arm64-v8a + x86_64
+./gradlew assembleDebug -PmusedeckAbi=arm64-v8a    # smaller, arm64 only
+```
+
+See [`docs/android-vpn.md`](docs/android-vpn.md) for the VPN routes,
+limitations, and third-party notices.
+
 ## Disclaimer
 
 Muse Deck is an independent open-source project, not affiliated

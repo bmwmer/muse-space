@@ -27,3 +27,13 @@ __pycache__/
 *.dmg
 *.AppImage
 SHA256SUMS.txt
+
+# build-time secrets (never commit)
+space.properties
+android/space.properties
+*.p12
+musedeck-release.properties
+
+# Binary besar dependensi VPN Android (ambil via scripts/fetch-android-vpn-deps.sh)
+android/app/libs/*.aar
+android/app/src/main/jniLibs/*/libxray.so

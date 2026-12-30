@@ -87,6 +87,23 @@ android {
         buildConfigField("String", "SPACE_MASK_HEX", "\"$spaceMaskHex\"")
         buildConfigField("String", "SPACE_EP_HEX", "\"$spaceEndpointHex\"")
         buildConfigField("String", "SPACE_CK_HEX", "\"$spaceClientKeyHex\"")
+
+        // Route non-WireGuard (VLESS/OVPN) memakai binary native yang hanya
+        // tersedia untuk 2 ABI ini (xray-core Android + hev-socks5-tunnel).
+        ndk {
+            // Default dua ABI (arm64 phone + x86_64 emulator). Build khusus
+            // arm64: ./gradlew assembleDebug -PmusedeckAbi=arm64-v8a
+            val abi = (project.findProperty("musedeckAbi") as String?)
+                ?.split(",")?.map { it.trim() }?.filter { it.isNotEmpty() }
+            abiFilters += (abi ?: listOf("arm64-v8a", "x86_64"))
+        }
+    }
+
+    packaging {
+        jniLibs {
+            // Binary xray harus bisa dieksekusi dari nativeLibraryDir.
+            useLegacyPackaging = true
+        }
     }
 
     signingConfigs {
@@ -167,6 +184,9 @@ dependencies {
     // Latest stable on Maven Central at time of writing; do not downgrade
     // to the 2021 builds.
     implementation("com.wireguard.android:tunnel:1.0.20260102")
+    // OpenVPN engine: ics-openvpn 0.7.55 (skeleton, tanpa UI) dikemas sebagai
+    // AAR oleh mysteriumnetwork/openvpn_dart; native libs semua ABI ada di dalam.
+    implementation(files("libs/icsopenvpn-0.7.55-myst.aar"))
     coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.5")
 
     testImplementation("junit:junit:4.13.2")

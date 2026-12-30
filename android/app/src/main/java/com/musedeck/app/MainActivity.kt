@@ -729,9 +729,32 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
             }
         }
 
+    /** Profil yang isinya sedang diganti lewat pemilih file (null = impor baru). */
+    private var pendingReplaceProfileId: String? = null
+
+    /** Passphrase ekspor sesi sementara (tidak pernah disimpan). */
+    private var pendingSessionPassphrase: String? = null
+
+    private val sessionExportLauncher =
+        registerForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri ->
+            val pass = pendingSessionPassphrase
+            pendingSessionPassphrase = null
+            if (uri == null || pass == null) return@registerForActivityResult
+            startSessionExport(uri, pass)
+        }
+
+    private val sessionImportLauncher =
+        registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+            if (uri != null) readSessionImportFile(uri)
+        }
+
     private val importLauncher =
         registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-            if (uri != null) importConf(uri)
+            if (uri != null) {
+                importConf(uri)
+            } else {
+                pendingReplaceProfileId = null
+            }
         }
 
     // Room media picker (SAF): the open RoomPage handles the result.
@@ -1491,8 +1514,8 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
             keepAliveScanRunnable, KEEPALIVE_SCAN_MS
         )
 
-        tunnelManager.onTunnelStateChanged = { state ->
-            if (state == com.wireguard.android.backend.Tunnel.State.DOWN &&
+        tunnelManager.onTunnelStateChanged = { up ->
+            if (!up &&
                 System.currentTimeMillis() - intentionalStopAtMs > 3_000L &&
                 (vpnState.status == VpnStatus.CONNECTED ||
                     vpnState.status == VpnStatus.CONNECTING)
@@ -1591,11 +1614,11 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
                             s(
                                 "Profil VPN terpilih tidak ditemukan. Trafik " +
                                     "diblokir supaya IP asli tidak " +
-                                    "bocor. Impor profil .conf, atau " +
+                                    "bocor. Impor profil VPN (.conf/VLESS/.ovpn), atau " +
                                     "matikan VPN.",
                                 "The selected VPN profile was not found. " +
                                     "Traffic is blocked so your real IP " +
-                                    "does not leak. Import a .conf " +
+                                    "does not leak. Import a VPN profile " +
                                     "profile, or turn the VPN off."
                             )
                         )
@@ -1619,10 +1642,10 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
                         s(
                             "Profil VPN terpilih tidak ditemukan. Trafik " +
                                 "diblokir supaya IP asli tidak bocor. Impor " +
-                                "profil .conf, atau matikan VPN.",
+                                "profil VPN (.conf/VLESS/.ovpn), atau matikan VPN.",
                             "The selected VPN profile was not found. " +
                                 "Traffic is blocked so your real IP does " +
-                                "not leak. Import a .conf profile, or " +
+                                "not leak. Import a VPN profile, or " +
                                 "turn the VPN off."
                         )
                     )
@@ -2752,7 +2775,7 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
             rail.addView(item)
         }
         // Pintasan Grup (central chat) di rail, bukan di dalam Setelan.
-        rail.addView(navShortcut("🗣", s("Grup", "Group")) {
+        rail.addView(navShortcut("🗣", s("Space", "Space")) {
             setNavRailOpen(false)
             spaceDialog()
         })
@@ -3451,9 +3474,9 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
             if (selected != null) requestConnect(selected) else toast(
                 s(
                     "Belum ada profil VPN. Buka tab Privasi, lalu " +
-                        "Impor file .conf.",
+                        "impor profil (.conf / VLESS / .ovpn).",
                     "No VPN profile yet. Open the Privacy tab, " +
-                        "then Import .conf file."
+                        "then import a profile (.conf / VLESS / .ovpn)."
                 )
             )
         }.apply {
@@ -3535,9 +3558,9 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
             if (selected != null) requestConnect(selected) else toast(
                 s(
                     "Belum ada profil VPN. Buka tab Privasi, lalu " +
-                        "Impor file .conf.",
+                        "impor profil (.conf / VLESS / .ovpn).",
                     "No VPN profile yet. Open the Privacy tab, " +
-                        "then Import .conf file."
+                        "then import a profile (.conf / VLESS / .ovpn)."
                 )
             )
         }.apply {
@@ -3832,8 +3855,14 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
         }
         content.addView(vpnSwitch)
         content.addView(menuRow(
-            s("Impor file .conf", "Import .conf file")
+            s(
+                "Impor profil VPN (.conf / VLESS / .ovpn)",
+                "Import VPN profile (.conf / VLESS / .ovpn)"
+            )
         ) { importLauncher.launch(arrayOf("*/*")) })
+        content.addView(menuRow(
+            s("Tempel link vless://", "Paste vless:// link")
+        ) { pasteVlessDialog() })
         manageProfilesButton = menuRow("") { manageProfilesDialog() }
         content.addView(manageProfilesButton)
         content.addView(
@@ -4151,6 +4180,9 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
             ).apply { isSingleLine = false; ellipsize = null }
         )
         content.addView(keepAliveCard)
+        content.addView(menuRow(
+            s("Kelola sesi (ekspor / impor)", "Manage sessions (export / import)")
+        ) { sessionManagerDialog() })
         val rows: List<Pair<String, () -> Unit>> = listOf(
             s(
                 "VPN & jalur internet", "VPN & internet route"
@@ -23741,8 +23773,8 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
 
     private fun manageProfilesDialog() {
         if (profiles.isEmpty()) {
-            toast(s("Belum ada profil. Import file .conf dulu.",
-                "No profile yet. Import a .conf file first."))
+            toast(s("Belum ada profil. Impor profil VPN dulu (.conf / VLESS / .ovpn).",
+                "No profile yet. Import a VPN profile first (.conf / VLESS / .ovpn)."))
             return
         }
         // Profil terpilih di atas + bertanda ✓, sisanya urut nama:
@@ -23762,17 +23794,19 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
             ),
             choices = ordered.map { profile ->
                 val mark = if (profile.id == store.selectedProfileId) "✓ " else ""
-                "$mark${profile.name}  (${profile.endpoint})"
+                val kindLabel = VpnConfigDetect.kindLabel(profile.kind)
+                "$mark${profile.name}  ($kindLabel · ${profile.endpoint})"
             },
             negativeLabel = s("Tutup", "Close")
         ) { which ->
             val profile = ordered[which]
             choiceDialog(
                 title = profile.name,
-                message = profile.endpoint,
+                message = "${VpnConfigDetect.kindLabel(profile.kind)} · ${profile.endpoint}",
                 choices = listOf(
                     s("Pakai profil ini", "Use this profile"),
                     s("Ganti nama", "Rename"),
+                    s("Ganti isi dari file…", "Replace content from file…"),
                     s("Hapus profil", "Delete profile")
                 ),
                 negativeLabel = s("Batal", "Cancel")
@@ -23795,7 +23829,11 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
                             updateManageProfilesLabel()
                             refreshIsolation(reload = true)
                                             }
-                        2 -> confirmDeleteProfile(profile)
+                        2 -> {
+                            pendingReplaceProfileId = profile.id
+                            importLauncher.launch(arrayOf("*/*"))
+                        }
+                        3 -> confirmDeleteProfile(profile)
                     }
             }
         }
@@ -23836,6 +23874,532 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
             .show()
     }
 
+    /** Tempel link vless:// langsung tanpa file. */
+    private fun pasteVlessDialog() {
+        if (isFinishing || isDestroyed) return
+        val input = EditText(this).apply {
+            hint = "vless://…"
+            isSingleLine = false
+            maxLines = 4
+            textSize = 14f
+            minHeight = dp(96)
+            contentDescription = hint
+            setTextColor(ink)
+            setHintTextColor(inkSecondary)
+            background = roundedBg(fillControl, 10)
+            setPadding(dp(12), dp(8), dp(12), dp(8))
+        }
+        val pad = dp(20)
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(pad, dp(8), pad, 0)
+            addView(input)
+        }
+        AlertDialog.Builder(this)
+            .setTitle(s("Tempel link VLESS", "Paste VLESS link"))
+            .setView(ScrollView(this).apply { addView(container) })
+            .setPositiveButton(s("Impor", "Import")) { _, _ ->
+                val raw = input.text.toString().trim()
+                if (raw.isEmpty()) {
+                    toast(s("Link VLESS masih kosong.", "The VLESS link is empty."))
+                    return@setPositiveButton
+                }
+                io.execute {
+                    try {
+                        val link = VlessLinkParser.parse(raw)
+                        val name = sanitizeName(
+                            link.name.ifBlank { link.summary() },
+                            link.summary()
+                        )
+                        val profile = store.addProfile(
+                            name, raw, link.summary(), "vless"
+                        )
+                        runOnUiThread {
+                            profiles = store.loadProfiles()
+                            val wasBlockedNoProfile =
+                                vpnState.vpnDesired &&
+                                    vpnState.status == VpnStatus.FAILED &&
+                                    profiles.none {
+                                        it.id == store.selectedProfileId
+                                    }
+                            if (!vpnState.vpnDesired || wasBlockedNoProfile) {
+                                store.selectedProfileId = profile.id
+                                store.lastVpnProfileId = profile.id
+                            }
+                            updateManageProfilesLabel()
+                            refreshIsolation(reload = true)
+                            toast(
+                                s(
+                                    "Profil \"${profile.name}\" tersimpan " +
+                                        "terenkripsi. Nyalakan tombol VPN untuk memakai.",
+                                    "Profile \"${profile.name}\" saved " +
+                                        "encrypted. Turn on the VPN switch to use it."
+                                )
+                            )
+                            if (wasBlockedNoProfile) requestConnect(profile)
+                        }
+                    } catch (e: Exception) {
+                        runOnUiThread {
+                            toast(
+                                s(
+                                    "Link VLESS ditolak: ${e.message}",
+                                    "VLESS link rejected: ${e.message}"
+                                )
+                            )
+                        }
+                    }
+                }
+            }
+            .setNegativeButton(s("Batal", "Cancel"), null)
+            .show()
+    }
+
+    // ---------------- Kelola sesi (ekspor / impor antar-app) ----------------
+
+    private fun profileCookieManager(accountId: String): CookieManager? = try {
+        if (WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)) {
+            ProfileStore.getInstance()
+                .getOrCreateProfile(profileName(accountId)).cookieManager
+        } else {
+            CookieManager.getInstance()
+        }
+    } catch (e: Exception) {
+        null
+    }
+
+    /**
+     * Cookie sesi satu akun untuk diekspor: gabungan cookie impor
+     * tersimpan + cookie hidup dari profil WebView akun itu (hanya
+     * muse.ai). Tidak pernah ditampilkan/dilog.
+     */
+    private fun captureSessionCookies(a: Account): List<ImportedCookie> {
+        val jar = LinkedHashMap<Triple<String, String, String>, ImportedCookie>()
+        for (c in store.loadAccountCookies(a.id)) {
+            jar[Triple(c.name, c.domain, c.path)] = c
+        }
+        val mgr = profileCookieManager(a.id)
+        if (mgr != null) {
+            try { mgr.flush() } catch (_: Exception) { }
+            for (url in listOf("https://muse.ai", "https://www.muse.ai")) {
+                val header = try { mgr.getCookie(url) } catch (_: Exception) { null }
+                    ?: continue
+                try {
+                    for (c in parseCookieImport(header)) {
+                        jar.putIfAbsent(Triple(c.name, c.domain, c.path), c)
+                    }
+                } catch (_: Exception) { }
+            }
+        }
+        return jar.values.toList()
+    }
+
+    /** Payload ekspor (dipanggil di UI thread karena membaca CookieManager). */
+    private fun buildSessionPayload(): Pair<String, Int> {
+        val root = JSONObject()
+        val accArr = JSONArray()
+        for (a in accounts) {
+            val cookies = captureSessionCookies(a)
+            val cArr = JSONArray()
+            for (c in cookies) {
+                cArr.put(
+                    JSONObject()
+                        .put("name", c.name).put("value", c.value)
+                        .put("domain", c.domain).put("path", c.path)
+                )
+            }
+            accArr.put(
+                JSONObject()
+                    .put("id", a.id).put("name", a.name).put("email", a.email)
+                    .put("pinned", a.pinned)
+                    .put("sessionStatus", a.sessionStatus.name)
+                    .put("cookies", cArr)
+            )
+        }
+        root.put("accounts", accArr)
+        val vArr = JSONArray()
+        for (p in profiles) {
+            try {
+                vArr.put(
+                    JSONObject()
+                        .put("name", p.name).put("kind", p.kind)
+                        .put("endpoint", p.endpoint)
+                        .put("conf", store.readConfText(p.id))
+                )
+            } catch (_: Exception) { }
+        }
+        root.put("vpnProfiles", vArr)
+        root.put("exportedAt", System.currentTimeMillis())
+        return root.toString() to accounts.size
+    }
+
+    private fun exportSessionsFlow() {
+        if (isFinishing || isDestroyed) return
+        val input = EditText(this).apply {
+            hint = s("Passphrase (min 6 karakter)", "Passphrase (min 6 chars)")
+            inputType = android.text.InputType.TYPE_CLASS_TEXT or
+                android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD
+            minHeight = dp(48)
+            contentDescription = hint
+        }
+        val input2 = EditText(this).apply {
+            hint = s("Ulangi passphrase", "Repeat passphrase")
+            inputType = android.text.InputType.TYPE_CLASS_TEXT or
+                android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD
+            minHeight = dp(48)
+            contentDescription = hint
+        }
+        val pad = dp(20)
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(pad, dp(8), pad, 0)
+            addView(
+                label(
+                    s(
+                        "File hasil ekspor memuat akun, cookie sesi muse.ai " +
+                            "(setara kunci masuk), dan profil VPN — dienkripsi " +
+                            "AES-256-GCM dengan passphrase ini. Passphrase tidak " +
+                            "disimpan; kalau lupa, file tidak bisa dibuka. " +
+                            "Jangan bagikan file/passphrase ke siapa pun.",
+                        "The exported file contains accounts, muse.ai session " +
+                            "cookies (equal to sign-in keys), and VPN profiles — " +
+                            "encrypted AES-256-GCM with this passphrase. The " +
+                            "passphrase is not stored; if forgotten the file " +
+                            "cannot be opened. Never share the file/passphrase."
+                    ),
+                    13f, color = inkSecondary
+                )
+            )
+            addView(input)
+            addView(input2)
+        }
+        val dialog = AlertDialog.Builder(this)
+            .setTitle(s("Ekspor sesi", "Export sessions"))
+            .setView(ScrollView(this).apply { addView(container) })
+            .setPositiveButton(s("Lanjut", "Continue"), null)
+            .setNegativeButton(s("Batal", "Cancel"), null)
+            .create()
+        dialog.setOnShowListener {
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE)
+                .setOnClickListener {
+                    val p1 = input.text.toString()
+                    val p2 = input2.text.toString()
+                    when {
+                        p1.length < 6 -> input.error =
+                            s("Minimal 6 karakter.", "At least 6 characters.")
+                        p1 != p2 -> input2.error =
+                            s("Passphrase tidak sama.", "Passphrases do not match.")
+                        else -> {
+                            pendingSessionPassphrase = p1
+                            dialog.dismiss()
+                            val stamp = java.text.SimpleDateFormat(
+                                "yyyyMMdd-HHmm", java.util.Locale.US
+                            ).format(java.util.Date())
+                            try {
+                                sessionExportLauncher.launch(
+                                    "musedeck-sessions-$stamp.json"
+                                )
+                            } catch (e: Exception) {
+                                pendingSessionPassphrase = null
+                                errorDialog(
+                                    s("Ekspor gagal", "Export failed"),
+                                    localizeErrorMessage(e.message, uiLang)
+                                )
+                            }
+                        }
+                    }
+                }
+        }
+        dialog.show()
+    }
+
+    private fun startSessionExport(uri: Uri, passphrase: String) {
+        val (payload, count) = buildSessionPayload()
+        val profileCount = profiles.size
+        io.execute {
+            try {
+                val envelope = SessionTransfer.encrypt(payload, passphrase)
+                contentResolver.openOutputStream(uri)?.use { out ->
+                    out.write(envelope.toByteArray(Charsets.UTF_8))
+                } ?: throw IllegalStateException(
+                    s("File tujuan tidak bisa ditulis.", "Cannot write the destination file.")
+                )
+                runOnUiThread {
+                    toast(
+                        s(
+                            "Sesi diekspor terenkripsi: $count akun + " +
+                                "$profileCount profil VPN.",
+                            "Sessions exported encrypted: $count accounts + " +
+                                "$profileCount VPN profiles."
+                        )
+                    )
+                }
+            } catch (e: Exception) {
+                runOnUiThread {
+                    errorDialog(
+                        s("Ekspor sesi gagal", "Session export failed"),
+                        localizeErrorMessage(e.message, uiLang)
+                    )
+                }
+            }
+        }
+    }
+
+    private fun readSessionImportFile(uri: Uri) {
+        io.execute {
+            try {
+                val bytes = contentResolver.openInputStream(uri)?.use { input ->
+                    val buf = ByteArray(4 * 1024 * 1024 + 1)
+                    var n = 0
+                    while (n < buf.size) {
+                        val r = input.read(buf, n, buf.size - n)
+                        if (r < 0) break
+                        n += r
+                    }
+                    buf.copyOf(n)
+                } ?: throw SessionTransferException(
+                    s("File tidak bisa dibuka.", "Cannot open the file.")
+                )
+                if (bytes.size > 4 * 1024 * 1024) {
+                    throw SessionTransferException(
+                        s("File sesi terlalu besar.", "Session file is too large.")
+                    )
+                }
+                val text = String(bytes, Charsets.UTF_8)
+                runOnUiThread { askImportPassphrase(text) }
+            } catch (e: Exception) {
+                runOnUiThread {
+                    errorDialog(
+                        s("Impor sesi gagal", "Session import failed"),
+                        localizeErrorMessage(e.message, uiLang)
+                    )
+                }
+            }
+        }
+    }
+
+    private fun askImportPassphrase(envelope: String) {
+        if (isFinishing || isDestroyed) return
+        val input = EditText(this).apply {
+            hint = s("Passphrase file sesi", "Session file passphrase")
+            inputType = android.text.InputType.TYPE_CLASS_TEXT or
+                android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD
+            minHeight = dp(48)
+            contentDescription = hint
+        }
+        val pad = dp(20)
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(pad, dp(8), pad, 0)
+            addView(
+                label(
+                    s(
+                        "Masukkan passphrase yang dipakai saat mengekspor. " +
+                            "Akun yang sudah ada (id sama) diperbarui; akun " +
+                            "baru ditambahkan dalam keadaan tidur.",
+                        "Enter the passphrase used when exporting. Existing " +
+                            "accounts (same id) are updated; new accounts are " +
+                            "added asleep."
+                    ),
+                    13f, color = inkSecondary
+                )
+            )
+            addView(input)
+        }
+        AlertDialog.Builder(this)
+            .setTitle(s("Impor sesi", "Import sessions"))
+            .setView(ScrollView(this).apply { addView(container) })
+            .setPositiveButton(s("Impor", "Import")) { _, _ ->
+                val pass = input.text.toString()
+                if (pass.isNotEmpty()) applySessionImport(envelope, pass)
+            }
+            .setNegativeButton(s("Batal", "Cancel"), null)
+            .show()
+    }
+
+    private fun applySessionImport(envelope: String, passphrase: String) {
+        io.execute {
+            try {
+                val plain = SessionTransfer.decrypt(envelope, passphrase)
+                val json = JSONObject(plain)
+                val updated = store.loadAccounts()
+                val importedIds = mutableListOf<String>()
+                var importedAccounts = 0
+                val accArr = json.optJSONArray("accounts") ?: JSONArray()
+                for (i in 0 until accArr.length()) {
+                    val o = accArr.optJSONObject(i) ?: continue
+                    var id = o.optString("id", "")
+                    if (!Regex("^[A-Za-z0-9-]{8,80}$").matches(id)) {
+                        id = UUID.randomUUID().toString()
+                    }
+                    val name = sanitizeName(o.optString("name"), "Akun")
+                    val email = normalizeEmail(o.optString("email", "")) ?: ""
+                    val pinned = o.optBoolean("pinned", false)
+                    val status = SessionStatus.entries.firstOrNull {
+                        it.name == o.optString("sessionStatus", "")
+                    } ?: SessionStatus.NOT_OPENED
+                    val existing = updated.firstOrNull { it.id == id }
+                    if (existing != null) {
+                        existing.name = name
+                        existing.email = email
+                        existing.pinned = pinned
+                        existing.sessionStatus = status
+                    } else {
+                        updated.add(
+                            Account(
+                                id, name,
+                                email = email,
+                                pinned = pinned,
+                                sessionStatus = status,
+                                sleeping = true,
+                                folderId = null
+                            )
+                        )
+                    }
+                    val cookiesText = o.optJSONArray("cookies")?.toString() ?: "[]"
+                    val cookies = try {
+                        parseCookieImport(cookiesText)
+                    } catch (_: Exception) {
+                        emptyList()
+                    }
+                    if (cookies.isNotEmpty()) {
+                        store.saveAccountCookies(id, cookies)
+                    }
+                    importedIds.add(id)
+                    importedAccounts++
+                }
+                store.saveAccounts(updated)
+
+                var importedProfiles = 0
+                val vArr = json.optJSONArray("vpnProfiles") ?: JSONArray()
+                for (i in 0 until vArr.length()) {
+                    val o = vArr.optJSONObject(i) ?: continue
+                    val kind = o.optString("kind", "wg").let {
+                        if (it == "vless" || it == "ovpn" || it == "wg") it else "wg"
+                    }
+                    val name = sanitizeName(o.optString("name"), "Profil VPN")
+                    val conf = o.optString("conf", "")
+                    if (conf.isBlank()) continue
+                    val summary = try {
+                        when (kind) {
+                            "vless" -> VlessLinkParser.parse(conf).summary()
+                            "ovpn" -> {
+                                OvpnTunnel.validate(conf)
+                                VpnConfigDetect.ovpnRemoteSummary(conf)
+                            }
+                            else -> WgConfParser.parse(conf).summary()
+                        }
+                    } catch (_: Exception) {
+                        continue
+                    }
+                    val existing = store.loadProfiles().firstOrNull {
+                        it.name == name && it.kind == kind
+                    }
+                    if (existing != null) {
+                        store.replaceProfileContent(existing.id, conf, summary, kind)
+                    } else {
+                        store.addProfile(name, conf, summary, kind)
+                    }
+                    importedProfiles++
+                }
+
+                runOnUiThread {
+                    profiles = store.loadProfiles()
+                    accounts = store.loadAccounts()
+                    if (accounts.none { it.id == activeAccountId }) {
+                        activeAccountId = accounts.firstOrNull()?.id
+                    }
+                    for (id in importedIds) injectStoredCookies(id)
+                    updateManageProfilesLabel()
+                    syncNoVpnToggle()
+                    renderAccounts()
+                    toast(
+                        s(
+                            "Impor sesi selesai: $importedAccounts akun, " +
+                                "$importedProfiles profil VPN. Akun baru " +
+                                "berstatus tidur — buka akunnya untuk memuat sesi.",
+                            "Session import done: $importedAccounts accounts, " +
+                                "$importedProfiles VPN profiles. New accounts " +
+                                "start asleep — open one to load its session."
+                        )
+                    )
+                }
+            } catch (e: Exception) {
+                runOnUiThread {
+                    errorDialog(
+                        s("Impor sesi gagal", "Session import failed"),
+                        localizeErrorMessage(e.message, uiLang)
+                    )
+                }
+            }
+        }
+    }
+
+    private fun sessionManagerDialog() {
+        val listText = if (accounts.isEmpty()) {
+            s("(belum ada akun)", "(no accounts)")
+        } else {
+            accounts.joinToString("\n") { a ->
+                val n = store.loadAccountCookies(a.id).size
+                val state = if (a.sleeping) s("tidur", "sleeping") else s("bangun", "awake")
+                "• ${a.name} — " +
+                    sessionStatusLabel(a.sessionStatus, uiLang) +
+                    ", $state, $n cookie"
+            }
+        }
+        val choices = listOf(
+            s("Ekspor sesi + profil VPN (terenkripsi)…",
+                "Export sessions + VPN profiles (encrypted)…"),
+            s("Impor sesi dari file…", "Import sessions from file…"),
+            s("Kelola cookie per akun…", "Manage cookies per account…")
+        )
+        choiceDialog(
+            title = s("Kelola sesi", "Manage sessions"),
+            message = s(
+                "Akun di aplikasi ini:\n$listText\n\n" +
+                    "Ekspor membuat satu file terenkripsi passphrase berisi " +
+                    "akun, cookie sesi muse.ai (profil WebView + cookie impor), " +
+                    "dan profil VPN. Impor di aplikasi Muse Deck lain (mis. " +
+                    "dari app debug ke app rilis) untuk memindahkan sesi login " +
+                    "tanpa login ulang. Siapa pun yang tahu passphrase bisa " +
+                    "membaca isinya — jaga file & passphrase-nya.",
+                "Accounts in this app:\n$listText\n\n" +
+                    "Export creates one passphrase-encrypted file with " +
+                    "accounts, muse.ai session cookies (WebView profiles + " +
+                    "imported cookies), and VPN profiles. Import it in another " +
+                    "Muse Deck app (e.g. debug app to release app) to move " +
+                    "sign-in sessions without signing in again. Anyone who " +
+                    "knows the passphrase can read it — keep file and " +
+                    "passphrase safe."
+            ),
+            choices = choices,
+            negativeLabel = s("Tutup", "Close")
+        ) { which ->
+            when (which) {
+                0 -> exportSessionsFlow()
+                1 -> sessionImportLauncher.launch(arrayOf("*/*"))
+                else -> {
+                    if (accounts.isEmpty()) {
+                        toast(s("Belum ada akun.", "No accounts yet."))
+                    } else {
+                        choiceDialog(
+                            title = s("Cookie per akun", "Cookies per account"),
+                            message = s(
+                                "Pilih akun untuk mengimpor, menghapus, " +
+                                    "atau melihat jumlah cookie sesi tersimpan.",
+                                "Pick an account to import, delete, or check " +
+                                    "the stored session cookie count."
+                            ),
+                            choices = accounts.map { it.name },
+                            negativeLabel = s("Batal", "Cancel")
+                        ) { idx ->
+                            accounts.getOrNull(idx)?.let { cookieDialog(it) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     private fun importConf(uri: Uri) {
         io.execute {
             try {
@@ -23857,22 +24421,88 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
                     }
                     String(bytes, Charsets.UTF_8)
                 } ?: throw WgConfException("File tidak bisa dibuka.")
-                val parsed = WgConfParser.parse(text)
+                val trimmed = text.trim()
+                val kind: String
+                val summary: String
+                val fallbackName: String
+                when {
+                    trimmed.startsWith("vless://", ignoreCase = true) -> {
+                        val link = VlessLinkParser.parse(trimmed)
+                        kind = "vless"
+                        summary = link.summary()
+                        fallbackName = link.name.ifBlank { summary }
+                    }
+                    VpnConfigDetect.looksLikeOpenVpn(trimmed) -> {
+                        OvpnTunnel.validate(trimmed)
+                        kind = "ovpn"
+                        summary = OvpnTunnel.remoteSummary(trimmed)
+                        fallbackName = summary
+                    }
+                    else -> {
+                        val parsed = WgConfParser.parse(text)
+                        kind = "wg"
+                        summary = parsed.summary()
+                        fallbackName = "WireGuard ${parsed.peer.endpoint.host}"
+                    }
+                }
                 val suggested = sanitizeName(
                     queryDisplayName(uri)?.let {
-                        if (it.lowercase().endsWith(".conf")) {
+                        val lower = it.lowercase()
+                        if (lower.endsWith(".conf") || lower.endsWith(".ovpn")) {
                             it.dropLast(5)
                         } else {
                             it
                         }
                     },
-                    "Windscribe ${parsed.peer.endpoint.host}"
+                    fallbackName
                 )
+                val replaceId = pendingReplaceProfileId
+                pendingReplaceProfileId = null
+                if (replaceId != null) {
+                    runOnUiThread {
+                        val existing = profiles.firstOrNull { it.id == replaceId }
+                        if (existing == null) {
+                            toast(s("Profil yang mau diganti tidak ditemukan.", "The profile to replace was not found."))
+                            return@runOnUiThread
+                        }
+                        io.execute {
+                            try {
+                                store.replaceProfileContent(replaceId, text, summary, kind)
+                                runOnUiThread {
+                                    profiles = store.loadProfiles()
+                                    updateManageProfilesLabel()
+                                    toast(
+                                        s(
+                                            "Isi profil \"${existing.name}\" diganti " +
+                                                "(${VpnConfigDetect.kindLabel(kind)} · $summary).",
+                                            "Content of profile \"${existing.name}\" replaced " +
+                                                "(${VpnConfigDetect.kindLabel(kind)} · $summary)."
+                                        )
+                                    )
+                                    if (store.selectedProfileId == replaceId &&
+                                        vpnState.vpnDesired
+                                    ) {
+                                        profiles.firstOrNull { it.id == replaceId }
+                                            ?.let { requestConnect(it) }
+                                    }
+                                }
+                            } catch (e: Exception) {
+                                runOnUiThread {
+                                    errorDialog(
+                                        s("Gagal mengganti isi profil", "Failed to replace profile content"),
+                                        localizeErrorMessage(e.message, uiLang)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    return@execute
+                }
                 runOnUiThread {
                     nameInputDialog(s("Nama profil VPN", "VPN profile name"), suggested, s("Simpan", "Save")) { name ->
                         io.execute {
                             try {
-                                val profile = store.addProfile(name, text, parsed.summary())
+                                val profile = store.addProfile(name, text, summary, kind)
                                 runOnUiThread {
                                     profiles = store.loadProfiles()
                                     val wasBlockedNoProfile =
@@ -24253,8 +24883,8 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
             vpnSwitch.isChecked = false
             toast(
                 s(
-                    "Import file .conf Windscribe dulu, baru nyalakan VPN.",
-                    "Import a Windscribe .conf file first, then turn on the VPN."
+                    "Impor profil VPN dulu (.conf / VLESS / .ovpn), baru nyalakan VPN.",
+                    "Import a VPN profile first (.conf / VLESS / .ovpn), then turn on the VPN."
                 )
             )
             importLauncher.launch(arrayOf("*/*"))
@@ -24345,8 +24975,20 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
         vpnIo.execute {
             try {
                 val confText = store.readConfText(profile.id)
-                val parsed = WgConfParser.parse(confText)
-                val runtimeConf = WgConfParser.buildRuntimeConf(parsed, packageName)
+                val runtimeConf: String? = when (profile.kind) {
+                    "vless" -> {
+                        // Validasi awal: link rusak gagal cepat dengan pesan jelas.
+                        VlessLinkParser.parse(confText)
+                        null
+                    }
+                    "ovpn" -> {
+                        OvpnTunnel.validate(confText)
+                        null
+                    }
+                    else -> WgConfParser.buildRuntimeConf(
+                        WgConfParser.parse(confText), packageName
+                    )
+                }
 
                 // Baseline IP asli wajib ada untuk bukti berganti.
                 // Tunnel lama dimatikan dulu (keadaan CONNECTING
@@ -24382,7 +25024,11 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
                 )
                 directIpv6BaselineKnown = true
                 if (!isCurrent(vpnState, generation)) return@execute
-                tunnelManager.start(runtimeConf)
+                when (profile.kind) {
+                    "vless" -> tunnelManager.startVless(confText)
+                    "ovpn" -> tunnelManager.startOvpn(confText)
+                    else -> tunnelManager.start(runtimeConf!!)
+                }
 
                 // Probe IP lewat tunnel sampai terbukti berganti.
                 val deadline = System.currentTimeMillis() + CONNECT_TIMEOUT_MS
@@ -25648,6 +26294,20 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(12), dp(8), dp(12), dp(8))
         }
+        body.addView(
+            label(
+                s(
+                    "Space: chat grup via Cloudflare Worker (khusus HP ini). " +
+                        "Tab 📣 Room = ruang Supabase lintas perangkat/agent.",
+                    "Space: group chat via Cloudflare Worker (this phone only). " +
+                        "The 📣 Room tab = Supabase rooms across devices/agents."
+                ),
+                12f, color = inkSecondary
+            ).apply {
+                isSingleLine = false
+                setPadding(dp(4), 0, dp(4), dp(6))
+            }
+        )
         spaceStatusView = label("", 14f, color = inkSecondary).apply {
             isSingleLine = false
         }.also { body.addView(it) }

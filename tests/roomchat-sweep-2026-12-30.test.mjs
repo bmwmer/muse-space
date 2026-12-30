@@ -183,15 +183,15 @@ const android = readFileSync(join(root,
   "android/app/src/main/java/com/musedeck/app/Roomchat.kt"), "utf8");
 const mainKt = readFileSync(join(root,
   "android/app/src/main/java/com/musedeck/app/MainActivity.kt"), "utf8");
-assert.match(desktop, /u\.hostname !== "room"/,
-  "desktop join checks invite host exactly");
+assert.match(desktop, /u\.hostname\.toLowerCase\(\) !== "room"/,
+  "desktop join checks invite host exactly (case-insensitive)");
 assert.match(desktop, /isSecretKey\(anon\)/,
   "desktop join refuses secret key from invite");
 assert.doesNotMatch(desktop,
   /normalizeSupabaseUrl\(u\.searchParams\.get\("url"\) \|\| ""\) \|\| store\.url/,
   "desktop join: invalid invite url must not fall back silently");
-assert.match(android, /startsWith\("musedeck:\/\/room\?"\)/,
-  "Android parseInviteLink requires exact prefix");
+assert.match(android, /equals\("musedeck:\/\/room", ignoreCase = true\)/,
+  "Android parseInviteLink: exact host, scheme/host case-insensitive like URL parsers");
 assert.doesNotMatch(mainKt,
   /normalizeSupabaseUrl\(invite\.url\)\s*\n?\s*\?\.ifEmpty \{ sharedUrl \} \?: sharedUrl/,
   "Android join: invalid invite url must not fall back silently");
@@ -335,6 +335,8 @@ if (!bin) {
       p_slug: "sweep-one-too-many", p_title: "",
       p_mode: "parallel", p_owner_name: "Dre" });
     assert.match(err, /too many rooms|rate/i);
+    assert.doesNotMatch(err, /delete unused rooms/i,
+      "hourly bound copy must not promise deleting rooms fixes it");
     psql("update public.rooms set created_at = " +
       "now() - interval '2 hours';");
     rpc("roomchat_create_room", {
@@ -378,6 +380,171 @@ assert.doesNotMatch(setTab,
   /if \(overlay != null && room != null &&\s*!busy && !loading\) \{\s*refreshDetail\(room, silent = true, initial = false\)\s*pollHandler\.postDelayed/,
   "poll repost must not be gated on busy/loading");
 ok("Android room poll: no permanent death, no old-owner double");
+
+// Verifier minor: the poll must not run in the background
+// forever. schedulePoll eligibility includes activityResumed,
+// onPause cancels the pending tick, onResume re-arms (the
+// finally-reschedule chain dies while paused by design).
+const sched = mainKt.slice(
+  mainKt.indexOf("private fun schedulePoll()"),
+  mainKt.indexOf("fun stopPolling()"));
+assert.match(sched, /activityResumed/,
+  "schedulePoll refuses to arm while activity is paused");
+assert.match(pollRun, /activityResumed/,
+  "a tick queued before onPause does not refresh in background");
+const onPause = mainKt.slice(
+  mainKt.indexOf("override fun onPause()"),
+  mainKt.indexOf("private fun pauseWebView"));
+assert.match(onPause, /activeRoomPage\?\.stopPolling\(\)/,
+  "onPause cancels the pending room poll tick");
+const onResume = mainKt.slice(
+  mainKt.indexOf("override fun onResume()"),
+  mainKt.indexOf("override fun onPause()"));
+assert.match(onResume, /activeRoomPage\?\.resumePolling\(\)/,
+  "onResume re-arms the room poll");
+ok("Android room poll pauses in background, resumes in foreground");
+
+// Verifier minor: duplicate target flags must refuse, never
+// last-wins silently (a DM/task could land on the wrong
+// person). Covers --to/--dm/--assignee/--designated/
+// --account/--reply-to, both "--flag v" and "--flag=v", even
+// when the duplicated value is identical. Non-target flags
+// keep last-wins (no behaviour change beyond targets).
+for (const args of [
+  ["post", "halo", "--to", "Beta", "--to", "Gamma"],
+  ["post", "halo", "--to", "Beta", "--to", "Beta"],
+  ["post", "halo", "--dm=Beta", "--dm=Gamma"],
+  ["dm", "--to", "Beta", "--to", "Gamma", "--body", "halo"],
+  [...shareArgs, "--to", "Beta", "--to", "Gamma"],
+  [...shareArgs, "--account", "Gamma"],
+  ["task-add", "tugas", "--assignee", "Beta",
+    "--assignee", "Gamma"],
+  ["mode", "single", "--designated", "Beta",
+    "--designated", "Gamma"],
+  ["post", "halo", "--reply-to", "1", "--reply-to", "2"],
+]) {
+  rpcCalls.length = 0;
+  r = await run(cli, args, envFor());
+  assert.notEqual(r.code, 0,
+    `duplicate target flag must fail: ${args.join(" ")}`);
+  assert.match(r.err + r.out, /duplicate|only once|pass.*once/i,
+    `duplicate error is plain: ${args.join(" ")}`);
+  assert.equal(rpcCalls.length, 0,
+    `duplicate target flag sends nothing: ${args.join(" ")}`);
+}
+rpcCalls.length = 0;
+r = await run(cli, [...shareArgs, "--label", "a.txt",
+  "--label", "b.txt", "--to", "Beta"], envFor());
+assert.equal(r.code, 0, r.out + r.err);
+ok("CLI duplicate target flags refused, nothing sent");
+
+// Verifier minor: invite parsers agree on scheme/host case
+// (URL hostnames are case-insensitive; exact host "room"
+// still required) and on self-hosted https server urls
+// (desktop used to reject non-supabase.co https that
+// Android/CLI/ai-worker accept). Http non-loopback, userinfo,
+// query/fragment/path stay refused everywhere.
+const selfHosted = "https://rooms.example.org:8443";
+const upperInvite = goodInvite.replace(
+  "musedeck://room", "MUSEDECK://ROOM");
+const selfInvite = "musedeck://room?room=sweep&name=Alpha" +
+  `&token=tok&url=${encodeURIComponent(selfHosted)}&anon=anon`;
+for (const [label, link] of [
+  ["uppercase-host", upperInvite],
+  ["self-hosted", selfInvite],
+]) {
+  const f = join(tmp, `invite-${label}.txt`);
+  writeFileSync(f, `setup: ${link}\n`);
+  // CLI: "blocked" resolves config (parsing the invite file)
+  // but does no RPC, so a self-hosted url never leaves the box.
+  r = await run(cli, ["blocked", "--state",
+    join(tmp, `state-${label}.json`), "--reason", "probe"],
+    envFor({ ROOMCHAT_INVITE_FILE: f }));
+  assert.equal(r.code, 0, r.out + r.err);
+  // ai-worker: invite parse runs before the AI config check,
+  // so a missing AI_MODEL proves the invite itself parsed.
+  r = await run(worker, ["--once"], {
+    ...process.env, ROOM_INVITE: "",
+    ROOM_INVITE_FILE: f,
+    AI_BASE_URL: `${url}/v1`, AI_MODEL: "",
+    ROOMCHAT_STATE: "off",
+  });
+  assert.match(r.err, /AI_BASE_URL|AI_MODEL/,
+    `ai-worker accepts ${label} invite (fails later on AI cfg)`);
+  assert.doesNotMatch(r.err, /not a valid invite/i);
+}
+// Desktop twins, behaviourally: extract the pure parsers.
+const extractFn = (src, start, end) => src
+  .slice(src.indexOf(start), src.indexOf(end, src.indexOf(start)))
+  .replace("export function", "function")
+  .replace(/: (string|URL|boolean|ParsedInvite \| null|Record<string, string>)/g, "");
+const desktopParsers = new Function(
+  extractFn(desktop, "export function normalizeSupabaseUrl",
+    "/** The secret") +
+  extractFn(desktop, "export function isSecretKey",
+    "/** Strict invite") +
+  extractFn(desktop, "export function parseInviteLink",
+    "class RpcError") +
+  "return { normalizeSupabaseUrl, parseInviteLink };")();
+assert.equal(
+  desktopParsers.normalizeSupabaseUrl(selfHosted), selfHosted,
+  "desktop accepts self-hosted https server url");
+assert.equal(
+  desktopParsers.normalizeSupabaseUrl(
+    "https://ABCD.supabase.co/"), "https://abcd.supabase.co");
+assert.equal(
+  desktopParsers.normalizeSupabaseUrl(
+    "https://rooms.example.org/rest/v1"),
+  "https://rooms.example.org");
+for (const bad of [
+  "http://rooms.example.org",
+  "https://user:pass@rooms.example.org",
+  "https://rooms.example.org/?x=1",
+  "https://rooms.example.org/#frag",
+  "https://rooms.example.org/some/path",
+  "https://intranet",
+  "ftp://rooms.example.org",
+]) {
+  assert.equal(desktopParsers.normalizeSupabaseUrl(bad), "",
+    `desktop still refuses ${bad}`);
+}
+assert.equal(
+  desktopParsers.parseInviteLink(upperInvite)?.room, "sweep",
+  "desktop accepts uppercase scheme/host invite");
+assert.equal(
+  desktopParsers.parseInviteLink(selfInvite)?.url, selfHosted,
+  "desktop invite keeps self-hosted https url");
+assert.equal(desktopParsers.parseInviteLink(
+  selfInvite.replace("musedeck://room", "musedeck://ROOMX")),
+  null, "desktop still refuses a different host");
+// Android twin contract (Kotlin unit in RoomchatTest):
+// case-insensitive scheme/host, exact room, self-hosted https
+// already allowed by normalizeSupabaseUrl there.
+const androidParse = android.slice(
+  android.indexOf("fun parseInviteLink"),
+  android.indexOf("fun buildInviteLink"));
+assert.match(androidParse, /ignoreCase = true/,
+  "Android invite scheme/host case-insensitive");
+assert.doesNotMatch(androidParse,
+  /startsWith\("musedeck:\/\/room\?"\)/,
+  "Android invite no longer case-sensitive on host");
+ok("invite parsers unified: uppercase host + self-hosted https");
+
+// Verifier minor: anon bound copy is honest. The hourly bound
+// is project-wide and deleting rooms you do not own cannot
+// fix it; the total bound needs owners to remove their rooms.
+// Neither string may promise "delete unused rooms" as the fix.
+assert.doesNotMatch(schema, /delete unused rooms/i,
+  "schema bound copy must not say delete unused rooms");
+assert.match(schema,
+  /too many rooms created in the last hour[^']*wait/i,
+  "hourly bound copy says wait for the window");
+assert.match(schema,
+  /room limit for this project reached \(1000\)[^']*owner/i,
+  "total bound copy names room owners removing rooms");
+assert.equal(asset, schema,
+  "Android schema asset stays in sync after copy fix");
+ok("anon room bound copy honest in schema + asset");
 
 server.close();
 console.log(`roomchat-sweep-2026-12-30: ${passed} ok`);

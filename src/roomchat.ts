@@ -1335,15 +1335,28 @@ function select(id: string) { return $(id) as HTMLSelectElement; }
 function esc(s: string) { return s.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]!)); }
 
 /** Normalize what people actually paste: trailing slash, a copied
- *  /rest/v1 suffix, or a dashboard URL. Returns "" when unusable. */
+ *  /rest/v1 suffix, or a dashboard URL. Returns "" when unusable.
+ *  Server rule shared with Android/CLI/ai-worker: https to any
+ *  real host (supabase.co or a self-hosted Supabase), plain http
+ *  only to loopback, never credentials/query/fragment/path —
+ *  the member token rides every RPC to this origin. */
 export function normalizeSupabaseUrl(raw: string): string {
   let v = raw.trim().replace(/\/+$/, "");
   v = v.replace(/\/rest\/v1$/, "").replace(/\/+$/, "");
   const dash = v.match(/supabase\.com\/dashboard\/project\/([a-z0-9]+)/i);
   if (dash) return `https://${dash[1]}.supabase.co`;
-  if (/^https:\/\/[a-z0-9-]+\.supabase\.co$/i.test(v)) return v;
-  if (/^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(v)) return v; // local dev / tests
-  return "";
+  let u: URL;
+  try { u = new URL(v); } catch { return ""; }
+  if (u.username || u.password || u.search || u.hash ||
+      (u.pathname !== "" && u.pathname !== "/")) return "";
+  const host = u.hostname;
+  const loopback = host === "localhost" ||
+    host.endsWith(".localhost") || host === "::1" ||
+    /^127\.\d+\.\d+\.\d+$/.test(host);
+  if (u.protocol === "http:") return loopback ? u.origin : "";
+  if (u.protocol !== "https:") return "";
+  if (!host.includes(".") && !loopback) return "";
+  return u.origin;
 }
 
 /** The secret/service_role key must never enter this app. */
@@ -1362,7 +1375,9 @@ export function isSecretKey(key: string): boolean {
 
 /** Strict invite-link shape, shared by every parser (CLI,
  *  ai-worker, desktop, Android — keep in sync): exact
- *  musedeck://room host, no credentials/port/path/fragment,
+ *  musedeck://room host (scheme/host case-insensitive:
+ *  opaque-host URL parsing preserves host case), no
+ *  credentials/port/path/fragment,
  *  only known params, never duplicated (first-vs-last-wins
  *  differed per platform), sane field shapes, and never a
  *  secret/service_role key riding as the anon key. A url param
@@ -1375,7 +1390,7 @@ export interface ParsedInvite {
 export function parseInviteLink(link: string): ParsedInvite | null {
   let u: URL;
   try { u = new URL(link.trim()); } catch { return null; }
-  if (u.protocol !== "musedeck:" || u.hostname !== "room" ||
+  if (u.protocol !== "musedeck:" || u.hostname.toLowerCase() !== "room" ||
       u.username || u.password || u.port || u.pathname ||
       u.hash) return null;
   const known = new Set(

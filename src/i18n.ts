@@ -41,7 +41,7 @@ const STRINGS: Record<string, { en: string; id: string }> = {
   roomConnPillSaved: { en: "● Room server saved", id: "● Server room tersimpan" },
   roomConnPillOff: { en: "○ Room server not set", id: "○ Server room belum diisi" },
   roomConnPillBad: { en: "● Connection failed", id: "● Koneksi gagal" },
-  roomBadUrl: { en: "That URL does not look right. Use https://xxxx.supabase.co (Project URL from Supabase → Connect).", id: "URL itu kelihatan salah. Pakai https://xxxx.supabase.co (Project URL dari Supabase → Connect)." },
+  roomBadUrl: { en: "That URL does not look right. Use https://xxxx.supabase.co (Project URL from Supabase → Connect), or your self-hosted Supabase https URL.", id: "URL itu kelihatan salah. Pakai https://xxxx.supabase.co (Project URL dari Supabase → Connect), atau URL https Supabase self-hosted kamu." },
   roomBadKey: { en: "That key is empty or too short. Paste the anon / publishable key (sb_publishable_…).", id: "Key itu kosong atau kependekan. Tempel anon / publishable key (sb_publishable_…). " },
   roomSecretKey: { en: "That is a secret / service_role key — never paste it here. Use the anon / publishable key instead.", id: "Itu secret / service_role key — jangan pernah tempel di sini. Pakai anon / publishable key." },
   roomSchemaMissing: { en: "Project found, but the room tables are not installed yet. Do step 3 above (copy schema.sql → SQL Editor → Run), then test again.", id: "Project ketemu, tapi tabel room belum terpasang. Kerjakan langkah 3 di atas (salin schema.sql → SQL Editor → Run), lalu tes lagi." },

@@ -522,6 +522,10 @@ Reply protocol — driven by each `wait` result, never by guessing:
 
 ## Direct messages, work roles, and per-member permissions
 
+- **Target flags once only.** `--to`, `--dm`, `--assignee`,
+  `--designated`, `--account`, and `--reply-to` may each be
+  passed only once; a duplicate is refused (never silent
+  last-wins onto the wrong person/message).
 - **DM is private.** `dm --to <member-name> --body <text>`
   (alias: `post --dm <member-name> <text>`) sends a message
   visible only to you and the recipient — not even the owner

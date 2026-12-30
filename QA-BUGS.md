@@ -115,3 +115,58 @@ touched and critical surfaces. Verify note:
   pill. All seen red before the fix where applicable.
 - Status: fixed in tree, local commit only; CI/emulator and
   physical-device proof still owed (docs/verify.md gate).
+
+## 2026-12-30 — Emulator smoke stale after fullscreen chrome (CI, basic)
+
+- Surface: Android emulator CI (`scripts/android_emulator_test.py`),
+  tour step 1. Severity: high for CI signal (blocks every
+  emulator run at the first tour assert; app itself was right).
+- Repro: CI on f5aaffd — tour showed route indicator, bottom
+  nav and bell, then `langkah 1 tour: harus di Chat` failed.
+- Root cause: script, not app. 350b4f4 replaced the route chip
+  (`● zone · lang · VPN mati — IP asli`) with the slim indicator
+  (`● IP asli` + detail in content-desc) and updated the visible
+  waits, but `chat_open()` still matched the deleted chip
+  pattern. Same sweep missed forward/home (moved to the ⋮
+  overflow, script still waited for header buttons) and the
+  VPN-off wait (chip text `VPN mati` no longer renders on Chat;
+  the blocked overlay message itself contains `IP asli`, so the
+  honest proof is the exact indicator text `● IP asli`).
+- Why missed: contract tests asserted the app labels existed,
+  never that the emulator script's helpers matched them; the
+  script only runs in emulator CI, so the drift surfaced there.
+- Fix: `chat_open()` matches the six exact indicator labels
+  (ID/EN) or the indicator content-desc, never the old chip
+  detail text (that lives in the route dialog); forward/home
+  driven through the ⋮ overflow dialog; VPN-off taps the
+  overlay button and waits for exact `● IP asli`.
+- Regression: `tests/android-fullscreen-chrome.test.mjs`
+  behavioural probe imports the script's `chat_open` against
+  synthetic dumps (all indicator states true; accounts page,
+  tour-card mention, old chip text, off-screen indicator
+  false) plus label-sync asserts app↔script. Seen red before
+  the fix, green after. Emulator CI re-run still owed — local
+  proof is the probe + py_compile, not an emulator pass.
+- Status: fixed in tree, local commit only; CI/emulator proof
+  pending, physical-device gate unchanged (docs/verify.md).
+
+## 2026-12-30 — roomchat poison test ack race (CI flake, not app)
+
+- Surface: `tests/roomchat-verifier-fix.test.mjs` §6 (and the
+  §6b daemon twin). Severity: medium (false CI red).
+- Repro: CI `poison kept pending, never acked` actual `[1,2]`
+  expected `[1]`; passes locally (12/12, ~51s).
+- Root cause: test race, not a queue bug. The mock server
+  records the good reply inside the post handler; the worker
+  acks (`ackExact`, tombstoned) and `saveState()` only after
+  the RPC response returns. The test polled the room, saw the
+  reply, and read the state file in the same instant — under
+  CI load that lands before the ack persists. Merge cannot
+  resurrect the acked id (tombstone), and §3b already waited
+  for pending to clear the same way; §6/§6b did not.
+- Fix: both sections `until()` the persisted pending equals
+  `[poison.id]` before asserting backoff/call counts. A truly
+  lost ack still fails, by timeout with a named label.
+- Regression: the test itself; re-run green locally after the
+  fix. No app code changed.
+- Status: fixed in tree, local commit only.

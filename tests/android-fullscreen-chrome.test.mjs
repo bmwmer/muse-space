@@ -17,7 +17,11 @@
 //   targets in EN and ID.
 // Run: node tests/android-fullscreen-chrome.test.mjs
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 const read = (p) => readFileSync(new URL(`../${p}`, import.meta.url), "utf8");
 const main = read("android/app/src/main/java/com/musedeck/app/MainActivity.kt");
 const chrome = read("android/app/src/main/java/com/musedeck/app/ChromeNav.kt");
@@ -225,4 +229,74 @@ console.log(`\nALL ${passed} CHECKS PASSED`);
     "rebuild preserves keyboard-hidden state for restore",
   );
   ok("keyboard-hidden nav still restores after shell rebuild");
+}
+
+// --- Emulator smoke script speaks the new chrome -------------------
+// CI f5aaffd: tour step 1 showed the route indicator, bottom nav
+// and bell, then "langkah 1 tour: harus di Chat" failed -- the
+// script's chat_open() still matched the deleted route chip
+// ("● zone · lang · ..."), not the slim indicator ("● IP asli").
+// The same stale-chrome sweep missed forward/home (now in the
+// ⋮ overflow, not header buttons) and the VPN-off wait (chip
+// text "VPN mati" no longer renders on Chat). Pin the script to
+// the app labels behaviourally, not by eyeballing the diff.
+{
+  const emu = read("scripts/android_emulator_test.py");
+  const indicatorLabels = [
+    "● VPN", "● VPN?", "● Diblokir", "● Blocked",
+    "● IP asli", "● Real IP",
+  ];
+  for (const label of indicatorLabels) {
+    assert.ok(main.includes(label), `app indicator label: ${label}`);
+    assert.ok(emu.includes(label),
+      `emulator chat_open knows indicator label: ${label}`);
+  }
+  assert.ok(emu.includes("Indikator rute:") &&
+    emu.includes("Route indicator:"),
+    "emulator chat_open knows the indicator content-desc");
+  assert.ok(emu.includes("Menu chat lainnya"),
+    "emulator opens forward/home via the ⋮ overflow");
+  assert.ok(!emu.includes(
+    '"Maju ke halaman berikutnya",\n                 "Muat ulang halaman", "Ke beranda Muse"'),
+    "emulator no longer waits for forward/home header buttons");
+  assert.ok(!emu.includes(
+    'wait_for("kembali VPN mati", contains="VPN mati"'),
+    "emulator VPN-off wait does not use deleted chip text");
+
+  const probe = `
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location(
+    "emu", sys.argv[1])
+m = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(m)
+def dump(text, desc="", bounds="[0,0][200,100]"):
+    return ('<hierarchy><node text="' + text +
+            '" content-desc="' + desc +
+            '" bounds="' + bounds + '"/></hierarchy>')
+for label in ["\\u25cf VPN", "\\u25cf VPN?", "\\u25cf Diblokir",
+              "\\u25cf Blocked", "\\u25cf IP asli",
+              "\\u25cf Real IP"]:
+    assert m.chat_open(dump(label, "Indikator rute: x")), label
+assert m.chat_open(dump("", "Route indicator: x"))
+assert not m.chat_open(dump("Akun (1)"))
+assert not m.chat_open(dump(
+    "Langkah 1 dari 12: indikator rute \\u25cf IP asli"))
+assert not m.chat_open(dump(
+    "\\u25cf Asia/Jakarta \\u00b7 id-ID \\u00b7 VPN mati"))
+assert not m.chat_open(dump(
+    "\\u25cf IP asli", "Indikator rute: x",
+    bounds="[-200,0][0,100]"))
+print("chat_open probe ok")
+`;
+  const scriptPath = join(
+    mkdtempSync(join(tmpdir(), "emu-probe-")), "probe.py");
+  writeFileSync(scriptPath, probe);
+  const emuPath = fileURLToPath(new URL(
+    "../scripts/android_emulator_test.py", import.meta.url));
+  const out = execFileSync("python3", [scriptPath, emuPath], {
+    cwd: mkdtempSync(join(tmpdir(), "emu-cwd-")),
+    encoding: "utf8",
+  });
+  assert.ok(out.includes("chat_open probe ok"), out);
+  ok("emulator script chat_open/overflow/VPN-off match new chrome");
 }

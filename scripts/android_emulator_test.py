@@ -222,10 +222,23 @@ def files_open(xml=None):
 
 def chat_open(xml=None):
     xml = xml or dump_ui()
-    # Chip rute di atas chat: "● zona · bahasa · ...".
+    # Indikator rute kecil di header Chat (satu-satunya tempat
+    # label persis ini tampil): teks keadaan + desc detail
+    # "Indikator rute: ● zona · bahasa · ...". Chip rute lama
+    # ("● zona · bahasa · ..." sebagai teks) sudah dihapus di
+    # chrome layar penuh; jangan cocokkan pola itu lagi --
+    # teks detail yang sama hidup di dialog rute, bukan bukti
+    # tab Chat yang sedang tampil.
     for n in nodes(xml):
-        t = n.get("text", "")
-        if t.startswith("\u25cf") and " \u00b7 " in t:
+        if _offscreen_left(n):
+            continue
+        if n.get("text", "") in (
+                "● VPN", "● VPN?", "● Diblokir", "● Blocked",
+                "● IP asli", "● Real IP"):
+            return True
+        desc = n.get("content-desc", "")
+        if desc.startswith(("Indikator rute:",
+                            "Route indicator:")):
             return True
     return False
 
@@ -880,15 +893,36 @@ def main():
           flush=True)
     open_chat()
 
-    # --- tombol navigasi halaman di header chat ---
-    for desc in ("Kembali ke halaman sebelumnya",
-                 "Maju ke halaman berikutnya",
-                 "Muat ulang halaman", "Ke beranda Muse"):
-        node, _ = wait_for(f"tombol bawah {desc}", desc=desc)
-        assert node.get("clickable") == "true", f"{desc} tidak clickable"
+    # --- navigasi halaman: kembali/muat ulang di header,
+    # maju/beranda di menu ⋮ (chrome ramping; bukan tombol
+    # header lagi) ---
+    def tap_header(desc):
+        node, _ = wait_for(f"tombol header {desc}", desc=desc)
+        assert node.get("clickable") == "true", \
+            f"{desc} tidak clickable"
         tap_node(node)
         assert chat_open(), "tetap di Chat sesudah tombol header"
-    print("[ok] header back/forward/reload/home bisa diklik", flush=True)
+
+    def tap_overflow(choice):
+        node, _ = wait_for("tombol menu chat ⋮",
+                           desc="Menu chat lainnya")
+        assert node.get("clickable") == "true", \
+            "menu chat ⋮ tidak clickable"
+        tap_node(node)
+        wait_for("dialog Menu chat", text="Menu chat")
+        node, _ = wait_for(f"pilihan ⋮ {choice}",
+                           contains=choice)
+        assert node.get("clickable") == "true", \
+            f"pilihan {choice} tidak clickable"
+        tap_node(node)
+        assert chat_open(), "tetap di Chat sesudah pilihan ⋮"
+
+    tap_header("Kembali ke halaman sebelumnya")
+    tap_overflow("Maju ke halaman berikutnya")
+    tap_header("Muat ulang halaman")
+    tap_overflow("Ke beranda Muse")
+    print("[ok] header back/reload + ⋮ forward/home bisa diklik",
+          flush=True)
     # Beranda memuat muse.ai asli: halaman login harus terbaca
     # "Belum login" di baris akun (bukti bug HP fisik beres),
     # bukan "Sudah login".
@@ -1058,15 +1092,18 @@ def main():
           flush=True)
 
     # --- matikan VPN -> Direct ---
+    # Tombolnya di overlay fail-closed Chat (switch VPN hidup
+    # di Privasi, bukan di Chat lagi). Bukti Direct = indikator
+    # header persis "● IP asli"; teks chip lama "VPN mati"
+    # tidak lagi tampil di Chat, dan pesan overlay sendiri
+    # mengandung "IP asli" selagi masih terblokir.
     open_chat()
-    xml = dump_ui()
-    off = find(xml, text="Matikan VPN")
-    if off is not None:
-        tap_node(off)
-    else:
-        switch = find(xml, cls="Switch")
-        tap_node(switch, x_frac=0.92)
-    wait_for("kembali VPN mati", contains="VPN mati", timeout=20)
+    off, _ = wait_for("tombol Matikan VPN di overlay",
+                      text="Matikan VPN")
+    tap_node(off)
+    wait_for("kembali Direct: indikator IP asli",
+             text="● IP asli", timeout=20)
+    assert chat_open(), "sesudah Matikan VPN harus di Chat"
     screenshot("vpn-off-direct")
     print("[ok] matikan VPN -> Direct", flush=True)
 

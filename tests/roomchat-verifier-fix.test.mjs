@@ -485,6 +485,15 @@ try {
     await until(() => room(slug).messages
       .some((m) => m.from === "Robot" && m.reply_to === good.id),
       "good pending answered past poison head");
+    // The mock server records the reply before the worker's
+    // ack+saveState lands, so reading the state file in the
+    // same instant races it (CI: pending [1,2], expected [1]).
+    // Wait for the ack to persist; a lost ack still times out.
+    await until(() => {
+      const e = entryOf(state, slug);
+      return e && e.pending.map((m) => m.id).join() ===
+        String(poison.id);
+    }, "good ack persisted, poison kept pending");
     const entry = entryOf(state, slug);
     assert.deepEqual(entry.pending.map((m) => m.id), [poison.id],
       "poison kept pending, never acked");
@@ -518,8 +527,16 @@ try {
     await until(() => room(slug).messages
       .some((m) => m.from === "alpha" && m.reply_to === good.id),
       "daemon answers good past poison head");
+    // Same ack-persist race as the ai-worker case above: the
+    // reply is visible server-side before ack+save lands.
+    await until(() => {
+      const e = entryOf(state, slug);
+      return e && e.pending.map((m) => m.id).join() ===
+        String(poison.id);
+    }, "daemon good ack persisted, poison kept pending");
     const entry = entryOf(state, slug);
-    assert.deepEqual(entry.pending.map((m) => m.id), [poison.id]);
+    assert.deepEqual(entry.pending.map((m) => m.id), [poison.id],
+      "daemon poison kept pending, never acked");
     assert.ok(entry.pending[0].ai_next_retry_at > Date.now());
     assert.equal(aiCalls.filter((c) => c.target === poison.id).length, 1);
     await sleep(700);

@@ -3303,6 +3303,7 @@ fn apply_route(app: &AppHandle, pref: RoutePref, generation: u64) {
                             host,
                             *port,
                             username,
+                            ui_lang(&store),
                         )?,
                         Err(_) => {
                             return Err(
@@ -4331,7 +4332,7 @@ async fn rename_account(
 
 #[tauri::command]
 async fn delete_account(app: AppHandle, account_id: String) -> Result<Snapshot, String> {
-    let (removed, next_active) = {
+    let (removed, next_active, persisted) = {
         let state = app.state::<AppState>();
         let mut store = state.store.lock().unwrap();
         let Some(index) = store.state.accounts.iter().position(|a| a.id == account_id) else {
@@ -4349,7 +4350,6 @@ async fn delete_account(app: AppHandle, account_id: String) -> Result<Snapshot, 
             .auto_approve_log
             .retain(|entry| entry.account_id != account_id);
         store.state.forget_account_references(&account_id);
-        let _ = store.vault_remove(&cookie::vault_key(&account_id));
         let was_active = store.state.active_account_id.as_deref() == Some(account_id.as_str());
         if was_active {
             // Prefer an awake account; deleting one account must
@@ -4370,8 +4370,18 @@ async fn delete_account(app: AppHandle, account_id: String) -> Result<Snapshot, 
         } else {
             None
         };
-        store.save_state()?;
-        (removed, next)
+        // Persist the delete before removing the stored cookie,
+        // paired like delete_profile: a state-save failure rolls
+        // the account back, and its cookie must still be there
+        // (vault-first revived the account without its session).
+        // No side effects run on that path. A vault failure after
+        // the state lands leaves an orphaned encrypted entry:
+        // the deletion stands, side effects run, error reported.
+        let persisted = match store.save_state() {
+            Ok(()) => store.vault_remove(&cookie::vault_key(&account_id)),
+            Err(e) => return Err(e),
+        };
+        (removed, next, persisted)
     };
     if let Some(webview) = app.get_webview(&account_label(&account_id)) {
         let _ = webview.close();
@@ -4425,6 +4435,7 @@ async fn delete_account(app: AppHandle, account_id: String) -> Result<Snapshot, 
         }
     }
     emit_state(&app);
+    persisted?;
     Ok(snapshot(&app))
 }
 
@@ -5837,6 +5848,105 @@ async fn set_manual_password(
         store.vault_put(MANUAL_PASSWORD_KEY, &binding.encode()?)?;
     }
     drop(store);
+    Ok(snapshot(&app))
+}
+
+/// Apply a manual proxy with a newly typed password. The
+/// candidate is verified through the forwarder path *before*
+/// the saved password is overwritten: saving first meant a
+/// typo'd host/password destroyed the previously saved
+/// password even though the route never came up. On a failed
+/// proof nothing changes — old password, old route. On success
+/// the password is saved (bound to this proxy) and the route
+/// is requested, which re-verifies through the normal path.
+#[tauri::command]
+async fn apply_manual_proxy(
+    app: AppHandle,
+    proxy_type: String,
+    host: String,
+    port: u16,
+    username: String,
+    password: String,
+) -> Result<Snapshot, String> {
+    if *app.state::<AppState>().locked.lock().unwrap() {
+        return Err("Muse Deck is locked.".to_string());
+    }
+    let host = host.trim().to_string();
+    let username = username.trim().to_string();
+    if password.is_empty()
+        || !route::manual_route_valid(&proxy_type, &host, port)
+        || username.len() > 255
+        || (proxy_type == "socks5" && password.len() > 255)
+    {
+        return Err(
+            "That manual proxy setting is not valid. Check the type, host, port, and credentials, then apply again."
+                .to_string(),
+        );
+    }
+    let generation = app.state::<AppState>().route_gate.current();
+    let bare_host = host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_string();
+    let upstream = if proxy_type == "http" {
+        Upstream::Http {
+            host: bare_host,
+            port,
+            username: username.clone(),
+            password: password.clone(),
+        }
+    } else {
+        Upstream::Socks5 {
+            host: bare_host,
+            port,
+            username: username.clone(),
+            password: password.clone(),
+        }
+    };
+    let probe_app = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = probe_app.state::<AppState>();
+        if !ensure_direct_baseline(&state) {
+            return Err(NO_BASELINE_MESSAGE.to_string());
+        }
+        verify_upstream_route(&state, upstream, "manual proxy").map(|_| ())
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    // A route request or lock landing during the probe wins:
+    // never overwrite the password or resurrect this route
+    // over the user's newer choice.
+    let state = app.state::<AppState>();
+    if *state.locked.lock().unwrap() {
+        return Err("Muse Deck is locked.".to_string());
+    }
+    if !state.route_gate.is_current(generation) {
+        let lang = {
+            let store = state.store.lock().unwrap();
+            ui_lang(&store)
+        };
+        return Err(if lang == "id" {
+            "Rute berubah saat proxy diperiksa, jadi password baru tidak disimpan. Terapkan lagi kalau masih mau memakai proxy ini.".to_string()
+        } else {
+            "The route changed while the proxy was being checked, so the new password was not saved. Apply again if you still want this proxy.".to_string()
+        });
+    }
+    {
+        let mut store = state.store.lock().unwrap();
+        let binding =
+            store::ManualPasswordBinding::new(&proxy_type, &host, port, &username, &password);
+        store.vault_put(MANUAL_PASSWORD_KEY, &binding.encode()?)?;
+    }
+    *state.reconnect_attempts.lock().unwrap() = 0;
+    request_route(
+        app.clone(),
+        RoutePref::Manual {
+            proxy_type,
+            host,
+            port,
+            username,
+        },
+    );
     Ok(snapshot(&app))
 }
 
@@ -9088,6 +9198,33 @@ fn schedule_auto_reconnect(app: &AppHandle, pref: &RoutePref, reason: &str) -> b
     true
 }
 
+/// Classify a monitor exit-IP probe, re-baselining the direct
+/// IP in the route's address family when the answer is
+/// cross-family — the same treatment `verify_upstream_route`
+/// gives it at connect time. Without this the monitor read a
+/// healthy dual-stack tunnel answering in the other family as
+/// a leak and dropped it. A failed re-baseline stays
+/// Inconclusive: never a drop on its own.
+fn monitor_probe_outcome(state: &AppState, route_ip: &str) -> ProbeOutcome {
+    let direct_ip = state.direct_ip.lock().unwrap().clone();
+    let outcome = route::classify_monitor_probe(direct_ip.as_deref(), route_ip);
+    if outcome != ProbeOutcome::Inconclusive {
+        return outcome;
+    }
+    let route_is_v6 = match route_ip.trim().parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V6(v6)) => v6.to_ipv4_mapped().is_none(),
+        Ok(std::net::IpAddr::V4(_)) => false,
+        Err(_) => return ProbeOutcome::Inconclusive,
+    };
+    match ip::probe_public_ip_family_quick(None, route_is_v6) {
+        Ok(family_direct) => {
+            *state.direct_ip.lock().unwrap() = Some(family_direct.clone());
+            route::classify_monitor_probe(Some(&family_direct), route_ip)
+        }
+        Err(_) => ProbeOutcome::Inconclusive,
+    }
+}
+
 fn monitor_loop(app: AppHandle) {
     std::thread::spawn(move || {
         let mut health = HealthTracker::default();
@@ -9224,28 +9361,34 @@ fn monitor_loop(app: AppHandle) {
                 }
                 if has_tunnel && health.observe_pong(pong_ready) == HealthAction::CrossCheck {
                     let proxy = state.forwarder.proxy_url();
-                    let direct_ip = state.direct_ip.lock().unwrap().clone();
                     match ip::probe_public_ip_quick(Some(proxy.as_str())) {
-                        Ok(ip) if route::ip_proves_route_change(direct_ip.as_deref(), &ip) => {
-                            if route_changed(&state) {
+                        Ok(ip) => match monitor_probe_outcome(&state, &ip) {
+                            ProbeOutcome::Changed => {
+                                if route_changed(&state) {
+                                    continue;
+                                }
+                                // TCP through the tunnel works; only
+                                // ICMP is being dropped. Stay connected.
+                                write_public_ip_if_current(&state, generation, ip);
+                                emit_state(&app);
+                            }
+                            ProbeOutcome::Direct => {
+                                if route_changed(&state) {
+                                    continue;
+                                }
+                                handle_route_drop(
+                                    &app,
+                                    "The public IP is back on your real connection, so the route is no longer carrying traffic.",
+                                    generation,
+                                );
                                 continue;
                             }
-                            // TCP through the tunnel works; only
-                            // ICMP is being dropped. Stay connected.
-                            write_public_ip_if_current(&state, generation, ip);
-                            emit_state(&app);
-                        }
-                        Ok(_) => {
-                            if route_changed(&state) {
-                                continue;
-                            }
-                            handle_route_drop(
-                                &app,
-                                "The public IP is back on your real connection, so the route is no longer carrying traffic.",
-                                generation,
-                            );
-                            continue;
-                        }
+                            // Cross-family/uncomparable answer:
+                            // traffic demonstrably flows through
+                            // the tunnel (the probe answered), and
+                            // a stale pong alone never drops it.
+                            ProbeOutcome::Inconclusive | ProbeOutcome::Failed => {}
+                        },
                         Err(_) => {
                             if route_changed(&state) {
                                 continue;
@@ -9267,19 +9410,17 @@ fn monitor_loop(app: AppHandle) {
                 // probes cross-check tunnel health first.
                 if tick.is_multiple_of(30) {
                     let proxy = state.forwarder.proxy_url();
-                    let direct_ip = state.direct_ip.lock().unwrap().clone();
                     let outcome = match ip::probe_public_ip_quick(Some(proxy.as_str())) {
                         Ok(ip) => {
-                            // Only a same-family different address
-                            // is Changed; equal, cross-family, or
-                            // unknown-baseline answers are Direct
-                            // suspicion, never proof of health.
-                            if route::ip_proves_route_change(direct_ip.as_deref(), &ip) {
+                            // Same-family different = Changed,
+                            // same-family equal = Direct suspicion,
+                            // cross-family = inconclusive with a
+                            // family re-baseline (never a leak).
+                            let outcome = monitor_probe_outcome(&state, &ip);
+                            if outcome == ProbeOutcome::Changed {
                                 write_public_ip_if_current(&state, generation, ip);
-                                ProbeOutcome::Changed
-                            } else {
-                                ProbeOutcome::Direct
                             }
+                            outcome
                         }
                         Err(_) => ProbeOutcome::Failed,
                     };
@@ -9301,30 +9442,32 @@ fn monitor_loop(app: AppHandle) {
                                 // Confirm immediately with a second
                                 // probe before believing a leak.
                                 match ip::probe_public_ip_quick(Some(proxy.as_str())) {
-                                    Ok(ip)
-                                        if !route::ip_proves_route_change(
-                                            direct_ip.as_deref(),
-                                            &ip,
-                                        ) =>
-                                    {
-                                        if reverify.observe(ProbeOutcome::Direct)
-                                            == HealthAction::Drop
-                                        {
-                                            handle_route_drop(
-                                                &app,
-                                                "The public IP is back on your real connection, so the route is no longer carrying traffic.",
-                                                generation,
-                                            );
-                                            continue;
+                                    Ok(ip) => match monitor_probe_outcome(&state, &ip) {
+                                        ProbeOutcome::Direct => {
+                                            if reverify.observe(ProbeOutcome::Direct)
+                                                == HealthAction::Drop
+                                            {
+                                                handle_route_drop(
+                                                    &app,
+                                                    "The public IP is back on your real connection, so the route is no longer carrying traffic.",
+                                                    generation,
+                                                );
+                                                continue;
+                                            }
                                         }
-                                    }
-                                    Ok(ip) => {
-                                        if route_changed(&state) {
-                                            continue;
+                                        ProbeOutcome::Changed => {
+                                            if route_changed(&state) {
+                                                continue;
+                                            }
+                                            write_public_ip_if_current(&state, generation, ip);
+                                            reverify.observe(ProbeOutcome::Changed);
                                         }
-                                        write_public_ip_if_current(&state, generation, ip);
-                                        reverify.observe(ProbeOutcome::Changed);
-                                    }
+                                        // Cross-family confirm answer
+                                        // proves neither leak nor
+                                        // health: keep the suspicion,
+                                        // re-check next cycle.
+                                        ProbeOutcome::Inconclusive | ProbeOutcome::Failed => {}
+                                    },
                                     Err(_) => {
                                         // Inconclusive: keep the
                                         // suspicion, re-check next
@@ -9928,6 +10071,7 @@ pub fn run() {
             rename_profile,
             delete_profile,
             set_manual_password,
+            apply_manual_proxy,
             import_alt_link,
             save_ssh_profile,
             delete_alt_profile,

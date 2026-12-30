@@ -5306,25 +5306,30 @@ function wireEvents() {
     }
     try {
       if (password) {
-        // Bound to this exact proxy setting in the backend: a
-        // later host change must not send this password to a
-        // different server when the field is left empty.
-        await invoke("set_manual_password", {
-          password,
-          proxyType: manualType,
-          host,
-          port,
-          username,
-        });
+        // The backend verifies this proxy with the typed
+        // password before overwriting the saved one (bound to
+        // this exact proxy setting), so a failed apply cannot
+        // destroy the previously saved password.
+        render(
+          await invoke<Snapshot>("apply_manual_proxy", {
+            password,
+            proxyType: manualType,
+            host,
+            port,
+            username,
+          }),
+        );
         $<HTMLInputElement>("manual-pass").value = "";
+      } else {
+        await setRoute({ kind: "manual", proxyType: manualType, host, port, username });
       }
-      await setRoute({ kind: "manual", proxyType: manualType, host, port, username });
     } catch (error) {
       fail(error);
     }
   });
 
   $("manual-pass-delete").addEventListener("click", async () => {
+    if (!window.confirm(t("manualPasswordDeleteConfirm"))) return;
     try {
       // Empty password = delete the saved one (backend contract).
       render(await invoke<Snapshot>("set_manual_password", { password: "" }));

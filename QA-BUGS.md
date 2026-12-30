@@ -508,3 +508,46 @@ touched and critical surfaces. Verify note:
   sections 11-14 (red first; live PG copy check) +
   RoomchatTest uppercase/self-hosted cases. Kotlin compile +
   physical device unproven (no Android SDK here).
+## 2026-12-30 desktop sweep verifier follow-up (no release)
+- C1 vault migration: migrating a plain1: entry cleared the
+  legacy file-level encrypted flag, so unprefixed legacy
+  ciphertext entries decoded as their own base64. Fix:
+  migration prefixes legacy ciphertext with enc1: in the same
+  pass before clearing the flag.
+- I1 route monitor: cross-family exit-IP answers were treated
+  as Direct/leak and dropped healthy dual-stack tunnels (the
+  connect-time verify already re-baselined). Fix:
+  classify_monitor_probe + ProbeOutcome::Inconclusive;
+  monitor re-baselines in the route family at all three probe
+  sites (pong cross-check, periodic, confirm); inconclusive
+  never drops and does not clear a pending suspicion.
+- I3 save_state rollback wiped live best-effort session state
+  (desired route, activity, last_url) whose write had failed.
+  Fix: LiveBestEffort capture on failed best-effort write,
+  field-wise re-apply after strict rollback only where the
+  strict caller did not touch the field; any successful write
+  clears it.
+- I4 delete account removed the stored cookie before the
+  state save; a rollback revived the account without its
+  session. Fix: paired like delete_profile — save first
+  (failure = no side effects), then vault_remove, error
+  reported after deletion side effects.
+- Minors: proxy-password binding error now bilingual;
+  apply_manual_proxy verifies the typed password through the
+  forwarder before overwriting the saved one (failed proof =
+  old password + old route untouched; route/lock change
+  during probe aborts); delete-saved-password confirms
+  (EN/ID); backup import accepts a legacy bare password
+  starting with '{' (envelope shape = JSON object with
+  proxyType/host/password; damaged envelope still rejects);
+  extlink refuses IPv6 documentation 2001:db8::/32, multicast
+  ff00::/8, and NAT64 (64:ff9b::/96, 64:ff9b:1::/48)
+  embedding a non-global IPv4.
+- Why missed: sweep C tests pinned each fix in isolation —
+  mixed legacy vault files, monitor-vs-verify family
+  asymmetry, strict/best-effort save interleaving, and
+  account-delete pairing were not covered.
+- Regression: Rust unit tests (store/route/extlink/backup,
+  red first) + tests/qa-sweep-desk2-2026-12-30.test.mjs.
+- Unproven: real dual-stack tunnel monitor cycles, real
+  manual-proxy apply against a live proxy, physical device.

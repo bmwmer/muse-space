@@ -362,6 +362,41 @@ pub enum ProbeOutcome {
     Direct,
     /// Probe could not complete (timeout, echo service down, ...).
     Failed,
+    /// The answer cannot be compared with the baseline
+    /// (cross-family, unknown baseline, unparseable): it proves
+    /// neither health nor a leak. The monitor re-baselines in
+    /// the route's family like the connect-time verify does,
+    /// and never drops a healthy tunnel on this alone.
+    Inconclusive,
+}
+
+/// Classify a monitor exit-IP probe against the direct
+/// baseline. Only a same-family equal address is a leak
+/// suspicion and only a same-family different address is
+/// health; everything else is inconclusive (see
+/// `ip_proves_route_change` for why cross-family proves
+/// nothing in either direction).
+pub fn classify_monitor_probe(direct_ip: Option<&str>, route_ip: &str) -> ProbeOutcome {
+    let Some(direct) = direct_ip else {
+        return ProbeOutcome::Inconclusive;
+    };
+    match (
+        direct.trim().parse::<std::net::IpAddr>(),
+        route_ip.trim().parse::<std::net::IpAddr>(),
+    ) {
+        (Ok(direct), Ok(route)) => {
+            let direct = normalize_ip(direct);
+            let route = normalize_ip(route);
+            if direct.is_ipv4() != route.is_ipv4() {
+                ProbeOutcome::Inconclusive
+            } else if direct == route {
+                ProbeOutcome::Direct
+            } else {
+                ProbeOutcome::Changed
+            }
+        }
+        _ => ProbeOutcome::Inconclusive,
+    }
 }
 
 /// Periodic exit-IP reverify decisions. A single failed probe is
@@ -389,6 +424,13 @@ impl ReverifyTracker {
                     self.direct_seen = true;
                     HealthAction::CrossCheck
                 }
+            }
+            ProbeOutcome::Inconclusive => {
+                // Neither confirms nor clears a suspicion, and
+                // is not a probe failure: keep the tunnel and
+                // let the next cycle (with a re-baselined
+                // direct IP) decide.
+                HealthAction::Keep
             }
             ProbeOutcome::Failed => {
                 self.failed_probes += 1;
@@ -573,6 +615,54 @@ mod tests {
         assert_eq!(t.observe(ProbeOutcome::Direct), HealthAction::CrossCheck);
         assert_eq!(t.observe(ProbeOutcome::Changed), HealthAction::Keep);
         assert_eq!(t.observe(ProbeOutcome::Direct), HealthAction::CrossCheck);
+    }
+
+    #[test]
+    fn monitor_probe_cross_family_is_inconclusive_never_leak() {
+        // The monitor used to treat any not-proven-changed answer
+        // as Direct, so a healthy dual-stack tunnel whose exit
+        // answered in the other family was dropped as a leak.
+        assert_eq!(
+            classify_monitor_probe(Some("1.2.3.4"), "2001:db8::1"),
+            ProbeOutcome::Inconclusive
+        );
+        assert_eq!(
+            classify_monitor_probe(Some("2001:db8::1"), "5.6.7.8"),
+            ProbeOutcome::Inconclusive
+        );
+        assert_eq!(
+            classify_monitor_probe(None, "5.6.7.8"),
+            ProbeOutcome::Inconclusive
+        );
+        assert_eq!(
+            classify_monitor_probe(Some("1.2.3.4"), "not-an-ip"),
+            ProbeOutcome::Inconclusive
+        );
+        // Same-family verdicts are unchanged.
+        assert_eq!(
+            classify_monitor_probe(Some("1.2.3.4"), "1.2.3.4"),
+            ProbeOutcome::Direct
+        );
+        assert_eq!(
+            classify_monitor_probe(Some("1.2.3.4"), "::ffff:1.2.3.4"),
+            ProbeOutcome::Direct
+        );
+        assert_eq!(
+            classify_monitor_probe(Some("1.2.3.4"), "5.6.7.8"),
+            ProbeOutcome::Changed
+        );
+        assert_eq!(
+            classify_monitor_probe(Some("2001:db8::1"), "2001:db8::2"),
+            ProbeOutcome::Changed
+        );
+        // Inconclusive never drops and does not clear a pending
+        // direct suspicion either.
+        let mut t = ReverifyTracker::default();
+        assert_eq!(t.observe(ProbeOutcome::Inconclusive), HealthAction::Keep);
+        assert_eq!(t.observe(ProbeOutcome::Inconclusive), HealthAction::Keep);
+        assert_eq!(t.observe(ProbeOutcome::Direct), HealthAction::CrossCheck);
+        assert_eq!(t.observe(ProbeOutcome::Inconclusive), HealthAction::Keep);
+        assert_eq!(t.observe(ProbeOutcome::Direct), HealthAction::Drop);
     }
 
     #[test]

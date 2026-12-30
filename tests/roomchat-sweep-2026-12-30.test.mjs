@@ -28,6 +28,8 @@ const server = createServer((req, res) => {
     res.end(JSON.stringify({
       id: rpcCalls.length, room: a.p_room || "r",
       dm_to: a.p_to || null, duplicate: false,
+      members: [], messages: [], mode: "parallel",
+      closed: false, title: "Sweep", role: "owner",
     }));
   });
 });
@@ -99,7 +101,7 @@ r = await run(worker, ["--once"], {
   AI_BASE_URL: `${url}/v1`, AI_MODEL: "m", ROOMCHAT_STATE: "off",
 });
 assert.equal(r.code, 2, r.out + r.err);
-assert.match(r.err, /http/i);
+assert.match(r.err, /http|invite/i);
 assert.doesNotMatch(r.err, /tok\b.*203|203.*tok/,
   "error must not echo the token");
 r = await run(worker, ["--once"], {
@@ -119,6 +121,81 @@ r = await run(worker, ["--once"], {
 assert.equal(r.code, 2, r.out + r.err);
 assert.doesNotMatch(r.err, /hdr-secret/);
 ok("ai-worker refuses token/key over http non-loopback");
+
+// 6. Invite URL strictness: exact musedeck://room host, no
+// fragment, no duplicate/unknown params, sane field shapes, no
+// secret key as anon, server url https-or-loopback with no
+// userinfo/query/fragment. A loose link must fail before any
+// RPC, on CLI and ai-worker alike (desktop/Android twins are
+// contract-asserted below; RoomchatTest covers the Kotlin unit).
+import { mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+const tmp = mkdtempSync(join(tmpdir(), "room-sweep-"));
+const goodInvite = "musedeck://room?room=sweep&name=Alpha&token=tok" +
+  `&url=${encodeURIComponent(url)}&anon=anon&mode=both`;
+const badInvites = [
+  goodInvite.replace("musedeck://room", "musedeck://evil"),
+  goodInvite.replace("musedeck://room", "https://room"),
+  `${goodInvite}#frag`,
+  `${goodInvite}&room=other`,
+  `${goodInvite}&token=second`,
+  `${goodInvite}&admin=1`,
+  goodInvite.replace("room=sweep", "room=SWEEP!"),
+  goodInvite.replace("name=Alpha", "name=Al%20pha"),
+  goodInvite.replace("mode=both", "mode=turbo"),
+  goodInvite.replace("anon=anon", "anon=sb_secret_xyz"),
+  goodInvite.replace(encodeURIComponent(url),
+    encodeURIComponent("https://user:pass@abcd.supabase.co")),
+  goodInvite.replace(encodeURIComponent(url),
+    encodeURIComponent("https://abcd.supabase.co/?x=1")),
+  goodInvite.replace(encodeURIComponent(url),
+    encodeURIComponent("http://203.0.113.9:54321")),
+  "musedeck://room@evil.example?room=sweep&name=Alpha&token=tok" +
+    `&url=${encodeURIComponent(url)}&anon=anon`,
+];
+for (const [i, link] of badInvites.entries()) {
+  const f = join(tmp, `invite-${i}.txt`);
+  writeFileSync(f, `setup: ${link}\n`);
+  rpcCalls.length = 0;
+  r = await run(cli, ["info"], envFor({ ROOMCHAT_INVITE_FILE: f }));
+  assert.notEqual(r.code, 0, `CLI must reject invite: ${link}`);
+  assert.equal(rpcCalls.length, 0, `no RPC for bad invite: ${link}`);
+  r = await run(worker, ["--once"], {
+    ...process.env, ROOM_INVITE: link,
+    AI_BASE_URL: `${url}/v1`, AI_MODEL: "m", ROOMCHAT_STATE: "off",
+  });
+  assert.equal(r.code, 2, `ai-worker must reject invite: ${link}`);
+}
+// The good link still works on the CLI.
+{
+  const f = join(tmp, "invite-good.txt");
+  writeFileSync(f, `setup: ${goodInvite}\n`);
+  rpcCalls.length = 0;
+  r = await run(cli, ["info"], envFor({ ROOMCHAT_INVITE_FILE: f }));
+  assert.equal(r.code, 0, r.out + r.err);
+  assert.ok(rpcCalls.length >= 1);
+}
+ok("invite link strict on CLI + ai-worker, good link still joins");
+
+// Desktop/Android twins: same strictness where they parse.
+const desktop = readFileSync(join(root, "src/roomchat.ts"), "utf8");
+const android = readFileSync(join(root,
+  "android/app/src/main/java/com/musedeck/app/Roomchat.kt"), "utf8");
+const mainKt = readFileSync(join(root,
+  "android/app/src/main/java/com/musedeck/app/MainActivity.kt"), "utf8");
+assert.match(desktop, /u\.hostname !== "room"/,
+  "desktop join checks invite host exactly");
+assert.match(desktop, /isSecretKey\(anon\)/,
+  "desktop join refuses secret key from invite");
+assert.doesNotMatch(desktop,
+  /normalizeSupabaseUrl\(u\.searchParams\.get\("url"\) \|\| ""\) \|\| store\.url/,
+  "desktop join: invalid invite url must not fall back silently");
+assert.match(android, /startsWith\("musedeck:\/\/room\?"\)/,
+  "Android parseInviteLink requires exact prefix");
+assert.doesNotMatch(mainKt,
+  /normalizeSupabaseUrl\(invite\.url\)\s*\n?\s*\?\.ifEmpty \{ sharedUrl \} \?: sharedUrl/,
+  "Android join: invalid invite url must not fall back silently");
+ok("invite strictness twins on desktop + Android");
 
 server.close();
 console.log(`roomchat-sweep-2026-12-30: ${passed} ok`);

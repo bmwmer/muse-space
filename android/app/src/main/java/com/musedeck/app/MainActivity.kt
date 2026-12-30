@@ -7125,8 +7125,21 @@ class MainActivity : AppCompatActivity() {
                 )
                 return
             }
-            val url = normalizeSupabaseUrl(invite.url)
-                ?.ifEmpty { sharedUrl } ?: sharedUrl
+            // Present-but-invalid invite url is a bad link, never
+            // a silent fall-back to the saved server (the token
+            // would go to a room/server the link did not name).
+            val inviteUrl = normalizeSupabaseUrl(invite.url)
+            if (invite.url.isNotEmpty() && inviteUrl.isNullOrEmpty()) {
+                setStatus(
+                    s(
+                        "✗ Link undangan ini memuat Supabase URL yang tidak bisa dipakai. Tempel link undangan utuh dari pemilik room.",
+                        "✗ This invite link carries an unusable Supabase URL. Paste the full invite link from the room owner."
+                    ),
+                    error = true
+                )
+                return
+            }
+            val url = inviteUrl?.ifEmpty { sharedUrl } ?: sharedUrl
             val anon = invite.anon.ifEmpty { sharedAnon }
             if (url.isEmpty() || anon.isEmpty()) {
                 setupExpanded = true

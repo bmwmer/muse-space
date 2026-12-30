@@ -321,6 +321,63 @@ function parseArgs(argv) {
 class UsageError extends Error {}
 class RpcError extends Error {}
 
+// Strict invite-link shape, shared by every parser (CLI,
+// ai-worker, desktop, Android — keep in sync): exact
+// musedeck://room host, no credentials/port/path/fragment, only
+// known params, never duplicated (first-vs-last-wins differed
+// per platform: one link could join different rooms), sane
+// field shapes, server url https-or-loopback with no
+// userinfo/query/fragment, and never a secret/service_role key
+// riding as the anon key. Returns the params or null.
+const INVITE_KEYS = new Set(
+  ['room', 'name', 'token', 'url', 'anon', 'title', 'mode']);
+function isSecretKey(key) {
+  const k = String(key || '').trim();
+  if (k.startsWith('sb_secret_')) return true;
+  const parts = k.split('.');
+  if (parts.length === 3) {
+    try {
+      const payload = JSON.parse(Buffer.from(
+        parts[1].replace(/-/g, '+').replace(/_/g, '/'),
+        'base64').toString('utf8'));
+      if (payload?.role === 'service_role') return true;
+    } catch { /* not a readable JWT */ }
+  }
+  return false;
+}
+function parseInviteLinkStrict(link) {
+  let u;
+  try { u = new URL(link); } catch { return null; }
+  if (u.protocol !== 'musedeck:' || u.hostname !== 'room' ||
+      u.username || u.password || u.port || u.pathname ||
+      u.hash) return null;
+  const params = {};
+  for (const [key, value] of u.searchParams) {
+    if (!INVITE_KEYS.has(key) || key in params) return null;
+    params[key] = value;
+  }
+  const { room = '', name = '', token = '', url = '',
+    anon = '', title = '', mode = '' } = params;
+  if (!/^[a-z0-9][a-z0-9-]{0,62}$/.test(room)) return null;
+  if (name && !/^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/.test(name)) {
+    return null;
+  }
+  if (!token || token.length > 512 ||
+      /[\u0000-\u001f\u007f]/.test(token)) return null;
+  if (title.length > 200) return null;
+  if (mode && !['both', 'fast', 'saver'].includes(mode)) return null;
+  if (anon && (anon.length > 4096 || isSecretKey(anon))) return null;
+  if (url) {
+    let s;
+    try { s = new URL(url); } catch { return null; }
+    if (!/^https?:$/.test(s.protocol) || s.username ||
+        s.password || s.search || s.hash ||
+        (s.pathname !== '' && s.pathname !== '/') ||
+        httpNonLoopback(url)) return null;
+  }
+  return { room, name, token, url, anon, title, mode };
+}
+
 // Invite file: the owner hands over a .txt (setup sentence + one
 // musedeck://room?... link) or an env-format file instead of five
 // env vars. Parse both; never echo file contents in errors (the
@@ -332,16 +389,19 @@ function parseInviteFile(path) {
   } catch {
     throw new UsageError(`cannot read invite file: ${path}`);
   }
-  const link = text.match(/musedeck:\/\/room\?[^\s"'<>)\]]+/);
+  const link = text.match(/musedeck:\/\/[^\s"'<>)\]]+/);
   if (link) {
-    let q;
-    try { q = new URL(link[0]).searchParams; } catch {
-      throw new UsageError(`invite file ${path}: malformed musedeck:// link`);
+    const parsed = parseInviteLinkStrict(
+      link[0].replace(/[.,;]+$/, ''));
+    if (!parsed) {
+      throw new UsageError(
+        `invite file ${path}: malformed musedeck://room link ` +
+        '(exact host, known params once, https server url)');
     }
     return {
-      url: q.get('url') || '', anonKey: q.get('anon') || '',
-      room: q.get('room') || '', name: q.get('name') || '',
-      token: q.get('token') || '', mode: q.get('mode') || '',
+      url: parsed.url, anonKey: parsed.anon,
+      room: parsed.room, name: parsed.name,
+      token: parsed.token, mode: parsed.mode,
     };
   }
   const env = {};

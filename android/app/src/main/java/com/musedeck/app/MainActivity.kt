@@ -1999,6 +1999,11 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        // Room UI poll belongs to this activity's page only:
+        // retained or not, it must not keep firing from a dead
+        // owner next to the next activity's page (double poll).
+        // Room notifications run in RoomNotifyEngine, untouched.
+        activeRoomPage?.stopPolling()
         mediaDialog?.dismiss()
         mediaDialog = null
         pendingMedia?.request?.deny()
@@ -2170,6 +2175,9 @@ class MainActivity : AppCompatActivity() {
         retainedSession = null
         val owner = retained.owner
         if (owner === this) return null
+        // Belt and braces: the old owner's room poll stops here
+        // even if its onDestroy path was bypassed.
+        owner.activeRoomPage?.stopPolling()
         // 1. Warisi keadaan rute + monitor owner.
         vpnState = owner.vpnState
         lastDirectIp = owner.lastDirectIp
@@ -4598,15 +4606,50 @@ class MainActivity : AppCompatActivity() {
         private val pollHandler = Handler(Looper.getMainLooper())
         private val pollRunnable = object : Runnable {
             override fun run() {
-                if (overlay == null ||
-                    currentTab != DeckTab.ROOM
-                ) return
-                val room = currentRoom()
-                if (room != null && !busy && !loading) {
-                    refreshDetail(room, silent = true, initial = false)
+                try {
+                    if (overlay != null &&
+                        currentTab == DeckTab.ROOM &&
+                        activeRoomPage === this@RoomPage &&
+                        !isDestroyed
+                    ) {
+                        val room = currentRoom()
+                        if (room != null && !busy && !loading) {
+                            refreshDetail(
+                                room, silent = true,
+                                initial = false
+                            )
+                        }
+                    }
+                } finally {
+                    // Always reschedule while eligible: a busy/
+                    // loading tick, a hidden tab, or a throw in
+                    // refresh must never kill the poll for good.
+                    // schedulePoll itself checks eligibility, so
+                    // a closed page / dead owner stays stopped.
+                    schedulePoll()
                 }
-                pollHandler.postDelayed(this, 6000L)
             }
+        }
+
+        /** (Re)arm the 6s poll iff this page is the live owner
+         *  on screen. Idempotent: removes before posting, so
+         *  double-arming cannot double the poll. */
+        private fun schedulePoll() {
+            pollHandler.removeCallbacks(pollRunnable)
+            if (overlay != null &&
+                currentTab == DeckTab.ROOM &&
+                activeRoomPage === this &&
+                !isDestroyed
+            ) {
+                pollHandler.postDelayed(pollRunnable, 6000L)
+            }
+        }
+
+        /** Owner teardown (activity destroy / adoption): the
+         *  retained old owner's page must not keep polling
+         *  next to the new activity's page. */
+        fun stopPolling() {
+            pollHandler.removeCallbacks(pollRunnable)
         }
 
         fun show() {
@@ -4668,11 +4711,13 @@ class MainActivity : AppCompatActivity() {
 
         fun setTabVisible(visible: Boolean) {
             backCallback?.isEnabled = visible
-            pollHandler.removeCallbacks(pollRunnable)
             if (visible) {
                 // Back on screen: this room counts as seen
                 // again, and stale data refreshes now, not
-                // at the next 6s poll.
+                // at the next 6s poll. The poll re-arms
+                // unconditionally: gating the repost on
+                // busy/loading (or a room being open) killed
+                // it permanently when returning mid-action.
                 RoomNotifyRuntime.openRoomSlug = openSlug
                 RoomNotifyRuntime.openDmPeer = activeDmPeer
                 val room = currentRoom()
@@ -4680,9 +4725,10 @@ class MainActivity : AppCompatActivity() {
                     !busy && !loading
                 ) {
                     refreshDetail(room, silent = true, initial = false)
-                    pollHandler.postDelayed(pollRunnable, 6000L)
                 }
+                schedulePoll()
             } else {
+                stopPolling()
                 // Off screen: new messages must notify again,
                 // never be swallowed as "being viewed".
                 RoomNotifyRuntime.openRoomSlug = null
@@ -4735,7 +4781,7 @@ class MainActivity : AppCompatActivity() {
         fun prefillJoin(link: String) {
             captureDrafts()
             invalidateRefresh()
-            pollHandler.removeCallbacks(pollRunnable)
+            stopPolling()
             openSlug = null
             RoomNotifyRuntime.openRoomSlug = null
             RoomNotifyRuntime.openDmPeer = null
@@ -6176,8 +6222,7 @@ class MainActivity : AppCompatActivity() {
             advancedOpen = false
             persistAll()
             render(scrollTop = true)
-            pollHandler.removeCallbacks(pollRunnable)
-            pollHandler.postDelayed(pollRunnable, 6000L)
+            schedulePoll()
             refreshDetail(room, silent = false, initial = true)
         }
 
@@ -6203,7 +6248,7 @@ class MainActivity : AppCompatActivity() {
                 mediaProgress = ""
             }
             invalidateRefresh()
-            pollHandler.removeCallbacks(pollRunnable)
+            stopPolling()
             openSlug = null
             openDmPeers.clear()
             activeDmPeer = null
@@ -6220,7 +6265,7 @@ class MainActivity : AppCompatActivity() {
             // key (token inside) is scrubbed by persistAll, never
             // rewritten for older builds.
             persistAll()
-            pollHandler.removeCallbacks(pollRunnable)
+            stopPolling()
             RoomNotifyRuntime.openRoomSlug = null
             RoomNotifyRuntime.openDmPeer = null
             if (activeRoomPage === this) activeRoomPage = null
@@ -13353,7 +13398,7 @@ class MainActivity : AppCompatActivity() {
                     RoomNotifyEngine.removeRoomState(
                         this@MainActivity, room.slug
                     )
-                    pollHandler.removeCallbacks(pollRunnable)
+                    stopPolling()
                     persistAll()
                     announce(
                         s(
@@ -13391,7 +13436,7 @@ class MainActivity : AppCompatActivity() {
                     RoomNotifyEngine.removeRoomState(
                         this@MainActivity, room.slug
                     )
-                    pollHandler.removeCallbacks(pollRunnable)
+                    stopPolling()
                     persistAll()
                     announce(
                         s(
@@ -13424,7 +13469,7 @@ class MainActivity : AppCompatActivity() {
             RoomNotifyEngine.removeRoomState(
                 this@MainActivity, room.slug
             )
-            pollHandler.removeCallbacks(pollRunnable)
+            stopPolling()
             persistAll()
             setStatus(
                 if (leftServer) {

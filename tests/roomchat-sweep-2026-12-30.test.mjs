@@ -340,5 +340,32 @@ if (!bin) {
   }
 }
 
+// 3. Android room poll must not die permanently (returning to
+// the tab while busy/loading used to remove callbacks and never
+// repost) and the retained old owner's poll must not double
+// with the new activity's page.
+assert.match(mainKt, /fun stopPolling\(\)/,
+  "RoomPage exposes stopPolling for owner teardown");
+assert.match(mainKt, /activeRoomPage\?\.stopPolling\(\)/,
+  "activity destroy stops the room poll (retained or not)");
+assert.match(mainKt, /owner\.activeRoomPage\?\.stopPolling\(\)/,
+  "adoption stops the old owner's poll");
+const pollRun = mainKt.slice(
+  mainKt.indexOf("private val pollRunnable"),
+  mainKt.indexOf("fun show()"));
+assert.match(pollRun, /finally\s*\{[^}]*schedulePoll\(\)/,
+  "poll runnable always reschedules itself (finally)");
+assert.match(pollRun, /activeRoomPage === this/,
+  "poll only runs for the current page owner");
+const setTab = mainKt.slice(
+  mainKt.indexOf("fun setTabVisible"),
+  mainKt.indexOf("fun openRoomBySlug"));
+assert.match(setTab, /schedulePoll\(\)/,
+  "returning to tab always reschedules poll, busy or not");
+assert.doesNotMatch(setTab,
+  /if \(overlay != null && room != null &&\s*!busy && !loading\) \{\s*refreshDetail\(room, silent = true, initial = false\)\s*pollHandler\.postDelayed/,
+  "poll repost must not be gated on busy/loading");
+ok("Android room poll: no permanent death, no old-owner double");
+
 server.close();
 console.log(`roomchat-sweep-2026-12-30: ${passed} ok`);

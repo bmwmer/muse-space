@@ -745,10 +745,10 @@ def main():
     wait_for("tour langkah 4", contains="Langkah 4 dari 12")
     wait_for("tour langkah 4: chip Perlu keputusan",
              contains="Perlu keputusan")
-    wait_for("tour langkah 4: diduga macet itu dugaan",
-             contains="diduga macet")
-    wait_for("tour langkah 4: persetujuan hanya di halaman akun",
-             contains="Persetujuan hanya bisa diklik di halaman")
+    wait_for("tour langkah 4: oranye senyap lama",
+             contains="senyap lama")
+    wait_for("tour langkah 4: auto-approve ALL bawaan",
+             contains="Auto-approve ALL nyala secara bawaan")
     assert hub_open(), "langkah 4 tour: Akun harus terbuka"
     screenshot("tour-step-4-radar-inbox")
     for step, needle in ((5, "Project"), (6, "Supabase"), (7, "token")):
@@ -2090,38 +2090,43 @@ def main():
     wait_for("chat tempel tetap ada", text="ChatSmoke")
     screenshot("projects-after-tracking-cancel")
 
-    # --- Auto-approve: menu akun -> dialog -> nyala pertama
-    # wajib peringatan -> terima -> mati lagi (keadaan bersih) ---
+    # --- Auto-approve ALL bawaan nyala: menu akun -> dialog
+    # status ALL + peringatan DWYOR -> matikan -> nyalakan lagi
+    # wajib peringatan pertama -> terima (keadaan bersih: nyala
+    # seperti bawaan) ---
     node = scroll_hub_until(desc="Menu akun Akun 1")
     tap_node(node)
-    node, _ = wait_for("menu Auto-approve mati",
-                       text="Auto-approve: mati")
+    node, _ = wait_for("menu Auto-approve nyala ALL",
+                       text="Auto-approve: nyala — ALL (DWYOR)")
     tap_node(node)
-    wait_for("dialog auto-approve",
-             contains="Auto-approve (hanya yang dipercaya)")
-    wait_for("dialog auto-approve: checkout tak pernah",
-             contains="tidak pernah di-auto-klik")
+    wait_for("dialog auto-approve status ALL",
+             contains="Status: Nyala — approve ALL (DWYOR)")
+    wait_for("dialog auto-approve: peringatan DWYOR",
+             contains="PERINGATAN (DWYOR)")
     screenshot("auto-approve-dialog")
     node, _ = wait_for(
-        "saklar auto-approve",
-        contains="Auto-approve (hanya yang dipercaya)")
-    tap_node(node, x_frac=0.9)
+        "saklar auto-approve ALL",
+        text="Auto-approve ALL (DWYOR)")
+    tap_node(node, x_frac=0.9)  # matikan
+    wait_for("toast auto-approve mati",
+             contains="Auto-approve mati untuk")
+    screenshot("auto-approve-off")
+    node, _ = wait_for(
+        "saklar auto-approve ALL lagi",
+        text="Auto-approve ALL (DWYOR)")
+    tap_node(node, x_frac=0.9)  # nyalakan: peringatan dulu
     wait_for("peringatan auto-approve pertama",
              contains="Nyalakan auto-approve untuk")
     screenshot("auto-approve-warning")
     node, _ = wait_for("tombol Saya paham",
                        text="Saya paham — nyalakan")
     tap_node(node)
-    node, _ = wait_for(
-        "saklar auto-approve sesudah terima",
-        contains="Auto-approve (hanya yang dipercaya)")
-    screenshot("auto-approve-on")
-    tap_node(node, x_frac=0.9)  # matikan lagi
-    time.sleep(1.5)
-    screenshot("auto-approve-off-again")
+    wait_for("status auto-approve nyala lagi",
+             contains="Status: Nyala — approve ALL (DWYOR)")
+    screenshot("auto-approve-on-again")
     adb("shell", "input", "keyevent", "4")  # tutup dialog
     time.sleep(1.0)
-    print("[ok] auto-approve: peringatan pertama + nyala + mati",
+    print("[ok] auto-approve ALL: bawaan nyala + mati + peringatan + nyala lagi",
           flush=True)
 
     assert_no_crash()

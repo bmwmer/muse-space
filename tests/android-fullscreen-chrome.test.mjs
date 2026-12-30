@@ -262,6 +262,22 @@ console.log(`\nALL ${passed} CHECKS PASSED`);
   assert.ok(!emu.includes(
     'wait_for("kembali VPN mati", contains="VPN mati"'),
     "emulator VPN-off wait does not use deleted chip text");
+  // Tour step 4 + auto-approve dialog copy moved to ALL
+  // default; the emulator needles must track the app copy.
+  for (const needle of [
+    "senyap lama",
+    "Auto-approve ALL nyala secara bawaan",
+    "Auto-approve: nyala — ALL (DWYOR)",
+    "Status: Nyala — approve ALL (DWYOR)",
+    "PERINGATAN (DWYOR)",
+  ]) {
+    assert.ok(main.includes(needle), `app copy: ${needle}`);
+    assert.ok(emu.includes(needle),
+      `emulator needle tracks app copy: ${needle}`);
+  }
+  assert.ok(!emu.includes("diduga macet") &&
+    !emu.includes("hanya yang dipercaya"),
+    "emulator has no pre-ALL stale needles");
 
   const probe = `
 import importlib.util, sys

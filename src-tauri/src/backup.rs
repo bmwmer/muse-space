@@ -242,8 +242,10 @@ pub fn validate_payload(payload: &mut BackupPayload) -> Result<(), String> {
             // Bound envelope (current) or a legacy bare password
             // from an old backup (unbound: apply asks for
             // re-entry, it is never sent). A damaged envelope
-            // shape or an oversized value rejects the backup.
-            let looks_like_envelope = value.trim_start().starts_with('{');
+            // shape or an oversized value rejects the backup; a
+            // legacy password merely starting with '{' is not an
+            // envelope and imports as unbound.
+            let looks_like_envelope = crate::store::manual_password_looks_like_envelope(value);
             if value.len() > 4096
                 || (looks_like_envelope
                     && crate::store::ManualPasswordBinding::decode(value).is_none())
@@ -569,6 +571,42 @@ mod tests {
         assert_eq!(soft.state.active_account_id.as_deref(), Some("a1"));
         assert_eq!(soft.state.selected_profile_id.as_deref(), Some("p1"));
         assert_eq!(soft.state.auto_lock_minutes, 0);
+    }
+
+    #[test]
+    fn legacy_proxy_password_starting_with_brace_imports() {
+        // A legacy bare password that happens to start with '{'
+        // is not a damaged envelope: it imports as an unbound
+        // legacy password (never sent, re-entry asked at apply).
+        for legacy in ["{hunter2", "{\"not\":\"an envelope\"}", "  { spaced"] {
+            let mut p = payload();
+            p.vault_entries
+                .insert(crate::store::MANUAL_PASSWORD_KEY.into(), legacy.into());
+            validate_payload(&mut p)
+                .unwrap_or_else(|e| panic!("legacy password {legacy:?} rejected: {e}"));
+        }
+        // A real envelope shape with damaged fields still rejects.
+        let mut bad = payload();
+        bad.vault_entries.insert(
+            crate::store::MANUAL_PASSWORD_KEY.into(),
+            r#"{"proxyType":"socks5","host":"","port":0,"username":"","password":"x"}"#.into(),
+        );
+        assert!(validate_payload(&mut bad).is_err());
+        // A valid bound envelope imports.
+        let mut good = payload();
+        good.vault_entries.insert(
+            crate::store::MANUAL_PASSWORD_KEY.into(),
+            crate::store::ManualPasswordBinding::new(
+                "socks5",
+                "proxy.example",
+                1080,
+                "user",
+                "hunter2",
+            )
+            .encode()
+            .unwrap(),
+        );
+        validate_payload(&mut good).unwrap();
     }
 
     #[test]

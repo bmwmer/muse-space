@@ -518,6 +518,10 @@ const STRINGS: Record<string, { en: string; id: string }> = {
     en: "Saved proxy password deleted.",
     id: "Password proxy tersimpan sudah dihapus.",
   },
+  manualPasswordDeleteConfirm: {
+    en: "Delete the saved proxy password? You will need to type it again to use this proxy.",
+    id: "Hapus password proxy tersimpan? Kamu harus mengetiknya lagi untuk memakai proxy ini.",
+  },
   useProxy: { en: "Use this proxy", id: "Pakai proxy ini" },
   proxyNote: {
     en: "Proxy passwords are stored encrypted. Note: some system webviews ignore proxy authentication.",

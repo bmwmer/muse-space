@@ -48,17 +48,32 @@ pub fn probe_public_ip_quick(proxy_url: Option<&str>) -> Result<String, String> 
 /// proof the IP changed (a dual-stack direct connection answers
 /// both families itself).
 pub fn probe_public_ip_family(proxy_url: Option<&str>, ipv6: bool) -> Result<String, String> {
+    probe_public_ip_family_timeouts(proxy_url, ipv6, 6, 8)
+}
+
+/// Shorter-timeout family probe for the route monitor, which
+/// must not stall its loop on a re-baseline.
+pub fn probe_public_ip_family_quick(proxy_url: Option<&str>, ipv6: bool) -> Result<String, String> {
+    probe_public_ip_family_timeouts(proxy_url, ipv6, 3, 4)
+}
+
+fn probe_public_ip_family_timeouts(
+    proxy_url: Option<&str>,
+    ipv6: bool,
+    connect_secs: u64,
+    read_secs: u64,
+) -> Result<String, String> {
     // Smoke override: the loopback echo answers whatever family
     // it answers; the caller still family-checks the result.
     if probe_endpoints().len() == 1 && probe_endpoints()[0].starts_with("http://") {
-        return probe_with_timeouts(proxy_url, 6, 8);
+        return probe_with_timeouts(proxy_url, connect_secs, read_secs);
     }
     let endpoint = if ipv6 {
         "https://api6.ipify.org"
     } else {
         "https://api.ipify.org"
     };
-    let ip = probe_endpoints_with(proxy_url, 6, 8, &[endpoint.to_string()])?;
+    let ip = probe_endpoints_with(proxy_url, connect_secs, read_secs, &[endpoint.to_string()])?;
     // The family-specific endpoint must actually answer in that
     // family; anything else is not a baseline for comparison.
     match ip.parse::<IpAddr>() {

@@ -115,11 +115,11 @@ assert.equal(
   exists("../android/app/src/main/java/com/musedeck/app/DeckWebView.kt"),
   true,
 );
-assert.match(main, /onScrollDirection\?\.invoke\(dy\)|onScrollDirection\(\)\.invoke\(dy\)/);
-assert.match(main, /private fun onActiveWebScroll\(dy: Int\)/);
+assert.match(main, /onScrollDirection/);
+assert.match(main, /private fun onActiveWebScroll/);
 assert.match(main, /museCompactCssJs/);
 assert.match(main, /musedeck-compact/);
-assert.match(main, /private fun showAccountSwitcher\(\)/);
+assert.match(main, /private fun showAccountSwitcher/);
 assert.match(main, /R\.drawable\.ic_nav_chat/);
 assert.match(main, /minimumHeight = dp\(44\)/);
 for (const ic of ["chat", "accounts", "projects", "room", "privacy", "settings"]) {

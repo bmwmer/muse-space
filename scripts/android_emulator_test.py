@@ -913,8 +913,8 @@ def main():
     wait_for("privasi: kartu rute", contains="VPN mati")
     wait_for("privasi: fail-closed selalu nyala",
              contains="Fail-closed (selalu nyala)")
-    wait_for("privasi: ringkasan akun", contains="Akun aktif")
-    wait_for("privasi: RAM", contains="RAM aplikasi")
+    scroll_page_until(contains="Akun aktif (bangun)")
+    scroll_page_until(contains="RAM aplikasi")
     scroll_page_until(contains="Belum ada unduhan")
     print("[ok] privasi: unduhan terakhir", flush=True)
     scroll_page_until(text="Impor file .conf")

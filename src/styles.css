@@ -365,7 +365,7 @@ html[data-theme="dark"] .ip-chip-failed { color: var(--danger); }
   overflow: hidden; text-overflow: ellipsis;
 }
 .hub-shown { font-size: 0.6875rem; color: var(--ink-3); font-variant-numeric: tabular-nums; }
-.bulk-row { display: flex; align-items: center; justify-content: center; gap: 5px; }
+.bulk-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 2px 5px; }
 .bulk-link {
   border: none; background: transparent; color: var(--accent-link);
   font-size: 0.6875rem; font-weight: 600; padding: 2px 1px;

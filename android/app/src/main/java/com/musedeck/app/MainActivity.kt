@@ -550,6 +550,7 @@ class MainActivity : AppCompatActivity() {
     private var hubClearButton: Button? = null
     private var hubInboxNote: TextView? = null
     private var hubBulkSleepButton: Button? = null
+    private var hubSleepAllButton: Button? = null
     private var hubBulkWakeButton: Button? = null
     private var hubSortButton: Button? = null
     private var hubActivityFooter: LinearLayout? = null
@@ -14361,7 +14362,7 @@ class MainActivity : AppCompatActivity() {
         content.addView(hubUndoBar)
         // Footer nempel di bawah: + Tambah akun + Tidurkan
         // idle (akun tampil yang tidak bekerja/menunggu),
-        // lalu Bangunkan tampil.
+        // Tidurkan semua, lalu Bangunkan tampil.
         val footerRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -14381,6 +14382,17 @@ class MainActivity : AppCompatActivity() {
         }
         footerRow.addView(hubBulkSleepButton)
         content.addView(footerRow)
+        hubSleepAllButton = smallButton("") {
+            sleepAllAccounts()
+        }.apply {
+            textSize = 14f
+            minHeight = dp(48)
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(6) }
+        }
+        content.addView(hubSleepAllButton)
         hubBulkWakeButton = smallButton("") {
             bulkWakeVisible()
         }.apply {
@@ -14478,6 +14490,19 @@ class MainActivity : AppCompatActivity() {
             )
             isEnabled = sleepPlan.sleepableIds.isNotEmpty()
             alpha = if (isEnabled) 1f else 0.4f
+        }
+        val sleepAllCount = sleepAllPlan(all).sleepIds.size
+        hubSleepAllButton?.apply {
+            text = s(
+                "Tidurkan semua ($sleepAllCount)",
+                "Sleep all ($sleepAllCount)"
+            )
+            isEnabled = sleepAllCount > 0
+            alpha = if (isEnabled) 1f else 0.4f
+            contentDescription = s(
+                "Tidurkan semua $sleepAllCount akun yang bangun",
+                "Sleep all $sleepAllCount awake accounts"
+            )
         }
         val wakeCount = bulkWakeIds(visible).size
         hubBulkWakeButton?.apply {
@@ -17702,61 +17727,122 @@ class MainActivity : AppCompatActivity() {
                 )
             )
             .setPositiveButton(s("Tidurkan", "Sleep")) { _, _ ->
-                var slept = 0
-                for (id in plan.sleepableIds) {
-                    val account = accounts.firstOrNull {
-                        it.id == id
-                    } ?: continue
-                    if (sleepAccountInternal(account)) slept++
-                }
-                accounts.firstOrNull {
-                    it.id == activeAccountId
-                }?.let { active ->
-                    if (active.sleeping) {
-                        val next = accounts.firstOrNull {
-                            !it.sleeping
-                        }
-                        if (next != null) {
-                            activeAccountId = next.id
-                            store.activeAccountId = next.id
-                            touchAccount(next.id, null)
-                            showAccount(
-                                next.id, loadHome = !vpnState.blocked
-                            )
-                        } else {
-                            showAccount(active.id, loadHome = false)
-                        }
-                    }
-                }
-                if (slept > 0) {
-                    accounts.firstOrNull()?.let {
-                        recordActivity(
-                            ActivityKind.BULK_SLEPT, it, slept
-                        )
-                    }
-                }
-                renderAccounts()
-                toast(
-                    s(
-                        "$slept akun ditidurkan." +
-                            if (skipped > 0) {
-                                " $skipped dilewati (sedang " +
-                                    "bekerja/menunggu)."
-                            } else {
-                                ""
-                            },
-                        "$slept accounts slept." +
-                            if (skipped > 0) {
-                                " $skipped skipped (working/" +
-                                    "waiting)."
-                            } else {
-                                ""
-                            }
-                    )
-                )
+                executeBulkSleep(plan.sleepableIds, skipped)
             }
             .setNegativeButton(s("Batal", "Cancel"), null)
             .show()
+    }
+
+    /**
+     * Tidurkan SEMUA akun bangun sekali klik, tanpa peduli
+     * saringan/pencarian, termasuk akun aktif. Satu-satunya
+     * konfirmasi: ada akun bekerja/menunggu — menidurkan
+     * mereka menghentikan pekerjaannya, itu harus pilihan
+     * sadar, bukan efek samping diam-diam.
+     */
+    private fun sleepAllAccounts() {
+        val plan = sleepAllPlan(hubAccounts())
+        if (plan.sleepIds.isEmpty()) return
+        if (plan.busyIds.isEmpty()) {
+            executeBulkSleep(plan.sleepIds, skipped = 0)
+            return
+        }
+        AlertDialog.Builder(this)
+            .setTitle(
+                s(
+                    "Tidurkan semua ${plan.sleepIds.size} akun?",
+                    "Sleep all ${plan.sleepIds.size} accounts?"
+                )
+            )
+            .setMessage(
+                s(
+                    "${plan.busyIds.size} akun sedang bekerja " +
+                        "atau menunggu persetujuan. " +
+                        "Menidurkan semua menghentikan mereka " +
+                        "juga — halamannya tertutup dan " +
+                        "keputusan yang menunggu baru bisa " +
+                        "diambil setelah dibangunkan. " +
+                        "Login tetap tersimpan.",
+                    "${plan.busyIds.size} account(s) are " +
+                        "working or waiting for approval. " +
+                        "Sleeping everything stops them too " +
+                        "— their pages close and any pending " +
+                        "decision waits until you wake them. " +
+                        "Logins stay saved."
+                )
+            )
+            .setPositiveButton(
+                s("Tidurkan semua", "Sleep all")
+            ) { _, _ ->
+                // Hitung ulang saat konfirmasi: bila akun
+                // sibuk bertambah melebihi angka yang baru
+                // disetujui, tanya lagi dengan angka segar —
+                // jangan tidurkan kerja yang tak disetujui.
+                val fresh = sleepAllPlan(hubAccounts())
+                if (fresh.busyIds.size > plan.busyIds.size) {
+                    sleepAllAccounts()
+                } else {
+                    executeBulkSleep(fresh.sleepIds, skipped = 0)
+                }
+            }
+            .setNegativeButton(s("Batal", "Cancel"), null)
+            .show()
+    }
+
+    private fun executeBulkSleep(ids: List<String>, skipped: Int) {
+        if (ids.isEmpty()) return
+        var slept = 0
+        for (id in ids) {
+            val account = accounts.firstOrNull {
+                it.id == id
+            } ?: continue
+            if (sleepAccountInternal(account)) slept++
+        }
+        accounts.firstOrNull {
+            it.id == activeAccountId
+        }?.let { active ->
+            if (active.sleeping) {
+                val next = accounts.firstOrNull {
+                    !it.sleeping
+                }
+                if (next != null) {
+                    activeAccountId = next.id
+                    store.activeAccountId = next.id
+                    touchAccount(next.id, null)
+                    showAccount(
+                        next.id, loadHome = !vpnState.blocked
+                    )
+                } else {
+                    showAccount(active.id, loadHome = false)
+                }
+            }
+        }
+        if (slept > 0) {
+            accounts.firstOrNull()?.let {
+                recordActivity(
+                    ActivityKind.BULK_SLEPT, it, slept
+                )
+            }
+        }
+        renderAccounts()
+        toast(
+            s(
+                "$slept akun ditidurkan." +
+                    if (skipped > 0) {
+                        " $skipped dilewati (sedang " +
+                            "bekerja/menunggu)."
+                    } else {
+                        ""
+                    },
+                "$slept accounts slept." +
+                    if (skipped > 0) {
+                        " $skipped skipped (working/" +
+                            "waiting)."
+                    } else {
+                        ""
+                    }
+            )
+        )
     }
 
     /**
@@ -20129,7 +20215,8 @@ class MainActivity : AppCompatActivity() {
                     "filter nempel di atas, grup PIN lalu huruf " +
                     "A–Z, avatar berwarna, kode negara rute, " +
                     "switch On/Off, dan tombol + Tambah akun + " +
-                    "Tidurkan idle di bawah. Barisnya hanya " +
+                    "Tidurkan idle + Tidurkan semua di bawah. " +
+                    "Barisnya hanya " +
                     "ultra-compact — toggle kepadatan sudah " +
                     "dihapus. Titik radar + lonceng keputusan " +
                     "tetap ada; auto-approve ALL (DWYOR) " +
@@ -20139,7 +20226,8 @@ class MainActivity : AppCompatActivity() {
                     "search and filter chips, PIN group then " +
                     "A–Z letters, colored avatars, route country " +
                     "code, On/Off switches, and + Add account + " +
-                    "Sleep idle at the bottom. Rows are " +
+                    "Sleep idle + Sleep all at the bottom. " +
+                    "Rows are " +
                     "ultra-compact only — the density toggle is " +
                     "gone. Radar dots + the decision bell stay; " +
                     "auto-approve ALL (DWYOR) clicks approval " +
@@ -20435,15 +20523,15 @@ class MainActivity : AppCompatActivity() {
                 "Mau akun kedua? Ketuk tombol \"+ Tambah akun\" " +
                     "yang dilingkari biru di bawah, beri nama, " +
                     "lalu login di halaman Muse seperti biasa. " +
-                    "Di sebelahnya ada \"Tidurkan idle\" untuk " +
-                    "menghemat RAM. Tombol \"…\" di tiap baris " +
+                    "Di sebelahnya ada \"Tidurkan idle\" dan " +
+                    "\"Tidurkan semua\" untuk menghemat RAM. Tombol \"…\" di tiap baris " +
                     "membuka menu akun: pin, email, cookie, " +
                     "ganti nama, hapus.",
                 "Want a second account? Tap the blue-circled " +
                     "\"+ Add account\" button at the bottom, give " +
                     "it a name, then sign in on the Muse page as " +
-                    "usual. Next to it is \"Sleep idle\" to save " +
-                    "RAM. The \"…\" button on each row opens the " +
+                    "usual. Next to it are \"Sleep idle\" and " +
+                    "\"Sleep all\" to save RAM. The \"…\" button on each row opens the " +
                     "account menu: pin, e-mail, cookies, rename, " +
                     "delete."
             )

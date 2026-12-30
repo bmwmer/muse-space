@@ -403,6 +403,29 @@ class AccountHubTest {
     }
 
     @Test
+    fun `tidurkan semua mencakup sibuk tapi melaporkannya`() {
+        val all = listOf(
+            hub("1", "A", agentStatus = AgentStatus.IDLE),
+            hub("2", "B", agentStatus = AgentStatus.WORKING),
+            hub(
+                "3", "C", sleeping = true,
+                agentStatus = AgentStatus.SLEEPING
+            ),
+            hub(
+                "4", "D",
+                agentStatus = AgentStatus.UNKNOWN
+            ).copy(waitingExpired = true)
+        )
+        val plan = sleepAllPlan(all)
+        // Semua yang bangun ikut, termasuk sibuk + kedaluwarsa;
+        // yang tidur tidak disentuh. Sibuk dilaporkan supaya
+        // UI konfirmasi dulu, bukan membunuh diam-diam.
+        assertEquals(listOf("1", "2", "4"), plan.sleepIds)
+        assertEquals(setOf("2", "4"), plan.busyIds.toSet())
+        assertTrue(sleepAllPlan(emptyList()).sleepIds.isEmpty())
+    }
+
+    @Test
     fun `log aktivitas dibatasi dan terbaru di atas`() {
         var log = emptyList<ActivityEntry>()
         repeat(ACTIVITY_LOG_CAP + 5) { i ->

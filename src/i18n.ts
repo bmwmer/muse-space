@@ -967,8 +967,8 @@ const STRINGS: Record<string, { en: string; id: string }> = {
   },
   tourAccountsTitle: { en: "Your accounts", id: "Akun-akunmu" },
   tourAccountsBody: {
-    en: "Add as many Muse accounts as you like. Each keeps its own separate login — click to switch; switching never changes your IP. Search, filter, sort and pin favourites to the top, sleep idle accounts to save RAM, and use the … button for the full account sheet.",
-    id: "Tambah akun Muse sebanyak yang kamu mau. Tiap akun login-nya terpisah — klik untuk berpindah; berpindah tidak mengubah IP-mu. Cari, saring, urutkan, pin favorit ke atas, tidurkan akun yang idle untuk hemat RAM, dan pakai tombol … untuk lembar akun penuh.",
+    en: "Add as many Muse accounts as you like. Each keeps its own separate login — click to switch; switching never changes your IP. Search, filter, sort and pin favourites to the top, sleep idle accounts or sleep all at once to save RAM, and use the … button for the full account sheet.",
+    id: "Tambah akun Muse sebanyak yang kamu mau. Tiap akun login-nya terpisah — klik untuk berpindah; berpindah tidak mengubah IP-mu. Cari, saring, urutkan, pin favorit ke atas, tidurkan akun yang idle atau tidurkan semua sekaligus untuk hemat RAM, dan pakai tombol … untuk lembar akun penuh.",
   },
   tourSessionTitle: { en: "Move a session with a file", id: "Pindahkan sesi pakai file" },
   tourSessionBody: {
@@ -1890,6 +1890,20 @@ const STRINGS: Record<string, { en: string; id: string }> = {
   sortRecent: { en: "Recent", id: "Terbaru" },
   sortPinned: { en: "Pinned", id: "Pin" },
   bulkSleep: { en: "Sleep shown", id: "Tidurkan tampil" },
+  sleepAll: { en: "Sleep all", id: "Tidurkan semua" },
+  sleepAllCount: { en: "Sleep all ({n})", id: "Tidurkan semua ({n})" },
+  sleepAllConfirmTitle: {
+    en: "Sleep all {n} accounts?",
+    id: "Tidurkan semua {n} akun?",
+  },
+  sleepAllConfirmBody: {
+    en: "{busy} account(s) are working or waiting for approval. Sleeping everything stops them too — their pages close and any pending decision waits until you wake them. Logins stay saved.",
+    id: "{busy} akun sedang bekerja atau menunggu persetujuan. Menidurkan semua menghentikan mereka juga — halamannya tertutup dan keputusan yang menunggu baru bisa diambil setelah dibangunkan. Login tetap tersimpan.",
+  },
+  activitySleepAll: {
+    en: "Put all {n} awake account(s) to sleep",
+    id: "Menidurkan semua {n} akun yang bangun",
+  },
   bulkWake: { en: "Wake shown", id: "Bangunkan tampil" },
   bulkSleepDone: { en: "{n} account(s) put to sleep.", id: "{n} akun ditidurkan." },
   bulkSleepSkippedBusy: {

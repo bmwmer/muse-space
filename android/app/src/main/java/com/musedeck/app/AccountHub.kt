@@ -532,17 +532,40 @@ data class BulkSleepPlan(
     val skippedBusyIds: List<String>
 )
 
+private fun isBusyAwake(account: HubAccount): Boolean =
+    !account.sleeping && (
+        account.agentStatus == AgentStatus.WORKING ||
+            account.agentStatus == AgentStatus.STUCK_SUSPECTED ||
+            account.agentStatus == AgentStatus.WAITING_APPROVAL ||
+            account.waitingExpired
+        )
+
 fun bulkSleepPlan(visible: List<HubAccount>): BulkSleepPlan {
     val awake = visible.filter { !it.sleeping }
-    val busy = awake.filter {
-        it.agentStatus == AgentStatus.WORKING ||
-            it.agentStatus == AgentStatus.STUCK_SUSPECTED ||
-            it.agentStatus == AgentStatus.WAITING_APPROVAL ||
-            it.waitingExpired
-    }
+    val busy = awake.filter { isBusyAwake(it) }
     return BulkSleepPlan(
         sleepableIds = awake.filter { it !in busy }.map { it.id },
         skippedBusyIds = busy.map { it.id }
+    )
+}
+
+/**
+ * Rencana "tidurkan semua": SEMUA akun bangun tanpa peduli
+ * saringan/pencarian, termasuk yang aktif dan yang sibuk.
+ * Akun sibuk tetap dilaporkan terpisah supaya UI wajib
+ * konfirmasi dulu sebelum menghentikan pekerjaan mereka —
+ * satu klik hanya bila tidak ada yang sibuk.
+ */
+data class SleepAllPlan(
+    val sleepIds: List<String>,
+    val busyIds: List<String>
+)
+
+fun sleepAllPlan(all: List<HubAccount>): SleepAllPlan {
+    val awake = all.filter { !it.sleeping }
+    return SleepAllPlan(
+        sleepIds = awake.map { it.id },
+        busyIds = awake.filter { isBusyAwake(it) }.map { it.id }
     )
 }
 

@@ -2770,7 +2770,7 @@ function idleTargets(snap: Snapshot): Account[] {
 async function runBulkSleeping(
   targets: Account[],
   sleeping: boolean,
-  kind: "shown" | "idle",
+  kind: "shown" | "idle" | "all",
 ) {
   if (bulkBusy || targets.length === 0) return;
   bulkBusy = true;
@@ -2793,6 +2793,9 @@ async function runBulkSleeping(
     if (kind === "idle") {
       logActivity("activitySleepIdle", { n: done });
       toast(t("sleepIdleDone", { n: done }));
+    } else if (kind === "all") {
+      logActivity("activitySleepAll", { n: done });
+      toast(t("bulkSleepDone", { n: done }));
     } else {
       logActivity(sleeping ? "activityBulkSlept" : "activityBulkWoke", {
         n: done,
@@ -2841,6 +2844,51 @@ async function bulkSetSleeping(sleeping: boolean) {
 async function sleepIdleAccounts() {
   if (bulkBusy || !snapshot) return;
   await runBulkSleeping(idleTargets(snapshot), true, "idle");
+}
+
+/** Sleep EVERY awake account in one click, ignoring the
+ *  search/filter — including the active account. Busy agents
+ *  (working / waiting / possibly stuck) are the one case that
+ *  confirms first: sleeping them stops their turn, and that
+ *  must be a deliberate choice, never a silent side effect. */
+async function sleepAllAccounts() {
+  if (bulkBusy || !snapshot) return;
+  const targets = snapshot.accounts.filter((a) => !a.sleeping);
+  if (targets.length === 0) return;
+  const busy = targets.filter((account) => {
+    const kind = agentStatusFor(snapshot!, account)?.kind;
+    return account.waitingExpired === true ||
+      kind === "working" || kind === "waiting-approval" ||
+      kind === "stuck";
+  });
+  if (busy.length > 0) {
+    showModal({
+      title: t("sleepAllConfirmTitle", { n: targets.length }),
+      bodyHtml: `<p>${t("sleepAllConfirmBody", { busy: busy.length })}</p>`,
+      okLabel: t("sleepAll"),
+      onOk: () => {
+        // Recheck at confirm time: if more accounts turned
+        // busy while the modal was open than the user just
+        // approved, ask again with the fresh numbers instead
+        // of sleeping work they never agreed to stop.
+        if (!snapshot) return;
+        const fresh = snapshot.accounts.filter((a) => !a.sleeping);
+        const freshBusy = fresh.filter((account) => {
+          const kind = agentStatusFor(snapshot!, account)?.kind;
+          return account.waitingExpired === true ||
+            kind === "working" || kind === "waiting-approval" ||
+            kind === "stuck";
+        });
+        if (freshBusy.length > busy.length) {
+          void sleepAllAccounts();
+          return;
+        }
+        void runBulkSleeping(fresh, true, "all");
+      },
+    });
+    return;
+  }
+  await runBulkSleeping(targets, true, "all");
 }
 
 function renderAccountHub(snap: Snapshot) {
@@ -2908,6 +2956,9 @@ function renderAccountHub(snap: Snapshot) {
   const sleepTargets = list.filter((a) => !a.sleeping).length;
   const wakeTargets = list.filter((a) => a.sleeping).length;
   $<HTMLButtonElement>("bulk-sleep").disabled = bulkBusy || sleepTargets === 0;
+  const sleepAllBtn = $<HTMLButtonElement>("sleep-all");
+  sleepAllBtn.disabled = bulkBusy || onCount === 0;
+  sleepAllBtn.textContent = t("sleepAllCount", { n: onCount });
   $<HTMLButtonElement>("bulk-wake").disabled = bulkBusy || wakeTargets === 0;
 
   const sig = JSON.stringify([
@@ -5410,6 +5461,7 @@ function wireAccountHub() {
   $("bulk-sleep").addEventListener("click", () => void bulkSetSleeping(true));
   $("bulk-wake").addEventListener("click", () => void bulkSetSleeping(false));
   $("sleep-idle").addEventListener("click", () => void sleepIdleAccounts());
+  $("sleep-all").addEventListener("click", () => void sleepAllAccounts());
 
   // Virtual window follows the viewport scroll (rAF-throttled).
   let scrollQueued = false;

@@ -467,6 +467,8 @@ PRIVACY_TARGETS = (
     "Belum ada unduhan", "No downloads yet",
     "Fail-closed (selalu nyala)", "Fail-closed (always on)",
     "Saklar VPN", "VPN switch",
+    "Akun aktif (bangun)", "Awake accounts", "RAM aplikasi",
+    "App RAM now",
 )
 
 

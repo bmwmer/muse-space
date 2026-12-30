@@ -5,6 +5,14 @@ All notable changes to Muse Deck. Release downloads and checksums are on
 
 ## Unreleased
 
+- **Android downloads are one tap now.** Tapping Download in
+  Muse's own media ⋮ menu, on a file card, or long-pressing a
+  photo/video/file saves straight to the Gallery/Downloads
+  (or your custom folder) — no location picker, no layered
+  Save/Share dialog. A banner names the saved file and folder
+  with **Open** / **Share** right there. Room attachments save
+  the same way. Desktop keeps its save dialog.
+
 - **Android: clean full-screen chat** — one slim header line
   (menu, account, small route indicator, back/reload, decision
   bell, ⋮ overflow) instead of a header plus route-chip row

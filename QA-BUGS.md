@@ -170,3 +170,31 @@ touched and critical surfaces. Verify note:
 - Regression: the test itself; re-run green locally after the
   fix. No app code changed.
 - Status: fixed in tree, local commit only.
+
+## 2026-12-30 — Android download UX ribet (owner-reported)
+
+- Surface: Android media/file download. Severity: high (basic
+  flow friction, owner-reported: "klik titik tiga di media
+  Muse lalu download langsung").
+- Repro: long-press media -> layered dialog (paragraph +
+  Simpan / Simpan lalu bagikan) before anything saved; room
+  attachment Unduh -> SAF location picker every time; success
+  was a dead toast sending the user to Settings > Downloads
+  to find/open/share the file.
+- Root cause: desktop save-dialog parity was ported to
+  Android as a per-download picker, and the long-press menu
+  duplicated choices the saved state could offer after.
+- Why missed: contract tests pinned the SAF picker and the
+  dialog as correct parity; no charter counted taps from
+  intent to saved file on the phone surface.
+- Fix: one tap everywhere on Android — media ⋮ Download
+  (already direct), long-press saves immediately, room
+  attachment saves via saveDownloadStream; success banner
+  names file + folder with Open/Share, auto-dismisses.
+  Custom folder, unique names, fail-closed, honest failure
+  + retry unchanged. Desktop save dialog untouched.
+- Regression: tests/android-download-one-tap.test.mjs (red
+  before, green after) + lane-c section 2 rewritten to the
+  direct-save contract. Physical-device proof still owed:
+  banner over composer/nav, TalkBack, 320dp/font 2.0.
+- Status: fixed in tree; CI + physical gate pending.

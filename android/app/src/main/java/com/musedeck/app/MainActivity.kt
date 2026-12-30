@@ -408,11 +408,18 @@ class MainActivity : AppCompatActivity() {
     // generic dated name instead of its real one.
     private val pendingDownloadNames =
         java.util.concurrent.ConcurrentHashMap<String, String>()
-    // "Simpan & bagikan" (long-press) menempel pada download itu
-    // sendiri (parameter share), bukan bendera global: download lain
-    // yang selesai duluan tidak boleh ikut ter-share.
+    // Parameter share menempel pada download itu sendiri, bukan
+    // bendera global: download lain yang selesai duluan tidak
+    // boleh ikut ter-share.
     @Volatile private var lastProgressNotifyMs = 0L
-    @Volatile private var lastDownloadMenuMs = 0L
+    @Volatile private var lastDownloadSaveMs = 0L
+    // Bridge save() is page-callable: only honour it inside the
+    // short window after a real native long-press armed the
+    // probe, one save per long-press. A page script calling it
+    // on its own must never download anything.
+    @Volatile private var probeSaveArmedUntilMs = 0L
+    private val savingAttachments =
+        java.util.Collections.synchronizedSet(mutableSetOf<String>())
     private val downloadNameHandlers =
         mutableMapOf<WebView, ScriptHandler>()
     private var testNoHome = false
@@ -546,6 +553,8 @@ class MainActivity : AppCompatActivity() {
     private var hubUndoText: TextView? = null
     private var hubUndoAction: (() -> Unit)? = null
     private var hubUndoGeneration: Int = 0
+    private var downloadBanner: LinearLayout? = null
+    private var downloadBannerGeneration: Int = 0
     private var hubQuery: String = ""
     // Layar Project full-screen: daftar recycle project + chat
     // tersimpan + cari sendiri (terpisah dari cari Akun).
@@ -830,168 +839,11 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-    // Room attachment download (SAF CreateDocument): tapping
-    // Unduh/Simpan on a live attachment card opens the system
-    // location picker (desktop save-dialog parity) instead of
-    // silently writing to the download folder. The bytes are
-    // already fetched+verified into the preview cache before
-    // the picker opens, so cancelling saves nothing anywhere
-    // user-visible and a failed fetch never leaves an empty
-    // chosen file behind. Mime is */* because one launcher
-    // serves every attachment kind; the suggested name (with
-    // its real extension) is passed at launch.
-    private var pendingAttachmentName: String = ""
-    private var pendingAttachmentPath: String = ""
-    private var pendingAttachmentMime: String = ""
-    private val roomAttachmentSaveLauncher =
-        registerForActivityResult(
-            ActivityResultContracts.CreateDocument("*/*")
-        ) { uri -> onAttachmentSaveResult(uri) }
-
-    private fun persistPendingAttachmentSave() {
-        getSharedPreferences("roomchat", MODE_PRIVATE).edit()
-            .putString("pending_attach_name", pendingAttachmentName)
-            .putString("pending_attach_path", pendingAttachmentPath)
-            .putString("pending_attach_mime", pendingAttachmentMime)
-            .commit()
-    }
-
-    private fun clearPendingAttachmentSave() {
-        pendingAttachmentName = ""
-        pendingAttachmentPath = ""
-        pendingAttachmentMime = ""
-        getSharedPreferences("roomchat", MODE_PRIVATE).edit()
-            .remove("pending_attach_name")
-            .remove("pending_attach_path")
-            .remove("pending_attach_mime")
-            .commit()
-    }
-
-    /** Pending attachment save, memory first, prefs after death. */
-    private fun takePendingAttachmentSave():
-        Triple<String, String, String>? {
-        if (pendingAttachmentPath.isNotEmpty()) {
-            val pending = Triple(
-                pendingAttachmentName,
-                pendingAttachmentPath,
-                pendingAttachmentMime
-            )
-            clearPendingAttachmentSave()
-            return pending
-        }
-        val prefs = getSharedPreferences("roomchat", MODE_PRIVATE)
-        val path = prefs.getString("pending_attach_path", null)
-            ?: return null
-        val pending = Triple(
-            prefs.getString("pending_attach_name", "").orEmpty(),
-            path,
-            prefs.getString("pending_attach_mime", "").orEmpty()
-        )
-        clearPendingAttachmentSave()
-        return pending
-    }
-
-    private fun onAttachmentSaveResult(uri: Uri?) {
-        val pending = takePendingAttachmentSave()
-        val name = pending?.first.orEmpty()
-            .ifEmpty { s("lampiran", "the attachment") }
-        if (uri == null) {
-            // Honest cancel: nothing was written to any folder.
-            toast(
-                s(
-                    "Unduh dibatalkan — $name tidak disimpan.",
-                    "Download cancelled — $name was not saved."
-                )
-            )
-            return
-        }
-        val cacheFile = pending?.second?.let { File(it) }
-        val mime = pending?.third.orEmpty()
-            .ifEmpty { "application/octet-stream" }
-        val actualName = safDisplayName(uri)
-            ?.takeIf { it.isNotBlank() } ?: name
-        val location = s(
-            "folder yang kamu pilih",
-            "the folder you chose"
-        )
-        io.execute {
-            var failure: String? = null
-            try {
-                if (cacheFile == null || !cacheFile.exists() ||
-                    cacheFile.length() <= 0
-                ) {
-                    throw IllegalStateException(
-                        s(
-                            "isi lampiran sudah tidak ada di cache",
-                            "the attachment bytes are gone from cache"
-                        )
-                    )
-                }
-                contentResolver.openOutputStream(uri)?.use { out ->
-                    cacheFile.inputStream().use { input ->
-                        input.copyTo(out)
-                    }
-                } ?: throw IllegalStateException(
-                    "openOutputStream null"
-                )
-            } catch (e: Exception) {
-                failure = e.message
-                // Never leave the empty/partial document the
-                // picker created at the chosen location.
-                try {
-                    DocumentsContract.deleteDocument(
-                        contentResolver, uri
-                    )
-                } catch (_: Exception) {
-                }
-            }
-            val failText = failure
-            runOnUiThread {
-                if (failText == null) {
-                    try {
-                        contentResolver
-                            .takePersistableUriPermission(
-                                uri,
-                                Intent.FLAG_GRANT_READ_URI_PERMISSION
-                            )
-                    } catch (_: Exception) {
-                        // Grant may be session-only; the file
-                        // itself is saved either way.
-                    }
-                    if (::store.isInitialized) {
-                        store.recordRecentDownload(
-                            actualName, location,
-                            uri.toString(), mime
-                        )
-                        EventNotifications.notifyDownloadDone(
-                            this, store, actualName, location,
-                            uri.toString(), mime
-                        )
-                    }
-                    refreshFiles()
-                    toast(
-                        downloadOutcomeMessage(
-                            true, actualName, location, null,
-                            uiLang == UiLanguage.INDONESIAN
-                        )
-                    )
-                } else {
-                    if (::store.isInitialized) {
-                        EventNotifications.notifyDownloadFailed(
-                            this, store, actualName, location,
-                            failText
-                        )
-                    }
-                    toast(
-                        downloadOutcomeMessage(
-                            false, actualName, location, failText,
-                            uiLang == UiLanguage.INDONESIAN
-                        )
-                    )
-                }
-            }
-        }
-    }
+    // Room attachment download saves straight to the download
+    // folder (Gallery/Downloads by kind, or the custom folder
+    // when set) via saveAttachmentDirect — one tap, no SAF
+    // location picker every time (owner: the picker was ribet).
+    // Desktop keeps its save dialog; Android does not ask.
 
     private fun toastRoomPickLost() {
         toast(
@@ -3903,26 +3755,35 @@ class MainActivity : AppCompatActivity() {
                     s(
                         "Semua unduhan masuk folder custom itu " +
                             "(foto/video juga, bukan Galeri). " +
-                            "Tekan lama foto/video/file di halaman " +
-                            "Muse untuk Simpan/Bagikan. Ketuk " +
-                            "file di bawah untuk Buka/Bagikan.",
+                            "Ketuk Download di menu titik tiga " +
+                            "media Muse, atau tekan lama " +
+                            "foto/video/file-nya: langsung " +
+                            "tersimpan, tanpa pilih folder. " +
+                            "Ketuk file di bawah untuk " +
+                            "Buka/Bagikan.",
                         "Every download goes to that custom " +
                             "folder (photos/videos too, not the " +
-                            "Gallery). Long-press a photo/video/file " +
-                            "on the Muse page to Save/Share. " +
-                            "Tap a file below to Open/Share."
+                            "Gallery). Tap Download in Muse's " +
+                            "media menu, or long-press the " +
+                            "photo/video/file: it saves straight " +
+                            "away, no folder picking. Tap a file " +
+                            "below to Open/Share."
                     )
                 } else {
                     s(
                         "Foto/video ada di Galeri, file lain di " +
-                            "Downloads. Tekan lama foto/video di " +
-                            "halaman Muse untuk Simpan/Bagikan. " +
-                            "Ketuk file di bawah untuk Buka/Bagikan.",
+                            "Downloads. Ketuk Download di menu " +
+                            "titik tiga media Muse, atau tekan " +
+                            "lama foto/video/file-nya: langsung " +
+                            "tersimpan, tanpa pilih folder. " +
+                            "Ketuk file di bawah untuk " +
+                            "Buka/Bagikan.",
                         "Photos/videos are in the Gallery, other " +
-                            "files in Downloads. Long-press a " +
-                            "photo/video/file on the Muse page to " +
-                            "Save/Share. Tap a file below to " +
-                            "Open/Share."
+                            "files in Downloads. Tap Download in " +
+                            "Muse's media menu, or long-press the " +
+                            "photo/video/file: it saves straight " +
+                            "away, no folder picking. Tap a file " +
+                            "below to Open/Share."
                     )
                 },
                 14f, color = inkSecondary
@@ -11055,27 +10916,18 @@ class MainActivity : AppCompatActivity() {
         }
 
         /**
-         * Download = pick where it goes (SAF CreateDocument
-         * popup, desktop save-dialog parity). Bytes are already
-         * fetched+verified in the preview cache, so the picker
-         * is the only step left: cancel saves nothing, success
-         * toasts the ACTUAL chosen name + chosen folder (see
-         * onAttachmentSaveResult). Never a silent write to the
-         * download folder the user did not choose.
+         * Download = save straight to the download folder
+         * (Gallery/Downloads by kind, custom folder when set),
+         * one tap, no location picker. Bytes are already
+         * fetched+verified in the preview cache; the saved
+         * banner names the actual file + folder with
+         * Open/Share (see onDownloadSaved). Never overwrites:
+         * saveDownloadStream uniquifies the name.
          */
-        private fun chooseAttachmentSaveLocation(
+        private fun saveAttachmentDirect(
             meta: RoomMediaMeta,
             file: File
         ) {
-            if (pendingAttachmentPath.isNotEmpty()) {
-                toast(
-                    s(
-                        "Pemilih lokasi untuk $pendingAttachmentName masih terbuka. Selesaikan atau batalkan dulu.",
-                        "The location picker for $pendingAttachmentName is still open. Finish or cancel it first."
-                    )
-                )
-                return
-            }
             if (!file.exists() || file.length() <= 0) {
                 announce(
                     s(
@@ -11086,24 +10938,28 @@ class MainActivity : AppCompatActivity() {
                 )
                 return
             }
-            pendingAttachmentName = meta.name
-            pendingAttachmentPath = file.absolutePath
-            pendingAttachmentMime =
-                effectiveMediaMime(meta.mime, meta.name)
-            persistPendingAttachmentSave()
-            try {
-                roomAttachmentSaveLauncher.launch(
-                    safeDownloadFileName(meta.name)
-                )
-            } catch (e: Exception) {
-                clearPendingAttachmentSave()
-                announce(
-                    s(
-                        "✗ Pemilih lokasi tidak bisa dibuka di HP ini — ${meta.name} tidak disimpan.",
-                        "✗ The location picker cannot be opened on this phone — ${meta.name} was not saved."
-                    ),
-                    error = true
-                )
+            if (!savingAttachments.add(file.absolutePath)) {
+                toast(s(
+                    "Sebentar, ${meta.name} sedang disimpan…",
+                    "One moment, ${meta.name} is being saved…"
+                ))
+                return
+            }
+            val mime = effectiveMediaMime(meta.mime, meta.name)
+            toastDownloadStarted(meta.name, mime)
+            io.execute {
+                try {
+                    val saved = saveDownloadStream(meta.name, mime) {
+                        file.inputStream()
+                    }
+                    onDownloadSaved(saved)
+                } catch (e: Exception) {
+                    onDownloadFailed(e, meta.name, mime) {
+                        saveAttachmentDirect(meta, file)
+                    }
+                } finally {
+                    savingAttachments.remove(file.absolutePath)
+                }
             }
         }
 
@@ -11261,12 +11117,9 @@ class MainActivity : AppCompatActivity() {
                     }
                 )
                 .setPositiveButton(
-                    s(
-                        "Unduh — pilih lokasi",
-                        "Download — choose location"
-                    )
+                    s("Unduh", "Download")
                 ) { _, _ ->
-                    chooseAttachmentSaveLocation(meta, file)
+                    saveAttachmentDirect(meta, file)
                 }
                 .setNeutralButton(
                     s("Buka di aplikasi lain", "Open in another app")
@@ -11587,8 +11440,8 @@ class MainActivity : AppCompatActivity() {
                 }
             }
             // View popup first (desktop parity), then Open in
-            // another app, then Download via the location
-            // picker — the preview cache alone is not a download.
+            // another app, then Save straight to the download
+            // folder — the preview cache alone is not a download.
             container.addView(
                 fullButton(
                     s(
@@ -11608,19 +11461,19 @@ class MainActivity : AppCompatActivity() {
             container.addView(
                 fullButton(
                     s(
-                        "Simpan ${meta.name} ke folder pilihan…",
-                        "Download ${meta.name} to a folder you choose…"
+                        "Simpan ${meta.name}",
+                        "Save ${meta.name}"
                     )
-                ) { chooseAttachmentSaveLocation(meta, file) }
+                ) { saveAttachmentDirect(meta, file) }
             )
         }
 
         /**
          * Fetch attachment bytes into the preview cache, then
          * show the card. With [saveAfter] (the Download button)
-         * the location picker opens right after the verified
-         * fetch — "Unduh" must never mean "quietly cached, tap
-         * Save again", and cancelling the picker saves nothing.
+         * the file saves straight to the download folder right
+         * after the verified fetch — "Unduh" must never mean
+         * "quietly cached, tap Save again".
          * Fetching goes through postRpcRaw, which refuses while
          * the VPN route is blocked (fail-closed).
          */
@@ -11668,7 +11521,7 @@ class MainActivity : AppCompatActivity() {
                         ) {
                             showMediaFile(meta, cached, container)
                             if (saveAfter) {
-                                chooseAttachmentSaveLocation(
+                                saveAttachmentDirect(
                                     meta, cached
                                 )
                             }
@@ -11796,8 +11649,8 @@ class MainActivity : AppCompatActivity() {
                     }
                     // A tapped Download whose card left the
                     // window mid-fetch still completes honestly:
-                    // failure announces, success opens the
-                    // location picker — never silent nothing.
+                    // failure announces, success saves and shows
+                    // the banner — never silent nothing.
                     if (failText != null) {
                         if (saveAfter) {
                             // A tapped Download that fails is
@@ -11814,10 +11667,7 @@ class MainActivity : AppCompatActivity() {
                                     downloadDisplayLabel(
                                         meta.name, mime
                                     ),
-                                    s(
-                                        "folder yang kamu pilih",
-                                        "the folder you chose"
-                                    ),
+                                    intendedDownloadLocation(mime),
                                     failText
                                 )
                         }
@@ -11844,7 +11694,7 @@ class MainActivity : AppCompatActivity() {
                     } else {
                         showMediaFile(meta, target, container)
                         if (saveAfter) {
-                            chooseAttachmentSaveLocation(
+                            saveAttachmentDirect(
                                 meta, target
                             )
                         }
@@ -11895,7 +11745,7 @@ class MainActivity : AppCompatActivity() {
             // explicit View/Download buttons below. Cached ->
             // viewer popup; generic file not fetched yet ->
             // fetch for preview only (saving stays the Unduh
-            // button's job, with its location picker).
+            // button's job).
             val cachedNow = file.exists() && file.length() > 0 &&
                 (meta.size <= 0 || file.length() == meta.size)
             if (cachedNow || plan == MediaRenderPlan.FILE) {
@@ -11939,8 +11789,8 @@ class MainActivity : AppCompatActivity() {
                 // Generic files (zip, pdf, ...) are not pulled
                 // down just to render the stream. Tapping the
                 // card header fetches for preview; the Download
-                // button fetches, then opens the location
-                // picker (cancel saves nothing); then Open/View
+                // button fetches, then saves straight to the
+                // download folder; then Open/View
                 // appear. Images/videos/audio/text still preview
                 // automatically — including a PNG that arrived
                 // as kind "file".
@@ -11959,14 +11809,14 @@ class MainActivity : AppCompatActivity() {
                 container.addView(
                     fullButton(
                         s(
-                            "Unduh ${meta.name} ke folder pilihan…",
-                            "Download ${meta.name} to a folder you choose…"
+                            "Unduh ${meta.name}",
+                            "Download ${meta.name}"
                         )
                     ) {
                         toast(
                             s(
-                                "Mengunduh ${meta.name}… sesudah itu pilih lokasi simpannya.",
-                                "Downloading ${meta.name}… then choose where to save it."
+                                "Mengunduh ${meta.name}…",
+                                "Downloading ${meta.name}…"
                             )
                         )
                         container.removeAllViews()
@@ -18438,10 +18288,12 @@ class MainActivity : AppCompatActivity() {
 
 
     /**
-     * Tekan lama foto/video/file di halaman Muse -> menu Simpan /
-     * Simpan & bagikan. Tanpa ini user awam tidak punya cara
-     * menyimpan media/file yang tidak punya tombol download
-     * (menu download kartu file bisa tidak muncul di WebView).
+     * Tekan lama foto/video/file di halaman Muse -> langsung
+     * tersimpan (satu gerakan, tanpa menu/dialog). Tanpa ini
+     * user awam tidak punya cara menyimpan media/file yang
+     * tidak punya tombol download (menu download kartu file
+     * bisa tidak muncul di WebView). Bagikan/Buka ada di
+     * banner sesudah tersimpan.
      */
     // Touch listener only records coordinates for the long-press
     // probe and never consumes the event (returns false), so
@@ -18462,6 +18314,8 @@ class MainActivity : AppCompatActivity() {
             // UNKNOWN with no URL and no menu ever appears. Probe
             // the page at the finger for the nearest file link.
             if (hit.type == WebView.HitTestResult.UNKNOWN_TYPE) {
+                probeSaveArmedUntilMs =
+                    System.currentTimeMillis() + 3_000L
                 val density = resources.displayMetrics.density
                 val cssX = (lastTouchX / density).toInt()
                 val cssY = (lastTouchY / density).toInt()
@@ -18504,7 +18358,7 @@ class MainActivity : AppCompatActivity() {
                       }
                       if (url) {
                         try {
-                          MuseDeckDownload.menu(url, name);
+                          MuseDeckDownload.save(url, name);
                         } catch (e) {}
                       }
                     })();
@@ -18513,8 +18367,8 @@ class MainActivity : AppCompatActivity() {
                 // Never swallow the long-press: the probe is
                 // async, and plain text under the finger must
                 // still get its selection handles. When the
-                // probe does find a file, the menu dialog
-                // takes focus over any selection started.
+                // probe does find a file it saves straight
+                // away and says so (banner/toast).
                 return@setOnLongClickListener false
             }
             val isMedia = hit.type == WebView.HitTestResult.IMAGE_TYPE ||
@@ -18537,7 +18391,7 @@ class MainActivity : AppCompatActivity() {
                 url.contains("/download") ||
                 hit.type != WebView.HitTestResult.SRC_ANCHOR_TYPE
             if (!looksFile) return@setOnLongClickListener false
-            mediaSaveDialog(accountId, url)
+            startMediaDownload(accountId, url)
             true
         }
     }
@@ -18593,31 +18447,94 @@ class MainActivity : AppCompatActivity() {
         return true
     }
 
-    private fun mediaSaveDialog(accountId: String, url: String) {
-        val choices = listOf(
-            s("Simpan ke HP", "Save to phone"),
-            s("Simpan lalu bagikan…", "Save, then share…")
-        )
-        choiceDialog(
-            title = s("File ini", "This file"),
-            message = s(
-                "Foto tersimpan ke Galeri (Pictures/Muse Deck), " +
-                    "video ke Galeri (Movies/Muse Deck), file lain " +
-                    "ke Downloads — atau folder custom pilihanmu " +
-                    "bila diatur. Bagikan membuka pilihan aplikasi " +
-                    "(Drive, WhatsApp, dll) sesudah file tersimpan.",
-                "Photos are saved to the Gallery " +
-                    "(Pictures/Muse Deck), videos to the Gallery " +
-                    "(Movies/Muse Deck), other files to Downloads " +
-                    "— or your custom folder when one is set. " +
-                    "Share opens the app picker (Drive, WhatsApp, " +
-                    "…) once the file is saved."
-            ),
-            choices = choices,
-            negativeLabel = s("Batal", "Cancel")
-        ) { which ->
-            startMediaDownload(accountId, url, share = which == 1)
+    /**
+     * "Tersimpan" banner with Open/Share right there (a Toast
+     * cannot be tapped, and sending the user to Settings >
+     * Downloads to find the file they just saved was the
+     * ribet part). Bottom overlay over the shell, replaces
+     * any previous banner, auto-dismisses; the file also
+     * stays in Downloads & folder + the notification.
+     */
+    private fun showDownloadSavedBanner(saved: SavedDownload) {
+        val frame = rootFrame
+        if (frame == null || isFinishing || isDestroyed) {
+            toast(
+                downloadOutcomeMessage(
+                    true, saved.fileName, saved.location, null,
+                    uiLang == UiLanguage.INDONESIAN
+                )
+            )
+            return
         }
+        downloadBanner?.let { frame.removeView(it) }
+        val generation = ++downloadBannerGeneration
+        fun dismiss() {
+            if (generation != downloadBannerGeneration) return
+            downloadBanner?.let { frame.removeView(it) }
+            downloadBanner = null
+        }
+        val message = downloadOutcomeMessage(
+            true, saved.fileName, saved.location, null,
+            uiLang == UiLanguage.INDONESIAN
+        )
+        fun action(label: String, run: () -> Unit) = Button(this).apply {
+            text = label
+            isAllCaps = false
+            setTextColor(accent)
+            background = roundedBg(fillControl, 10)
+            minHeight = dp(48)
+            setPadding(dp(14), 0, dp(14), 0)
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { marginStart = dp(8) }
+            setOnClickListener { dismiss(); run() }
+        }
+        val bar = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = roundedBg(card, 14, hairline)
+            setPadding(dp(14), dp(10), dp(8), dp(8))
+            elevation = dp(6).toFloat()
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM
+            ).apply {
+                leftMargin = dp(10); rightMargin = dp(10)
+                bottomMargin = dp(10)
+            }
+            addView(label(message, 14f).apply {
+                isSingleLine = false
+                maxLines = 3
+                ellipsize = android.text.TextUtils.TruncateAt.END
+            })
+            addView(LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL or Gravity.END
+                addView(action(s("Buka", "Open")) {
+                    openDownload(saved.uri, saved.mime)
+                })
+                addView(action(s("Bagikan", "Share")) {
+                    shareDownload(
+                        saved.uri, saved.mime, saved.fileName
+                    )
+                })
+                addView(Button(this@MainActivity).apply {
+                    text = "✕"
+                    isAllCaps = false
+                    setTextColor(inkSecondary)
+                    background = null
+                    minWidth = dp(48); minHeight = dp(48)
+                    contentDescription =
+                        s("Tutup pemberitahuan", "Dismiss")
+                    setOnClickListener { dismiss() }
+                })
+            })
+        }
+        downloadBanner = bar
+        frame.addView(bar)
+        bar.announceForAccessibility(message)
+        mainHandler.postDelayed({ dismiss() }, 8_000L)
     }
 
     private fun startMediaDownload(
@@ -18756,7 +18673,7 @@ class MainActivity : AppCompatActivity() {
         // Blob downloads: bytes staged at click time by the owning
         // frame, saved only when the download listener claims them.
         // Never in the auth popup: an identity-provider page must
-        // not reach the download bridge (stage/menu/name) at all.
+        // not reach the download bridge (stage/save/name) at all.
         if (!isPopup) {
             web.addJavascriptInterface(
                 BlobDownloadBridge(accountId), "MuseDeckDownload"
@@ -21982,31 +21899,35 @@ class MainActivity : AppCompatActivity() {
         }
 
         /** Long-press probe found a file link under the finger
-         *  (button/div file cards have no hit-test URL): show the
-         *  same Save/Share menu as a long-pressed anchor. */
+         *  (button/div file cards have no hit-test URL): save
+         *  it straight away, same as a long-pressed anchor. */
         @JavascriptInterface
-        fun menu(url: String, fileName: String) {
+        fun save(url: String, fileName: String) {
             if (isFinishing || isDestroyed) return
             if (url.length > 4096 || fileName.length > 255) return
             if (fileName.any { it.isISOControl() }) return
             if (!url.startsWith("blob:") && !url.startsWith("data:") &&
                 !url.startsWith("http://") && !url.startsWith("https://")
             ) return
-            // A page calling this directly must not pop dialogs
-            // for ordinary page links.
+            // A page calling this directly must not save
+            // ordinary page links.
             if (!url.startsWith("blob:") && !url.startsWith("data:") &&
                 fileName.isBlank() && !isDownloadableFileUrl(url)
             ) return
+            if (System.currentTimeMillis() > probeSaveArmedUntilMs) {
+                return
+            }
+            probeSaveArmedUntilMs = 0L
             // Rate-limit AFTER validation: junk calls must not
             // burn the window a real long-press needs, and a
-            // page calling this directly must not stack dialogs.
+            // page calling this directly must not spam saves.
             val nowMs = System.currentTimeMillis()
-            if (nowMs - lastDownloadMenuMs < 2000) return
-            lastDownloadMenuMs = nowMs
+            if (nowMs - lastDownloadSaveMs < 2000) return
+            lastDownloadSaveMs = nowMs
             if (fileName.isNotBlank() && fileName.length <= 255) {
                 pendingDownloadNames[url] = fileName
             }
-            runOnUiThread { mediaSaveDialog(accountId, url) }
+            runOnUiThread { startMediaDownload(accountId, url) }
         }
 
         // name() flood guard, per bridge (account): a page
@@ -22557,12 +22478,7 @@ class MainActivity : AppCompatActivity() {
         runOnUiThread {
             refreshFiles()
             if (currentTab == DeckTab.PRIVACY) refreshPrivacy()
-            toast(
-                downloadOutcomeMessage(
-                    true, saved.fileName, saved.location, null,
-                    uiLang == UiLanguage.INDONESIAN
-                )
-            )
+            showDownloadSavedBanner(saved)
             if (share) {
                 shareDownload(saved.uri, saved.mime, saved.fileName)
             }

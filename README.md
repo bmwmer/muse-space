@@ -174,10 +174,12 @@ country), once per account. Muse Deck already makes the browser
 report the VPN location.
 
 **How do I save a photo, video or file Muse made?**
-Tap Muse's download button, or long-press the photo/video
-(Android) → **Save to phone** / **Save, then share…**. Photos go
-to the Gallery (Pictures/Muse Deck), videos to the Gallery
-(Movies/Muse Deck), other files to Downloads.
+Tap **Download** in Muse's media ⋮ menu, or long-press the
+photo/video/file (Android) — it saves straight away, no folder
+picker, no extra menu. A banner then offers **Open** / **Share**.
+Photos go to the Gallery (Pictures/Muse Deck), videos to the
+Gallery (Movies/Muse Deck), other files to Downloads (or your
+custom folder, when set in Settings).
 
 **My VPN provider is ExpressVPN / PIA.**
 They only offer OpenVPN configs, which Muse Deck cannot import

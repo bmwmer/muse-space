@@ -28,7 +28,10 @@ explicitly waived by Dre, waiver recorded here.
 - [ ] First-run language pick + tour targets visible.
 - [ ] Create/save/delete/leave: account, project, room.
 - [ ] Download any file (incl .zip) with real name+ext;
-      upload/attach photo and file.
+      upload/attach photo and file. Android one-tap: media
+      ⋮ Download, long-press, and room Unduh save straight
+      away (no picker/dialog) and the banner's Open/Share
+      work; banner does not cover the composer for good.
 - [ ] Status honesty: route indicator green only when IP
       proven changed; Real IP / Blocked clear; fail-closed
       overlay with Try again / Turn VPN off.

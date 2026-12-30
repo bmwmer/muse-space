@@ -40,7 +40,7 @@ assert.match(main, /onDownloadFailed\(\s*e,\s*suggested/);
 assert.match(main, /pending\.suggestedName/);
 // Room attachment download offers a real save to the download
 // folder (not only an internal cache), named in the button.
-assert.match(main, /Simpan \$\{meta\.name\} ke/);
+assert.match(main, /Simpan \$\{meta\.name\}/);
 ok("download success/failure toast+notification carry name+location");
 
 // ---- bulk attach (room) + WebView chooser multiple -----------

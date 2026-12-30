@@ -317,6 +317,17 @@ updating must never be forced through onboarding.
   verify note `docs/verify.md` are read first in qa_fix_loop
   charters; physical-device + canary gates there are not
   waived by green CI/emulator.
+- Android downloads are one tap (tests/
+  android-download-one-tap.test.mjs): Muse's media ⋮ Download,
+  a file-card tap, a room attachment Unduh/Simpan, and a
+  long-press on media/file all save straight to Gallery/
+  Downloads (custom folder when set) — never a SAF location
+  picker or a layered Save/Share dialog on Android (desktop
+  keeps its save dialog). Success is the saved banner naming
+  file + folder with Open/Share; failure stays honest with
+  retry; fail-closed and unique-name rules unchanged. The
+  long-press probe bridge is `MuseDeckDownload.save`
+  (validated + rate-limited), never a menu.
 - Android home-screen shortcut per account (account menu):
   pinned shortcut carries only the account id; opening it goes
   through switchAccount (fail-closed route + sleeping handling

@@ -560,6 +560,31 @@ def wait_for(label, timeout=30, **kwargs):
     raise AssertionError(f"timeout menunggu: {label} ({kwargs})")
 
 
+def dismiss_announcement(timeout=12):
+    # Papan pengumuman tampil tiap app dibuka (dan sesudah tour
+    # pertama); tutup dulu supaya langkah berikutnya melihat app,
+    # bukan papan. Judul papan jadi syarat, tombol Tutup/Close
+    # saja tidak cukup (dialog lain juga punya).
+    deadline = time.time() + timeout
+    grace = time.time() + 4  # papan muncul 400-600ms sesudah pemicu
+    while time.time() < deadline:
+        xml = dump_ui()
+        if (find(xml, contains="Selamat datang di Muse Deck") is None
+                and find(xml, contains="Welcome to Muse Deck") is None):
+            if time.time() >= grace:
+                return False
+            time.sleep(1.0)
+            continue
+        node = find(xml, text="Tutup") or find(xml, text="Close")
+        if node is not None:
+            tap_node(node)
+            print("[ok] papan pengumuman ditutup", flush=True)
+            time.sleep(1.5)
+            return True
+        time.sleep(1.5)
+    raise AssertionError("papan pengumuman tidak bisa ditutup")
+
+
 def save_debug(tag):
     safe = re.sub(r"[^A-Za-z0-9_-]+", "-", tag)[:60]
     try:
@@ -604,6 +629,7 @@ def launch():
     adb("shell", "am", "start", "-n", f"{PKG}/com.musedeck.app.MainActivity",
         "--ez", "musedeck_test_no_home", "true")
     time.sleep(4)
+    dismiss_announcement()
 
 
 def type_slow(text):
@@ -622,6 +648,7 @@ def launch_autofill_test():
         "--ez", "musedeck_test_no_home", "true",
         "--ez", "musedeck_test_autofill", "true")
     time.sleep(4)
+    dismiss_announcement()
 
 
 def launch_artifact_test():
@@ -632,6 +659,7 @@ def launch_artifact_test():
         "--ez", "musedeck_test_no_home", "true",
         "--ez", "musedeck_test_artifact", "true")
     time.sleep(4)
+    dismiss_announcement()
 
 
 def launch_media_test():
@@ -643,6 +671,7 @@ def launch_media_test():
         "--ez", "musedeck_test_no_home", "true",
         "--es", "musedeck_test_media", "audio")
     time.sleep(4)
+    dismiss_announcement()
 
 
 def wait_test_result(timeout=40, contains=None):
@@ -795,6 +824,7 @@ def main():
     tap_node(node)
     print("[ok] pilih bahasa + tour 12 langkah di UI nyata jalan",
           flush=True)
+    dismiss_announcement()
     screenshot("launch")
     # Chat layar penuh: header satu baris + indikator rute
     # selalu kelihatan + navigasi bawah 6 tab, TANPA daftar akun.

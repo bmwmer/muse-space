@@ -298,4 +298,15 @@ ok("emulator awake-switch needle fixed + behavioural probe");
   ok("release tag glob exact; tag==version guard; 0.5.5/code27");
 }
 
+// ---- Emulator: announcement board dismissed, not asserted over ----
+{
+  const emu = read("scripts/android_emulator_test.py");
+  assert.match(emu, /def dismiss_announcement\(/, "dismiss helper");
+  assert.ok((emu.match(/dismiss_announcement\(\)/g) || []).length >= 5,
+    "dismissed after tour + every launch variant");
+  assert.ok(emu.includes("Selamat datang di Muse Deck"),
+    "board title is the dismiss condition");
+  ok("emulator dismisses announcement board before asserts");
+}
+
 console.log(`qa-v055-regressions PASS (${passed})`);

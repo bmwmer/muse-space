@@ -115,8 +115,8 @@ fun whatsNewTourTarget(step: Int): TourTarget = when (
     step.coerceIn(0, WHATS_NEW_STEP_COUNT - 1)
 ) {
     0 -> TourTarget.CHAT_ROUTE
-    // Mode tanpa VPN/proxy: baris ringkas di Chat, di bawah
-    // chip rute (kartu kembarnya ada di Akun).
+    // Mode tanpa VPN/proxy: indikator rute di header Chat
+    // (dialognya memuat switch; kembarnya ada di Privasi).
     1 -> TourTarget.CHAT_NO_VPN
     2 -> TourTarget.PROJECTS
     3 -> TourTarget.DECISION_CHIPS

@@ -86,9 +86,14 @@ assert.match(main, /tab terpilih|selected tab/);
 // when there is no history, instead of silently doing nothing.
 assert.match(main, /Tidak ada halaman sebelumnya/);
 assert.match(main, /Halaman ditahan \(fail-closed\)/);
-// Route chip / privacy status / IP are not capped at 2-3 lines.
+// Route detail / privacy status / IP are not capped at 2-3
+// lines (the header indicator is one short line by design;
+// its full detail dialog wraps freely).
 assert.doesNotMatch(
-  main.slice(main.indexOf("routeChip = label"), main.indexOf("routeChip = label") + 500),
+  main.slice(
+    main.indexOf("label(routeDetailText()"),
+    main.indexOf("label(routeDetailText()") + 500,
+  ),
   /maxLines = 2/,
 );
 // Account-row status wraps instead of ellipsizing the agent

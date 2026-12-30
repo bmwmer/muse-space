@@ -86,6 +86,7 @@ export const ANNOUNCEMENT_SECTIONS: AnnouncementSection[] = [
     id: "android-tour",
     titleKey: "announcementSectionAndroidTour",
     items: [
+      item("android-fullscreen", "announcementAndroidFullscreen"),
       item("android-room-tab", "announcementAndroidRoom"),
       item("complete-tour", "announcementCompleteTour"),
     ],

@@ -284,6 +284,30 @@ updating must never be forced through onboarding.
   buttons fill the composer and never send. Keep desktop/Android
   presence, scenarios and setup text in sync
   (tests/roomchat-poller.test.mjs).
+- Android clean-fullscreen chrome (`ChromeNav.kt` decisions,
+  tests/android-fullscreen-chrome.test.mjs): Chat has ONE slim
+  header line; the route is a small indicator there (green
+  ● VPN only when the IP change is proven, ● Real IP / ● Blocked
+  stay clear warnings, tap = detail + no-VPN toggle, whose other
+  home is Privacy) — never a chip/toggle row over the chat or a
+  pinned card over the account list. The bottom nav auto-hides
+  on scroll in Chat/Room and while the keyboard is up, and
+  always has a visible way back (Menu pill, header ☰, scroll
+  up, keyboard close); menu tabs keep the nav, TalkBack touch
+  exploration and the tour never lose it, and entering a blocked
+  route brings it back. Secondary chat actions live in ⋮;
+  nothing may be removed to slim a header.
+- Low-end Android budget (Galaxy A50 class, 1 account must
+  stay light; tests/android-lowend-perf.test.mjs): periodic
+  page probes read `textContent`, never whole-body/per-button
+  `innerText`, and layout/visibility checks run only after a
+  label match; auto-approve full scans cap at one per 3s
+  while streaming (both twins); touch observers do no
+  service lookup per MOVE; keep-alive opt-in off by default;
+  sleeping destroys the WebView. QA ledger `QA-BUGS.md` +
+  verify note `docs/verify.md` are read first in qa_fix_loop
+  charters; physical-device + canary gates there are not
+  waived by green CI/emulator.
 - Android home-screen shortcut per account (account menu):
   pinned shortcut carries only the account id; opening it goes
   through switchAccount (fail-closed route + sleeping handling

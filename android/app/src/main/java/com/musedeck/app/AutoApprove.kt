@@ -1178,6 +1178,12 @@ $BRIDGE_SEND
       // (attribute-only reveals, the 20s re-report) instead of
       // walking every button every 1.5s in every account.
       if (document.hidden && now - lastScanAt < 4000) return;
+      // Streaming page: DOM is dirty on every tick, so cap
+      // full scans at one per 3s (low-end phones: a full
+      // button walk every 1.5s while tokens stream is the
+      // jank). domDirty stays set, so the next tick after
+      // the cap scans; approval latency grows by <1.5s.
+      if (now - lastFullScanAt < 3000) return;
       if (!domDirty &&
           now - lastFullScanAt < (document.hidden ? 15000 : 6000)) return;
     }

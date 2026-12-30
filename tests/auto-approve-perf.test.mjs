@@ -324,11 +324,16 @@ function runFinder(body) {
   now += 5000; // 6.5s since full scan
   sandbox.__scan(false);
   assert.equal(findCount, 2, "stale timer re-checks at 6s+");
-  // Mutation re-arms immediately.
+  // Mutation re-arms, but full scans cap at one per 3s
+  // while streaming (low-end phones): 1.5s after the last
+  // full scan is still capped, 3s+ scans.
   mutationCb();
   now += 1500;
   sandbox.__scan(false);
-  assert.equal(findCount, 3, "mutation re-arms scan");
+  assert.equal(findCount, 2, "streaming cap holds at 1.5s");
+  now += 1500;
+  sandbox.__scan(false);
+  assert.equal(findCount, 3, "mutation scan runs at 3s cap");
   // Hidden: throttled to 4s even when dirty.
   sandbox.document.hidden = true;
   mutationCb();

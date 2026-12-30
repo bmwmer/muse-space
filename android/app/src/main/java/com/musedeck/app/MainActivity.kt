@@ -33,6 +33,8 @@ import android.util.Base64
 import android.provider.Settings
 import android.view.Gravity
 import android.view.KeyEvent
+import android.view.MotionEvent
+import android.view.accessibility.AccessibilityManager
 import android.view.View
 import android.view.ViewGroup
 import android.view.ViewParent
@@ -491,7 +493,19 @@ class MainActivity : AppCompatActivity() {
     private var projectsBadge: TextView? = null
     private var activeAvatar: TextView? = null
     private lateinit var activeAccountLabel: TextView
-    private var routeChip: TextView? = null
+    // Clean-fullscreen chrome: the chat header is ONE slim line
+    // and the route is a small indicator in it (tap = full
+    // detail + no-VPN toggle), never a chip row eating chat
+    // height. The bottom nav auto-hides on scroll/keyboard;
+    // the header menu button and a floating "Menu" pill are
+    // the always-visible way back (ChromeNav.kt decisions).
+    private var routeIndicator: TextView? = null
+    private var bottomNav: LinearLayout? = null
+    private var navRevealPill: Button? = null
+    private var bottomNavVisible: Boolean = true
+    private var navHiddenByKeyboard: Boolean = false
+    private var imeVisible: Boolean = false
+    private var wasRouteBlocked: Boolean = false
     private var bellBadge: TextView? = null
     private lateinit var manageProfilesButton: Button
     private var addAccountBtn: Button? = null
@@ -501,15 +515,16 @@ class MainActivity : AppCompatActivity() {
     // butuh list recycle + cari/filter + grup PIN/A-Z.
     private var hubAdapter: HubAdapter? = null
     private var hubListView: ListView? = null
-    // "No VPN/proxy mode" toggles: a card pinned at the top of
-    // the Accounts screen plus a compact row under the route
-    // chip on the main Chat tab. Both positions are derived
-    // from vpnState (see DirectMode.kt), never stored
+    // "No VPN/proxy mode" toggle: its home is the Privacy tab
+    // (next to the VPN switch) and the route-detail dialog
+    // behind the chat header indicator — never a row pinned
+    // over the chat or the account list. Both positions are
+    // derived from vpnState (see DirectMode.kt), never stored
     // separately, and both run the same confirm/restore flow.
     private var noVpnSwitch: SwitchCompat? = null
     private var noVpnDesc: TextView? = null
-    private var chatNoVpnRow: LinearLayout? = null
-    private var chatNoVpnSwitch: SwitchCompat? = null
+    private var routeDialogNoVpnSwitch: SwitchCompat? = null
+    private var routeDialogNoVpnDesc: TextView? = null
     // One confirm dialog at a time: rapid taps must not stack
     // dialogs or go direct twice.
     private var noVpnConfirmShowing: Boolean = false
@@ -580,7 +595,6 @@ class MainActivity : AppCompatActivity() {
     private lateinit var statusText: TextView
     private lateinit var ipText: TextView
     private lateinit var vpnSwitch: SwitchCompat
-    private lateinit var retryButton: Button
     private lateinit var webContainer: FrameLayout
     private lateinit var blockedOverlay: ScrollView
     private var sleepingPlaceholder: ScrollView? = null
@@ -2623,13 +2637,14 @@ class MainActivity : AppCompatActivity() {
         }
 
     /**
-     * Navigasi bawah 6 tab: Chat / Akun / Project / Room /
-     * Privasi / Setelan (ikon+label, badge jumlah di Akun dan
-     * Project). Chat
-     * layar penuh: header akun aktif + chip rute yang SELALU
-     * kelihatan di atas halaman, WebView memenuhi sisa layar.
-     * Tab lain layar penuh sendiri; WebView/sesi/VPN tidak
-     * pernah dibangun ulang hanya karena pindah tab.
+     * Clean-fullscreen chrome: Chat is king — one slim header
+     * line, then the WebView owns the screen. The 6-tab bottom
+     * nav (Chat / Akun / Project / Room / Privasi / Setelan)
+     * auto-hides on scroll and while the keyboard is up; the
+     * header menu button, the floating "Menu" pill and a
+     * scroll back up bring it back. Tab lain layar penuh
+     * sendiri; WebView/sesi/VPN tidak pernah dibangun ulang
+     * hanya karena pindah tab atau nav sembunyi.
      */
     private fun buildUi() {
         navItems.clear()
@@ -2672,7 +2687,8 @@ class MainActivity : AppCompatActivity() {
             )
         }
         shell.addView(pages)
-        shell.addView(buildBottomNav())
+        bottomNav = buildBottomNav()
+        shell.addView(bottomNav)
         val frame = FrameLayout(this).apply {
             setBackgroundColor(canvas)
             addView(
@@ -2683,13 +2699,65 @@ class MainActivity : AppCompatActivity() {
                 )
             )
         }
+        // Floating way back while the nav is hidden: a small
+        // labelled pill, bottom-centre, above the gesture bar
+        // (frame padding) and never over the keyboard (hidden
+        // while typing; closing the keyboard restores the nav).
+        navRevealPill = smallButton("⌃ Menu") {
+            setBottomNavVisible(true)
+        }.apply {
+            textSize = 12f
+            setTextColor(ink)
+            background = roundedBg(card, 980, hairline)
+            minHeight = dp(48)
+            minWidth = dp(76)
+            setPadding(dp(14), dp(4), dp(14), dp(4))
+            contentDescription = s(
+                "Tampilkan menu bawah: Chat, Akun, Project, " +
+                    "Room, Privasi, Setelan",
+                "Show the bottom menu: Chat, Accounts, " +
+                    "Projects, Room, Privacy, Settings"
+            )
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+            ).apply { bottomMargin = dp(6) }
+            visibility = View.GONE
+        }
+        frame.addView(navRevealPill)
         rootFrame = frame
         ViewCompat.setOnApplyWindowInsetsListener(frame) { v, insets ->
             val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars())
             v.setPadding(bars.left, bars.top, bars.right, bars.bottom)
+            // Keyboard up = nav away (composer keeps the
+            // height); keyboard down restores it only when the
+            // keyboard hid it (ChromeNav decision).
+            val imeNow = insets.isVisible(
+                WindowInsetsCompat.Type.ime()
+            )
+            if (imeNow != imeVisible) {
+                imeVisible = imeNow
+                when (
+                    navActionForKeyboard(
+                        imeVisible = imeNow,
+                        navVisible = bottomNavVisible,
+                        hiddenByKeyboard = navHiddenByKeyboard
+                    )
+                ) {
+                    NavAction.HIDE -> setBottomNavVisible(
+                        false, byKeyboard = true
+                    )
+                    NavAction.SHOW -> setBottomNavVisible(true)
+                    NavAction.KEEP -> refreshNavPill()
+                }
+            }
             insets
         }
         setContentView(frame)
+        // A shell rebuild (language/theme/font) keeps the nav
+        // state the user left, pill included.
+        setBottomNavVisible(bottomNavVisible)
         updateActiveAccountLabel()
         showTab(currentTab)
         // Pelacakan yang sedang jalan harus tetap kelihatan
@@ -2697,12 +2765,12 @@ class MainActivity : AppCompatActivity() {
         if (newChatTracking != null) refreshTrackingBanner()
     }
 
-    /** Bar navigasi bawah: ikon+label, target sentuh >= 56dp. */
+    /** Bar navigasi bawah ramping: ikon+label, target >= 48dp. */
     private fun buildBottomNav(): LinearLayout {
         val nav = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             setBackgroundColor(card)
-            setPadding(dp(4), dp(4), dp(4), dp(4))
+            setPadding(dp(4), dp(2), dp(4), dp(2))
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
@@ -2717,7 +2785,7 @@ class MainActivity : AppCompatActivity() {
             Triple(DeckTab.SETTINGS, "⚙", s("Setelan", "Settings"))
         )
         for ((tab, icon, text) in items) {
-            val iconView = label(icon, 20f).apply {
+            val iconView = label(icon, 18f).apply {
                 gravity = Gravity.CENTER
             }
             // 6 tab: label sedikit lebih kecil supaya
@@ -2739,8 +2807,8 @@ class MainActivity : AppCompatActivity() {
             val inner = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
                 gravity = Gravity.CENTER
-                setPadding(dp(2), dp(4), dp(2), dp(4))
-                minimumHeight = dp(52)
+                setPadding(dp(2), dp(2), dp(2), dp(2))
+                minimumHeight = dp(48)
                 addView(iconView)
                 addView(labelView)
             }
@@ -2792,9 +2860,128 @@ class MainActivity : AppCompatActivity() {
         return nav
     }
 
+    /**
+     * Show/hide the bottom nav. Hiding gives the page the full
+     * height (the nav leaves the layout, pages expand); the
+     * floating Menu pill is the visible way back on every tab.
+     * [byKeyboard] remembers a keyboard-caused hide so closing
+     * the keyboard restores exactly that one.
+     */
+    private fun setBottomNavVisible(
+        visible: Boolean,
+        byKeyboard: Boolean = false
+    ) {
+        bottomNavVisible = visible
+        navHiddenByKeyboard = !visible && byKeyboard
+        bottomNav?.visibility =
+            if (visible) View.VISIBLE else View.GONE
+        refreshNavPill()
+    }
+
+    /** Pill shows only while the nav is hidden and usable. */
+    private fun refreshNavPill() {
+        navRevealPill?.visibility = if (
+            !bottomNavVisible && !imeVisible &&
+            tourOverlay == null
+        ) {
+            View.VISIBLE
+        } else {
+            View.GONE
+        }
+    }
+
+    /** Header menu button: toggle the bottom nav by hand. */
+    private fun toggleBottomNav() {
+        setBottomNavVisible(!bottomNavVisible)
+    }
+
+    // Scroll observer state (one gesture at a time).
+    private var swipeStartX: Float = 0f
+    private var swipeStartY: Float = 0f
+    private var swipeActed: Boolean = false
+
+    /**
+     * Observe-only scroll detection for nav auto-hide: a
+     * deliberate swipe up while reading Chat or Room hides
+     * the nav; swipe down brings it back. Menu tabs
+     * (Accounts/Projects/Privacy/Settings) keep the nav —
+     * there it is the primary wayfinding and their footers
+     * must never sit under the pill. Keyboard hiding applies
+     * everywhere. Never consumes the touch, never fires
+     * during the tour, and never while TalkBack touch
+     * exploration is on (its swipe gestures are navigation,
+     * not scrolling — the nav must stay put for
+     * screen-reader users).
+     */
+    override fun dispatchTouchEvent(event: MotionEvent): Boolean {
+        if (mainUiStarted && tourOverlay == null) {
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    // TalkBack check once per gesture, never
+                    // per MOVE (low-end CPU budget). A gesture
+                    // that starts under touch exploration is
+                    // not tracked at all.
+                    swipeStartX = event.x
+                    swipeStartY = event.y
+                    swipeActed = touchExplorationOn()
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    if (!swipeActed) {
+                        val action = navActionForSwipe(
+                            dxPx = event.x - swipeStartX,
+                            dyPx = event.y - swipeStartY,
+                            thresholdPx = dp(72).toFloat()
+                        )
+                        when (action) {
+                            NavAction.HIDE -> if (
+                                bottomNavVisible &&
+                                (currentTab == DeckTab.CHAT ||
+                                    currentTab == DeckTab.ROOM)
+                            ) {
+                                setBottomNavVisible(false)
+                                swipeActed = true
+                            }
+                            NavAction.SHOW -> if (
+                                !bottomNavVisible && !imeVisible
+                            ) {
+                                setBottomNavVisible(true)
+                                swipeActed = true
+                            }
+                            NavAction.KEEP -> Unit
+                        }
+                    }
+                }
+                MotionEvent.ACTION_UP,
+                MotionEvent.ACTION_CANCEL -> swipeActed = false
+            }
+        }
+        return super.dispatchTouchEvent(event)
+    }
+
+    private val accessibilityManager: AccessibilityManager?
+        by lazy {
+            getSystemService(AccessibilityManager::class.java)
+        }
+
+    private fun touchExplorationOn(): Boolean {
+        val manager = accessibilityManager ?: return false
+        return manager.isEnabled &&
+            manager.isTouchExplorationEnabled
+    }
+
     /** Pindah tab: hanya visibilitas + segarkan isi tab tujuan. */
     private fun showTab(tab: DeckTab) {
         currentTab = tab
+        // Menu tabs always show the nav (auto-hide is a
+        // Chat/Room reading behaviour; arriving via the bell,
+        // a shortcut or Back must not strand the user under
+        // the pill). Keyboard-hidden stays hidden until the
+        // keyboard closes.
+        if (tab != DeckTab.CHAT && tab != DeckTab.ROOM &&
+            !bottomNavVisible && !imeVisible
+        ) {
+            setBottomNavVisible(true)
+        }
         chatPage?.visibility =
             if (tab == DeckTab.CHAT) View.VISIBLE else View.GONE
         accountsPage?.visibility =
@@ -2839,7 +3026,7 @@ class MainActivity : AppCompatActivity() {
         }
         when (tab) {
             DeckTab.CHAT -> {
-                updateRouteChip()
+                updateRouteIndicator()
                 syncNoVpnToggle()
             }
             DeckTab.ACCOUNTS -> refreshHub()
@@ -2881,72 +3068,183 @@ class MainActivity : AppCompatActivity() {
     }
 
     /**
-     * Chip rute di atas chat, selalu kelihatan: timezone +
-     * bahasa halaman + bukti IP. Hijau HANYA bila IP terbukti
-     * berganti lewat tunnel; keadaan lain jujur apa adanya.
+     * Full route detail text (timezone + page language + IP
+     * proof), shown in the route dialog. Green ONLY when the
+     * IP is proven changed through the tunnel; every other
+     * state says plainly what it is.
      */
-    private fun updateRouteChip() {
-        val chip = routeChip ?: return
+    private fun routeDetailText(): String {
         val eff = currentEffectiveIsolation()
         val zone = eff.timeZone ?: s("zona sistem", "system zone")
         val lang = eff.language ?: s("bahasa sistem", "system language")
         val state = vpnState
-        val (text, bg, fg) = when {
-            ipVerifiedOk(state, lastDirectIp) -> Triple(
-                s(
-                    "● $zone · $lang · IP terverifikasi OK",
-                    "● $zone · $lang · IP verified OK"
-                ),
+        return when {
+            ipVerifiedOk(state, lastDirectIp) -> s(
+                "● $zone · $lang · IP terverifikasi OK",
+                "● $zone · $lang · IP verified OK"
+            )
+            state.status == VpnStatus.CONNECTED -> s(
+                "● $zone · $lang · VPN terhubung, IP belum " +
+                    "terbukti berganti",
+                "● $zone · $lang · VPN connected, IP change " +
+                    "not proven yet"
+            )
+            state.status == VpnStatus.CONNECTING -> s(
+                "● $zone · $lang · VPN menyambung… diblokir " +
+                    "(fail-closed)",
+                "● $zone · $lang · VPN connecting… blocked " +
+                    "(fail-closed)"
+            )
+            state.status == VpnStatus.FAILED -> s(
+                "● $zone · $lang · VPN gagal — trafik diblokir",
+                "● $zone · $lang · VPN failed — traffic blocked"
+            )
+            else -> s(
+                "● $zone · $lang · VPN mati — IP asli",
+                "● $zone · $lang · VPN off — real IP"
+            )
+        }
+    }
+
+    /**
+     * Small route indicator in the one-line chat header. It
+     * must never read safer than the route (ChromeNav):
+     * verified = green "● VPN", direct = amber "● IP asli /
+     * real IP" warning, connecting/failed = red "● Diblokir /
+     * Blocked", connected-unproven = amber "● VPN?". Tap opens
+     * the full detail + no-VPN toggle dialog.
+     */
+    private fun updateRouteIndicator() {
+        val indicator = routeIndicator ?: return
+        val state = vpnState
+        val kind = routeIndicatorState(
+            state.status, ipVerifiedOk(state, lastDirectIp)
+        )
+        val (text, bg, fg) = when (kind) {
+            RouteIndicatorState.VERIFIED -> Triple(
+                "● VPN",
                 Color.argb(38, 52, 199, 89),
                 if (night) Color.parseColor("#30d158")
                 else Color.parseColor("#1a7f37")
             )
-            state.status == VpnStatus.CONNECTED -> Triple(
-                s(
-                    "● $zone · $lang · VPN terhubung, IP belum " +
-                        "terbukti berganti",
-                    "● $zone · $lang · VPN connected, IP change " +
-                        "not proven yet"
-                ),
+            RouteIndicatorState.UNPROVEN -> Triple(
+                "● VPN?",
                 Color.argb(38, 255, 149, 0),
                 if (night) Color.parseColor("#ff9f0a")
                 else Color.parseColor("#9a6200")
             )
-            state.status == VpnStatus.CONNECTING -> Triple(
-                s(
-                    "● $zone · $lang · VPN menyambung… diblokir " +
-                        "(fail-closed)",
-                    "● $zone · $lang · VPN connecting… blocked " +
-                        "(fail-closed)"
-                ),
-                Color.argb(38, 255, 149, 0),
-                if (night) Color.parseColor("#ff9f0a")
-                else Color.parseColor("#9a6200")
-            )
-            state.status == VpnStatus.FAILED -> Triple(
-                s(
-                    "● $zone · $lang · VPN gagal — trafik diblokir",
-                    "● $zone · $lang · VPN failed — traffic blocked"
-                ),
+            RouteIndicatorState.BLOCKED -> Triple(
+                s("● Diblokir", "● Blocked"),
                 Color.argb(38, 255, 59, 48),
                 danger
             )
-            else -> Triple(
-                s(
-                    "● $zone · $lang · VPN mati — IP asli",
-                    "● $zone · $lang · VPN off — real IP"
-                ),
-                fillControl,
-                inkSecondary
+            RouteIndicatorState.DIRECT -> Triple(
+                s("● IP asli", "● Real IP"),
+                Color.argb(38, 255, 149, 0),
+                if (night) Color.parseColor("#ff9f0a")
+                else Color.parseColor("#9a6200")
             )
         }
-        chip.text = text
-        chip.background = roundedBg(bg, 980)
-        chip.setTextColor(fg)
-        chip.contentDescription = s(
-            "Rute internet: $text. Ketuk untuk membuka Privasi.",
-            "Internet route: $text. Tap to open Privacy."
+        indicator.text = text
+        indicator.background = roundedBg(bg, 980)
+        indicator.setTextColor(fg)
+        indicator.contentDescription = s(
+            "Indikator rute: ${routeDetailText()}. Ketuk " +
+                "untuk detail rute dan mode tanpa VPN/proxy.",
+            "Route indicator: ${routeDetailText()}. Tap for " +
+                "route details and no VPN/proxy mode."
         )
+    }
+
+    /**
+     * Route detail behind the header indicator: full proof
+     * text, the no-VPN/proxy toggle (same derived switch +
+     * confirm/restore flow as Privacy), and a door to the
+     * Privacy tab. This replaces the old chip row + chat
+     * toggle row without hiding the warning states.
+     */
+    private fun showRouteDetailDialog() {
+        if (isFinishing || isDestroyed) return
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(8), dp(20), dp(8))
+        }
+        container.addView(
+            label(routeDetailText(), 15f, bold = true).apply {
+                isSingleLine = false
+                ellipsize = null
+            }
+        )
+        container.addView(
+            label(
+                s(
+                    "Hijau hanya bila IP terbukti berganti " +
+                        "lewat VPN. Diblokir berarti halaman " +
+                        "ditahan fail-closed supaya IP asli " +
+                        "tidak bocor; IP asli berarti koneksi " +
+                        "langsung tanpa VPN/proxy.",
+                    "Green only when the IP is proven changed " +
+                        "through the VPN. Blocked means pages " +
+                        "are held fail-closed so your real IP " +
+                        "cannot leak; Real IP means a direct " +
+                        "connection without VPN/proxy."
+                ),
+                14f, color = inkSecondary
+            ).apply {
+                isSingleLine = false
+                ellipsize = null
+                setPadding(0, dp(8), 0, dp(4))
+            }
+        )
+        routeDialogNoVpnSwitch = SwitchCompat(this).apply {
+            text = s(
+                "Mode tanpa VPN/proxy",
+                "No VPN/proxy mode"
+            )
+            textSize = 16f
+            setTextColor(ink)
+            setTypeface(typeface, Typeface.BOLD)
+            minHeight = dp(52)
+            isSingleLine = false
+            ellipsize = null
+            setOnCheckedChangeListener { _, checked ->
+                onNoVpnToggleChanged(checked)
+            }
+        }
+        container.addView(routeDialogNoVpnSwitch)
+        routeDialogNoVpnDesc = label(
+            "", 13f, color = inkSecondary
+        ).apply {
+            isSingleLine = false
+            ellipsize = null
+        }
+        container.addView(routeDialogNoVpnDesc)
+        lateinit var dialog: AlertDialog
+        container.addView(
+            smallButton(
+                s("Buka Privasi", "Open Privacy")
+            ) {
+                dialog.dismiss()
+                showTab(DeckTab.PRIVACY)
+            }.apply {
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { topMargin = dp(12) }
+            }
+        )
+        dialog = AlertDialog.Builder(this)
+            .setTitle(s("Rute internet", "Internet route"))
+            .setView(ScrollView(this).apply {
+                addView(container)
+            })
+            .setNegativeButton(s("Tutup", "Close"), null)
+            .setOnDismissListener {
+                routeDialogNoVpnSwitch = null
+                routeDialogNoVpnDesc = null
+            }
+            .show()
+        syncNoVpnToggle()
     }
 
 
@@ -3101,7 +3399,15 @@ class MainActivity : AppCompatActivity() {
         ) { cancelNewSideChatTracking() }
     }
 
-    /** Layar Chat: header akun + chip rute + halaman Muse. */
+    /**
+     * Layar Chat clean-fullscreen: SATU baris header ramping
+     * (menu, akun aktif, indikator rute kecil, kembali, muat
+     * ulang, lonceng keputusan, menu ⋮), lalu halaman Muse
+     * memenuhi sisa layar. Tidak ada baris chip rute, baris
+     * mode tanpa VPN, atau baris coba-lagi di atas chat —
+     * detail rute + toggle ada di balik indikator, aksi
+     * sekunder di ⋮, coba lagi di overlay fail-closed.
+     */
     private fun buildChatPage(): LinearLayout {
         val content = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -3110,23 +3416,51 @@ class MainActivity : AppCompatActivity() {
         val header = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(12), dp(6), dp(8), dp(2))
+            setPadding(dp(4), dp(2), dp(4), dp(2))
+            minimumHeight = dp(48)
         }
-        activeAvatar = label("", 14f, bold = true, color = Color.WHITE)
+        fun navButton(
+            text: String, desc: String, action: () -> Unit
+        ): Button = smallButton(text, action).apply {
+            textSize = 17f
+            setTextColor(ink)
+            background = roundedBg(Color.TRANSPARENT, 12)
+            // 42x48dp: menu + back + reload + bell + overflow
+            // plus avatar, account name and the route
+            // indicator must fit a 360dp phone.
+            minWidth = dp(42)
+            minimumWidth = dp(42)
+            minHeight = dp(48)
+            setPadding(dp(2), dp(2), dp(2), dp(2))
+            contentDescription = desc
+        }
+        // Menu: the always-visible way to show/hide the bottom
+        // nav by hand (auto-hide also returns via the Menu
+        // pill, scroll up, or closing the keyboard).
+        header.addView(navButton(
+            "☰",
+            s(
+                "Menu bawah: tampilkan atau sembunyikan " +
+                    "Chat, Akun, Project, Room, Privasi, Setelan",
+                "Bottom menu: show or hide Chat, Accounts, " +
+                    "Projects, Room, Privacy, Settings"
+            )
+        ) { toggleBottomNav() })
+        activeAvatar = label("", 12f, bold = true, color = Color.WHITE)
             .apply {
                 gravity = Gravity.CENTER
-                layoutParams = LinearLayout.LayoutParams(dp(32), dp(32))
+                layoutParams = LinearLayout.LayoutParams(dp(26), dp(26))
             }
         header.addView(activeAvatar)
-        activeAccountLabel = label("", 17f, bold = true).apply {
+        activeAccountLabel = label("", 15f, bold = true).apply {
             isSingleLine = true
             ellipsize = android.text.TextUtils.TruncateAt.END
             layoutParams = LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f
-            ).apply { marginStart = dp(8) }
+            ).apply { marginStart = dp(6) }
             isClickable = true
             isFocusable = true
-            minHeight = dp(44)
+            minHeight = dp(48)
             gravity = Gravity.CENTER_VERTICAL
             contentDescription = s(
                 "Akun aktif. Ketuk untuk membuka daftar semua akun.",
@@ -3135,20 +3469,30 @@ class MainActivity : AppCompatActivity() {
             setOnClickListener { showTab(DeckTab.ACCOUNTS) }
         }
         header.addView(activeAccountLabel)
-        fun navButton(
-            text: String, desc: String, action: () -> Unit
-        ): Button = smallButton(text, action).apply {
-            textSize = 17f
-            setTextColor(ink)
-            background = roundedBg(Color.TRANSPARENT, 12)
-            // 40dp: 7 header buttons + avatar must fit a 360dp
-            // phone with the account label still readable.
-            minWidth = dp(40)
-            minimumWidth = dp(40)
-            minHeight = dp(44)
-            setPadding(dp(2), dp(2), dp(2), dp(2))
-            contentDescription = desc
+        // Small route indicator: state always visible, detail
+        // + no-VPN toggle one tap away (showRouteDetailDialog).
+        routeIndicator = label("", 11f, bold = true).apply {
+            isSingleLine = true
+            ellipsize = null
+            gravity = Gravity.CENTER
+            minHeight = dp(48)
+            setPadding(dp(8), dp(4), dp(8), dp(4))
+            isClickable = true
+            isFocusable = true
+            // 320dp / font 2.0: shrink instead of pushing the
+            // ⋮ button off the header edge.
+            androidx.core.widget.TextViewCompat
+                .setAutoSizeTextTypeUniformWithConfiguration(
+                    this, 8, 11, 1,
+                    android.util.TypedValue.COMPLEX_UNIT_SP
+                )
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+            setOnClickListener { showRouteDetailDialog() }
         }
+        header.addView(routeIndicator)
         fun blockedToast() = toast(
             s(
                 "Halaman ditahan (fail-closed): VPN belum terbukti tersambung, jadi navigasi halaman belum bisa dipakai.",
@@ -3171,22 +3515,6 @@ class MainActivity : AppCompatActivity() {
                 )
             }
         })
-        header.addView(navButton(
-            "›",
-            s("Maju ke halaman berikutnya", "Forward to the next page")
-        ) {
-            val web = activeWebView()
-            when {
-                vpnState.blocked -> blockedToast()
-                web != null && web.canGoForward() -> web.goForward()
-                else -> toast(
-                    s(
-                        "Tidak ada halaman berikutnya di akun ini.",
-                        "No next page on this account."
-                    )
-                )
-            }
-        })
         fun noPageToast() = toast(
             s(
                 "Belum ada halaman akun yang terbuka. Bangunkan/pilih akun di tab Akun dulu.",
@@ -3202,21 +3530,11 @@ class MainActivity : AppCompatActivity() {
                 else -> noPageToast()
             }
         })
-        header.addView(navButton(
-            "⌂", s("Ke beranda Muse", "Go to the Muse home page")
-        ) {
-            when {
-                vpnState.blocked -> blockedToast()
-                activeWebView() != null ->
-                    activeWebView()?.loadUrl(HOME_URL)
-                else -> noPageToast()
-            }
-        })
         // Lonceng decision inbox: angka = akun yang menunggu
         // keputusanmu. Ketuk membuka Akun tersaring keputusan;
         // persetujuan tetap diklik di halaman akun itu.
         val bellFrame = FrameLayout(this).apply {
-            layoutParams = LinearLayout.LayoutParams(dp(44), dp(44))
+            layoutParams = LinearLayout.LayoutParams(dp(42), dp(48))
         }
         val bellButton = navButton(
             "🔔",
@@ -3249,118 +3567,21 @@ class MainActivity : AppCompatActivity() {
             }
         bellFrame.addView(bellBadge)
         header.addView(bellFrame)
-        // Pintu Unduhan yang terlihat: menu download tidak boleh
-        // terkubur di Setelan (komplain user tidak menemukannya).
         header.addView(navButton(
-            "⬇",
+            "⋮",
             s(
-                "Unduhan & folder — file yang sudah diunduh",
-                "Downloads & folder — your downloaded files"
+                "Menu chat lainnya: maju, beranda, unduhan, " +
+                    "yang baru",
+                "More chat actions: forward, home, downloads, " +
+                    "what's new"
             )
-        ) { showTab(DeckTab.FILES) })
-        // Tombol kecil papan pengumuman v0.5.4: papan dipaksa
-        // tampil tiap launch, tombol ini membukanya lagi sesudah
-        // ditutup (tutup hanya untuk sesi ini).
-        header.addView(navButton(
-            "✨",
-            s(
-                "Yang baru di v0.5.4 — buka papan pengumuman",
-                "What's new in v0.5.4 — open the announcement board"
-            )
-        ) { showAnnouncementBoard() })
+        ) { showChatOverflowMenu() })
         content.addView(header)
-
-        // Chip rute selalu kelihatan di atas halaman chat.
-        routeChip = label("", 13f, bold = true).apply {
-            isSingleLine = false
-            ellipsize = null
-            gravity = Gravity.CENTER
-            minHeight = dp(44)
-            setPadding(dp(12), dp(6), dp(12), dp(6))
-            isClickable = true
-            isFocusable = true
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { setMargins(dp(12), dp(2), dp(12), dp(6)) }
-            setOnClickListener { showTab(DeckTab.PRIVACY) }
-        }
-        content.addView(routeChip)
-        // Compact no-VPN/proxy toggle on the main Chat tab,
-        // right under the route chip: the same derived switch
-        // and confirm/restore flow as the Accounts card, so
-        // going direct (or back) never needs a tab hunt. The
-        // label takes the remaining width and wraps fully at
-        // large font scales; the switch keeps its own size
-        // and a >=48dp touch target, so nothing clips or
-        // squeezes the switch off-screen.
-        chatNoVpnRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            background = roundedBg(card, 14, hairline)
-            setPadding(dp(12), dp(2), dp(8), dp(2))
-            minimumHeight = dp(48)
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { setMargins(dp(12), 0, dp(12), dp(6)) }
-        }
-        chatNoVpnRow?.addView(
-            label(
-                s(
-                    "Mode tanpa VPN/proxy",
-                    "No VPN/proxy mode"
-                ),
-                14f, bold = true
-            ).apply {
-                isSingleLine = false
-                ellipsize = null
-                layoutParams = LinearLayout.LayoutParams(
-                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f
-                )
-            }
-        )
-        chatNoVpnSwitch = SwitchCompat(this).apply {
-            minHeight = dp(48)
-            minWidth = dp(56)
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-            )
-            setOnCheckedChangeListener { _, checked ->
-                onNoVpnToggleChanged(checked)
-            }
-        }
-        chatNoVpnRow?.addView(chatNoVpnSwitch)
-        content.addView(chatNoVpnRow)
-        syncNoVpnToggle()
+        updateRouteIndicator()
         // Banner pelacakan side chat baru, di atas halaman:
         // kelihatan selagi pengguna mengetik pesan pertama.
+        // Hanya tampil selagi pelacakan jalan.
         content.addView(buildTrackingBanner())
-
-        // Coba lagi hanya tampil saat VPN gagal: satu baris penuh.
-        retryButton = smallButton(
-            s("Coba lagi sambungkan VPN", "Try connecting the VPN again")
-        ) {
-            val selected = profiles.firstOrNull {
-                it.id == store.selectedProfileId
-            }
-            if (selected != null) requestConnect(selected) else toast(
-                s(
-                    "Belum ada profil VPN. Buka tab Privasi, lalu " +
-                        "Impor file .conf.",
-                    "No VPN profile yet. Open the Privacy tab, " +
-                        "then Import .conf file."
-                )
-            )
-        }.apply {
-            visibility = View.GONE
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { setMargins(dp(12), 0, dp(12), dp(6)) }
-        }
-        content.addView(retryButton)
 
         if (testMediaKind != null || testAutofill || testArtifact) {
             // Hanya emulator CI (debug): hasil halaman uji
@@ -3458,12 +3679,87 @@ class MainActivity : AppCompatActivity() {
         return content
     }
 
-    /** Judul layar tab (File/Privasi/Setelan). */
+    /**
+     * Secondary chat actions behind ⋮, so the header stays one
+     * slim line: forward, Muse home, Downloads & folder (the
+     * visible door users asked for, one tap further), and the
+     * what's-new board. Nothing is removed, only rehoused;
+     * every label says exactly what it opens.
+     */
+    private fun showChatOverflowMenu() {
+        fun blockedToast() = toast(
+            s(
+                "Halaman ditahan (fail-closed): VPN belum terbukti tersambung, jadi navigasi halaman belum bisa dipakai.",
+                "Page held (fail-closed): the VPN is not proven connected yet, so page navigation cannot be used yet."
+            )
+        )
+        fun noPageToast() = toast(
+            s(
+                "Belum ada halaman akun yang terbuka. Bangunkan/pilih akun di tab Akun dulu.",
+                "No account page is open yet. Wake or pick an account in the Accounts tab first."
+            )
+        )
+        choiceDialog(
+            title = s("Menu chat", "Chat menu"),
+            message = s(
+                "Aksi halaman akun aktif dan pintu lain yang " +
+                    "tidak muat di header ramping.",
+                "Actions for the active account page and the " +
+                    "other doors that do not fit the slim header."
+            ),
+            choices = listOf(
+                "› " + s(
+                    "Maju ke halaman berikutnya",
+                    "Forward to the next page"
+                ),
+                "⌂ " + s(
+                    "Ke beranda Muse",
+                    "Go to the Muse home page"
+                ),
+                "⬇ " + s(
+                    "Unduhan & folder — file yang sudah diunduh",
+                    "Downloads & folder — your downloaded files"
+                ),
+                "✨ " + s(
+                    "Yang baru di v0.5.4 — buka papan pengumuman",
+                    "What's new in v0.5.4 — open the announcement board"
+                )
+            ),
+            negativeLabel = s("Batal", "Cancel")
+        ) { action ->
+            when (action) {
+                0 -> {
+                    val web = activeWebView()
+                    when {
+                        vpnState.blocked -> blockedToast()
+                        web != null && web.canGoForward() ->
+                            web.goForward()
+                        else -> toast(
+                            s(
+                                "Tidak ada halaman berikutnya di akun ini.",
+                                "No next page on this account."
+                            )
+                        )
+                    }
+                }
+                1 -> when {
+                    vpnState.blocked -> blockedToast()
+                    activeWebView() != null ->
+                        activeWebView()?.loadUrl(HOME_URL)
+                    else -> noPageToast()
+                }
+                2 -> showTab(DeckTab.FILES)
+                3 -> showAnnouncementBoard()
+            }
+        }
+    }
+
+    /** Judul layar tab ramping (File/Privasi/Setelan/Room). */
     private fun pageTitle(text: String): TextView =
-        label(text, 24f, bold = true).apply {
+        label(text, 20f, bold = true).apply {
             isSingleLine = false
             ellipsize = null
-            setPadding(0, dp(6), 0, dp(8))
+            setPadding(0, dp(4), 0, dp(6))
         }
 
     /** Baris menu layar: teks UTUH (wrap), target >= 52dp. */
@@ -3482,7 +3778,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun sectionTitle(text: String): TextView =
         label(text, 14f, bold = true, color = inkSecondary).apply {
-            setPadding(dp(4), dp(18), dp(4), dp(6))
+            setPadding(dp(4), dp(12), dp(4), dp(4))
             isSingleLine = false
             ellipsize = null
         }
@@ -3491,7 +3787,7 @@ class MainActivity : AppCompatActivity() {
     private fun buildFilesPage(): ScrollView {
         filesContent = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(16), dp(10), dp(16), dp(24))
+            setPadding(dp(12), dp(6), dp(12), dp(20))
         }
         return ScrollView(this).apply {
             setBackgroundColor(canvas)
@@ -3663,7 +3959,7 @@ class MainActivity : AppCompatActivity() {
     private fun buildPrivacyPage(): ScrollView {
         val content = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(16), dp(10), dp(16), dp(24))
+            setPadding(dp(12), dp(6), dp(12), dp(20))
         }
         content.addView(pageTitle(s("Privasi", "Privacy")))
         // Kartu rute: hijau hanya saat IP terverifikasi.
@@ -3728,6 +4024,48 @@ class MainActivity : AppCompatActivity() {
             }
         }
         content.addView(vpnSwitch)
+        // No VPN/proxy mode lives here (and in the route
+        // dialog behind the chat indicator), next to the VPN
+        // switch it mirrors — not pinned over Chat or the
+        // account list. Derived from vpnState, same
+        // confirm/restore flow; text wraps fully at large
+        // font scales instead of clipping.
+        val noVpnCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = roundedBg(card, 14, hairline)
+            setPadding(dp(12), dp(6), dp(12), dp(10))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(8) }
+        }
+        noVpnSwitch = SwitchCompat(this).apply {
+            text = s(
+                "Mode tanpa VPN/proxy",
+                "No VPN/proxy mode"
+            )
+            textSize = 16f
+            setTextColor(ink)
+            setTypeface(typeface, Typeface.BOLD)
+            minHeight = dp(52)
+            isSingleLine = false
+            ellipsize = null
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+            setOnCheckedChangeListener { _, checked ->
+                onNoVpnToggleChanged(checked)
+            }
+        }
+        noVpnCard.addView(noVpnSwitch)
+        noVpnDesc = label("", 13f, color = inkSecondary).apply {
+            isSingleLine = false
+            ellipsize = null
+        }
+        noVpnCard.addView(noVpnDesc)
+        content.addView(noVpnCard)
+        syncNoVpnToggle()
         content.addView(menuRow(
             s("Impor file .conf", "Import .conf file")
         ) { importLauncher.launch(arrayOf("*/*")) })
@@ -3752,7 +4090,8 @@ class MainActivity : AppCompatActivity() {
         // selama VPN diinginkan. Toggle-nya dikunci supaya tidak
         // ada jalan diam-diam membocorkan IP asli; direct hanya
         // sesudah pilihan eksplisit pengguna — mode tanpa
-        // VPN/proxy di Chat/Akun (sesudah peringatan), switch
+        // VPN/proxy di Privasi/dialog indikator rute (sesudah
+        // peringatan), switch
         // VPN di Privasi ini, tombol Matikan VPN di overlay
         // terblokir, atau izin VPN yang tidak diberikan.
         // Copy di bawah menyebut semua jalur itu apa adanya;
@@ -3777,7 +4116,8 @@ class MainActivity : AppCompatActivity() {
                     "supaya IP asli tidak bocor. Koneksi " +
                     "langsung hanya sesudah pilihan " +
                     "eksplisitmu sendiri: mode tanpa " +
-                    "VPN/proxy di tab Chat/Akun (sesudah " +
+                    "VPN/proxy di Privasi ini atau dialog " +
+                    "indikator rute di Chat (sesudah " +
                     "peringatan), mematikan switch VPN di " +
                     "Privasi ini, tombol Matikan VPN di " +
                     "layar terblokir, atau tidak memberi " +
@@ -3788,8 +4128,9 @@ class MainActivity : AppCompatActivity() {
                     "stay blocked so your real IP cannot " +
                     "leak. A direct connection happens only " +
                     "after your own explicit choice: no " +
-                    "VPN/proxy mode in the Chat/Accounts tab " +
-                    "(after a warning), turning off the VPN " +
+                    "VPN/proxy mode here in Privacy or in the " +
+                    "route-indicator dialog on Chat (after a " +
+                    "warning), turning off the VPN " +
                     "switch here in Privacy, the Turn VPN " +
                     "off button on the blocked screen, or " +
                     "not granting VPN permission."
@@ -3804,7 +4145,8 @@ class MainActivity : AppCompatActivity() {
                         "ke IP asli. Ini tidak bisa dimatikan. " +
                         "Koneksi langsung hanya sesudah " +
                         "pilihan eksplisitmu sendiri: mode " +
-                        "tanpa VPN/proxy di tab Chat/Akun " +
+                        "tanpa VPN/proxy di Privasi ini atau " +
+                        "dialog indikator rute di Chat " +
                         "(sesudah peringatan), mematikan " +
                         "switch VPN di Privasi ini, tombol " +
                         "Matikan VPN di layar terblokir, atau " +
@@ -3815,8 +4157,9 @@ class MainActivity : AppCompatActivity() {
                         "cannot be turned off. A direct " +
                         "connection happens only after your " +
                         "own explicit choice: no VPN/proxy " +
-                        "mode in the Chat/Accounts tab (after " +
-                        "a warning), turning off the VPN " +
+                        "mode here in Privacy or in the " +
+                        "route-indicator dialog on Chat " +
+                        "(after a warning), turning off the VPN " +
                         "switch here in Privacy, the Turn VPN " +
                         "off button on the blocked screen, or " +
                         "not granting VPN permission."
@@ -3976,7 +4319,7 @@ class MainActivity : AppCompatActivity() {
     private fun buildSettingsPage(): ScrollView {
         val content = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(16), dp(10), dp(16), dp(24))
+            setPadding(dp(12), dp(6), dp(12), dp(20))
         }
         content.addView(pageTitle(s("Setelan", "Settings")))
         // Keep-alive card: the one background switch, with its
@@ -5918,9 +6261,8 @@ class MainActivity : AppCompatActivity() {
         // ---------------- list screen ----------------
 
         private fun renderList() {
-            content.addView(fullButton(s("← Kembali", "← Back")) {
-                showTab(DeckTab.CHAT)
-            })
+            // Slim header: title only. Back = bottom nav /
+            // Menu pill / system Back, same as the other tabs.
             content.addView(pageTitle("Room & broadcast"))
             content.addView(
                 wrapLabel(
@@ -5947,9 +6289,6 @@ class MainActivity : AppCompatActivity() {
                 renderSetupSection(step = 0)
             }
             renderBroadcastSection()
-            content.addView(fullButton(s("Tutup", "Close")) {
-                showTab(DeckTab.CHAT)
-            })
         }
 
         /**
@@ -7299,7 +7638,7 @@ class MainActivity : AppCompatActivity() {
             )
             titleRow.addView(
                 wrapLabel(
-                    room.displayTitle(), size = 20f,
+                    room.displayTitle(), size = 18f,
                     bold = true, color = ink
                 ).apply {
                     layoutParams = LinearLayout.LayoutParams(
@@ -13652,13 +13991,13 @@ class MainActivity : AppCompatActivity() {
         val content = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(canvas)
-            setPadding(dp(16), dp(10), dp(16), dp(10))
+            setPadding(dp(12), dp(6), dp(12), dp(8))
         }
         val titleRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
-        hubTitleText = label("", 24f, bold = true).apply {
+        hubTitleText = label("", 20f, bold = true).apply {
             layoutParams = LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f
             )
@@ -13677,47 +14016,9 @@ class MainActivity : AppCompatActivity() {
         }
         titleRow.addView(hubSortButton)
         content.addView(titleRow)
-        // No-VPN/proxy mode card, pinned at the top of
-        // Accounts (outside the scrolling list, always
-        // visible on this tab; a compact twin lives on the
-        // main Chat tab). Text wraps fully at large font
-        // scales instead of clipping.
-        val noVpnCard = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            background = roundedBg(card, 14, hairline)
-            setPadding(dp(12), dp(6), dp(12), dp(10))
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = dp(8) }
-        }
-        noVpnSwitch = SwitchCompat(this).apply {
-            text = s(
-                "Mode tanpa VPN/proxy",
-                "No VPN/proxy mode"
-            )
-            textSize = 16f
-            setTextColor(ink)
-            setTypeface(typeface, Typeface.BOLD)
-            minHeight = dp(52)
-            isSingleLine = false
-            ellipsize = null
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-            )
-            setOnCheckedChangeListener { _, checked ->
-                onNoVpnToggleChanged(checked)
-            }
-        }
-        noVpnCard.addView(noVpnSwitch)
-        noVpnDesc = label("", 13f, color = inkSecondary).apply {
-            isSingleLine = false
-            ellipsize = null
-        }
-        noVpnCard.addView(noVpnDesc)
-        content.addView(noVpnCard)
-        syncNoVpnToggle()
+        // No pinned no-VPN card here anymore: the toggle
+        // lives in Privacy + the route-indicator dialog,
+        // so the account list starts right under the title.
         multiProfileNote = label(
             s(
                 "WebView di HP ini tidak mendukung profil " +
@@ -14102,9 +14403,9 @@ class MainActivity : AppCompatActivity() {
         val content = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(canvas)
-            setPadding(dp(16), dp(10), dp(16), dp(10))
+            setPadding(dp(12), dp(6), dp(12), dp(8))
         }
-        projectsTitleText = label("", 24f, bold = true).apply {
+        projectsTitleText = label("", 20f, bold = true).apply {
             isSingleLine = false
             ellipsize = null
         }
@@ -14119,11 +14420,11 @@ class MainActivity : AppCompatActivity() {
                         "grouped by project. Open one and it " +
                         "loads in the right account."
                 ),
-                14f, color = inkSecondary
+                13f, color = inkSecondary
             ).apply {
                 isSingleLine = false
                 ellipsize = null
-                setPadding(0, dp(2), 0, dp(4))
+                setPadding(0, dp(1), 0, dp(2))
             }
         )
         content.addView(buildTrackingBanner().apply {
@@ -17415,33 +17716,45 @@ class MainActivity : AppCompatActivity() {
         if (vpnState.blocked) return
         val host = web.url?.let { Uri.parse(it).host } ?: return
         if (!isInAppHost(host)) return
+        // Low-end budget (Galaxy A50 class): this runs every
+        // 15s per awake account. textContent only -- innerText
+        // forces layout of the whole transcript -- and the
+        // visibility/layout check runs only for buttons whose
+        // label already matches, not all 300.
         val script = """
             (function(){try{
               var stop=false,allow=false,deny=false,waiting=false;
+              function vis(el){
+                return !(el.offsetParent===null&&
+                  el.getClientRects().length===0);
+              }
               var els=document.querySelectorAll(
                 'button,[role="button"]');
               for(var i=0;i<els.length&&i<300;i++){
                 var el=els[i];
-                if(el.offsetParent===null&&
-                   el.getClientRects().length===0)continue;
                 // Kartu yang sudah ditangani tinggal di
                 // transkrip dengan tombol disabled: itu
                 // riwayat, bukan prompt hidup.
                 if(el.disabled)continue;
                 if(el.getAttribute('aria-disabled')==='true')
                   continue;
-                var tx=((el.innerText||el.textContent||'')+' '+
+                var tx=((el.textContent||'').slice(0,80)+' '+
                   (el.getAttribute('aria-label')||''))
                   .trim().toLowerCase();
-                if(tx==='stop'||tx==='stop generating'||
-                   tx==='berhenti'||tx==='hentikan'||
-                   tx.indexOf('stop generating')>=0||
-                   tx.indexOf('stop response')>=0)stop=true;
-                if(tx==='allow'||tx==='allow once'||
-                   tx==='always allow'||tx==='approve'||
-                   tx==='izinkan'||tx==='setujui')allow=true;
-                if(tx==='deny'||tx==='reject'||tx==='tolak'||
-                   tx==='decline')deny=true;
+                var isStop=tx==='stop'||tx==='stop generating'||
+                  tx==='berhenti'||tx==='hentikan'||
+                  tx.indexOf('stop generating')>=0||
+                  tx.indexOf('stop response')>=0;
+                var isAllow=tx==='allow'||tx==='allow once'||
+                  tx==='always allow'||tx==='approve'||
+                  tx==='izinkan'||tx==='setujui';
+                var isDeny=tx==='deny'||tx==='reject'||
+                  tx==='tolak'||tx==='decline';
+                if(!isStop&&!isAllow&&!isDeny)continue;
+                if(!vis(el))continue;
+                if(isStop)stop=true;
+                if(isAllow)allow=true;
+                if(isDeny)deny=true;
               }
               if(!allow||!deny){
                 // Frasa hanya di dialog/alert, bukan seluruh
@@ -17453,20 +17766,19 @@ class MainActivity : AppCompatActivity() {
                   '[role="alert"]');
                 for(var d=0;d<dialogs.length&&d<20;d++){
                   var dlg=dialogs[d];
-                  if(dlg.offsetParent===null&&
-                     dlg.getClientRects().length===0)continue;
-                  var body=(dlg.innerText||'')
+                  var body=(dlg.textContent||'')
                     .slice(0,2000).toLowerCase();
-                  if(body.indexOf('waiting for approval')>=0||
-                     body.indexOf('menunggu persetujuan')>=0){
-                    waiting=true;break;
-                  }
+                  if(body.indexOf('waiting for approval')<0&&
+                     body.indexOf('menunggu persetujuan')<0)
+                    continue;
+                  if(!vis(dlg))continue;
+                  waiting=true;break;
                 }
               }
               var composer=!!document.querySelector(
                 'textarea,[contenteditable="true"]');
               var len=document.body?
-                (document.body.innerText||'').length:0;
+                (document.body.textContent||'').length:0;
               return [stop?1:0,((allow&&deny)||waiting)?1:0,
                 composer?1:0,len].join(',');
             }catch(e){return ''}})()
@@ -19303,7 +19615,7 @@ class MainActivity : AppCompatActivity() {
 
     /**
      * Tour pertama: UI utama dibangun dulu, lalu kartu tour
-     * melayang di bawah dan menunjuk elemen NYATA (chip rute,
+     * melayang di bawah dan menunjuk elemen NYATA (indikator rute,
      * layar Akun, + Tambah akun, chip keputusan, tab Project,
      * Setelan untuk room/Supabase, daftar Akun untuk sisa
      * token, switch VPN di Privasi, Setelan). Tab berpindah
@@ -19338,7 +19650,7 @@ class MainActivity : AppCompatActivity() {
      * dibuka, tanpa penanda "sudah dilihat" tersimpan. Menutup
      * (tombol Tutup / Back / ketuk luar) hanya menyembunyikan
      * untuk sesi ini; launch berikutnya tampil lagi, dan tombol
-     * kecil ✨ di header Chat membukanya lagi kapan saja. Isi
+     * ⋮ di header Chat membukanya lagi kapan saja. Isi
      * mengikuti bahasa tampilan aplikasi (AnnouncementBoard.kt).
      * Tour "Yang baru" sekali-tampil menunggu papan ditutup.
      */
@@ -19400,11 +19712,11 @@ class MainActivity : AppCompatActivity() {
                     "Papan ini tampil tiap kamu membuka Muse Deck " +
                         "v0.5.4. Menutupnya hanya menyembunyikan " +
                         "untuk sekarang — buka lagi kapan saja " +
-                        "lewat tombol ✨ di atas tab Chat.",
+                        "lewat menu ⋮ di atas tab Chat.",
                     "This board shows every time you open Muse " +
                         "Deck v0.5.4. Closing it only hides it " +
                         "for now — reopen it any time with the " +
-                        "✨ button above the Chat tab."
+                        "⋮ menu above the Chat tab."
                 ),
                 13f, color = inkSecondary
             ).apply { setPadding(0, dp(14), 0, 0) }
@@ -19478,31 +19790,37 @@ class MainActivity : AppCompatActivity() {
     private fun whatsNewSteps(): List<TourStep> = listOf(
         TourStep(
             s(
-                "Yang baru: navigasi bawah",
-                "What's new: bottom navigation"
+                "Yang baru: chat layar penuh, bersih",
+                "What's new: clean full-screen chat"
             ),
             s(
-                "Menu ☰ diganti bar bawah: Chat, Akun, " +
-                    "Project, Room, Privasi, Setelan — badge " +
-                    "menunjukkan jumlah akun dan projectmu. " +
-                    "Di atas chat selalu ada chip rute (yang " +
-                    "dilingkari biru): timezone, bahasa " +
-                    "halaman, dan bukti IP. Hijau hanya bila " +
-                    "IP terbukti berganti lewat VPN. " +
-                    "Baru juga: ekspor/impor file sesi " +
-                    "terenkripsi dari menu akun (langkah " +
-                    "terakhir tour ini).",
-                "The ☰ menu is replaced by a bottom bar: Chat, " +
-                    "Accounts, Projects, Room, Privacy, " +
-                    "Settings — badges show how many accounts " +
-                    "and projects you have. Above the chat " +
-                    "there is always a route chip (circled in " +
-                    "blue): timezone, page language, and IP " +
-                    "proof. Green only when the IP is proven " +
-                    "changed via the VPN. Also new: encrypted " +
-                    "session-file export/import from the " +
-                    "account menu (the last step of this " +
-                    "tour)."
+                "Chat sekarang layar penuh dan bersih: header " +
+                    "satu baris ramping, indikator rute kecil " +
+                    "yang dilingkari biru (● VPN hijau hanya " +
+                    "bila IP terbukti berganti; ● IP asli / " +
+                    "● Diblokir tetap peringatan jelas), dan " +
+                    "bar bawah 6 tab yang sembunyi sendiri " +
+                    "saat kamu scroll atau mengetik. " +
+                    "Munculkan lagi lewat pil Menu di bawah, " +
+                    "tombol ☰ di header, atau scroll ke atas. " +
+                    "Aksi lain (maju, beranda, unduhan, yang " +
+                    "baru) pindah ke menu ⋮. Baru juga: " +
+                    "ekspor/impor file sesi terenkripsi dari " +
+                    "menu akun (langkah terakhir tour ini).",
+                "Chat is now clean and full-screen: a slim " +
+                    "one-line header, a small route indicator " +
+                    "circled in blue (green ● VPN only when " +
+                    "the IP is proven changed; ● Real IP / " +
+                    "● Blocked stay clear warnings), and the " +
+                    "6-tab bottom bar hides itself while you " +
+                    "scroll or type. Bring it back with the " +
+                    "Menu pill at the bottom, the ☰ button " +
+                    "in the header, or by scrolling up. Other " +
+                    "actions (forward, home, downloads, " +
+                    "what's new) moved into the ⋮ menu. Also " +
+                    "new: encrypted session-file export/import " +
+                    "from the account menu (the last step of " +
+                    "this tour)."
             )
         ),
         TourStep(
@@ -19511,18 +19829,20 @@ class MainActivity : AppCompatActivity() {
                 "What's new: no VPN/proxy mode"
             ),
             s(
-                "Baris ringkas yang dilingkari biru di bawah " +
-                    "chip rute ini (kartu kembarnya ada di " +
-                    "tab Akun): nyalakan untuk memakai Muse " +
+                "Ketuk indikator rute yang dilingkari biru " +
+                    "ini (atau buka tab Privasi): di sana ada " +
+                    "switch mode tanpa VPN/proxy. Nyalakan " +
+                    "untuk memakai Muse " +
                     "langsung dengan koneksi biasa, tanpa " +
                     "VPN/proxy — sesudah peringatan, karena " +
                     "IP aslimu jadi terlihat. Matikan lagi " +
                     "untuk menyambungkan profil VPN " +
                     "sebelumnya. Selama VPN diinginkan, " +
                     "fail-closed tetap selalu nyala.",
-                "The compact row circled in blue under the " +
-                    "route chip (its twin card is in the " +
-                    "Accounts tab): turn it on to use Muse " +
+                "Tap this route indicator circled in blue " +
+                    "(or open the Privacy tab): the no " +
+                    "VPN/proxy mode switch lives there now. " +
+                    "Turn it on to use Muse " +
                     "right away on your plain connection, " +
                     "without VPN/proxy — after a warning, " +
                     "because your real IP becomes visible. " +
@@ -19799,37 +20119,42 @@ class MainActivity : AppCompatActivity() {
     private fun firstRunTourSteps(): List<TourStep> = listOf(
         TourStep(
             s(
-                "1. Chat + chip rute + navigasi bawah",
-                "1. Chat + route chip + bottom navigation"
+                "1. Chat layar penuh + indikator rute",
+                "1. Full-screen chat + route indicator"
             ),
             s(
-                "Selamat datang! Halaman Muse besar di tengah. " +
-                    "Chip rute yang dilingkari biru selalu " +
-                    "kelihatan di atas chat: timezone, bahasa " +
-                    "halaman, dan bukti IP. Tepat di bawahnya " +
-                    "ada switch mode tanpa VPN/proxy: " +
-                    "nyalakan (sesudah peringatan) untuk " +
-                    "koneksi langsung dengan IP asli " +
-                    "terlihat, matikan untuk menyambungkan " +
-                    "lagi profil VPN sebelumnya. Di bawah " +
-                    "ada 6 tab: " +
-                    "Chat, Akun, Project, Room, Privasi, " +
-                    "Setelan. Lonceng " +
-                    "🔔 di kanan atas menghitung akun yang " +
-                    "menunggu keputusanmu.",
-                "Welcome! The Muse page is big in the middle. " +
-                    "The blue-circled route chip is always " +
-                    "visible above the chat: timezone, page " +
-                    "language, and IP proof. Right under it " +
-                    "is the no VPN/proxy mode switch: turn " +
-                    "it on (after a warning) for a direct " +
-                    "connection with your real IP visible, " +
-                    "off to reconnect your previous VPN " +
-                    "profile. Below are 6 tabs: " +
-                    "Chat, Accounts, Projects, Room, Privacy, " +
-                    "Settings. " +
-                    "The 🔔 bell at the top right counts " +
-                    "accounts waiting for your decision."
+                "Selamat datang! Chat layar penuh, header " +
+                    "satu baris ramping di atas. Indikator " +
+                    "rute kecil yang dilingkari biru selalu " +
+                    "kelihatan: ● VPN hijau hanya bila IP " +
+                    "terbukti berganti, ● IP asli / " +
+                    "● Diblokir adalah peringatan. Ketuk " +
+                    "indikator itu untuk detail rute + switch " +
+                    "mode tanpa VPN/proxy (juga ada di tab " +
+                    "Privasi). Di bawah ada 6 tab: Chat, " +
+                    "Akun, Project, Room, Privasi, Setelan — " +
+                    "bar itu sembunyi saat kamu scroll atau " +
+                    "mengetik; munculkan lagi lewat pil Menu, " +
+                    "tombol ☰, atau scroll ke atas. Lonceng " +
+                    "🔔 menghitung akun yang menunggu " +
+                    "keputusanmu, dan ⋮ menampung maju, " +
+                    "beranda, unduhan, dan yang baru.",
+                "Welcome! Chat is full-screen with a slim " +
+                    "one-line header on top. The small route " +
+                    "indicator circled in blue is always " +
+                    "visible: green ● VPN only when the IP " +
+                    "is proven changed, ● Real IP / " +
+                    "● Blocked are warnings. Tap that " +
+                    "indicator for route details + the no " +
+                    "VPN/proxy mode switch (also in the " +
+                    "Privacy tab). Below are 6 tabs: Chat, " +
+                    "Accounts, Projects, Room, Privacy, " +
+                    "Settings — that bar hides while you " +
+                    "scroll or type; bring it back with the " +
+                    "Menu pill, the ☰ button, or scrolling " +
+                    "up. The 🔔 bell counts accounts waiting " +
+                    "for your decision, and ⋮ holds forward, " +
+                    "home, downloads, and what's new."
             )
         ),
         TourStep(
@@ -20265,6 +20590,10 @@ class MainActivity : AppCompatActivity() {
     )
 
     private fun showTourStep(step: Int) {
+        // The tour explains the bottom nav: never tour over a
+        // hidden nav (auto-hide is also paused while touring).
+        if (!bottomNavVisible) setBottomNavVisible(true)
+        refreshNavPill()
         val overlay = tourOverlay ?: return
         val steps = tourSteps()
         tourGeneration++
@@ -20317,11 +20646,11 @@ class MainActivity : AppCompatActivity() {
         val targetView: View? = when (target) {
             TourTarget.CHAT_ROUTE -> {
                 showTab(DeckTab.CHAT)
-                routeChip
+                routeIndicator
             }
             TourTarget.CHAT_NO_VPN -> {
                 showTab(DeckTab.CHAT)
-                chatNoVpnRow
+                routeIndicator
             }
             TourTarget.ACCOUNTS_LIST -> {
                 openHub(HubFilter.ALL)
@@ -24277,8 +24606,9 @@ class MainActivity : AppCompatActivity() {
     }
 
     /**
-     * Shared tap handler for both no-VPN toggles (Chat row and
-     * Accounts card): one confirm flow for going direct, one
+     * Shared tap handler for both no-VPN toggles (Privacy
+     * card and route-indicator dialog): one confirm flow for
+     * going direct, one
      * restore flow for turning it off. Programmatic sync does
      * not re-enter here because values that already match the
      * derived state are ignored.
@@ -24293,8 +24623,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     /**
-     * Sync both no-VPN toggles (Chat row + Accounts card and
-     * its description) from the live VPN state. The toggles
+     * Sync both no-VPN toggles (Privacy card + route dialog,
+     * with descriptions) from the live VPN state. The toggles
      * are derived: VPN changes made anywhere else (Privacy
      * switch, overlay, tunnel drop, consent result) move
      * both. Either view may not exist yet during a shell
@@ -24339,11 +24669,14 @@ class MainActivity : AppCompatActivity() {
             )
         }
         noVpnDesc?.text = desc
+        routeDialogNoVpnDesc?.text = desc
         val description = s(
             "Mode tanpa VPN/proxy. $desc",
             "No VPN/proxy mode. $desc"
         )
-        for (toggle in listOf(noVpnSwitch, chatNoVpnSwitch)) {
+        for (toggle in listOf(
+            noVpnSwitch, routeDialogNoVpnSwitch
+        )) {
             if (toggle == null) continue
             if (toggle.isChecked != on) toggle.isChecked = on
             toggle.contentDescription = description
@@ -27790,7 +28123,7 @@ class MainActivity : AppCompatActivity() {
             VpnStatus.CONNECTED -> s("VPN terhubung", "VPN connected")
             VpnStatus.FAILED -> s("VPN gagal — trafik diblokir", "VPN failed — traffic blocked")
         }
-        updateRouteChip()
+        updateRouteIndicator()
         updateManageProfilesLabel()
         statusText.setTextColor(
             when (state.status) {
@@ -27822,8 +28155,18 @@ class MainActivity : AppCompatActivity() {
         // Kode negara rute pada baris Akun ikut segar saat
         // rute/isolasi berubah selagi layar Akun terbuka.
         if (currentTab == DeckTab.ACCOUNTS) refreshHub()
-        retryButton.visibility =
-            if (state.status == VpnStatus.FAILED) View.VISIBLE else View.GONE
+        // Entering a blocked route brings the nav back: the
+        // fail-closed warning and the Privacy door must never
+        // sit behind a hidden menu. Leaving blocked does not
+        // re-hide it; the user/scroll decides from there.
+        if (state.blocked && !wasRouteBlocked &&
+            !bottomNavVisible
+        ) {
+            setBottomNavVisible(true)
+        }
+        wasRouteBlocked = state.blocked
+        // No retry row over the chat: the blocked overlay
+        // below owns Try again / Turn VPN off full-screen.
 
         if (state.blocked) {
             blockedTitle.text = if (state.status == VpnStatus.CONNECTING) {

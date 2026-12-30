@@ -2,11 +2,11 @@
 """Emulator smoke test Muse Deck Android (CI).
 
 Alur yang dibuktikan di emulator sungguhan (bukan unit test):
-install baru -> layar pilih bahasa -> tour 9 langkah di atas UI
-nyata (chat+chip rute+navigasi bawah -> layar Akun -> + Tambah
+install baru -> layar pilih bahasa -> tour 12 langkah di atas UI
+nyata (chat layar penuh+indikator rute+navigasi bawah -> layar Akun -> + Tambah
 akun -> radar/kotak keputusan -> Privasi+switch VPN -> Setelan;
 Lanjut/Kembali/Selesai, screenshot tiap langkah) -> chat layar
-penuh dengan chip rute selalu kelihatan + navigasi bawah 6 tab
+penuh dengan indikator rute selalu kelihatan + navigasi bawah 6 tab auto-hide
 (Chat/Akun/Project/Room/Privasi/Setelan, badge jumlah akun di Akun) +
 layar Akun full-screen (judul+jumlah, search+chip nempel, grup
 PIN+A-Z, avatar berwarna+kode negara+toggle, HANYA ultra-compact
@@ -684,10 +684,10 @@ def main():
     node, _ = wait_for("pilihan Bahasa Indonesia", text="Bahasa Indonesia")
     tap_node(node)
     # Tour 6 langkah dalam bahasa terpilih, di atas UI NYATA:
-    # 1 chat+chip rute+navigasi bawah, 2-4 layar Akun,
+    # 1 chat layar penuh+indikator rute+navigasi bawah, 2-4 layar Akun,
     # 5 Privasi+switch VPN, 6 Setelan.
-    wait_for("tour langkah 1", contains="Langkah 1 dari 9")
-    wait_for("tour menunjuk chip rute", contains="chip rute")
+    wait_for("tour langkah 1", contains="Langkah 1 dari 12")
+    wait_for("tour menunjuk indikator rute", contains="indikator rute")
     wait_for("tour: navigasi bawah terlihat", text="Setelan")
     wait_for("tour: lonceng keputusan terlihat", text="\U0001f514")
     assert chat_open(), "langkah 1 tour: harus di Chat"
@@ -695,7 +695,7 @@ def main():
     screenshot("tour-step-1-chat-route")
     node, _ = wait_for("tombol Lanjut tour", text="Lanjut")
     tap_node(node)
-    wait_for("tour langkah 2", contains="Langkah 2 dari 9")
+    wait_for("tour langkah 2", contains="Langkah 2 dari 12")
     wait_for("tour langkah 2: layar Akun", text="Akun (1)")
     wait_for("tour langkah 2: baris akun", text="Akun 1")
     wait_for("tour langkah 2: chip Semua", text="Semua 1")
@@ -709,16 +709,16 @@ def main():
     screenshot("tour-step-2-accounts")
     node, _ = wait_for("tombol Kembali tour", text="Kembali")
     tap_node(node)
-    wait_for("tour kembali langkah 1", contains="Langkah 1 dari 9")
+    wait_for("tour kembali langkah 1", contains="Langkah 1 dari 12")
     assert not hub_open(), "Kembali ke langkah 1: Akun harus menutup"
     assert chat_open(), "Kembali ke langkah 1: harus di Chat"
     node, _ = wait_for("tombol Lanjut tour (lagi)", text="Lanjut")
     tap_node(node)
-    wait_for("tour langkah 2 lagi", contains="Langkah 2 dari 9")
+    wait_for("tour langkah 2 lagi", contains="Langkah 2 dari 12")
     assert hub_open(), "langkah 2 lagi: Akun harus terbuka lagi"
     node, _ = wait_for("tombol Lanjut ke 3", text="Lanjut")
     tap_node(node)
-    wait_for("tour langkah 3", contains="Langkah 3 dari 9")
+    wait_for("tour langkah 3", contains="Langkah 3 dari 12")
     wait_for("tour langkah 3: + Tambah akun",
              text="+ Tambah akun")
     wait_for("tour langkah 3: Tidurkan idle",
@@ -729,7 +729,7 @@ def main():
     screenshot("tour-step-3-add-account")
     node, _ = wait_for("tombol Lanjut ke 4", text="Lanjut")
     tap_node(node)
-    wait_for("tour langkah 4", contains="Langkah 4 dari 9")
+    wait_for("tour langkah 4", contains="Langkah 4 dari 12")
     wait_for("tour langkah 4: chip Perlu keputusan",
              contains="Perlu keputusan")
     wait_for("tour langkah 4: diduga macet itu dugaan",
@@ -741,30 +741,38 @@ def main():
     for step, needle in ((5, "Project"), (6, "Supabase"), (7, "token")):
         node, _ = wait_for(f"tombol Lanjut ke {step}", text="Lanjut")
         tap_node(node)
-        wait_for(f"tour langkah {step}", contains=f"Langkah {step} dari 9")
+        wait_for(f"tour langkah {step}", contains=f"Langkah {step} dari 12")
         wait_for(f"tour langkah {step}: {needle}", contains=needle)
     node, _ = wait_for("tombol Lanjut ke 8", text="Lanjut")
     tap_node(node)
-    wait_for("tour langkah 8", contains="Langkah 8 dari 9")
+    wait_for("tour langkah 8", contains="Langkah 8 dari 12")
     wait_for("tour langkah 8: switch VPN", text="VPN", cls="Switch")
     assert privacy_open(), "langkah 8 tour: Privasi harus terbuka"
     screenshot("tour-step-8-privacy-vpn")
-    node, _ = wait_for("tombol Lanjut ke 9", text="Lanjut")
+    for step, needle in ((9, "Panggilan suara"),
+                         (10, "keep-alive"),
+                         (11, "file sesi")):
+        node, _ = wait_for(f"tombol Lanjut ke {step}", text="Lanjut")
+        tap_node(node)
+        wait_for(f"tour langkah {step}",
+                 contains=f"Langkah {step} dari 12")
+        wait_for(f"tour langkah {step}: {needle}", contains=needle)
+    node, _ = wait_for("tombol Lanjut ke 12", text="Lanjut")
     tap_node(node)
-    wait_for("tour langkah 9", contains="Langkah 9 dari 9")
-    assert settings_open(), "langkah 9 tour: Setelan harus terbuka"
-    screenshot("tour-step-9-settings")
+    wait_for("tour langkah 12", contains="Langkah 12 dari 12")
+    assert settings_open(), "langkah 12 tour: Setelan harus terbuka"
+    screenshot("tour-step-12-settings")
     node, _ = wait_for("tombol Selesai tour", text="Selesai")
     tap_node(node)
-    print("[ok] pilih bahasa + tour 9 langkah di UI nyata jalan",
+    print("[ok] pilih bahasa + tour 12 langkah di UI nyata jalan",
           flush=True)
     screenshot("launch")
-    # Chat layar penuh: header akun aktif + chip rute selalu
-    # kelihatan + navigasi bawah 6 tab, TANPA daftar akun.
+    # Chat layar penuh: header satu baris + indikator rute
+    # selalu kelihatan + navigasi bawah 6 tab, TANPA daftar akun.
     xml = dump_ui()
     assert chat_open(xml), "sesudah tour harus di Chat"
-    assert find(xml, text="\u2630") is None, \
-        "tombol hamburger lama harus sudah hilang"
+    assert find(xml, text="\u2630") is not None, \
+        "tombol menu header (tampil/sembunyi nav) harus tampil"
     assert find(xml, text="\U0001f514") is not None, \
         "lonceng kotak keputusan tidak tampil di header chat"
     for tab in ("Chat", "Akun", "Project", "Room", "Privasi", "Setelan"):
@@ -776,11 +784,25 @@ def main():
     assert find(xml, text="Nyaman") is None
     assert find(xml, text="Ringkas") is None
     wait_for("akun aktif di header chat", text="Akun 1")
-    wait_for("chip rute VPN mati", contains="VPN mati")
-    wait_for("chip rute timezone+bahasa", contains="\u00b7")
+    wait_for("indikator rute IP asli", contains="IP asli")
+    wait_for("indikator rute detail di desc", desc="Indikator rute:")
     assert_within_screen(xml, "chat + navigasi bawah")
     screenshot("main-chat-bottom-nav")
-    print("[ok] chat layar penuh + chip rute + 6 tab", flush=True)
+    print("[ok] chat layar penuh + indikator rute + 6 tab", flush=True)
+
+    # Nav auto-hide: swipe ke atas di chat menyembunyikan bar
+    # bawah dan memunculkan pil Menu; ketuk pil mengembalikan.
+    adb("shell", "input", "swipe", str(screen_width() // 2),
+        str(screen_height() * 3 // 4), str(screen_width() // 2),
+        str(screen_height() // 4), "300")
+    time.sleep(1.0)
+    xml = dump_ui()
+    assert find(xml, text="Setelan") is None, \
+        "nav bawah harus sembunyi sesudah swipe ke atas"
+    pill, _ = wait_for("pil Menu muncul", contains="Menu")
+    tap_node(pill)
+    wait_for("nav kembali sesudah ketuk pil Menu", text="Setelan")
+    print("[ok] nav auto-hide + pil Menu", flush=True)
 
     # Layar Akun lewat tab: judul+jumlah, search+chip nempel,
     # grup A-Z, kode negara, footer + Tambah + Tidurkan idle.
@@ -1055,7 +1077,7 @@ def main():
     wait_for("Akun 1 persisten di hub", text="Akun 1")
     wait_for("Akun 2 persisten di hub", text="Akun 2")
     close_hub()
-    wait_for("status tetap Direct setelah restart", contains="VPN mati")
+    wait_for("status tetap Direct setelah restart", contains="IP asli")
     print("[ok] akun + profil persisten setelah force-stop/restart", flush=True)
     assert_no_crash()
 
@@ -1071,10 +1093,10 @@ def main():
     # Rebuild bahasa mempertahankan tab Setelan.
     wait_for("UI English: Settings", text="Settings")
     open_chat()
-    wait_for("UI English: VPN off chip", contains="VPN off")
+    wait_for("UI English: Real IP indicator", contains="Real IP")
     scroll_page_until(contains="Internet route")
     scroll_page_until(text="Replay the tour")
-    print("[ok] UI English: Settings rows + route chip",
+    print("[ok] UI English: Settings rows + route indicator",
           flush=True)
     open_hub()
     wait_for("accounts English: Accounts (2)", text="Accounts (2)")
@@ -1100,13 +1122,13 @@ def main():
     tap_node(node)
     wait_for("UI Indonesia lagi: Setelan", text="Setelan")
     open_chat()
-    wait_for("UI Indonesia lagi: chip VPN mati",
-             contains="VPN mati")
+    wait_for("UI Indonesia lagi: indikator IP asli",
+             contains="IP asli")
     print("[ok] ganti kembali ke Bahasa Indonesia langsung", flush=True)
 
     # --- putar ulang tour dari Setelan, lalu Lewati ---
     open_settings_row("Ulangi tour")
-    wait_for("tour ulang langkah 1", contains="Langkah 1 dari 9")
+    wait_for("tour ulang langkah 1", contains="Langkah 1 dari 12")
     screenshot("tour-replay-step-1")
     node, _ = wait_for("tombol Lewati tour ulang", text="Lewati")
     tap_node(node)
@@ -1118,26 +1140,29 @@ def main():
     # --- "Yang baru" pengguna lama hasil update: sekali saja ---
     simulate_whats_new_upgrade()
     launch()
-    wait_for("yang baru langkah 1", contains="Langkah 1 dari 8",
+    wait_for("yang baru langkah 1", contains="Langkah 1 dari 12",
              timeout=40)
     wait_for("yang baru: navigasi bawah",
-             contains="Yang baru: navigasi bawah")
+             contains="Yang baru: chat layar penuh")
     assert chat_open(), "yang baru langkah 1: harus di Chat"
     assert not hub_open(), "yang baru langkah 1: Akun tertutup"
     screenshot("whatsnew-step-1-nav")
-    for step, needle in ((2,"Tab Project"),(3,"Akun ultra-compact"),
-                         (4,"Auto-approve smart"),(5,"Supabase"),
-                         (6,"token"),(7,"Privasi + Room"),
-                         (8,"Shortcut")):
+    for step, needle in ((2,"mode tanpa VPN"),(3,"Tab Project"),
+                         (4,"Akun ultra-compact"),
+                         (5,"Auto-approve ALL"),(6,"Supabase"),
+                         (7,"token"),(8,"Privasi + Room"),
+                         (9,"Panggilan suara"),(10,"Shortcut"),
+                         (11,"tetap berjalan"),
+                         (12,"file sesi")):
         node, _ = wait_for(f"tombol Lanjut yang baru ke {step}", text="Lanjut")
         tap_node(node)
-        wait_for(f"yang baru langkah {step}", contains=f"Langkah {step} dari 8")
+        wait_for(f"yang baru langkah {step}", contains=f"Langkah {step} dari 12")
         wait_for(f"yang baru {step}: {needle}", contains=needle)
     node, _ = wait_for("tombol Selesai yang baru", text="Selesai")
     tap_node(node)
     assert chat_open(), "sesudah Yang baru harus kembali ke Chat"
     assert not hub_open(), "Akun harus tertutup sesudah Yang baru"
-    print("[ok] Yang baru 8 langkah jalan untuk pengguna lama",
+    print("[ok] Yang baru 12 langkah jalan untuk pengguna lama",
           flush=True)
     # Sekali saja: restart tidak memunculkannya lagi, akun utuh.
     adb("shell", "am", "force-stop", PKG)
@@ -1146,7 +1171,7 @@ def main():
     wait_for("Akun 2 sesudah restart Yang baru", text="Akun 2")
     time.sleep(3)  # beri kesempatan tour terlambat muncul (tidak boleh)
     xml = dump_ui()
-    assert find(xml, contains="Langkah 1 dari 8") is None, \
+    assert find(xml, contains="Langkah 1 dari 12") is None, \
         "Yang baru tampil lagi sesudah Selesai+restart"
     assert find(xml, contains="Yang baru:") is None, \
         "kartu Yang baru tampil lagi sesudah Selesai+restart"
@@ -1221,7 +1246,7 @@ def main():
     time.sleep(1)
     launch()
     assert chat_open(), "chat 360dp font besar tidak terbuka"
-    wait_for("chip rute 360dp", contains="VPN mati")
+    wait_for("indikator rute 360dp", contains="IP asli")
     for tab in ("Chat", "Akun", "Project", "Room", "Privasi", "Setelan"):
         wait_for(f"tab 360dp {tab}", text=tab)
     assert_within_screen(dump_ui(), "chat 360dp font 1.3")

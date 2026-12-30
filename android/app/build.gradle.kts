@@ -42,12 +42,44 @@ val spaceClientKeyHex = encodeSpaceSecretHex(rawSpaceClientKey, spaceMask)
 
 // Release signing comes ONLY from environment variables (GitHub Actions
 // secrets in CI). The keystore and its passwords never live in this repo.
-// Local builds without those variables fall back to the debug key so
-// `assembleRelease` still produces an installable APK for testing; the
-// release workflow sets MUSEDECK_REQUIRE_RELEASE_SIGNING=1 so a missing
-// secret fails the build instead of silently shipping a debug-signed APK.
+// Fork: release builds are FAIL-CLOSED — a task whose name contains
+// "Release" refuses to run without MUSEDECK_KEYSTORE_PATH instead of
+// silently falling back to the debug key. Opt out explicitly with
+// MUSEDECK_REQUIRE_RELEASE_SIGNING=0 for a throwaway debug-signed test.
+// Debug builds (assembleDebug etc.) never need the keystore.
 val releaseKeystorePath: String? = System.getenv("MUSEDECK_KEYSTORE_PATH")?.takeIf { it.isNotBlank() }
-val requireReleaseSigning = System.getenv("MUSEDECK_REQUIRE_RELEASE_SIGNING") == "1"
+val buildingRelease = gradle.startParameter.taskNames.any {
+    it.contains("Release", ignoreCase = true)
+}
+if (buildingRelease && releaseKeystorePath == null &&
+    System.getenv("MUSEDECK_REQUIRE_RELEASE_SIGNING") != "0"
+) {
+    throw GradleException(
+        "Release build refused: MUSEDECK_KEYSTORE_PATH is not set, so the " +
+            "APK would be signed with the debug key. Export " +
+            "MUSEDECK_KEYSTORE_PATH / MUSEDECK_KEYSTORE_PASSWORD / " +
+            "MUSEDECK_KEY_PASSWORD (alias default: musedeck), or set " +
+            "MUSEDECK_REQUIRE_RELEASE_SIGNING=0 for a throwaway " +
+            "debug-signed test build."
+    )
+}
+
+// Dependensi VPN besar (AAR ics-openvpn + libxray.so) TIDAK masuk git.
+// Clone baru / mesin build lain harus mengunduhnya dulu; jalankan skrip
+// resmi secara otomatis saat file wajib belum ada, daripada gagal dengan
+// pesan ExtractAarTransform yang membingungkan.
+val vpnDepsFetch = tasks.register<Exec>("fetchAndroidVpnDeps") {
+    workingDir = rootProject.projectDir.parentFile
+    commandLine("bash", "scripts/fetch-android-vpn-deps.sh")
+}
+val vpnDepsMissing = listOf(
+    file("libs/icsopenvpn-0.7.55-myst.aar"),
+    file("src/main/jniLibs/arm64-v8a/libxray.so"),
+    file("src/main/jniLibs/x86_64/libxray.so")
+).any { !it.exists() }
+if (vpnDepsMissing) {
+    tasks.named("preBuild") { dependsOn(vpnDepsFetch) }
+}
 
 // Setiap build dapat nomor versi unik: yyMMdd-HHmm + git sha pendek.
 // Tampil di footer Setelan, dialog Pembaruan, dan nama file APK, supaya
@@ -65,7 +97,9 @@ val buildStamp: String = run {
     }
     "$ts.$sha"
 }
-if (requireReleaseSigning && releaseKeystorePath == null) {
+if (System.getenv("MUSEDECK_REQUIRE_RELEASE_SIGNING") == "1" &&
+    releaseKeystorePath == null
+) {
     throw GradleException(
         "MUSEDECK_REQUIRE_RELEASE_SIGNING=1 but MUSEDECK_KEYSTORE_PATH is not set. " +
             "Refusing to build a release APK without the release keystore secret."

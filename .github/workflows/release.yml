@@ -6,10 +6,9 @@ name: Release (unified, all platforms)
 # menerbitkan satu halaman rilis dengan satu SHA256SUMS.txt yang
 # mencakup semua aset. Tag lama vX.Y.Z-android tidak memicu rilis
 # lagi.
+# Fork: manual-only (upstream publishes on version tags).
 on:
-  push:
-    tags:
-      - "v[0-9]*.[0-9]*.[0-9]*"
+  workflow_dispatch:
 
 permissions:
   contents: write

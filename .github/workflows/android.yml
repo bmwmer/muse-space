@@ -1,15 +1,10 @@
 name: Build Muse Deck Android
 
+# Fork: manual-only. Upstream triggers push/PR here, but on this fork the
+# large gitignored VPN deps (AAR + libxray) and fork-only UI mean every
+# push would run red. Run it by hand when needed.
 on:
   workflow_dispatch:
-  push:
-    paths:
-      - "android/**"
-      - ".github/workflows/android.yml"
-  pull_request:
-    paths:
-      - "android/**"
-      - ".github/workflows/android.yml"
 
 jobs:
   android:
@@ -28,6 +23,8 @@ jobs:
         run: |
           yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-35" "build-tools;35.0.0"
+      - name: Fetch Android VPN deps (AAR + libxray, not in git)
+        run: bash ../scripts/fetch-android-vpn-deps.sh
       - name: Unit tests
         run: ./gradlew testDebugUnitTest --stacktrace
       - name: Lint

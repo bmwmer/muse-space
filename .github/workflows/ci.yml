@@ -1,9 +1,8 @@
 name: CI
 
+# Fork: manual-only. Upstream runs on every push/PR; on this Android fork
+# that burns a 15-minute desktop Tauri matrix per push.
 on:
-  push:
-    branches: [main]
-  pull_request:
   workflow_dispatch:
 
 jobs:

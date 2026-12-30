@@ -5,18 +5,9 @@ name: Android emulator smoke test
 # persistensi setelah force-stop. Screenshot tiap tahap jadi artifact.
 # Batas jujur: tunnel provider asli + login Google + HP fisik tidak
 # terbukti dari emulator.
+# Fork: manual-only (same reason as android.yml — see note there).
 on:
   workflow_dispatch:
-  push:
-    paths:
-      - "android/**"
-      - "scripts/android_emulator_test.py"
-      - ".github/workflows/android-emulator.yml"
-  pull_request:
-    paths:
-      - "android/**"
-      - "scripts/android_emulator_test.py"
-      - ".github/workflows/android-emulator.yml"
 
 jobs:
   emulator:
@@ -48,6 +39,8 @@ jobs:
       # Gate kualitas: unit test + lint release harus bersih sebelum
       # emulator jalan. Warning lint tidak diabaikan diam-diam:
       # lintRelease gagal pada error, laporan warning di-upload.
+      - name: Fetch Android VPN deps (AAR + libxray, not in git)
+        run: bash scripts/fetch-android-vpn-deps.sh
       - name: Unit tests + lint (gate)
         working-directory: android
         run: ./gradlew testDebugUnitTest lintRelease --stacktrace

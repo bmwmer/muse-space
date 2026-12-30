@@ -15,8 +15,16 @@ trap 'rm -rf "$TMP"' EXIT
 
 mkdir -p "$LIBDIR" "$JNI/arm64-v8a" "$JNI/x86_64"
 
+sha256_of() { # file
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum "$1" | cut -d' ' -f1
+    else
+        shasum -a 256 "$1" | cut -d' ' -f1
+    fi
+}
+
 check_sha() { # file expected
-    got="$(sha256sum "$1" | cut -d' ' -f1)"
+    got="$(sha256_of "$1")"
     if [ "$got" != "$2" ]; then
         echo "SHA-256 tidak cocok untuk $1: $got (harus $2)" >&2
         exit 1
@@ -25,7 +33,7 @@ check_sha() { # file expected
 
 fetch() { # url out expected_sha256
     if [ -f "$2" ]; then
-        got="$(sha256sum "$2" | cut -d' ' -f1)"
+        got="$(sha256_of "$2")"
         if [ "$got" = "$3" ]; then
             echo "OK (sudah ada): $2"
             return 0

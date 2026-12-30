@@ -48,11 +48,11 @@ assert.doesNotMatch(setup, /15 menit|15 minutes/);
 // kept next to both copy (pure helper, unit-tested in Kotlin).
 assert.match(room, /fun inviteLinkWithMode\(/);
 // Old invites stay: the plain invite link carries no mode and
-// the parser does not reject fast/saver/both params.
+// the parser validates mode shape without rejecting both.
 const build = slice(room, "fun buildInviteLink", 560);
 assert.doesNotMatch(build, /mode=/);
-const parse = slice(room, "fun parseInviteLink", 1600);
-assert.doesNotMatch(parse, /params\["mode"\]/);
+const parse = slice(room, "fun parseInviteLink", 2600);
+assert.match(parse, /params\["mode"\]/);
 const copyLink = slice(main, "private fun copyMemberLink", 1600);
 assert.doesNotMatch(copyLink, /mode=both/);
 // Members hint explains both instead of sending users to

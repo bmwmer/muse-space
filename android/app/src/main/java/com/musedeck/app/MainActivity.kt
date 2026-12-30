@@ -566,12 +566,10 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
     private var activityResumed: Boolean = false
     private var agentProbeCursor: Int = 0
     private var tourMode: TourMode = TourMode.FIRST_RUN
-    private var pendingWhatsNew: Boolean = false
     // Papan pengumuman v0.5.4: paksa tampil tiap aplikasi dibuka,
     // tanpa penanda "sudah dilihat" — tutup hanya untuk sesi ini,
-    // tombol ✨ di header Chat membukanya lagi (AnnouncementBoard.kt).
+    // menu halaman ⋮ → "✨ Yang baru" (AnnouncementBoard.kt).
     private var announcementDialog: AlertDialog? = null
-    private var pendingAnnouncementAfterTour: Boolean = false
     private var announcementRebuildDismiss: Boolean = false
 
     private enum class TourMode { FIRST_RUN, REPLAY, WHATS_NEW }
@@ -1487,14 +1485,10 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
                 // "Yang baru" sekali untuk pengguna lama hasil
                 // update; pengguna baru tidak pernah melihatnya
                 // (tour pertama sudah memuat fitur yang sama).
-                pendingWhatsNew = shouldShowWhatsNew(
-                    hasExistingData = hasExistingData,
-                    onboardingPending = false,
-                    seenVersion = store.whatsNewSeenVersion
-                )
-                if (!hasExistingData) {
-                    store.whatsNewSeenVersion = WHATS_NEW_VERSION
-                }
+                // "Yang baru" tidak lagi tampil otomatis sesudah
+                // update (permintaan fork); tandai sudah dilihat
+                // supaya tidak ada popup diam-diam di lain jalur.
+                store.whatsNewSeenVersion = WHATS_NEW_VERSION
                 startMainUi()
             }
         }
@@ -1749,16 +1743,9 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
             pendingRoomDmPeer = null
             openRoomFromNotification(slug, dmPeer)
         }
-        // Papan pengumuman v0.5.4 dipaksa tampil tiap launch.
-        // Tour pertama (pengguna baru) jalan dulu supaya papan
-        // dibaca dalam bahasa pilihan dan tidak menumpuk tour;
-        // tour "Yang baru" sekali-tampil menunggu di belakang
-        // papan (dipicu saat papan ditutup), bukan di bawahnya.
-        if (tourOnDone == null) {
-            mainHandler.postDelayed({ showAnnouncementBoard() }, 600)
-        } else {
-            pendingAnnouncementAfterTour = true
-        }
+        // Papan pengumuman v0.5.4 TIDAK lagi tampil otomatis saat
+        // launch (permintaan fork): buka sesuai kebutuhan lewat
+        // menu halaman ⋮ → "✨ Yang baru".
     }
 
     /** A musedeck://room invite link from another app, or null. */
@@ -3424,16 +3411,6 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
                 else -> noPageToast()
             }
         })
-        // Tombol kecil papan pengumuman v0.5.3: papan dipaksa
-        // tampil tiap launch, tombol ini membukanya lagi sesudah
-        // ditutup (tutup hanya untuk sesi ini).
-        header.addView(navButton(
-            "✨",
-            s(
-                "Yang baru di v0.5.4 — buka papan pengumuman",
-                "What's new in v0.5.4 — open the announcement board"
-            )
-        ) { showAnnouncementBoard() })
         val menuFrame = FrameLayout(this).apply {
             layoutParams = LinearLayout.LayoutParams(dp(48), dp(48))
         }
@@ -3917,7 +3894,8 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
                     "supaya IP asli tidak bocor. Koneksi " +
                     "langsung hanya sesudah pilihan " +
                     "eksplisitmu sendiri: mode tanpa " +
-                    "VPN/proxy di tab Chat/Akun (sesudah " +
+                    "VPN/proxy (menu ⋮ halaman Chat, " +
+                    "kartu Akun, atau Privasi; sesudah " +
                     "peringatan), mematikan switch VPN di " +
                     "Privasi ini, tombol Matikan VPN di " +
                     "layar terblokir, atau tidak memberi " +
@@ -3928,8 +3906,9 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
                     "stay blocked so your real IP cannot " +
                     "leak. A direct connection happens only " +
                     "after your own explicit choice: no " +
-                    "VPN/proxy mode in the Chat/Accounts tab " +
-                    "(after a warning), turning off the VPN " +
+                    "VPN/proxy mode (Chat page ⋮ menu, " +
+                    "Accounts card, or Privacy; after a " +
+                    "warning), turning off the VPN " +
                     "switch here in Privacy, the Turn VPN " +
                     "off button on the blocked screen, or " +
                     "not granting VPN permission."
@@ -3944,8 +3923,9 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
                         "ke IP asli. Ini tidak bisa dimatikan. " +
                         "Koneksi langsung hanya sesudah " +
                         "pilihan eksplisitmu sendiri: mode " +
-                        "tanpa VPN/proxy di tab Chat/Akun " +
-                        "(sesudah peringatan), mematikan " +
+                        "tanpa VPN/proxy (menu ⋮ halaman " +
+                        "Chat, kartu Akun, atau Privasi; " +
+                        "sesudah peringatan), mematikan " +
                         "switch VPN di Privasi ini, tombol " +
                         "Matikan VPN di layar terblokir, atau " +
                         "tidak memberi izin VPN.",
@@ -3955,8 +3935,9 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
                         "cannot be turned off. A direct " +
                         "connection happens only after your " +
                         "own explicit choice: no VPN/proxy " +
-                        "mode in the Chat/Accounts tab (after " +
-                        "a warning), turning off the VPN " +
+                        "mode (Chat page ⋮ menu, Accounts " +
+                        "card, or Privacy; after a warning), " +
+                        "turning off the VPN " +
                         "switch here in Privacy, the Turn VPN " +
                         "off button on the blocked screen, or " +
                         "not granting VPN permission."
@@ -19707,22 +19688,16 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
     }
 
     /**
-     * Papan pengumuman v0.5.4: dipaksa tampil tiap aplikasi
-     * dibuka, tanpa penanda "sudah dilihat" tersimpan. Menutup
-     * (tombol Tutup / Back / ketuk luar) hanya menyembunyikan
-     * untuk sesi ini; launch berikutnya tampil lagi, dan tombol
-     * kecil ✨ di header Chat membukanya lagi kapan saja. Isi
-     * mengikuti bahasa tampilan aplikasi (AnnouncementBoard.kt).
-     * Tour "Yang baru" sekali-tampil menunggu papan ditutup.
+     * Papan pengumuman v0.5.4: dibuka sesuai kebutuhan lewat
+     * menu halaman ⋮ → "✨ Yang baru" (tidak tampil otomatis
+     * saat launch di fork ini). Isi mengikuti bahasa tampilan
+     * aplikasi (AnnouncementBoard.kt).
      */
     private fun showAnnouncementBoard() {
         if (!mainUiStarted || isFinishing || isDestroyed) return
         if (announcementDialog?.isShowing == true) return
-        if (tourOverlay != null) {
-            // Jangan menumpuk tour: papan menyusul sesudahnya.
-            pendingAnnouncementAfterTour = true
-            return
-        }
+        // Jangan menumpuk di atas tour yang sedang jalan.
+        if (tourOverlay != null) return
         val container = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(20), dp(8), dp(20), dp(12))
@@ -19770,14 +19745,10 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
         container.addView(
             label(
                 s(
-                    "Papan ini tampil tiap kamu membuka Muse Deck " +
-                        "v0.5.4. Menutupnya hanya menyembunyikan " +
-                        "untuk sekarang — buka lagi kapan saja " +
-                        "lewat tombol ✨ di atas tab Chat.",
-                    "This board shows every time you open Muse " +
-                        "Deck v0.5.4. Closing it only hides it " +
-                        "for now — reopen it any time with the " +
-                        "✨ button above the Chat tab."
+                    "Buka lagi kapan saja lewat menu ⋮ di header " +
+                        "Chat → \"✨ Yang baru\".",
+                    "Reopen it any time via the ⋮ menu in the Chat " +
+                        "header → \"✨ What's new\"."
                 ),
                 13f, color = inkSecondary
             ).apply { setPadding(0, dp(14), 0, 0) }
@@ -19802,10 +19773,6 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
                 announcementRebuildDismiss = false
                 return@setOnDismissListener
             }
-            if (pendingWhatsNew && tourOverlay == null) {
-                pendingWhatsNew = false
-                mainHandler.postDelayed({ showWhatsNew() }, 400)
-            }
         }
         announcementDialog = dialog
         dialog.show()
@@ -19817,21 +19784,6 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
                 openExternal(Uri.parse(ANNOUNCEMENT_JOIN_URL))
             }
         }
-    }
-
-    /**
-     * Tour "Yang baru" sekali tampil (pengguna lama hasil
-     * update). Dilewati = tetap ditandai sudah dilihat, tidak
-     * pernah dipaksa lagi.
-     */
-    private fun showWhatsNew() {
-        if (!mainUiStarted || tourOverlay != null) return
-        tourMode = TourMode.WHATS_NEW
-        tourStepIndices = null
-        tourOnDone = {
-            store.whatsNewSeenVersion = WHATS_NEW_VERSION
-        }
-        showTourOverlay()
     }
 
     private data class TourStep(val title: String, val body: String)
@@ -21059,10 +21011,6 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
         done?.invoke()
         // Cek pembaruan yang ditunda selama tour pertama.
         maybeAutoUpdateCheck()
-        if (pendingAnnouncementAfterTour) {
-            pendingAnnouncementAfterTour = false
-            mainHandler.postDelayed({ showAnnouncementBoard() }, 400)
-        }
     }
 
     private inner class DeckWebViewClient(

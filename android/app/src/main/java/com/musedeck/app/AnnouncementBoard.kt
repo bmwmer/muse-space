@@ -3,12 +3,9 @@ package com.musedeck.app
 /**
  * Papan pengumuman v0.5.4 (announcement board).
  *
- * Sengaja TIDAK digerbangi penanda "sudah dilihat" tersimpan
- * (beda dengan tour "Yang baru" di UiLanguage.kt): papan tampil
- * tiap aplikasi dibuka selama rilis ini, menutupnya hanya
- * menyembunyikan untuk sesi ini, dan tombol kecil ✨ di header
- * Chat membukanya lagi kapan saja. Rilis berikutnya mengganti /
- * menghapus papan ini, bukan pengguna yang mematikannya selamanya.
+ * Fork: papan TIDAK tampil otomatis saat aplikasi dibuka. Ia
+ * dibuka sesuai kebutuhan lewat menu halaman ⋮ → "✨ Yang baru"
+ * (dan langsung ditutup dengan Tutup / Back / ketuk luar).
  *
  * Modul murni (tanpa Android) supaya bisa diuji. Kembarannya di
  * desktop: src/announcement.ts + copy di src/i18n.ts — id dan
@@ -198,8 +195,8 @@ val ANNOUNCEMENT_SECTIONS: List<AnnouncementSection> = listOf(
                 id = "no-vpn",
                 titleId = "Saklar tanpa VPN/proxy, di depan",
                 titleEn = "No VPN/proxy toggle, up front",
-                bodyId = "Saklar Mode tanpa VPN/proxy ada di atas panel Akun (dan di tab Chat Android): Muse langsung terbuka lewat koneksi aslimu, sesudah peringatan bahwa IP aslimu jadi terlihat. Mematikannya memulihkan jalur VPN/proxy sebelumnya, diingat sesudah restart. Selama VPN diinginkan, fail-closed selalu nyala.",
-                bodyEn = "A No VPN/proxy switch sits at the top of the Accounts panel (and on Android's Chat tab): Muse opens right away on your real connection, after a warning that your real IP becomes visible. Turning it off restores your previous VPN/proxy route, remembered across restarts. While a VPN is wanted, fail-closed stays always on."
+                bodyId = "Saklar Mode tanpa VPN/proxy ada di atas panel Akun (di Android juga lewat menu ⋮ halaman Chat dan kartu Privasi): Muse langsung terbuka lewat koneksi aslimu, sesudah peringatan bahwa IP aslimu jadi terlihat. Mematikannya memulihkan jalur VPN/proxy sebelumnya, diingat sesudah restart. Selama VPN diinginkan, fail-closed selalu nyala.",
+                bodyEn = "A No VPN/proxy switch sits at the top of the Accounts panel (on Android also via the Chat page ⋮ menu and the Privacy card): Muse opens right away on your real connection, after a warning that your real IP becomes visible. Turning it off restores your previous VPN/proxy route, remembered across restarts. While a VPN is wanted, fail-closed stays always on."
             ),
             AnnouncementItem(
                 id = "smart-approve",

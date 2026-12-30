@@ -112,9 +112,10 @@ const phrases = [
   "your own VPN config", "config VPN kamu sendiri",
   "free Supabase project", "project Supabase gratis",
   "Join WhatsApp group", "Gabung grup WhatsApp",
-  "every time you open Muse",
-  "tiap kamu membuka Muse Deck",
 ];
+// Desktop-only footer: Android fork removed the forced launch board.
+assert.ok(i18n.includes("every time you open Muse"));
+assert.ok(i18n.includes("tiap kamu membuka Muse Deck"));
 for (const phrase of phrases) {
   assert.ok(i18n.includes(phrase), `desktop copy: ${phrase}`);
   assert.ok(
@@ -161,26 +162,20 @@ assert.match(styles, /#announcement-card \{[^}]*max-height: calc\(100vh - 32px\)
 assert.match(main, /function fitAnnouncement\(\)/);
 ok("desktop: overlay inert/native-hidden/tour guard + anti-clipping card");
 
-// Android: forced in startMainUi, after first-run tour, session-
-// only close, small header button reopens, join goes external,
-// once-only what's-new tour waits behind the board.
-assert.match(
-  androidMain,
-  /mainHandler\.postDelayed\(\{ showAnnouncementBoard\(\) \}, 600\)/,
-);
-assert.match(androidMain, /pendingAnnouncementAfterTour = true/);
-assert.doesNotMatch(androidMain + androidStore, /announcementSeen/i);
-assert.match(androidMain, /"✨",\s*s\(\s*"Yang baru di v0\.5\.4/);
+// Android (fork): the board is NOT auto-shown at launch and has no
+// header ✨ button; it opens on demand from the page ⋮ menu
+// ("✨ Yang baru"). Join still goes external; board content stays.
+assert.doesNotMatch(androidMain, /dipaksa tampil tiap launch/);
+assert.doesNotMatch(androidMain, /pendingAnnouncementAfterTour/);
+assert.doesNotMatch(androidMain, /pendingWhatsNew/);
+assert.match(androidMain, /s\("✨  Yang baru", "✨  What's new"\)/);
+assert.match(androidMain, /3 -> showAnnouncementBoard\(\)/);
 assert.match(
   androidMain,
   /openExternal\(Uri\.parse\(ANNOUNCEMENT_JOIN_URL\)\)/,
 );
-assert.match(
-  androidMain,
-  /if \(pendingWhatsNew && tourOverlay == null\) \{\s*pendingWhatsNew = false\s*mainHandler\.postDelayed\(\{ showWhatsNew\(\) \}, 400\)/,
-);
 assert.match(androidMain, /for \(section in ANNOUNCEMENT_SECTIONS\)/);
 assert.match(androidMain, /s\(item\.titleId, item\.titleEn\)/);
-ok("Android: force each launch, session-only close, ✨ reopen, external join, whats-new waits");
+ok("Android fork: on-demand board from ⋮ menu, join external, no autopopup");
 
 console.log(`\nALL ${passed} CHECKS PASSED`);

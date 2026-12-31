@@ -524,18 +524,20 @@ pub fn effective(
             timezone_info("UTC"),
             "Auto · manual route location unknown, neutral UTC (set Custom to match)".to_string(),
         )
-    } else match selected_profile {
-        Some(profile) => match detect_place(profile) {
-            Some(place) => (Some(place), format!("Auto · {}", profile.name)),
+    } else {
+        match selected_profile {
+            Some(profile) => match detect_place(profile) {
+                Some(place) => (Some(place), format!("Auto · {}", profile.name)),
+                None => (
+                    timezone_info("UTC"),
+                    "Auto · profile location unknown, neutral UTC".to_string(),
+                ),
+            },
             None => (
                 timezone_info("UTC"),
-                "Auto · profile location unknown, neutral UTC".to_string(),
+                "Auto · no VPN profile yet, neutral UTC".to_string(),
             ),
-        },
-        None => (
-            timezone_info("UTC"),
-            "Auto · no VPN profile yet, neutral UTC".to_string(),
-        ),
+        }
     };
 
     let timezone = match settings.timezone_mode.as_str() {

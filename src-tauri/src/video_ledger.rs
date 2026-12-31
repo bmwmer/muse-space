@@ -322,9 +322,7 @@ impl VideoLedger {
         if let Some(block) = &mut self.block {
             block.since = block.since.min(now);
             block.count = block.count.min(10_000);
-            if block.path.len() > 8
-                || !block.path.chars().all(|c| c.is_ascii_hexdigit())
-            {
+            if block.path.len() > 8 || !block.path.chars().all(|c| c.is_ascii_hexdigit()) {
                 block.path.clear();
             }
         }
@@ -726,9 +724,15 @@ mod tests {
         assert!(ledger.reset_block(NOW + 10));
         assert!(ledger.block.is_none());
         assert!(!ledger.is_empty(), "suppression persists");
-        assert!(!ledger.set_block(24, 2, "", NOW + 20), "same history phrase");
+        assert!(
+            !ledger.set_block(24, 2, "", NOW + 20),
+            "same history phrase"
+        );
         assert!(!ledger.set_block(24, 1, "", NOW + 20), "fewer occurrences");
-        assert!(ledger.set_block(24, 3, "", NOW + 30), "new occurrence re-marks");
+        assert!(
+            ledger.set_block(24, 3, "", NOW + 30),
+            "new occurrence re-marks"
+        );
         assert_eq!(ledger.block.as_ref().unwrap().since, NOW + 30);
         assert!(ledger.block_suppression.is_none(), "consumed");
         // Repeat sighting raises count, keeps since.

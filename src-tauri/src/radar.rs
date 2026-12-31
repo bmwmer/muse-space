@@ -202,7 +202,8 @@ pub fn parse_signal(url: &Url) -> Option<PageSignal> {
             Some((path, nonce))
                 if !path.is_empty()
                     && path.len() <= 8
-                    && path.chars().all(|c| c.is_ascii_hexdigit()) =>
+                    && path.chars().all(|c| c.is_ascii_hexdigit())
+                    && valid_video_nonce(nonce) =>
             {
                 (path.to_string(), nonce)
             }
@@ -1677,6 +1678,18 @@ mod tests {
             Some(PageSignal::VideoBlock {
                 window_hours: 24,
                 count: 3,
+                path: String::new(),
+                nonce: nonce.to_string()
+            })
+        );
+        assert_eq!(
+            parse_signal(&url(&format!(
+                "https://muse.ai/__muse-deck-agent/video-block-24-3-ab12-{nonce}"
+            ))),
+            Some(PageSignal::VideoBlock {
+                window_hours: 24,
+                count: 3,
+                path: "ab12".to_string(),
                 nonce: nonce.to_string()
             })
         );

@@ -8,7 +8,8 @@ import {
 import { shouldShowWhatsNew, WHATS_NEW_VERSION } from "./whatsnew";
 import {
   accountRowHeightPx, compareVideoSummaries,
-  parseThresholdInput, type VideoSummary,
+  parseManualSecondsInput, parseThresholdInput,
+  type VideoSummary,
 } from "./video-ledger";
 import { placeTourCardRect, spotlightRect, tourRect, visibleIntersection } from "./tour-placement";
 import { ANNOUNCEMENT_JOIN_URL, ANNOUNCEMENT_SECTIONS } from "./announcement";
@@ -3187,11 +3188,43 @@ function formatBlockUntil(ts: number): string {
 }
 
 function videoCountsText(sum: VideoSummary): string {
-  const counts = t("videoCounts", { n24: sum.count24, n7: sum.count7 });
-  // Known seconds only; never a fake "(0s)".
-  return sum.seconds7 === null
-    ? counts
-    : `${counts} · ${t("videoSecondsKnown", { secs: sum.seconds7 })}`;
+  const counts = t("videoCounts", {
+    n1: sum.count1, n24: sum.count24, n7: sum.count7,
+  });
+  // Known seconds per window only; never a fake "(0s)".
+  const secs = ([
+    ["videoWindow1h", sum.seconds1],
+    ["videoWindow24h", sum.seconds24],
+    ["videoWindow7d", sum.seconds7],
+  ] as const)
+    .filter(([, v]) => v !== null)
+    .map(([key, v]) =>
+      t("videoSecondsWindow", { window: t(key), secs: v as number }));
+  return secs.length ? `${counts} · ${secs.join(" · ")}` : counts;
+}
+
+function videoWindowLabel(hours: number): string {
+  return t(hours === 1
+    ? "videoWindow1h"
+    : hours === 24 ? "videoWindow24h" : "videoWindow7d");
+}
+
+function videoDateTime(secs: number): string {
+  return new Date(secs * 1000).toLocaleString(undefined, {
+    day: "numeric", month: "short",
+    hour: "2-digit", minute: "2-digit",
+  });
+}
+
+/** Reset dates read date-only land at local midnight; show
+ *  the date alone instead of implying an exact midnight. */
+function videoResetDateTime(secs: number): string {
+  const date = new Date(secs * 1000);
+  return date.getHours() === 0 && date.getMinutes() === 0
+    ? date.toLocaleDateString(undefined, {
+        day: "numeric", month: "short", year: "numeric",
+      })
+    : videoDateTime(secs);
 }
 
 function videoBlockedText(sum: VideoSummary): string {
@@ -3212,9 +3245,12 @@ function videoBlockedText(sum: VideoSummary): string {
  *  Never a remaining-quota claim. */
 function videoRowLine(account: Account): { text: string; full: string; warn: boolean; blocked: boolean } {
   const sum: VideoSummary = account.videoSummary ?? {
-    count24: 0, count7: 0, seconds7: null, blocked: false,
-    blockUntil: null, blockWindowHours: null,
-    nextFree24: null, nextFree7: null, blockLatestUntil: null,
+    count1: 0, count24: 0, count7: 0,
+    seconds1: null, seconds24: null, seconds7: null,
+    blocked: false, blockUntil: null, blockWindowHours: null,
+    nextFree1: null, nextFree24: null, nextFree7: null,
+    lastRecordedAt: null, observedCeilings: [],
+    weeklyResetAt: null, blockLatestUntil: null,
     blockClipsAtBlock: null, blockSecondsAtBlock: null,
     thresholdHit: false, threshold7d: null, recent: [],
   };
@@ -3240,7 +3276,9 @@ function videoRowLine(account: Account): { text: string; full: string; warn: boo
 
 function videoLedgerBodyHtml(account: Account): string {
   const sum = account.videoSummary;
-  const counts = sum ? videoCountsText(sum) : t("videoCounts", { n24: 0, n7: 0 });
+  const counts = sum
+    ? videoCountsText(sum)
+    : t("videoCounts", { n1: 0, n24: 0, n7: 0 });
   const blocked = sum?.blocked
     ? `<p class="note video-blocked-note">${escapeHtml(videoBlockedText(sum))}</p>` +
       (sum.blockClipsAtBlock !== null
@@ -3252,8 +3290,13 @@ function videoLedgerBodyHtml(account: Account): string {
           }))}</p>`
         : "")
     : "";
-  const nextFree = sum && (sum.nextFree24 !== null || sum.nextFree7 !== null)
+  const nextFree = sum &&
+      (sum.nextFree1 !== null || sum.nextFree24 !== null ||
+        sum.nextFree7 !== null)
     ? `<p class="note">${escapeHtml(t("videoNextFree", {
+        t1: sum.nextFree1 === null
+          ? t("videoNextFreeNone")
+          : formatBlockUntil(sum.nextFree1),
         t24: sum.nextFree24 === null
           ? t("videoNextFreeNone")
           : formatBlockUntil(sum.nextFree24),
@@ -3261,6 +3304,49 @@ function videoLedgerBodyHtml(account: Account): string {
           ? t("videoNextFreeNone")
           : formatBlockUntil(sum.nextFree7),
       }))}</p>`
+    : "";
+  const ceilings = sum?.observedCeilings ?? [];
+  const ceilingHtml = ceilings.map((ceiling) => {
+    const nowCount = ceiling.windowHours === 1
+      ? sum!.count1
+      : ceiling.windowHours === 24 ? sum!.count24 : sum!.count7;
+    const nowSecs = ceiling.windowHours === 1
+      ? sum!.seconds1
+      : ceiling.windowHours === 24
+        ? sum!.seconds24 : sum!.seconds7;
+    return `<p class="note">${escapeHtml(t("videoCeiling", {
+      window: videoWindowLabel(ceiling.windowHours),
+      clips: ceiling.clips,
+      secs: ceiling.seconds == null
+        ? ""
+        : nowSecs === null
+          ? t("videoCeilingSecsUnknown", {
+              secs: ceiling.seconds,
+            })
+          : t("videoCeilingSecs", {
+              secs: ceiling.seconds, nowSecs,
+            }),
+      date: videoDateTime(ceiling.at),
+      now: nowCount,
+    }))}</p>`;
+  }).join("") + (ceilings.length
+    ? `<div class="video-ledger-actions">
+        <button type="button" class="btn btn-secondary" data-video="reset-ceilings">${escapeHtml(t("videoResetCeilings"))}</button>
+      </div>`
+    : "");
+  const weeklyReset = sum?.weeklyResetAt != null
+    ? `<p class="note">${escapeHtml(t("videoWeeklyReset", {
+        date: videoResetDateTime(sum.weeklyResetAt),
+      }))}</p>` +
+      (sum.blocked && sum.blockWindowHours === 168
+        ? `<p class="note">${escapeHtml(t(
+            "videoBlockBothEstimates", {
+              rolling: sum.blockUntil !== null
+                ? formatBlockUntil(sum.blockUntil)
+                : t("videoBlockedUnknownRow"),
+              reset: videoResetDateTime(sum.weeklyResetAt),
+            }))}</p>`
+        : "")
     : "";
   const markBlock = sum?.blocked
     ? ""
@@ -3285,9 +3371,13 @@ function videoLedgerBodyHtml(account: Account): string {
     <p>${escapeHtml(counts)}</p>
     ${nextFree}
     ${blocked}
+    ${weeklyReset}
+    ${ceilingHtml}
     ${markBlock}
     <p class="note">${escapeHtml(t("videoRecordedNote"))}</p>
+    <label class="field-label" for="video-manual-seconds">${escapeHtml(t("videoManualSecondsLabel"))}</label>
     <div class="video-ledger-actions">
+      <input id="video-manual-seconds" type="text" inputmode="numeric" autocomplete="off" placeholder="—">
       <button type="button" class="btn btn-secondary" data-video="add">${escapeHtml(t("videoAddClip"))}</button>
       <button type="button" class="btn btn-secondary" data-video="remove" ${recent.length ? "" : "disabled"}>${escapeHtml(t("videoRemoveClip"))}</button>
       ${sum?.blocked ? `<button type="button" class="btn btn-secondary" data-video="reset-block">${escapeHtml(t("videoResetBlock"))}</button>` : ""}
@@ -3299,6 +3389,7 @@ function videoLedgerBodyHtml(account: Account): string {
       <button type="button" class="btn btn-secondary" data-video="threshold-save">${escapeHtml(t("videoThresholdSave"))}</button>
       <button type="button" class="btn btn-secondary" data-video="threshold-clear">${escapeHtml(t("videoThresholdClear"))}</button>
     </div>
+    <p class="modal-error hidden" id="video-manual-seconds-error">${escapeHtml(t("videoManualSecondsBad"))}</p>
     <p class="modal-error hidden" id="video-threshold-error">${escapeHtml(t("videoThresholdBad"))}</p>
     <h4>${escapeHtml(t("videoRecent"))}</h4>
     ${recentHtml}`;
@@ -3313,6 +3404,8 @@ function wireVideoLedger(accountId: string) {
     const focusKey = active?.dataset?.video ??
       (active?.id === "video-threshold" ? "threshold-input" : null);
     const typed = body.querySelector<HTMLInputElement>("#video-threshold")?.value;
+    const typedSeconds = body.querySelector<HTMLInputElement>(
+      "#video-manual-seconds")?.value;
     render(result);
     const fresh = result.accounts.find((a) => a.id === accountId);
     if (!fresh) return;
@@ -3321,6 +3414,11 @@ function wireVideoLedger(accountId: string) {
     if (keepInput && typed !== undefined) {
       const input = body.querySelector<HTMLInputElement>("#video-threshold");
       if (input) input.value = typed;
+    }
+    if (keepInput && typedSeconds !== undefined) {
+      const input = body.querySelector<HTMLInputElement>(
+        "#video-manual-seconds");
+      if (input) input.value = typedSeconds;
     }
     if (focusKey === "threshold-input") {
       body.querySelector<HTMLInputElement>("#video-threshold")?.focus();
@@ -3350,10 +3448,23 @@ function wireVideoLedger(accountId: string) {
     }
     void run("video_ledger_set_threshold", { threshold: parsed }, false);
   };
-  body.querySelector('[data-video="add"]')?.addEventListener("click", () =>
-    void run("video_ledger_adjust", { delta: 1 }));
+  body.querySelector('[data-video="add"]')?.addEventListener("click", () => {
+    const input = body.querySelector<HTMLInputElement>(
+      "#video-manual-seconds");
+    const parsed = parseManualSecondsInput(input?.value ?? "");
+    if (parsed === undefined) {
+      body.querySelector("#video-manual-seconds-error")
+        ?.classList.remove("hidden");
+      input?.focus();
+      return;
+    }
+    void run("video_ledger_adjust", { delta: 1, seconds: parsed });
+  });
   body.querySelector('[data-video="remove"]')?.addEventListener("click", () =>
-    void run("video_ledger_adjust", { delta: -1 }));
+    void run("video_ledger_adjust", { delta: -1, seconds: null }));
+  body.querySelector('[data-video="reset-ceilings"]')
+    ?.addEventListener("click", () =>
+      void run("video_ledger_reset_ceilings", {}));
   body.querySelector('[data-video="reset-block"]')?.addEventListener("click", () =>
     void run("video_ledger_reset_block", {}));
   for (const hours of [1, 24, 168]) {

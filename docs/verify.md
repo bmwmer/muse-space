@@ -69,7 +69,13 @@ explicitly waived by Dre, waiver recorded here.
       does not; a NEW block message marks blocked ~until
       estimate (or unknown), expired marker clears/hides,
       reset sticks against the same history message; manual
-      +/-, threshold warn at >=, least-used sort persists;
+      +1 with optional seconds / -1, threshold warn at >=,
+      least-used sort persists (blocked last, 7d/24h/1h/LRU);
+      dialog 1h/24h/7d counts + known seconds, persistent
+      observed ceiling + progress + manual reset, weekly
+      token reset from Usage labelled separate (168h block
+      shows both estimates, marker never clears early on
+      token reset), failed/draft copy honest;
       counts survive restart; copy never claims remaining
       quota and qualifies auto-record limits; the Video
       line is ALWAYS visible per account including zero,

@@ -1225,12 +1225,51 @@ const STRINGS: Record<string, { en: string; id: string }> = {
   videoLedgerTitle: { en: "Video clips — {name}", id: "Klip video — {name}" },
   videoLedgerButton: { en: "Video clips", id: "Klip video" },
   videoRecordedNote: {
-    en: "Recorded in Deck, not remaining quota. Muse does not publish a video quota, so Deck counts clips it saw appear here (plus your manual corrections) and never invents a remaining number. Auto-record only catches a new clip appearing while this account is awake in Deck and the chat is near the bottom — history, scrolled-up reading, sleeping accounts, and clips made elsewhere can be missed, and an uploaded or previewed video can be counted too, so correct with +1/−1.",
-    id: "Tercatat di Deck, bukan sisa kuota. Muse tidak mempublikasikan kuota video, jadi Deck menghitung klip yang terlihat muncul di sini (plus koreksi manualmu) dan tidak pernah mengarang angka sisa. Catatan otomatis hanya menangkap klip baru yang muncul saat akun ini bangun di Deck dan chat dekat bagian bawah — riwayat, membaca sambil scroll ke atas, akun tidur, dan klip dari tempat lain bisa terlewat, dan video unggahan atau pratinjau bisa ikut tercatat, jadi koreksi dengan +1/−1.",
+    en: "Recorded in Deck, not remaining quota. Muse does not publish a video quota, so Deck counts clips it saw appear here (plus your manual corrections) and never invents a remaining number. Auto-record only catches a new clip appearing while this account is awake in Deck and the chat is near the bottom — history, scrolled-up reading, sleeping accounts, and clips made elsewhere can be missed, and an uploaded or previewed video can be counted too. A failed or draft generation may still drain Muse's hidden video budget without leaving a clip Deck can see, so it may be missing here — correct with +1/−1.",
+    id: "Tercatat di Deck, bukan sisa kuota. Muse tidak mempublikasikan kuota video, jadi Deck menghitung klip yang terlihat muncul di sini (plus koreksi manualmu) dan tidak pernah mengarang angka sisa. Catatan otomatis hanya menangkap klip baru yang muncul saat akun ini bangun di Deck dan chat dekat bagian bawah — riwayat, membaca sambil scroll ke atas, akun tidur, dan klip dari tempat lain bisa terlewat, dan video unggahan atau pratinjau bisa ikut tercatat. Generasi yang gagal atau masih draft bisa tetap menguras anggaran video tersembunyi Muse tanpa meninggalkan klip yang bisa dilihat Deck, jadi mungkin tidak tercatat di sini — koreksi dengan +1/−1.",
   },
   videoCounts: {
-    en: "24h: {n24} clips · 7d: {n7} clips",
-    id: "24 jam: {n24} klip · 7 hari: {n7} klip",
+    en: "1h: {n1} · 24h: {n24} · 7d: {n7} clips recorded",
+    id: "1 jam: {n1} · 24 jam: {n24} · 7 hari: {n7} klip tercatat",
+  },
+  videoSecondsWindow: {
+    en: "{window} {secs}s known",
+    id: "{window} {secs} dtk diketahui",
+  },
+  videoWindow1h: { en: "1h", id: "1 jam" },
+  videoWindow24h: { en: "24h", id: "24 jam" },
+  videoWindow7d: { en: "7d", id: "7 hari" },
+  videoCeiling: {
+    en: "Observed ceiling ({window}): {clips} clips{secs} recorded when a block was first seen on {date} — your measured standard in Deck, not an official limit or remaining quota. Recorded now: {now}/{clips}.",
+    id: "Plafon teramati ({window}): {clips} klip{secs} tercatat saat block pertama terlihat pada {date} — standar terukur pribadimu di Deck, bukan batas resmi atau sisa kuota. Tercatat sekarang: {now}/{clips}.",
+  },
+  videoCeilingSecs: {
+    en: " ({secs}s known; now {nowSecs}s)",
+    id: " ({secs} dtk diketahui; sekarang {nowSecs} dtk)",
+  },
+  videoCeilingSecsUnknown: {
+    en: " ({secs}s known; now unknown)",
+    id: " ({secs} dtk diketahui; sekarang tidak diketahui)",
+  },
+  videoResetCeilings: {
+    en: "Reset observed ceilings",
+    id: "Reset plafon teramati",
+  },
+  videoWeeklyReset: {
+    en: "Weekly token reset (from Usage): {date}. This belongs to the weekly token limit, separate from video — it does not promise video will reopen then.",
+    id: "Reset token mingguan (dari Usage): {date}. Ini milik batas token mingguan, terpisah dari video — bukan janji video terbuka lagi saat itu.",
+  },
+  videoBlockBothEstimates: {
+    en: "Two reopen estimates, neither guaranteed: rolling recorded clips ~{rolling}; weekly token reset {reset}. The marker stays until the rolling estimate passes or you reset it by hand — the token reset alone never clears it early.",
+    id: "Dua perkiraan buka lagi, dua-duanya tidak pasti: klip tercatat rolling ~{rolling}; reset token mingguan {reset}. Tanda tetap sampai perkiraan rolling lewat atau kamu reset manual — reset token saja tidak pernah membersihkannya lebih awal.",
+  },
+  videoManualSecondsLabel: {
+    en: "Seconds for the +1 clip (optional; usual clips are about 4–30s)",
+    id: "Detik untuk klip +1 (opsional; klip lazim sekitar 4–30 dtk)",
+  },
+  videoManualSecondsBad: {
+    en: "Seconds must be a whole number from 1 to 3600, or empty.",
+    id: "Detik harus bilangan bulat 1 sampai 3600, atau kosong.",
   },
   videoSecondsKnown: { en: "{secs}s recorded", id: "{secs} dtk tercatat" },
   videoRowCounts: { en: "🎬 Video 24h {n24} · 7d {n7}", id: "🎬 Video 24j {n24} · 7hari {n7}" },
@@ -1258,8 +1297,8 @@ const STRINGS: Record<string, { en: string; id: string }> = {
   },
   videoResetBlock: { en: "Reset block marker", id: "Reset tanda block" },
   videoNextFree: {
-    en: "Oldest recorded clip ages out: 24h window {t24} · 7d window {t7} (when the recorded count drops — not a quota reset promise).",
-    id: "Klip tercatat tertua keluar jendela: 24 jam {t24} · 7 hari {t7} (saat hitungan tercatat turun — bukan janji reset kuota).",
+    en: "Oldest recorded clip ages out: 1h window {t1} · 24h window {t24} · 7d window {t7} (when the recorded count drops — not a quota reset promise).",
+    id: "Klip tercatat tertua keluar jendela: 1 jam {t1} · 24 jam {t24} · 7 hari {t7} (saat hitungan tercatat turun — bukan janji reset kuota).",
   },
   videoNextFreeNone: { en: "—", id: "—" },
   videoBlockObserved: {
@@ -1288,8 +1327,8 @@ const STRINGS: Record<string, { en: string; id: string }> = {
   videoClose: { en: "Close", id: "Tutup" },
   whatsNewVideoTitle: { en: "Video clips, counted honestly", id: "Klip video, dihitung jujur" },
   whatsNewVideoBody: {
-    en: "Muse does not publish a video quota, so Deck never shows a made-up remaining number. Instead every account always shows its Video line with clips recorded in Deck (24h / 7d, including zero), a blocked marker with an estimated reopen time when Muse reports the video limit, and a warning threshold you set yourself. Sort by “Video: least used” to pick the freshest account. Tap the Video line under an account to open it. Desktop and Android both have it.",
-    id: "Muse tidak mempublikasikan kuota video, jadi Deck tidak pernah menampilkan angka sisa karangan. Sebagai gantinya tiap akun selalu menampilkan baris Video berisi klip tercatat di Deck (24 jam / 7 hari, termasuk nol), tanda ke-block dengan perkiraan jam buka lagi saat Muse melaporkan batas video, dan ambang peringatan yang kamu atur sendiri. Urutkan dengan “Video: paling sedikit” untuk memilih akun paling segar. Ketuk baris Video di bawah akun untuk membukanya. Ada di desktop dan Android.",
+    en: "Muse does not publish a video quota, so Deck never shows a made-up remaining number. Instead every account always shows its Video line with clips recorded in Deck (24h / 7d, including zero); tap it for 1h/24h/7d counts with known seconds, your persistent observed ceiling from past blocks, the weekly token reset read from Usage (labelled separately — not a video reopen promise), manual +1 with optional seconds, and a warning threshold you set yourself. Sort by “Video: least used” to pick the freshest account. Desktop and Android both have it.",
+    id: "Muse tidak mempublikasikan kuota video, jadi Deck tidak pernah menampilkan angka sisa karangan. Sebagai gantinya tiap akun selalu menampilkan baris Video berisi klip tercatat di Deck (24 jam / 7 hari, termasuk nol); ketuk untuk hitungan 1 jam/24 jam/7 hari plus detik diketahui, plafon teramati persisten dari block sebelumnya, reset token mingguan dari Usage (dilabeli terpisah — bukan janji video terbuka lagi), +1 manual dengan detik opsional, dan ambang peringatan yang kamu atur sendiri. Urutkan dengan “Video: paling sedikit” untuk memilih akun paling segar. Ada di desktop dan Android.",
   },
   quotaNote: {
     en: "Remaining quota isn't readable by other apps and Muse publishes no video quota — Deck shows session status, weekly tokens from Usage, and clips recorded in Deck instead of inventing a remaining number.",

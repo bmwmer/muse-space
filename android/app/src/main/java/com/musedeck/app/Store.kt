@@ -278,8 +278,33 @@ class Store(context: Context) {
                 null
             }
         }
+        // Plafon teramati + reset token mingguan: tipe angka
+        // ketat, sisanya disanitasi ledger.
+        val ceilings = mutableListOf<ObservedCeiling>()
+        val ceilingsArr = raw.optJSONArray("observedCeilings")
+        if (ceilingsArr != null) {
+            for (i in 0 until minOf(ceilingsArr.length(), 12)) {
+                val o = ceilingsArr.optJSONObject(i) ?: continue
+                val window = (o.opt("windowHours") as? Number)
+                    ?.toInt() ?: continue
+                val clips = (o.opt("clips") as? Number)
+                    ?.toInt() ?: continue
+                val at = (o.opt("atMs") as? Number)
+                    ?.toLong() ?: continue
+                val secs = (o.opt("seconds") as? Number)
+                    ?.toDouble()
+                ceilings.add(
+                    ObservedCeiling(window, clips, secs, at)
+                )
+            }
+        }
+        val weeklyReset = (raw.opt("weeklyResetAtMs") as? Number)
+            ?.toLong()
         return sanitizeVideoLedger(
-            VideoLedger(events, block, threshold, suppression),
+            VideoLedger(
+                events, block, threshold, suppression,
+                ceilings, weeklyReset
+            ),
             System.currentTimeMillis()
         )
     }
@@ -322,6 +347,21 @@ class Store(context: Context) {
                     .put("count", suppression.count)
                     .put("pathKey", suppression.pathKey)
             )
+        }
+        if (ledger.observedCeilings.isNotEmpty()) {
+            val arr = JSONArray()
+            for (ceiling in ledger.observedCeilings) {
+                val o = JSONObject()
+                    .put("windowHours", ceiling.windowHours)
+                    .put("clips", ceiling.clips)
+                    .put("atMs", ceiling.atMs)
+                ceiling.seconds?.let { o.put("seconds", it) }
+                arr.put(o)
+            }
+            out.put("observedCeilings", arr)
+        }
+        ledger.weeklyResetAtMs?.let {
+            out.put("weeklyResetAtMs", it)
         }
         return out
     }

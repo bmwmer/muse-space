@@ -100,9 +100,25 @@ updating must never be forced through onboarding.
   not claim quotes never mark. Video signals carry a
   per-webview nonce from the init-script closure + native
   rate limit (20 clips/h, 6 blocks/h) + locked rejection —
-  page JS must not forge ledger entries. Manual +/-,
-  user-set 7d threshold (no default, warns at >=), duration
-  cap 3600s, "Video: least used" sort (persisted). The
+  page JS must not forge ledger entries. Dialog shows
+  1h/24h/7d counts + known seconds per window (row stays
+  compact 24h/7d); persistent observed ceilings per window
+  (max clips/seconds at first block sighting + when,
+  personal measured standard, manual reset, sanitized on
+  load/backup); weekly TOKEN reset date parsed EN/ID from
+  the probed Usage screen (shared `WEEKLY_RESET_VECTORS`,
+  ambiguous/past/far rejected, nonce-gated desktop),
+  labelled separate from video — a 168h block shows both
+  rolling and token-reset estimates, neither guaranteed,
+  and the marker never clears early on the token reset
+  (rolling expiry / manual reset only). Manual +1 takes
+  optional seconds 1..3600 (validated EN/ID), -1 removes
+  newest; copy states failed/draft generations may drain
+  the hidden budget unrecorded (no detection parser
+  without proven DOM vectors). User-set 7d threshold (no
+  default, warns at >=), duration cap 3600s, "Video: least
+  used" sort (persisted; blocked last, then count7,
+  count24, count1, least-recently-recorded). The
   row line is ALWAYS visible per account including zero
   recorded clips (hiding the empty state made the feature
   undiscoverable, owner screenshot 2026-12-31), on its own

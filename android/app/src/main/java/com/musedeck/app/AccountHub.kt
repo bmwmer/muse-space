@@ -108,8 +108,12 @@ data class HubAccount(
      * "sudah ditangani".
      */
     val waitingExpired: Boolean = false,
-    /** Klip tercatat di Deck 7 hari terakhir (bukan kuota). */
+    /** Klip tercatat di Deck per jendela (bukan kuota). */
+    val videoCount1h: Int = 0,
+    val videoCount24h: Int = 0,
     val videoCount7d: Int = 0,
+    /** Klip tercatat terbaru (ms); 0 = belum pernah. */
+    val videoLastRecordedMs: Long = 0L,
     /** Akun terdeteksi kena batas video (pesan block terlihat). */
     val videoBlocked: Boolean = false
 )
@@ -189,11 +193,15 @@ fun filterHubAccounts(
             compareBy<HubAccount> { statusRank(it.agentStatus) }
                 .thenByDescending { it.lastActiveMs }
                 .thenBy { it.manualIndex }
-        // Tanpa block dulu, lalu catatan 7 hari terendah;
-        // seri dipecah urutan manual supaya stabil.
+        // Block paling bawah, lalu catatan 7 hari, 24 jam,
+        // 1 jam terendah, lalu paling lama tidak tercatat
+        // (LRU); seri dipecah urutan manual supaya stabil.
         HubSort.VIDEO_LEAST ->
             compareBy<HubAccount> { it.videoBlocked }
                 .thenBy { it.videoCount7d }
+                .thenBy { it.videoCount24h }
+                .thenBy { it.videoCount1h }
+                .thenBy { it.videoLastRecordedMs }
                 .thenBy { it.manualIndex }
     }
     return visible.sortedWith(

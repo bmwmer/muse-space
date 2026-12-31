@@ -83,7 +83,7 @@ assert.match(downloads, /Tersimpan: \$fileName di \$location/);
 ok("saved banner: file + folder + Open/Share, auto-dismiss");
 
 // ---- 4 guards unchanged: fail-closed, unique, custom folder -
-const media = slice(main, "private fun startMediaDownload", 2200);
+const media = slice(main, "private fun startMediaDownload", 4200);
 assert.match(media, /routeTrafficBlocked\(\)/);
 assert.match(media, /fail-closed/);
 const stream = slice(main, "private fun saveDownloadStream", 2200);

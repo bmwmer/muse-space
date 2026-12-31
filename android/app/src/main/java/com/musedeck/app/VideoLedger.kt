@@ -68,11 +68,31 @@ data class VideoBlockSuppression(
  * Ledger satu akun. [threshold7d] ambang peringatan 7 hari
  * pilihan pengguna; null = tidak ada ambang (bawaan).
  */
+/**
+ * Standar terukur pribadi: klip/detik diketahui tercatat di
+ * dalam jendela saat block jendela itu pertama terlihat;
+ * pengamatan maksimum disimpan. Catatan Deck sendiri, bukan
+ * batas resmi / sisa kuota.
+ */
+data class ObservedCeiling(
+    val windowHours: Int,
+    val clips: Int,
+    val seconds: Double? = null,
+    val atMs: Long
+)
+
 data class VideoLedger(
     val events: List<VideoEvent> = emptyList(),
     val block: VideoBlock? = null,
     val threshold7d: Int? = null,
-    val blockSuppression: VideoBlockSuppression? = null
+    val blockSuppression: VideoBlockSuppression? = null,
+    val observedCeilings: List<ObservedCeiling> = emptyList(),
+    /**
+     * Reset token mingguan dari layar Usage (epoch ms).
+     * Terpisah dari batas video: lewatnya tidak pernah
+     * membersihkan tanda block (perkiraan rolling = fail-safe).
+     */
+    val weeklyResetAtMs: Long? = null
 )
 
 /** Catatan lebih tua dari ini dibuang saat muat/simpan. */
@@ -165,11 +185,40 @@ fun sanitizeVideoLedger(
             (it.pathKey.isEmpty() ||
                 it.pathKey.matches(VIDEO_KEY_REGEX))
     }
+    // Plafon teramati: jendela dikenal, nilai terbatas, satu
+    // per jendela dengan pengamatan maksimum.
+    val ceilings = ledger.observedCeilings
+        .filter {
+            it.windowHours in VIDEO_BLOCK_WINDOWS &&
+                it.clips in 1..VIDEO_LEDGER_MAX_EVENTS &&
+                it.atMs in 1..newest &&
+                (it.seconds == null ||
+                    (it.seconds.isFinite() && it.seconds > 0.0 &&
+                        it.seconds <= VIDEO_LEDGER_MAX_EVENTS *
+                            VIDEO_MAX_SECONDS))
+        }
+        .groupBy { it.windowHours }
+        .values.map { group ->
+            group.maxWithOrNull(
+                compareBy<ObservedCeiling> { it.clips }
+                    .thenBy { it.seconds ?: 0.0 }
+            )!!
+        }
+        .sortedBy { it.windowHours }
+    // Reset token mingguan hanya masuk akal dekat sekarang:
+    // <=8 hari ke depan, <=7 hari lampau (paritas desktop).
+    val weeklyReset = ledger.weeklyResetAtMs?.takeIf {
+        it > nowMs - VIDEO_WINDOW_7D_MS &&
+            it <= nowMs + 8L * VIDEO_WINDOW_24H_MS +
+                VIDEO_CLOCK_SKEW_MS
+    }
     return VideoLedger(
         events = events,
         block = block,
         threshold7d = sanitizeVideoThreshold(ledger.threshold7d),
-        blockSuppression = suppression ?: expiredSuppression
+        blockSuppression = suppression ?: expiredSuppression,
+        observedCeilings = ceilings,
+        weeklyResetAtMs = weeklyReset
     )
 }
 
@@ -184,8 +233,13 @@ fun videoCountInWindow(
     return ledger.events.count { it.tsMs > from && it.tsMs <= to }
 }
 
+const val VIDEO_WINDOW_1H_MS = 60L * 60L * 1000L
 const val VIDEO_WINDOW_24H_MS = 24L * 60L * 60L * 1000L
 const val VIDEO_WINDOW_7D_MS = 7L * VIDEO_WINDOW_24H_MS
+
+/** Klip tercatat 1 jam terakhir (burst). */
+fun videoCount1h(ledger: VideoLedger, nowMs: Long): Int =
+    videoCountInWindow(ledger, nowMs, VIDEO_WINDOW_1H_MS)
 
 /** Klip tercatat 24 jam terakhir. */
 fun videoCount24h(ledger: VideoLedger, nowMs: Long): Int =
@@ -200,17 +254,32 @@ fun videoCount7d(ledger: VideoLedger, nowMs: Long): Int =
  * bila tidak ada satu pun durasi terbaca (jangan tampilkan 0
  * seolah-olah terukur).
  */
-fun videoKnownSeconds7d(
+fun videoKnownSecondsInWindow(
     ledger: VideoLedger,
-    nowMs: Long
+    nowMs: Long,
+    windowMs: Long
 ): Double? {
-    val from = nowMs - VIDEO_WINDOW_7D_MS
+    val from = nowMs - windowMs
     val to = nowMs + VIDEO_CLOCK_SKEW_MS
     val known = ledger.events
         .filter { it.tsMs > from && it.tsMs <= to }
         .mapNotNull { sanitizeVideoSeconds(it.seconds) }
     return if (known.isEmpty()) null else known.sum()
 }
+
+fun videoKnownSeconds1h(ledger: VideoLedger, nowMs: Long): Double? =
+    videoKnownSecondsInWindow(ledger, nowMs, VIDEO_WINDOW_1H_MS)
+
+fun videoKnownSeconds24h(ledger: VideoLedger, nowMs: Long): Double? =
+    videoKnownSecondsInWindow(ledger, nowMs, VIDEO_WINDOW_24H_MS)
+
+fun videoKnownSeconds7d(ledger: VideoLedger, nowMs: Long): Double? =
+    videoKnownSecondsInWindow(ledger, nowMs, VIDEO_WINDOW_7D_MS)
+
+/** Klip tercatat terbaru (epoch ms); null = belum ada.
+ *  Tiebreak urutan video: paling lama tidak tercatat dulu. */
+fun videoLastRecordedMs(ledger: VideoLedger): Long? =
+    ledger.events.maxOfOrNull { it.tsMs }
 
 /**
  * Tidak ada gerbang visibilitas baris hub: nol klip tercatat
@@ -300,17 +369,46 @@ fun updateVideoClipDuration(
  */
 fun addManualVideoClip(
     ledger: VideoLedger,
-    nowMs: Long
+    nowMs: Long,
+    seconds: Double? = null
 ): VideoLedger = sanitizeVideoLedger(
     ledger.copy(
         events = ledger.events + VideoEvent(
             tsMs = nowMs,
-            seconds = null,
+            seconds = sanitizeVideoSeconds(seconds),
             source = VideoEventSource.MANUAL
         )
     ),
     nowMs
 )
+
+/** Reset standar plafon teramati oleh pengguna. */
+fun clearObservedCeilings(
+    ledger: VideoLedger,
+    nowMs: Long
+): VideoLedger = sanitizeVideoLedger(
+    ledger.copy(observedCeilings = emptyList()), nowMs
+)
+
+/** Simpan reset token mingguan dari Usage; di luar rentang
+ *  masuk akal ditolak sanitasi, tidak dikarang. */
+fun setWeeklyResetAt(
+    ledger: VideoLedger,
+    atMs: Long,
+    nowMs: Long
+): VideoLedger {
+    // Di luar rentang: tolak, nilai lama tetap (paritas
+    // desktop set_weekly_reset_at).
+    if (atMs <= nowMs - VIDEO_WINDOW_7D_MS ||
+        atMs > nowMs + 8L * VIDEO_WINDOW_24H_MS +
+            VIDEO_CLOCK_SKEW_MS
+    ) {
+        return sanitizeVideoLedger(ledger, nowMs)
+    }
+    return sanitizeVideoLedger(
+        ledger.copy(weeklyResetAtMs = atMs), nowMs
+    )
+}
 
 /**
  * Koreksi manual -1: buang catatan terbaru (apa pun sumbernya,
@@ -371,11 +469,45 @@ fun applyVideoBlock(
         return clean
     }
     // Kemunculan baru yang menandai melewati penekanan reset
-    // manual: penekanannya selesai.
+    // manual: penekanannya selesai. Plafon teramati persisten
+    // dilipat dari klip tercatat di jendela ini saat block
+    // pertama terlihat (maksimum disimpan).
+    val windowMs = windowHours.toLong() * 60L * 60L * 1000L
+    val atBlock = clean.events.filter {
+        it.tsMs > nowMs - windowMs && it.tsMs <= nowMs
+    }
+    val ceilings = if (atBlock.isEmpty()) {
+        clean.observedCeilings
+    } else {
+        val known = atBlock.mapNotNull {
+            sanitizeVideoSeconds(it.seconds)
+        }
+        val entry = ObservedCeiling(
+            windowHours = windowHours,
+            clips = atBlock.size,
+            seconds = if (known.isEmpty()) null else known.sum(),
+            atMs = nowMs
+        )
+        val prev = clean.observedCeilings.firstOrNull {
+            it.windowHours == windowHours
+        }
+        if (prev != null &&
+            (prev.clips > entry.clips ||
+                (prev.clips == entry.clips &&
+                    (prev.seconds ?: 0.0) >= (entry.seconds ?: 0.0)))
+        ) {
+            clean.observedCeilings
+        } else {
+            (clean.observedCeilings.filter {
+                it.windowHours != windowHours
+            } + entry).sortedBy { it.windowHours }
+        }
+    }
     return sanitizeVideoLedger(
         clean.copy(
             block = VideoBlock(windowHours, nowMs),
-            blockSuppression = null
+            blockSuppression = null,
+            observedCeilings = ceilings
         ),
         nowMs
     )

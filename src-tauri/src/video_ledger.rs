@@ -90,6 +90,21 @@ pub struct BlockSuppression {
     pub path: String,
 }
 
+/// Personal measured standard: clips/known seconds recorded
+/// inside a window when a block in that window was first
+/// seen; the maximum observed sighting is kept. Deck's own
+/// record, never an official limit or remaining quota.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ObservedCeiling {
+    pub window_hours: u32,
+    pub clips: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seconds: Option<u32>,
+    /// When the sighting that set this maximum was seen.
+    pub at: u64,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VideoLedger {
@@ -102,6 +117,13 @@ pub struct VideoLedger {
     pub threshold_7d: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub block_suppression: Option<BlockSuppression>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub observed_ceilings: Vec<ObservedCeiling>,
+    /// Weekly TOKEN reset read off the Usage screen. Separate
+    /// from the video limit: passing it never clears a video
+    /// block marker (rolling estimate is the fail-safe).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub weekly_reset_at: Option<u64>,
 }
 
 /// What the snapshot sends per account: summary + newest 10
@@ -109,10 +131,13 @@ pub struct VideoLedger {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VideoSummary {
+    pub count1: usize,
     pub count24: usize,
     pub count7: usize,
-    /// Sum of known durations in 7 days; None = none known
+    /// Sum of known durations per window; None = none known
     /// (never a fake 0s).
+    pub seconds1: Option<u32>,
+    pub seconds24: Option<u32>,
     pub seconds7: Option<u32>,
     pub blocked: bool,
     /// Estimated reopen (unix secs); None = unknown.
@@ -120,8 +145,13 @@ pub struct VideoSummary {
     pub block_window_hours: Option<u32>,
     /// When the oldest recorded clip ages out of each rolling
     /// window (count drops by one; not a quota promise).
+    pub next_free1: Option<u64>,
     pub next_free24: Option<u64>,
     pub next_free7: Option<u64>,
+    /// Newest recorded clip; sort tiebreak (LRU first).
+    pub last_recorded_at: Option<u64>,
+    pub observed_ceilings: Vec<ObservedCeiling>,
+    pub weekly_reset_at: Option<u64>,
     /// Latest the block marker can last (since + window).
     pub block_latest_until: Option<u64>,
     /// Clips recorded inside the block window when first
@@ -176,6 +206,16 @@ fn block_from_value(value: &serde_json::Value) -> Option<VideoBlock> {
     })
 }
 
+fn ceiling_from_value(value: &serde_json::Value) -> Option<ObservedCeiling> {
+    let obj = value.as_object()?;
+    Some(ObservedCeiling {
+        window_hours: value_u32(obj.get("windowHours")?)?,
+        clips: usize::try_from(value_u64(obj.get("clips")?)?).ok()?,
+        seconds: obj.get("seconds").and_then(value_u32),
+        at: value_u64(obj.get("at")?)?,
+    })
+}
+
 fn suppression_from_value(value: &serde_json::Value) -> Option<BlockSuppression> {
     let obj = value.as_object()?;
     Some(BlockSuppression {
@@ -210,6 +250,12 @@ impl<'de> Deserialize<'de> for VideoLedger {
             block: obj.get("block").and_then(block_from_value),
             threshold_7d: obj.get("threshold7d").and_then(value_u32),
             block_suppression: obj.get("blockSuppression").and_then(suppression_from_value),
+            observed_ceilings: obj
+                .get("observedCeilings")
+                .and_then(|v| v.as_array())
+                .map(|items| items.iter().filter_map(ceiling_from_value).collect())
+                .unwrap_or_default(),
+            weekly_reset_at: obj.get("weeklyResetAt").and_then(value_u64),
         })
     }
 }
@@ -245,6 +291,8 @@ impl VideoLedger {
             && self.block.is_none()
             && self.threshold_7d.is_none()
             && self.block_suppression.is_none()
+            && self.observed_ceilings.is_empty()
+            && self.weekly_reset_at.is_none()
     }
 
     /// Estimated reopen: oldest clip at or before `since`
@@ -352,8 +400,113 @@ impl VideoLedger {
                 suppression.path.clear();
             }
         }
+        // Observed ceilings: known windows, bounded values,
+        // one per window keeping the maximum sighting.
+        let mut ceilings: Vec<ObservedCeiling> = Vec::new();
+        for ceiling in self.observed_ceilings.drain(..) {
+            if !matches!(ceiling.window_hours, 1 | 24 | 168)
+                || ceiling.clips == 0
+                || ceiling.clips > MAX_EVENTS
+                || ceiling.at == 0
+                || ceiling.at > now + FUTURE_SKEW_SECS
+                || ceiling
+                    .seconds
+                    .is_some_and(|secs| secs == 0 || secs > MAX_EVENTS as u32 * MAX_CLIP_SECONDS)
+            {
+                continue;
+            }
+            match ceilings
+                .iter_mut()
+                .find(|c| c.window_hours == ceiling.window_hours)
+            {
+                Some(prev)
+                    if ceiling.clips > prev.clips
+                        || (ceiling.clips == prev.clips
+                            && ceiling.seconds.unwrap_or(0) > prev.seconds.unwrap_or(0)) =>
+                {
+                    *prev = ceiling;
+                }
+                Some(_) => {}
+                None => ceilings.push(ceiling),
+            }
+        }
+        ceilings.sort_by_key(|c| c.window_hours);
+        self.observed_ceilings = ceilings;
+        // Weekly token reset: believable only near now
+        // (<=8d ahead, <=7d past; see TS twin).
+        self.weekly_reset_at = self
+            .weekly_reset_at
+            .filter(|at| *at + 7 * 86400 > now && *at <= now + 8 * 86400 + FUTURE_SKEW_SECS);
         self.prune_expired_block(now);
         self
+    }
+
+    /// Record a weekly-token reset read off Usage. Out-of-
+    /// range values are refused, never stored. True when
+    /// changed.
+    pub fn set_weekly_reset_at(&mut self, at: u64, now: u64) -> bool {
+        if at + 7 * 86400 <= now || at > now + 8 * 86400 + FUTURE_SKEW_SECS {
+            return false;
+        }
+        if self.weekly_reset_at == Some(at) {
+            return false;
+        }
+        self.weekly_reset_at = Some(at);
+        true
+    }
+
+    /// Manual reset of the observed-ceiling standard.
+    pub fn clear_observed_ceilings(&mut self) -> bool {
+        let had = !self.observed_ceilings.is_empty();
+        self.observed_ceilings.clear();
+        had
+    }
+
+    /// Fold a first block sighting into the persistent
+    /// observed ceiling for its window (maximum kept).
+    fn observe_ceiling(&mut self, window_hours: u32, now: u64) {
+        let window_secs = u64::from(window_hours) * 3600;
+        let at_block: Vec<&VideoEvent> = self
+            .events
+            .iter()
+            .filter(|e| e.ts + window_secs > now && e.ts <= now)
+            .collect();
+        if at_block.is_empty() {
+            return;
+        }
+        let secs: Vec<u32> = at_block
+            .iter()
+            .filter_map(|e| e.seconds)
+            .filter(|v| (1..=MAX_CLIP_SECONDS).contains(v))
+            .collect();
+        let entry = ObservedCeiling {
+            window_hours,
+            clips: at_block.len(),
+            seconds: if secs.is_empty() {
+                None
+            } else {
+                Some(secs.iter().sum())
+            },
+            at: now,
+        };
+        match self
+            .observed_ceilings
+            .iter_mut()
+            .find(|c| c.window_hours == window_hours)
+        {
+            Some(prev)
+                if entry.clips > prev.clips
+                    || (entry.clips == prev.clips
+                        && entry.seconds.unwrap_or(0) > prev.seconds.unwrap_or(0)) =>
+            {
+                *prev = entry;
+            }
+            Some(_) => {}
+            None => {
+                self.observed_ceilings.push(entry);
+                self.observed_ceilings.sort_by_key(|c| c.window_hours);
+            }
+        }
     }
 
     fn prune(&mut self, now: u64) {
@@ -389,10 +542,10 @@ impl VideoLedger {
     /// Manual + correction (clip made outside Deck). Does not
     /// clear or extend a block: a correction is not proof
     /// video works, and the estimate anchors at `since`.
-    pub fn record_manual(&mut self, now: u64) {
+    pub fn record_manual(&mut self, now: u64, seconds: Option<u32>) {
         self.events.push(VideoEvent {
             ts: now,
-            seconds: None,
+            seconds: seconds.filter(|v| (1..=MAX_CLIP_SECONDS).contains(v)),
             source: "manual".to_string(),
         });
         self.prune(now);
@@ -413,6 +566,10 @@ impl VideoLedger {
         if !matches!(window_hours, 1 | 24 | 168) {
             return false;
         }
+        // An expired marker is not a repeat sighting: prune
+        // it (into suppression) so a genuine new block gets
+        // a fresh `since` and ceiling observation.
+        self.prune_expired_block(now);
         if let Some(suppression) = &self.block_suppression {
             if suppression.window_hours == window_hours
                 && count <= suppression.count
@@ -446,6 +603,7 @@ impl VideoLedger {
                     count,
                     path: path.to_string(),
                 });
+                self.observe_ceiling(window_hours, now);
                 true
             }
         }
@@ -498,11 +656,19 @@ impl VideoLedger {
             .iter()
             .filter(|event| event.ts + 168 * 3600 > now)
             .collect();
-        let known: Vec<u32> = week
-            .iter()
-            .filter_map(|event| event.seconds)
-            .filter(|seconds| (1..=MAX_CLIP_SECONDS).contains(seconds))
-            .collect();
+        let known_seconds = |hours: u64| {
+            let known: Vec<u32> = events
+                .iter()
+                .filter(|event| event.ts + hours * 3600 > now)
+                .filter_map(|event| event.seconds)
+                .filter(|seconds| (1..=MAX_CLIP_SECONDS).contains(seconds))
+                .collect();
+            if known.is_empty() {
+                None
+            } else {
+                Some(known.iter().sum())
+            }
+        };
         let blocked = self.block_active(now);
         let next_free = |hours: u64| {
             events
@@ -511,51 +677,54 @@ impl VideoLedger {
                 .map(|event| event.ts + hours * 3600)
                 .min()
         };
-        let (block_latest_until, block_clips_at_block, block_seconds_at_block) =
-            if blocked {
-                match &self.block {
-                    Some(block) => {
-                        let window_secs = u64::from(block.window_hours) * 3600;
-                        let at_block: Vec<&&VideoEvent> = events
-                            .iter()
-                            .filter(|event| {
-                                event.ts + window_secs > block.since
-                                    && event.ts <= block.since
-                            })
-                            .collect();
-                        let secs: Vec<u32> = at_block
-                            .iter()
-                            .filter_map(|event| event.seconds)
-                            .filter(|seconds| (1..=MAX_CLIP_SECONDS).contains(seconds))
-                            .collect();
-                        (
-                            Some(block.since + window_secs),
-                            Some(at_block.len()),
-                            if secs.is_empty() {
-                                None
-                            } else {
-                                Some(secs.iter().sum())
-                            },
-                        )
-                    }
-                    None => (None, None, None),
+        let (block_latest_until, block_clips_at_block, block_seconds_at_block) = if blocked {
+            match &self.block {
+                Some(block) => {
+                    let window_secs = u64::from(block.window_hours) * 3600;
+                    let at_block: Vec<&&VideoEvent> = events
+                        .iter()
+                        .filter(|event| {
+                            event.ts + window_secs > block.since && event.ts <= block.since
+                        })
+                        .collect();
+                    let secs: Vec<u32> = at_block
+                        .iter()
+                        .filter_map(|event| event.seconds)
+                        .filter(|seconds| (1..=MAX_CLIP_SECONDS).contains(seconds))
+                        .collect();
+                    (
+                        Some(block.since + window_secs),
+                        Some(at_block.len()),
+                        if secs.is_empty() {
+                            None
+                        } else {
+                            Some(secs.iter().sum())
+                        },
+                    )
                 }
-            } else {
-                (None, None, None)
-            };
+                None => (None, None, None),
+            }
+        } else {
+            (None, None, None)
+        };
         VideoSummary {
+            next_free1: next_free(1),
             next_free24: next_free(24),
             next_free7: next_free(168),
+            last_recorded_at: events.iter().map(|event| event.ts).max(),
+            observed_ceilings: self.clone().sanitized(now).observed_ceilings,
+            weekly_reset_at: self
+                .weekly_reset_at
+                .filter(|at| *at + 7 * 86400 > now && *at <= now + 8 * 86400 + FUTURE_SKEW_SECS),
             block_latest_until,
             block_clips_at_block,
             block_seconds_at_block,
+            count1: in_window(1),
             count24: in_window(24),
             count7: week.len(),
-            seconds7: if known.is_empty() {
-                None
-            } else {
-                Some(known.iter().sum())
-            },
+            seconds1: known_seconds(1),
+            seconds24: known_seconds(24),
+            seconds7: known_seconds(168),
             blocked,
             block_until: self.block_estimate(),
             block_window_hours: if blocked {
@@ -727,7 +896,7 @@ mod tests {
         assert_eq!(ledger.block_estimate(), Some(NOW - 20 * 3600 + 24 * 3600));
         assert!(ledger.block_active(NOW));
         // Manual correction after the sighting: no extension.
-        ledger.record_manual(NOW);
+        ledger.record_manual(NOW, None);
         assert_eq!(ledger.block_estimate(), Some(NOW - 20 * 3600 + 24 * 3600));
         // Past the estimate: expired, prunes into suppression,
         // summary hides the row when nothing else remains.
@@ -823,7 +992,7 @@ mod tests {
     fn manual_corrections_threshold_and_summary() {
         let mut ledger = VideoLedger::default();
         assert!(!ledger.remove_newest(), "minus on empty is a no-op");
-        ledger.record_manual(NOW);
+        ledger.record_manual(NOW, None);
         ledger.record_auto(NOW + 10, Some(5));
         assert!(ledger.remove_newest());
         assert_eq!(ledger.events.len(), 1);
@@ -885,5 +1054,69 @@ mod tests {
         assert!(!limiter.allow_block("a", NOW + 100));
         limiter.forget("a");
         assert!(limiter.allow_block("a", NOW + 100));
+    }
+    #[test]
+    fn accuracy_round_ceilings_reset_manual_seconds() {
+        // Persistent observed ceiling: maximum sighting kept,
+        // repeat sighting does not move it, manual reset clears.
+        let mut ledger = VideoLedger::default();
+        ledger.record_auto(NOW - 2 * 3600, Some(10));
+        ledger.record_auto(NOW - 3600, Some(5));
+        assert!(ledger.set_block(24, 1, "", NOW));
+        assert_eq!(ledger.observed_ceilings.len(), 1);
+        assert_eq!(ledger.observed_ceilings[0].clips, 2);
+        assert_eq!(ledger.observed_ceilings[0].seconds, Some(15));
+        assert_eq!(ledger.observed_ceilings[0].at, NOW);
+        assert!(!ledger.set_block(24, 2, "", NOW + 60));
+        assert_eq!(ledger.observed_ceilings[0].at, NOW, "repeat keeps first");
+        // Ceiling survives block expiry + sanitize round-trip.
+        let clean = ledger.clone().sanitized(NOW + 25 * 3600);
+        assert_eq!(clean.observed_ceilings.len(), 1);
+        assert!(clean.block.is_none());
+        let mut clean = clean;
+        assert!(clean.clear_observed_ceilings());
+        assert!(!clean.clear_observed_ceilings());
+        // Crafted ceilings/reset dropped by sanitize.
+        let crafted: VideoLedger = serde_json::from_str(
+            r#"{"events":[],"observedCeilings":[
+                {"windowHours":24,"clips":9999,"at":1800000000},
+                {"windowHours":48,"clips":3,"at":1800000000},
+                {"windowHours":168,"clips":4,"seconds":40,"at":1800000000}],
+               "weeklyResetAt":1999999999}"#,
+        )
+        .unwrap();
+        let clean = crafted.sanitized(NOW);
+        assert_eq!(clean.observed_ceilings.len(), 1);
+        assert_eq!(clean.observed_ceilings[0].window_hours, 168);
+        assert_eq!(clean.weekly_reset_at, None, "far reset dropped");
+        // Weekly reset range + fail-safe: passing it never
+        // clears a 168h marker before the rolling estimate.
+        let mut ledger = VideoLedger {
+            events: vec![event(NOW - 6 * 86400, Some(10), "auto")],
+            block: Some(VideoBlock {
+                window_hours: 168,
+                since: NOW - 3600,
+                count: 1,
+                path: String::new(),
+            }),
+            ..Default::default()
+        };
+        assert!(ledger.set_weekly_reset_at(NOW - 3600, NOW));
+        assert!(!ledger.set_weekly_reset_at(NOW + 9 * 86400, NOW));
+        assert!(ledger.block_active(NOW), "token reset is not video reopen");
+        let summary = ledger.summary(NOW);
+        assert!(summary.blocked);
+        assert_eq!(summary.weekly_reset_at, Some(NOW - 3600));
+        // Manual seconds + burst/24h summary fields.
+        let mut ledger = VideoLedger::default();
+        ledger.record_manual(NOW - 1800, Some(12));
+        ledger.record_manual(NOW - 2 * 3600, Some(9999));
+        ledger.record_auto(NOW - 23 * 3600, Some(7));
+        let summary = ledger.summary(NOW);
+        assert_eq!(summary.count1, 1);
+        assert_eq!(summary.seconds1, Some(12));
+        assert_eq!(summary.count24, 3);
+        assert_eq!(summary.seconds24, Some(19), "over-cap manual secs dropped");
+        assert_eq!(summary.last_recorded_at, Some(NOW - 1800));
     }
 }

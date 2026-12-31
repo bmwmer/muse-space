@@ -77,7 +77,8 @@ function runProbe({ videos = [], bodyText = "", host = "muse.ai",
     ],
   });
   const parts = out.split(",");
-  assert.equal(parts.length, 9, "radar 4 + video 5 fields");
+  assert.equal(parts.length, 10, "radar 4 + video 5 + weekly-reset fields");
+  assert.equal(parts[9], "0", "no Usage reset date on a chat page");
   assert.equal(parts[8], "1", "near-bottom flag reported");
   assert.ok(!out.includes("secret-clip"), "no clip URL leaves page");
   assert.ok(!out.includes("cdn.example"), "no clip host leaves page");
@@ -250,7 +251,7 @@ ok("probe stays cheap: textContent tail, bounded video scan");
 // ---- native wiring ------------------------------------------
 assert.ok(main.includes("handleVideoScan(account, host, parts)"),
   "probe callback routes video fields natively");
-assert.ok(main.includes("parts.size != 9"),
+assert.ok(main.includes("parts.size != 10"),
   "payload shape validated");
 assert.ok(main.includes('host != "muse.ai"'),
   "native re-checks muse.ai host");

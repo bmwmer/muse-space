@@ -639,7 +639,10 @@ class VideoLedgerTest {
         pinned: Boolean = false,
         manualIndex: Int = 0,
         videoCount7d: Int = 0,
-        videoBlocked: Boolean = false
+        videoBlocked: Boolean = false,
+        videoCount24h: Int = 0,
+        videoCount1h: Int = 0,
+        videoLastRecordedMs: Long = 0L
     ) = HubAccount(
         id = id,
         name = name,
@@ -650,7 +653,10 @@ class VideoLedgerTest {
         sessionStatus = SessionStatus.MUSE_LOADED,
         agentStatus = AgentStatus.UNKNOWN,
         manualIndex = manualIndex,
+        videoCount1h = videoCount1h,
+        videoCount24h = videoCount24h,
         videoCount7d = videoCount7d,
+        videoLastRecordedMs = videoLastRecordedMs,
         videoBlocked = videoBlocked
     )
 
@@ -693,5 +699,93 @@ class VideoLedgerTest {
         assertEquals(HubSort.NAME_ASC, parseHubSort("RUSAK"))
         assertEquals(HubSort.NAME_ASC, parseHubSort(null))
         assertEquals(HubSort.NAME_ASC, parseHubSort(""))
+    }
+    @Test
+    fun `akurasi plafon persisten reset token dan detik manual`() {
+        val now = 1_800_000_000_000L
+        var ledger = VideoLedger()
+        ledger = recordAutoVideoClip(
+            ledger, now - 2 * 3600_000L, 10.0, "aa", true
+        )
+        ledger = recordAutoVideoClip(
+            ledger, now - 3600_000L, 5.0, "bb", true
+        )
+        ledger = applyVideoBlock(ledger, 24, now)
+        assertEquals(1, ledger.observedCeilings.size)
+        assertEquals(2, ledger.observedCeilings[0].clips)
+        assertEquals(15.0, ledger.observedCeilings[0].seconds!!, 0.001)
+        assertEquals(now, ledger.observedCeilings[0].atMs)
+        // Plafon bertahan sesudah block kedaluwarsa.
+        val later = sanitizeVideoLedger(
+            ledger, now + 25 * 3600_000L
+        )
+        assertEquals(1, later.observedCeilings.size)
+        assertEquals(null, later.block)
+        assertEquals(
+            0,
+            clearObservedCeilings(later, now)
+                .observedCeilings.size
+        )
+        // Reset token lampau tidak membersihkan block 7 hari.
+        var blocked = VideoLedger(
+            events = listOf(
+                VideoEvent(now - 6 * 86400_000L, 10.0)
+            ),
+            block = VideoBlock(168, now - 3600_000L)
+        )
+        blocked = setWeeklyResetAt(
+            blocked, now - 3600_000L, now
+        )
+        assertEquals(now - 3600_000L, blocked.weeklyResetAtMs)
+        assertEquals(
+            true, videoBlockActive(blocked, now)
+        )
+        // Reset jauh ditolak, nilai lama tetap.
+        assertEquals(
+            now - 3600_000L,
+            setWeeklyResetAt(blocked, now + 9 * 86400_000L, now)
+                .weeklyResetAtMs
+        )
+        // Manual +1 berdetik + hitungan burst.
+        var manual = addManualVideoClip(
+            VideoLedger(), now - 1800_000L, 12.0
+        )
+        manual = addManualVideoClip(
+            manual, now - 2 * 3600_000L, 9999.0
+        )
+        assertEquals(1, videoCount1h(manual, now))
+        assertEquals(12.0, videoKnownSeconds1h(manual, now)!!, 0.001)
+        assertEquals(2, videoCount24h(manual, now))
+        assertEquals(12.0, videoKnownSeconds24h(manual, now)!!, 0.001)
+        assertEquals(now - 1800_000L, videoLastRecordedMs(manual))
+    }
+
+    @Test
+    fun `urutan video rantai 7 24 1 lru`() {
+        val accounts = listOf(
+            hub("lru-baru", "A", manualIndex = 0,
+                videoCount7d = 2, videoCount24h = 1,
+                videoLastRecordedMs = 9000L),
+            hub("burst", "B", manualIndex = 1,
+                videoCount7d = 2, videoCount24h = 1,
+                videoCount1h = 1),
+            hub("lru-lama", "C", manualIndex = 2,
+                videoCount7d = 2, videoCount24h = 1,
+                videoLastRecordedMs = 1000L),
+            hub("harian", "D", manualIndex = 3,
+                videoCount7d = 2, videoCount24h = 2),
+            hub("mingguan", "E", manualIndex = 4,
+                videoCount7d = 3)
+        )
+        assertEquals(
+            listOf(
+                "lru-lama", "lru-baru", "burst",
+                "harian", "mingguan"
+            ),
+            filterHubAccounts(
+                accounts, "", HubFilter.ALL,
+                HubSort.VIDEO_LEAST
+            ).map { it.id }
+        )
     }
 }

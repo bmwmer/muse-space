@@ -9,6 +9,58 @@ Exhaustive/release runs re-run the regression scenarios for
 touched and critical surfaces. Verify note:
 `docs/verify.md` (critical-surface checklist + gates).
 
+## 2026-12-31 — Video ledger accuracy round (unreleased)
+
+- Surface: desktop + Android video dialog/row/sort, Usage
+  probe, persisted ledger + backup. Tier: Standard→
+  Exhaustive for this surface. Research concepts only
+  (gateway clip timestamps, multilingual limit text,
+  seconds-based weekly budget reports, no official
+  remaining source); all code original.
+- Added: 1h burst count + known seconds 1h/24h/7d in the
+  dialog (row stays compact 24h/7d, always visible);
+  persistent observed ceiling per window (max clips/
+  seconds at first block sighting + when, progress vs
+  current recorded, manual reset, strict sanitize on
+  load/backup import); weekly TOKEN reset date parsed
+  EN/ID from the probed Usage screen (shared
+  WEEKLY_RESET_VECTORS on TS + desktop probe + Android
+  probe; ambiguous numeric, past, impossible and >8d
+  dates rejected; year rollover handled; desktop token
+  nonce-gated, Android shape-gated tail scan), shown
+  separately from video, 168h block shows BOTH rolling
+  and token-reset estimates with neither guaranteed and
+  marker expiry unchanged (rolling/manual only —
+  fail-safe); sort blocked-last then count7/count24/
+  count1/least-recently-recorded, persisted, both
+  platforms; manual +1 optional seconds 1..3600 with
+  EN/ID validation.
+- Adversarial audit: no draft/failed detection parser
+  added (no proven DOM vectors) — copy now states a
+  failed/draft generation may drain the hidden budget
+  unrecorded and manual correction is the remedy.
+  Self-verifier findings fixed: ceiling progress showed
+  a fake "now 0s" when current seconds unknown; both-
+  estimates line substituted latest-until for an unknown
+  rolling estimate; date-only reset displayed as exact
+  midnight. Fresh-context verifier subagent unavailable
+  at this depth — adversarial pass was in-context plus
+  shared-vector/contract tests; named as a limit.
+- Regression: tests/video-ledger-accuracy.test.mjs (7
+  checks, 24 shared reset vectors x3 parsers), Rust
+  video_ledger accuracy test, Kotlin VideoLedgerTest
+  accuracy + sort-chain tests, updated usage-token /
+  Android payload-shape pins.
+- Also fixed two pre-existing stale contract pins at
+  2bf4a2b (verified red on clean HEAD): download slice
+  window too short for the fail-closed gate, auto-approve
+  pin still expecting `vpnState.blocked` after the gate
+  strengthened to `routeTrafficBlocked()`.
+- Known limits: live Usage reset wording/date format and
+  live block wording unproven on a real account; physical
+  desktop/A50 proof owed; cross-device ledgers diverge.
+- Status: in tree, unreleased (no tag/release per owner).
+
 ## 2026-12-31 — Video detection adversarial round 2 (FP/FN sweep)
 
 - Surface: desktop radar probe + native ledger, Android

@@ -92,6 +92,15 @@ pub enum PageSignal {
     Usage {
         weekly_used_pct: UsageHalf<u8>,
         additional_millions: UsageHalf<u64>,
+        /// Weekly TOKEN reset (unix secs) read off the same
+        /// Usage screen, when its date parsed unambiguously.
+        /// Persisted into the video ledger for display only;
+        /// it never clears a video block marker.
+        weekly_reset_at: Option<u64>,
+        /// Per-webview nonce, required before the reset date
+        /// is persisted (page JS must not forge it). Legacy
+        /// tokens without a reset carry None.
+        nonce: Option<String>,
     },
     Idle,
     Working,
@@ -142,10 +151,17 @@ fn valid_video_nonce(nonce: &str) -> bool {
 pub fn parse_signal(url: &Url) -> Option<PageSignal> {
     let token = url.path().strip_prefix(SIGNAL_PREFIX)?;
     if let Some(rest) = token.strip_prefix("usage-") {
-        // usage-w<0..100|x|n>-a<millions|x|n>, exact shape only.
+        // usage-w<0..100|x|n>-a<millions|x|n>
+        //   [-r<unix secs|x>-<nonce>], exact shape only.
         // x = unknown (partial scan, merge), n = proven absent
-        // from a complete scan (clear that half).
-        let (w, a) = rest.split_once("-a")?;
+        // from a complete scan (clear that half). The reset
+        // date rides only with the per-webview nonce; a bare
+        // reset value without it is refused whole.
+        let (w, rest) = rest.split_once("-a")?;
+        let (a, reset_part) = match rest.split_once("-r") {
+            Some((a, reset)) => (a, Some(reset)),
+            None => (rest, None),
+        };
         let weekly = match w.strip_prefix('w')? {
             "x" => UsageHalf::Unknown,
             "n" => UsageHalf::Absent,
@@ -156,19 +172,41 @@ pub fn parse_signal(url: &Url) -> Option<PageSignal> {
             "n" => UsageHalf::Absent,
             v => UsageHalf::Present(v.parse::<u64>().ok().filter(|n| *n <= 1_000_000)?),
         };
+        let (weekly_reset_at, nonce) = match reset_part {
+            None => (None, None),
+            Some(reset) => {
+                let (value, nonce) = reset.split_once('-')?;
+                if !valid_video_nonce(nonce) {
+                    return None;
+                }
+                let at = match value {
+                    "x" => None,
+                    v => Some(
+                        v.parse::<u64>()
+                            .ok()
+                            .filter(|at| (1_000_000_000..=4_102_444_800).contains(at))?,
+                    ),
+                };
+                (at, Some(nonce.to_string()))
+            }
+        };
         // No anchor: a scan that parsed neither half, or claims
         // both sections gone, never proved it was the Usage
         // screen at all — the page script only sends `n` beside
         // a parsed other half.
-        if matches!(
-            (weekly, additional),
-            (UsageHalf::Unknown, UsageHalf::Unknown) | (UsageHalf::Absent, UsageHalf::Absent)
-        ) {
+        if weekly_reset_at.is_none()
+            && matches!(
+                (weekly, additional),
+                (UsageHalf::Unknown, UsageHalf::Unknown) | (UsageHalf::Absent, UsageHalf::Absent)
+            )
+        {
             return None;
         }
         return Some(PageSignal::Usage {
             weekly_used_pct: weekly,
             additional_millions: additional,
+            weekly_reset_at,
+            nonce,
         });
     }
     if let Some(rest) = token.strip_prefix("video-clip-") {
@@ -305,6 +343,7 @@ impl Tracker {
         if let PageSignal::Usage {
             weekly_used_pct,
             additional_millions,
+            ..
         } = signal
         {
             // Partial scans merge, proven-absent halves clear:
@@ -638,6 +677,9 @@ const INIT_SCRIPT: &str = r#"(function () {
   // section clears it instead of ghosting forever.
   var seenWeekly = null;
   var seenAdditional = null;
+  var seenWeeklyReset = null;
+  // Per-webview nonce (video signals + reset date).
+  var VIDEO_NONCE = '__VIDEO_NONCE__';
   // When each half was first proven absent in the current
   // unbroken run of complete scans. Absence is only sent
   // after it holds for 2s: a section that is merely still
@@ -662,6 +704,144 @@ const INIT_SCRIPT: &str = r#"(function () {
     return value >= 0 && value <= 1000000 ? value : null;
   }
 
+  // Weekly TOKEN reset date (EN/ID) from Usage screen text.
+  // Twin of parseWeeklyResetText in src/video-ledger.ts;
+  // shared WEEKLY_RESET_VECTORS. Ambiguous/past/far dates
+  // are rejected, never guessed. This date is the token
+  // reset, not a video reopen promise.
+  function parseWeeklyReset(text, nowMs) {
+    var MONTHS = {
+      jan:0, january:0, januari:0, feb:1, february:1,
+      februari:1, mar:2, march:2, maret:2, apr:3, april:3,
+      may:4, mei:4, jun:5, june:5, juni:5, jul:6, july:6,
+      juli:6, aug:7, august:7, agu:7, ags:7, agustus:7,
+      sep:8, sept:8, september:8, oct:9, october:9, okt:9,
+      oktober:9, nov:10, november:10, dec:11, december:11,
+      des:11, desember:11
+    };
+    var MONTH_RE = Object.keys(MONTHS).sort(function (a, b) {
+      return b.length - a.length;
+    }).join('|');
+    var DAY_MS = 86400000;
+    function candidate(year, month, day, hour, minute, now) {
+      if (day < 1 || day > 31 || month < 0 || month > 11) {
+        return null;
+      }
+      if (hour !== null && (hour > 23 || minute > 59)) {
+        return null;
+      }
+      function build(y) {
+        return new Date(y, month, day, hour || 0,
+          hour === null ? 0 : minute);
+      }
+      function valid(d) {
+        return d.getMonth() === month && d.getDate() === day;
+      }
+      var today = new Date(now.getFullYear(), now.getMonth(),
+        now.getDate());
+      var latest = now.getTime() + 8 * DAY_MS + 300000;
+      var floor = hour === null ? today.getTime()
+        : now.getTime() - 300000;
+      if (year !== null) {
+        var d = build(year);
+        return valid(d) && d.getTime() >= floor &&
+          d.getTime() <= latest ? d.getTime() : null;
+      }
+      var years = [now.getFullYear(), now.getFullYear() + 1];
+      for (var i = 0; i < years.length; i++) {
+        var cand = build(years[i]);
+        if (valid(cand) && cand.getTime() >= floor &&
+            cand.getTime() <= latest) {
+          return cand.getTime();
+        }
+      }
+      return null;
+    }
+    var lower = ' ' + String(text || '').toLowerCase()
+      .replace(/\s+/g, ' ') + ' ';
+    var anchorRe = /weekly[^.]{0,40}?\bresets?\b|mingguan[^.]{0,40}?\b(?:diatur ulang|reset)\b|\bresets?\b[^.]{0,40}?\bweekly\b|\b(?:diatur ulang|reset)\b[^.]{0,40}?\bmingguan\b/g;
+    var anchor = anchorRe.exec(lower);
+    if (!anchor) return null;
+    var after = lower.slice(anchor.index + anchor[0].length);
+    var tail = /^\s*(?:on|pada|tanggal|at|:|-|in|dalam|tomorrow|besok|today|hari ini|\d)/
+      .test(after)
+      ? after
+      : lower.slice(anchor.index)
+          .replace(/^.*?\b(?:resets?|diatur ulang)\b/, '');
+    var now = new Date(nowMs);
+    var body = tail
+      .replace(/^\s*(?:on|pada(?:\s+tanggal)?|tanggal|at|:|-)\s+/, '')
+      .replace(/^\s+/, '');
+    var m;
+    if ((m = /^(?:in|dalam)\s+(\d{1,3})\s+(days?|hari|hours?|jam|minutes?|menit)\b/.exec(body))) {
+      var n = Number(m[1]);
+      var unit = /^(day|hari)/.test(m[2]) ? DAY_MS
+        : /^(hour|jam)/.test(m[2]) ? 3600000 : 60000;
+      var at = nowMs + n * unit;
+      return n > 0 && at <= nowMs + 8 * DAY_MS ? at : null;
+    }
+    if (/^(tomorrow|besok)\b/.test(body)) {
+      return new Date(now.getFullYear(), now.getMonth(),
+        now.getDate() + 1).getTime();
+    }
+    if (/^(today|hari ini)\b/.test(body)) {
+      return new Date(now.getFullYear(), now.getMonth(),
+        now.getDate()).getTime();
+    }
+    function timeOf(rest) {
+      var tm = /^\s*,?\s*(?:at|pukul|jam)?\s*(\d{1,2})[:.](\d{2})\s*(am|pm)?\b/
+        .exec(rest);
+      if (!tm) return [null, 0];
+      var hour = Number(tm[1]);
+      if (tm[3]) {
+        if (hour < 1 || hour > 12) return null;
+        if (tm[3] === 'pm' && hour !== 12) hour += 12;
+        if (tm[3] === 'am' && hour === 12) hour = 0;
+      }
+      return [hour, Number(tm[2])];
+    }
+    if ((m = /^(\d{4})-(\d{2})-(\d{2})(?:[t ](\d{2}):(\d{2})(?::\d{2})?(z|[+-]\d{2}:?\d{2})?)?\b/.exec(body))) {
+      if (m[6]) {
+        var parsed = Date.parse(m[0].replace(' ', 'T'));
+        return isFinite(parsed) &&
+          parsed >= nowMs - 300000 &&
+          parsed <= nowMs + 8 * DAY_MS + 300000
+          ? parsed : null;
+      }
+      var timed = m[4] !== undefined;
+      return candidate(Number(m[1]), Number(m[2]) - 1,
+        Number(m[3]), timed ? Number(m[4]) : null,
+        timed ? Number(m[5]) : 0, now);
+    }
+    var monthFirst = new RegExp('^(' + MONTH_RE +
+      ')\\.?\\s+(\\d{1,2})(?:st|nd|rd|th)?(?:,?\\s+(\\d{4}))?\\b');
+    if ((m = monthFirst.exec(body))) {
+      var t1 = timeOf(body.slice(m[0].length));
+      if (!t1) return null;
+      return candidate(m[3] ? Number(m[3]) : null,
+        MONTHS[m[1]], Number(m[2]), t1[0], t1[1], now);
+    }
+    var dayFirst = new RegExp('^(\\d{1,2})(?:st|nd|rd|th)?\\s+(' +
+      MONTH_RE + ')\\.?(?:,?\\s+(\\d{4}))?\\b');
+    if ((m = dayFirst.exec(body))) {
+      var t2 = timeOf(body.slice(m[0].length));
+      if (!t2) return null;
+      return candidate(m[3] ? Number(m[3]) : null,
+        MONTHS[m[2]], Number(m[1]), t2[0], t2[1], now);
+    }
+    if ((m = /^(\d{1,2})[/.-](\d{1,2})[/.-](\d{4})\b/.exec(body))) {
+      var a = Number(m[1]), b = Number(m[2]);
+      if (a <= 12 && b <= 12 && a !== b) return null;
+      var day = a > 12 ? a : b;
+      var month = a > 12 ? b : a;
+      var t3 = timeOf(body.slice(m[0].length));
+      if (!t3) return null;
+      return candidate(Number(m[3]), month - 1, day,
+        t3[0], t3[1], now);
+    }
+    return null;
+  }
+
   // Parse one candidate text (a dialog, or the body). Returns
   // [weeklyUsedPct, additionalMillions, weeklyAbsent,
   // additionalAbsent]. A half is absent only when this
@@ -677,7 +857,7 @@ const INIT_SCRIPT: &str = r#"(function () {
   // weekly regex happily steals when the weekly number is
   // absent or further away than the search window.
   function parseUsage(text, bounded) {
-    if (!text) return [null, null, false, false];
+    if (!text) return [null, null, false, false, null];
     // Context gate: a chat merely mentioning "weekly limit …
     // 50% used … additional tokens" must not persist as usage.
     // The real screen always pairs its sections with a reset
@@ -689,7 +869,7 @@ const INIT_SCRIPT: &str = r#"(function () {
         /(additional tokens|token tambahan|referral bonus|bonus referral)/i
           .test(text) &&
         /(resets|diatur ulang|expires|kedaluwarsa)/i.test(text));
-    if (!screenShape) return [null, null, false, false];
+    if (!screenShape) return [null, null, false, false, null];
     var weekly = null, additional = null;
     var addLabel = text.search(
       /(additional tokens|token tambahan|referral(?: bonus)?|bonus (?:tokens|token|referral))/i);
@@ -747,7 +927,8 @@ const INIT_SCRIPT: &str = r#"(function () {
         additional !== null),
       !!(bounded && additional === null && addLabel < 0 &&
         weekly !== null &&
-        !/(additional|tambahan|referral|bonus)/i.test(text))];
+        !/(additional|tambahan|referral|bonus)/i.test(text)),
+      parseWeeklyReset(text, Date.now())];
   }
 
   function usageDialogCandidates() {
@@ -800,11 +981,13 @@ const INIT_SCRIPT: &str = r#"(function () {
     // forever when an account opened or woke directly on the
     // Usage screen.
     var best = [null, null];
+    var bestReset = null;
     var absent = [false, false];
     var candidates = usageDialogCandidates();
     var bodyTried = false;
     for (var c = 0; c < candidates.length; c++) {
       var parsed = parseUsage(candidates[c][0], candidates[c][1]);
+      if (bestReset === null && parsed[4]) bestReset = parsed[4];
       if (parsed[0] !== null && parsed[1] !== null) {
         best = [parsed[0], parsed[1]];
         absent = [false, false];
@@ -832,9 +1015,10 @@ const INIT_SCRIPT: &str = r#"(function () {
         var bodyParsed = parseUsage(onlyBody[0], onlyBody[1]);
         best = [bodyParsed[0], bodyParsed[1]];
         absent = [bodyParsed[2], bodyParsed[3]];
+        bestReset = bodyParsed[4];
       }
     }
-    if (best[0] === null && best[1] === null) {
+    if (best[0] === null && best[1] === null && !bestReset) {
       // Usage screen closed (or never opened): forget the last
       // token so reopening Usage resends even the same values.
       // One lost signal must not mute the account for the
@@ -864,11 +1048,15 @@ const INIT_SCRIPT: &str = r#"(function () {
     else if (absent[0]) seenWeekly = 'none';
     if (best[1] !== null) seenAdditional = best[1];
     else if (absent[1]) seenAdditional = 'none';
+    if (bestReset) seenWeeklyReset = bestReset;
     var token = 'usage-w' +
       (seenWeekly === null ? 'x' : seenWeekly === 'none' ? 'n' : seenWeekly) +
       '-a' +
       (seenAdditional === null ? 'x'
-        : seenAdditional === 'none' ? 'n' : seenAdditional);
+        : seenAdditional === 'none' ? 'n' : seenAdditional) +
+      '-r' + (seenWeeklyReset
+        ? Math.floor(seenWeeklyReset / 1000) : 'x') +
+      '-' + VIDEO_NONCE;
     // Same values still on screen: resend at most every 30s,
     // in case the first signal was dropped on the floor (the
     // Rust side dedupes and only emits on a real change).
@@ -896,7 +1084,6 @@ const INIT_SCRIPT: &str = r#"(function () {
   // Signals carry the per-webview nonce from this closure;
   // the page cannot read it, so it cannot forge a clip/block
   // by navigating to a guessed signal path.
-  var VIDEO_NONCE = '__VIDEO_NONCE__';
   var videoBaseline = false;
   var videoSettleScans = 0;
   var videoHref = location.pathname || location.href;
@@ -1387,14 +1574,18 @@ mod tests {
             parse_signal(&url("https://muse.ai/__muse-deck-agent/usage-w3-a1000")),
             Some(PageSignal::Usage {
                 weekly_used_pct: Present(3),
-                additional_millions: Present(1000)
+                additional_millions: Present(1000),
+                weekly_reset_at: None,
+                nonce: None,
             })
         );
         assert_eq!(
             parse_signal(&url("https://muse.ai/__muse-deck-agent/usage-wx-a250")),
             Some(PageSignal::Usage {
                 weekly_used_pct: Unknown,
-                additional_millions: Present(250)
+                additional_millions: Present(250),
+                weekly_reset_at: None,
+                nonce: None,
             })
         );
         // n = a complete scan proved that section is gone.
@@ -1402,14 +1593,18 @@ mod tests {
             parse_signal(&url("https://muse.ai/__muse-deck-agent/usage-w9-an")),
             Some(PageSignal::Usage {
                 weekly_used_pct: Present(9),
-                additional_millions: Absent
+                additional_millions: Absent,
+                weekly_reset_at: None,
+                nonce: None,
             })
         );
         assert_eq!(
             parse_signal(&url("https://muse.ai/__muse-deck-agent/usage-wn-a250")),
             Some(PageSignal::Usage {
                 weekly_used_pct: Absent,
-                additional_millions: Present(250)
+                additional_millions: Present(250),
+                weekly_reset_at: None,
+                nonce: None,
             })
         );
         for raw in [
@@ -1428,7 +1623,9 @@ mod tests {
             "a",
             PageSignal::Usage {
                 weekly_used_pct: Present(3),
-                additional_millions: Present(1000)
+                additional_millions: Present(1000),
+                weekly_reset_at: None,
+                nonce: None,
             },
             10
         ));
@@ -1440,7 +1637,9 @@ mod tests {
             "a",
             PageSignal::Usage {
                 weekly_used_pct: Present(9),
-                additional_millions: Unknown
+                additional_millions: Unknown,
+                weekly_reset_at: None,
+                nonce: None,
             },
             20
         ));
@@ -1449,7 +1648,9 @@ mod tests {
             "a",
             PageSignal::Usage {
                 weekly_used_pct: Unknown,
-                additional_millions: Present(1000)
+                additional_millions: Present(1000),
+                weekly_reset_at: None,
+                nonce: None,
             },
             30
         ));
@@ -1460,7 +1661,9 @@ mod tests {
             "a",
             PageSignal::Usage {
                 weekly_used_pct: Present(9),
-                additional_millions: Absent
+                additional_millions: Absent,
+                weekly_reset_at: None,
+                nonce: None,
             },
             40
         ));
@@ -1471,7 +1674,9 @@ mod tests {
             "a",
             PageSignal::Usage {
                 weekly_used_pct: Present(9),
-                additional_millions: Absent
+                additional_millions: Absent,
+                weekly_reset_at: None,
+                nonce: None,
             },
             50
         ));
@@ -1479,7 +1684,9 @@ mod tests {
             "a",
             PageSignal::Usage {
                 weekly_used_pct: Unknown,
-                additional_millions: Unknown
+                additional_millions: Unknown,
+                weekly_reset_at: None,
+                nonce: None,
             },
             60
         ));
@@ -1490,7 +1697,9 @@ mod tests {
             "a",
             PageSignal::Usage {
                 weekly_used_pct: Absent,
-                additional_millions: Present(250)
+                additional_millions: Present(250),
+                weekly_reset_at: None,
+                nonce: None,
             },
             70
         ));

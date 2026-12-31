@@ -5,6 +5,24 @@ All notable changes to Muse Deck. Release downloads and checksums are on
 
 ## Unreleased
 
+- **Video ledger accuracy (desktop + Android).** The dialog
+  now shows 1h/24h/7d recorded clips with known seconds per
+  window (the account row stays compact), a persistent
+  observed ceiling per window — the most clips/seconds Deck
+  had recorded when a block was first seen, kept as your
+  own measured standard with progress and a manual reset,
+  never an official limit — and the weekly token reset date
+  read from the account's Usage screen, labelled separately
+  from video: a 7-day block shows both the rolling estimate
+  and the token reset, neither guaranteed, and the marker
+  never clears early just because the token reset passed.
+  Manual +1 can carry the clip's seconds (optional), the
+  least-used sort now breaks ties by 24h, 1h, then least
+  recently recorded, and the copy says plainly that a
+  failed/draft generation may drain the hidden budget
+  without leaving a clip Deck can record. Still no invented
+  remaining-quota number.
+
 - **Adversarial sweep fixes.** Long approval cards no longer
   vanish silently (summary truncates instead of dropping the
   card), pending-card refresh keeps the fresh click token,

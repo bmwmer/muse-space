@@ -800,6 +800,8 @@ fn apply_agent_signal(app: &AppHandle, account_id: &str, signal: radar::PageSign
     if let radar::PageSignal::Usage {
         weekly_used_pct,
         additional_millions,
+        weekly_reset_at,
+        nonce,
     } = signal
     {
         // Persist on the account itself: the token line must
@@ -819,6 +821,33 @@ fn apply_agent_signal(app: &AppHandle, account_id: &str, signal: radar::PageSign
                 account.weekly_used_pct = merged_weekly;
                 account.additional_millions = merged_additional;
                 changed = true;
+            }
+        }
+        // Weekly TOKEN reset date: display-only in the video
+        // dialog, never a video reopen promise and never a
+        // block-marker clear. It persists into the ledger,
+        // so it needs the same gates as video signals:
+        // unlocked + matching per-webview nonce. The ledger
+        // range-checks the date itself.
+        if let (Some(at), Some(nonce)) = (weekly_reset_at, nonce) {
+            let nonce_ok = state
+                .video_nonces
+                .lock()
+                .unwrap()
+                .get(account_id)
+                .is_some_and(|expected| expected == &nonce);
+            if nonce_ok && !*state.locked.lock().unwrap() {
+                let ledger = store
+                    .state
+                    .video_ledgers
+                    .entry(account_id.to_string())
+                    .or_default();
+                if ledger.set_weekly_reset_at(at, now_secs()) {
+                    changed = true;
+                }
+                if ledger.is_empty() {
+                    store.state.video_ledgers.remove(account_id);
+                }
             }
         }
         if changed {
@@ -7812,12 +7841,16 @@ async fn video_ledger_adjust(
     app: AppHandle,
     account_id: String,
     delta: i32,
+    seconds: Option<u32>,
 ) -> Result<Snapshot, String> {
     if *app.state::<AppState>().locked.lock().unwrap() {
         return Err("Muse Deck is locked.".to_string());
     }
     if !matches!(delta, 1 | -1) {
         return Err("Video correction must be +1 or -1.".to_string());
+    }
+    if seconds.is_some_and(|v| !(1..=3600).contains(&v)) {
+        return Err("Clip seconds must be between 1 and 3600.".to_string());
     }
     {
         let state = app.state::<AppState>();
@@ -7831,7 +7864,7 @@ async fn video_ledger_adjust(
             .entry(account_id.clone())
             .or_default();
         if delta > 0 {
-            ledger.record_manual(now_secs());
+            ledger.record_manual(now_secs(), seconds);
         } else {
             ledger.remove_newest();
         }
@@ -7933,6 +7966,31 @@ async fn video_ledger_mark_block(
         // explicit mark, so clear it first.
         ledger.block_suppression = None;
         ledger.set_block(window_hours, 0, "", now_secs());
+        store.save_state()?;
+    }
+    emit_state(&app);
+    Ok(snapshot(&app))
+}
+
+/// Clear the persistent observed-ceiling standard (the
+/// user wants a fresh personal measurement).
+#[tauri::command]
+async fn video_ledger_reset_ceilings(
+    app: AppHandle,
+    account_id: String,
+) -> Result<Snapshot, String> {
+    if *app.state::<AppState>().locked.lock().unwrap() {
+        return Err("Muse Deck is locked.".to_string());
+    }
+    {
+        let state = app.state::<AppState>();
+        let mut store = state.store.lock().unwrap();
+        if let Some(ledger) = store.state.video_ledgers.get_mut(&account_id) {
+            ledger.clear_observed_ceilings();
+            if ledger.is_empty() {
+                store.state.video_ledgers.remove(&account_id);
+            }
+        }
         store.save_state()?;
     }
     emit_state(&app);
@@ -10535,6 +10593,7 @@ pub fn run() {
             video_ledger_set_threshold,
             video_ledger_reset_block,
             video_ledger_mark_block,
+            video_ledger_reset_ceilings,
             complete_onboarding,
             mark_whats_new_seen,
             set_view_bounds,

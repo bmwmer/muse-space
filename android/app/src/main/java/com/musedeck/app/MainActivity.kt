@@ -14095,9 +14095,18 @@ class MainActivity : AppCompatActivity() {
                 waitingExpired = agentTracker.isWaitingExpired(
                     account.id, System.currentTimeMillis()
                 ),
+                videoCount1h = videoCount1h(
+                    account.videoLedger, nowMs
+                ),
+                videoCount24h = videoCount24h(
+                    account.videoLedger, nowMs
+                ),
                 videoCount7d = videoCount7d(
                     account.videoLedger, nowMs
                 ),
+                videoLastRecordedMs = videoLastRecordedMs(
+                    account.videoLedger
+                ) ?: 0L,
                 // Hanya block yang perkiraan buka laginya
                 // masih di masa depan yang mengurutkan akun
                 // ke bawah; block kedaluwarsa tidak.
@@ -18102,19 +18111,20 @@ class MainActivity : AppCompatActivity() {
         web.evaluateJavascript(script) { raw ->
             val parts = raw?.trim('"')?.split(",")
                 ?: return@evaluateJavascript
-            // 4 = radar saja (halaman lama); 9 = radar +
-            // catatan video (8 = bentuk lama tanpa posisi
-            // scroll, klip barunya tidak dicatat). Bentuk
-            // lain ditolak utuh.
+            // 4 = radar saja (halaman lama); 10 = radar +
+            // catatan video + reset token mingguan (8/9 =
+            // bentuk lama tanpa reset / tanpa posisi scroll,
+            // klip barunya tidak dicatat). Bentuk lain
+            // ditolak utuh.
             if (parts.size != 4 && parts.size != 8 &&
-                parts.size != 9
+                parts.size != 9 && parts.size != 10
             ) {
                 return@evaluateJavascript
             }
             val account = accounts.firstOrNull { it.id == accountId }
                 ?: return@evaluateJavascript
             if (account.sleeping) return@evaluateJavascript
-            if (parts.size == 8 || parts.size == 9) {
+            if (parts.size >= 8) {
                 handleVideoScan(account, host, parts)
             }
             val statusBefore = agentTracker.statusFor(
@@ -18295,6 +18305,19 @@ class MainActivity : AppCompatActivity() {
         result.blockWindowHours?.let { window ->
             ledger = applyVideoBlock(ledger, window, now)
         }
+        // Reset token mingguan dari layar Usage (field
+        // opsional probe): hanya rentang masuk akal yang
+        // disimpan; nilai rusak diabaikan, tidak menimpa
+        // yang sah. Tidak pernah membersihkan tanda block.
+        val resetMs = parts.getOrNull(9)?.toLongOrNull()
+        if (resetMs != null && resetMs > 0L &&
+            resetMs > now - VIDEO_WINDOW_24H_MS &&
+            resetMs <= now + 8L * VIDEO_WINDOW_24H_MS +
+                VIDEO_CLOCK_SKEW_MS &&
+            ledger.weeklyResetAtMs != resetMs
+        ) {
+            ledger = setWeeklyResetAt(ledger, resetMs, now)
+        }
         if (ledger == account.videoLedger) return
         account.videoLedger = ledger
         saveAccounts()
@@ -18308,6 +18331,23 @@ class MainActivity : AppCompatActivity() {
         SimpleDateFormat(
             "d MMM HH:mm", Locale.getDefault()
         ).format(Date(ms))
+
+    /** Reset tanggal-saja mendarat tengah malam lokal;
+     *  tampilkan tanggalnya saja, bukan jam pasti karangan. */
+    private fun videoResetDateTime(ms: Long): String {
+        val cal = java.util.Calendar.getInstance()
+            .apply { timeInMillis = ms }
+        return if (
+            cal.get(java.util.Calendar.HOUR_OF_DAY) == 0 &&
+            cal.get(java.util.Calendar.MINUTE) == 0
+        ) {
+            SimpleDateFormat(
+                "d MMM yyyy", Locale.getDefault()
+            ).format(Date(ms))
+        } else {
+            videoDateTime(ms)
+        }
+    }
 
     /** Label jendela block: "1 jam"/"24 jam"/"7 hari". */
     private fun videoWindowLabel(windowHours: Int): String =
@@ -18432,24 +18472,39 @@ class MainActivity : AppCompatActivity() {
         }
         lateinit var minusButton: Button
         lateinit var resetBlockButton: Button
+        lateinit var resetCeilingsButton: Button
         lateinit var markBlockRow: LinearLayout
+        val manualSecondsInput = EditText(this).apply {
+            hint = s(
+                "Detik klip +1 (opsional, lazim 4–30)",
+                "+1 clip seconds (optional, usual 4–30)"
+            )
+            contentDescription = hint
+            inputType = android.text.InputType.TYPE_CLASS_NUMBER
+            isSingleLine = true
+            minHeight = dp(52)
+            textSize = 16f
+        }
         fun nextFreePart(ledger: VideoLedger, now: Long): String {
+            val t1 = videoNextFreeMs(
+                ledger, now, VIDEO_WINDOW_1H_MS
+            )
             val t24 = videoNextFreeMs(
                 ledger, now, VIDEO_WINDOW_24H_MS
             )
             val t7 = videoNextFreeMs(
                 ledger, now, VIDEO_WINDOW_7D_MS
             )
-            if (t24 == null && t7 == null) return ""
+            if (t1 == null && t24 == null && t7 == null) return ""
             fun fmt(t: Long?): String =
                 if (t == null) "—" else videoDateTime(t)
             return "\n" + s(
                 "Klip tercatat tertua keluar jendela: " +
-                    "24 jam ${fmt(t24)} · 7 hari " +
+                    "1 jam ${fmt(t1)} · 24 jam ${fmt(t24)} · 7 hari " +
                     "${fmt(t7)} (saat hitungan tercatat " +
                     "turun — bukan janji reset kuota).",
-                "Oldest recorded clip ages out: 24h " +
-                    "window ${fmt(t24)} · 7d window " +
+                "Oldest recorded clip ages out: 1h " +
+                    "window ${fmt(t1)} · 24h window ${fmt(t24)} · 7d window " +
                     "${fmt(t7)} (when the recorded " +
                     "count drops — not a quota reset " +
                     "promise)."
@@ -18494,19 +18549,124 @@ class MainActivity : AppCompatActivity() {
                     "record, not an official limit."
             ) + latestPart
         }
+        fun ceilingsPart(ledger: VideoLedger, now: Long): String {
+            if (ledger.observedCeilings.isEmpty()) return ""
+            return ledger.observedCeilings.joinToString("") { c ->
+                val nowCount = when (c.windowHours) {
+                    1 -> videoCount1h(ledger, now)
+                    24 -> videoCount24h(ledger, now)
+                    else -> videoCount7d(ledger, now)
+                }
+                val nowSecs = when (c.windowHours) {
+                    1 -> videoKnownSeconds1h(ledger, now)
+                    24 -> videoKnownSeconds24h(ledger, now)
+                    else -> videoKnownSeconds7d(ledger, now)
+                }
+                val secsPart = c.seconds?.let {
+                    val total = Math.round(it)
+                    if (nowSecs == null) {
+                        s(
+                            " ($total dtk diketahui; " +
+                                "sekarang tidak diketahui)",
+                            " (${total}s known; " +
+                                "now unknown)"
+                        )
+                    } else {
+                        val current = Math.round(nowSecs)
+                        s(
+                            " ($total dtk diketahui; " +
+                                "sekarang $current dtk)",
+                            " (${total}s known; " +
+                                "now ${current}s)"
+                        )
+                    }
+                } ?: ""
+                "\n" + s(
+                    "Plafon teramati " +
+                        "(${videoWindowLabel(c.windowHours)}): " +
+                        "${c.clips} klip$secsPart tercatat " +
+                        "saat block pertama terlihat pada " +
+                        "${videoDateTime(c.atMs)} — standar " +
+                        "terukur pribadimu di Deck, bukan " +
+                        "batas resmi atau sisa kuota. " +
+                        "Tercatat sekarang: " +
+                        "$nowCount/${c.clips}.",
+                    "Observed ceiling " +
+                        "(${videoWindowLabel(c.windowHours)}): " +
+                        "${c.clips} clips$secsPart recorded " +
+                        "when a block was first seen on " +
+                        "${videoDateTime(c.atMs)} — your " +
+                        "measured standard in Deck, not an " +
+                        "official limit or remaining quota. " +
+                        "Recorded now: $nowCount/${c.clips}."
+                )
+            }
+        }
+        fun weeklyResetPart(ledger: VideoLedger): String {
+            val at = ledger.weeklyResetAtMs ?: return ""
+            var out = "\n" + s(
+                "Reset token mingguan (dari Usage): " +
+                    ${videoResetDateTime(at)}. Ini milik batas " +
+                    "token mingguan, terpisah dari video — " +
+                    "bukan janji video terbuka lagi saat itu.",
+                "Weekly token reset (from Usage): " +
+                    ${videoResetDateTime(at)}. This belongs to " +
+                    "the weekly token limit, separate from " +
+                    "video — it does not promise video " +
+                    "will reopen then."
+            )
+            val block = ledger.block
+            if (block != null && block.windowHours == 168) {
+                val rolling = videoBlockReopenEstimateMs(ledger)
+                val rollingText = rolling?.let {
+                    videoDateTime(it)
+                } ?: s("tidak diketahui", "unknown")
+                out += "\n" + s(
+                    "Dua perkiraan buka lagi, dua-duanya " +
+                        "tidak pasti: klip tercatat rolling " +
+                        "~$rollingText; reset token " +
+                        mingguan ${videoResetDateTime(at)}. " +
+                        "Tanda tetap sampai perkiraan " +
+                        "rolling lewat atau kamu reset " +
+                        "manual — reset token saja tidak " +
+                        "pernah membersihkannya lebih awal.",
+                    "Two reopen estimates, neither " +
+                        "guaranteed: rolling recorded " +
+                        "clips ~$rollingText; weekly " +
+                        token reset ${videoResetDateTime(at)}. " +
+                        "The marker stays until the " +
+                        "rolling estimate passes or you " +
+                        "reset it by hand — the token " +
+                        "reset alone never clears it early."
+                )
+            }
+            return out
+        }
         fun refresh() {
             val now = System.currentTimeMillis()
             val ledger = sanitizeVideoLedger(
                 account.videoLedger, now
             )
-            val seconds = videoKnownSeconds7d(ledger, now)
-            val secondsPart = if (seconds == null) {
-                ""
-            } else {
-                val rounded = Math.round(seconds)
-                s(" ($rounded dtk diketahui)",
-                    " (${rounded}s known)")
-            }
+            fun secsPart(windowLabel: String, value: Double?): String =
+                if (value == null) {
+                    ""
+                } else {
+                    val rounded = Math.round(value)
+                    s(
+                        " · $windowLabel $rounded dtk diketahui",
+                        " · $windowLabel ${rounded}s known"
+                    )
+                }
+            val secondsPart =
+                secsPart("1 jam", videoKnownSeconds1h(ledger, now)) +
+                    secsPart(
+                        "24 jam",
+                        videoKnownSeconds24h(ledger, now)
+                    ) +
+                    secsPart(
+                        "7 hari",
+                        videoKnownSeconds7d(ledger, now)
+                    )
             val blockPart = ledger.block?.let { block ->
                 val estimate =
                     videoBlockReopenEstimateMs(ledger)
@@ -18565,29 +18725,40 @@ class MainActivity : AppCompatActivity() {
                     "guessed number)."
             )
             summary.text = s(
-                "24 jam: ${videoCount24h(ledger, now)} klip · " +
+                "1 jam: ${videoCount1h(ledger, now)} · " +
+                    "24 jam: ${videoCount24h(ledger, now)} · " +
                     "7 hari: ${videoCount7d(ledger, now)} " +
-                    "klip$secondsPart — tercatat di Deck.\n" +
+                    "klip tercatat di Deck$secondsPart.\n" +
                     "Ini catatan klip yang terlihat di Deck " +
                     "plus koreksi manualmu, BUKAN sisa " +
                     "kuota: Meta tidak mempublikasikan " +
                     "batas video, jadi Deck tidak " +
                     "mengarang angka sisa. Video unggahan/" +
-                    "pratinjau bisa ikut tercatat; koreksi " +
-                    "dengan +1/−1.",
-                "24 hours: ${videoCount24h(ledger, now)} " +
-                    "clips · 7 days: " +
-                    "${videoCount7d(ledger, now)} clips" +
-                    "$secondsPart — recorded in Deck.\n" +
+                    "pratinjau bisa ikut tercatat. Generasi " +
+                    "yang gagal atau masih draft bisa tetap " +
+                    "menguras anggaran video tersembunyi " +
+                    "Muse tanpa meninggalkan klip yang bisa " +
+                    "dilihat Deck, jadi mungkin tidak " +
+                    "tercatat di sini; koreksi dengan +1/−1.",
+                "1h: ${videoCount1h(ledger, now)} · " +
+                    "24h: ${videoCount24h(ledger, now)} · " +
+                    "7d: ${videoCount7d(ledger, now)} " +
+                    "clips recorded in Deck$secondsPart.\n" +
                     "This is a record of clips seen in " +
                     "Deck plus your manual corrections, " +
                     "NOT remaining quota: Meta does not " +
                     "publish a video limit, so Deck does " +
                     "not invent a remaining number. An " +
                     "uploaded/previewed video can be " +
-                    "counted too; correct with +1/−1."
+                    "counted too. A failed or draft " +
+                    "generation may still drain Muse's " +
+                    "hidden video budget without leaving " +
+                    "a clip Deck can see, so it may be " +
+                    "missing here; correct with +1/−1."
             ) + nextFreePart(ledger, now) + blockPart +
-                observedPart(ledger) + thresholdPart
+                observedPart(ledger) +
+                ceilingsPart(ledger, now) +
+                weeklyResetPart(ledger) + thresholdPart
             recent.text = if (ledger.events.isEmpty()) {
                 s(
                     "Belum ada klip tercatat untuk akun " +
@@ -18640,6 +18811,12 @@ class MainActivity : AppCompatActivity() {
                 } else {
                     View.GONE
                 }
+            resetCeilingsButton.visibility =
+                if (ledger.observedCeilings.isEmpty()) {
+                    View.GONE
+                } else {
+                    View.VISIBLE
+                }
         }
         fun applyLedger(next: VideoLedger) {
             account.videoLedger = next
@@ -18650,12 +18827,29 @@ class MainActivity : AppCompatActivity() {
         val plusButton = smallButton(
             s("+1 klip manual", "+1 manual clip")
         ) {
-            applyLedger(
-                addManualVideoClip(
-                    account.videoLedger,
-                    System.currentTimeMillis()
+            val raw = manualSecondsInput.text.toString().trim()
+            val seconds = if (raw.isEmpty()) {
+                null
+            } else {
+                raw.toIntOrNull()?.takeIf { it in 1..3600 }
+            }
+            if (raw.isNotEmpty() && seconds == null) {
+                manualSecondsInput.error = s(
+                    "Detik harus bilangan bulat 1–3600, " +
+                        "atau kosong.",
+                    "Seconds must be a whole number " +
+                        "from 1 to 3600, or empty."
                 )
-            )
+            } else {
+                manualSecondsInput.error = null
+                applyLedger(
+                    addManualVideoClip(
+                        account.videoLedger,
+                        System.currentTimeMillis(),
+                        seconds?.toDouble()
+                    )
+                )
+            }
         }.apply {
             layoutParams = LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f
@@ -18753,6 +18947,24 @@ class MainActivity : AppCompatActivity() {
                 ViewGroup.LayoutParams.WRAP_CONTENT
             ).apply { topMargin = dp(8) }
         }
+        resetCeilingsButton = smallButton(
+            s(
+                "Reset plafon teramati",
+                "Reset observed ceilings"
+            )
+        ) {
+            applyLedger(
+                clearObservedCeilings(
+                    account.videoLedger,
+                    System.currentTimeMillis()
+                )
+            )
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(8) }
+        }
         // Tandai ke-block manual (kena batas di luar Deck /
         // probe melewatkan pesannya): tanda yang sama dengan
         // yang dipasang probe, jendela pilihan pengguna.
@@ -18789,9 +19001,15 @@ class MainActivity : AppCompatActivity() {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(20), dp(8), dp(20), dp(4))
             addView(summary)
+            addView(manualSecondsInput.apply {
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { topMargin = dp(10) }
+            })
             addView(LinearLayout(this@MainActivity).apply {
                 orientation = LinearLayout.HORIZONTAL
-                setPadding(0, dp(10), 0, 0)
+                setPadding(0, dp(8), 0, 0)
                 addView(plusButton)
                 addView(minusButton)
             })
@@ -18809,6 +19027,7 @@ class MainActivity : AppCompatActivity() {
                 ).apply { topMargin = dp(8) }
             })
             addView(resetBlockButton)
+            addView(resetCeilingsButton)
             addView(markBlockRow)
             addView(recent)
         }
@@ -21063,8 +21282,12 @@ class MainActivity : AppCompatActivity() {
                     "terlihat, dan urutan \"Video " +
                     "tercatat 7 hari paling sedikit\". " +
                     "Ketuk barisnya atau menu " +
-                    "akun → Catatan video untuk koreksi " +
-                    "manual dan ambang peringatan pilihanmu.",
+                    "akun → Catatan video untuk hitungan " +
+                    "1 jam/24 jam/7 hari + detik, plafon " +
+                    "teramati persisten, reset token " +
+                    "mingguan dari Usage (terpisah dari " +
+                    "video), koreksi manual berdetik " +
+                    "opsional, dan ambang pilihanmu.",
                 "This Accounts screen: title + count, sticky " +
                     "search and filter chips, PIN group then " +
                     "A–Z letters, colored avatars, route country " +
@@ -21084,9 +21307,13 @@ class MainActivity : AppCompatActivity() {
                     "message is seen, and a \"Fewest " +
                     "recorded videos (7d)\" sort. Tap the " +
                     "line or use " +
-                    "account menu → Video ledger for manual " +
-                    "corrections and your own warning " +
-                    "threshold."
+                    "account menu → Video ledger for " +
+                    "1h/24h/7d counts + seconds, your " +
+                    "persistent observed ceiling, the " +
+                    "weekly token reset from Usage " +
+                    "(separate from video), manual " +
+                    "corrections with optional seconds, " +
+                    "and your own warning threshold."
             )
         ),
         TourStep(
@@ -29867,7 +30094,7 @@ class MainActivity : AppCompatActivity() {
               // as new generations. This rides the existing
               // evaluateJavascript callback bound to this
               // account's WebView; no page-callable bridge.
-              var vBlock=0,vCount='0-0-0',vPath='',vClips='',vNear=0;
+              var vBlock=0,vCount='0-0-0',vPath='',vClips='',vNear=0,vReset=0;
               try{
                 var host=(typeof location!=='undefined'&&
                   location.hostname)||'';
@@ -29984,6 +30211,160 @@ class MainActivity : AppCompatActivity() {
                       }
                     }
                   }catch(vhe){}
+                // Weekly TOKEN reset date (EN/ID) from Usage screen text.
+                // Twin of parseWeeklyResetText in src/video-ledger.ts;
+                // shared WEEKLY_RESET_VECTORS. Ambiguous/past/far dates
+                // are rejected, never guessed. This date is the token
+                // reset, not a video reopen promise.
+                function parseWeeklyReset(text, nowMs) {
+                  var MONTHS = {
+                    jan:0, january:0, januari:0, feb:1, february:1,
+                    februari:1, mar:2, march:2, maret:2, apr:3, april:3,
+                    may:4, mei:4, jun:5, june:5, juni:5, jul:6, july:6,
+                    juli:6, aug:7, august:7, agu:7, ags:7, agustus:7,
+                    sep:8, sept:8, september:8, oct:9, october:9, okt:9,
+                    oktober:9, nov:10, november:10, dec:11, december:11,
+                    des:11, desember:11
+                  };
+                  var MONTH_RE = Object.keys(MONTHS).sort(function (a, b) {
+                    return b.length - a.length;
+                  }).join('|');
+                  var DAY_MS = 86400000;
+                  function candidate(year, month, day, hour, minute, now) {
+                    if (day < 1 || day > 31 || month < 0 || month > 11) {
+                      return null;
+                    }
+                    if (hour !== null && (hour > 23 || minute > 59)) {
+                      return null;
+                    }
+                    function build(y) {
+                      return new Date(y, month, day, hour || 0,
+                        hour === null ? 0 : minute);
+                    }
+                    function valid(d) {
+                      return d.getMonth() === month && d.getDate() === day;
+                    }
+                    var today = new Date(now.getFullYear(), now.getMonth(),
+                      now.getDate());
+                    var latest = now.getTime() + 8 * DAY_MS + 300000;
+                    var floor = hour === null ? today.getTime()
+                      : now.getTime() - 300000;
+                    if (year !== null) {
+                      var d = build(year);
+                      return valid(d) && d.getTime() >= floor &&
+                        d.getTime() <= latest ? d.getTime() : null;
+                    }
+                    var years = [now.getFullYear(), now.getFullYear() + 1];
+                    for (var i = 0; i < years.length; i++) {
+                      var cand = build(years[i]);
+                      if (valid(cand) && cand.getTime() >= floor &&
+                          cand.getTime() <= latest) {
+                        return cand.getTime();
+                      }
+                    }
+                    return null;
+                  }
+                  var lower = ' ' + String(text || '').toLowerCase()
+                    .replace(/\s+/g, ' ') + ' ';
+                  var anchorRe = /weekly[^.]{0,40}?\bresets?\b|mingguan[^.]{0,40}?\b(?:diatur ulang|reset)\b|\bresets?\b[^.]{0,40}?\bweekly\b|\b(?:diatur ulang|reset)\b[^.]{0,40}?\bmingguan\b/g;
+                  var anchor = anchorRe.exec(lower);
+                  if (!anchor) return null;
+                  var after = lower.slice(anchor.index + anchor[0].length);
+                  var tail = /^\s*(?:on|pada|tanggal|at|:|-|in|dalam|tomorrow|besok|today|hari ini|\d)/
+                    .test(after)
+                    ? after
+                    : lower.slice(anchor.index)
+                        .replace(/^.*?\b(?:resets?|diatur ulang)\b/, '');
+                  var now = new Date(nowMs);
+                  var body = tail
+                    .replace(/^\s*(?:on|pada(?:\s+tanggal)?|tanggal|at|:|-)\s+/, '')
+                    .replace(/^\s+/, '');
+                  var m;
+                  if ((m = /^(?:in|dalam)\s+(\d{1,3})\s+(days?|hari|hours?|jam|minutes?|menit)\b/.exec(body))) {
+                    var n = Number(m[1]);
+                    var unit = /^(day|hari)/.test(m[2]) ? DAY_MS
+                      : /^(hour|jam)/.test(m[2]) ? 3600000 : 60000;
+                    var at = nowMs + n * unit;
+                    return n > 0 && at <= nowMs + 8 * DAY_MS ? at : null;
+                  }
+                  if (/^(tomorrow|besok)\b/.test(body)) {
+                    return new Date(now.getFullYear(), now.getMonth(),
+                      now.getDate() + 1).getTime();
+                  }
+                  if (/^(today|hari ini)\b/.test(body)) {
+                    return new Date(now.getFullYear(), now.getMonth(),
+                      now.getDate()).getTime();
+                  }
+                  function timeOf(rest) {
+                    var tm = /^\s*,?\s*(?:at|pukul|jam)?\s*(\d{1,2})[:.](\d{2})\s*(am|pm)?\b/
+                      .exec(rest);
+                    if (!tm) return [null, 0];
+                    var hour = Number(tm[1]);
+                    if (tm[3]) {
+                      if (hour < 1 || hour > 12) return null;
+                      if (tm[3] === 'pm' && hour !== 12) hour += 12;
+                      if (tm[3] === 'am' && hour === 12) hour = 0;
+                    }
+                    return [hour, Number(tm[2])];
+                  }
+                  if ((m = /^(\d{4})-(\d{2})-(\d{2})(?:[t ](\d{2}):(\d{2})(?::\d{2})?(z|[+-]\d{2}:?\d{2})?)?\b/.exec(body))) {
+                    if (m[6]) {
+                      var parsed = Date.parse(m[0].replace(' ', 'T'));
+                      return isFinite(parsed) &&
+                        parsed >= nowMs - 300000 &&
+                        parsed <= nowMs + 8 * DAY_MS + 300000
+                        ? parsed : null;
+                    }
+                    var timed = m[4] !== undefined;
+                    return candidate(Number(m[1]), Number(m[2]) - 1,
+                      Number(m[3]), timed ? Number(m[4]) : null,
+                      timed ? Number(m[5]) : 0, now);
+                  }
+                  var monthFirst = new RegExp('^(' + MONTH_RE +
+                    ')\\.?\\s+(\\d{1,2})(?:st|nd|rd|th)?(?:,?\\s+(\\d{4}))?\\b');
+                  if ((m = monthFirst.exec(body))) {
+                    var t1 = timeOf(body.slice(m[0].length));
+                    if (!t1) return null;
+                    return candidate(m[3] ? Number(m[3]) : null,
+                      MONTHS[m[1]], Number(m[2]), t1[0], t1[1], now);
+                  }
+                  var dayFirst = new RegExp('^(\\d{1,2})(?:st|nd|rd|th)?\\s+(' +
+                    MONTH_RE + ')\\.?(?:,?\\s+(\\d{4}))?\\b');
+                  if ((m = dayFirst.exec(body))) {
+                    var t2 = timeOf(body.slice(m[0].length));
+                    if (!t2) return null;
+                    return candidate(m[3] ? Number(m[3]) : null,
+                      MONTHS[m[2]], Number(m[1]), t2[0], t2[1], now);
+                  }
+                  if ((m = /^(\d{1,2})[/.-](\d{1,2})[/.-](\d{4})\b/.exec(body))) {
+                    var a = Number(m[1]), b = Number(m[2]);
+                    if (a <= 12 && b <= 12 && a !== b) return null;
+                    var day = a > 12 ? a : b;
+                    var month = a > 12 ? b : a;
+                    var t3 = timeOf(body.slice(m[0].length));
+                    if (!t3) return null;
+                    return candidate(Number(m[3]), month - 1, day,
+                      t3[0], t3[1], now);
+                  }
+                  return null;
+                }
+                  // Weekly TOKEN reset from the Usage screen:
+                  // only when the tail has the Usage screen
+                  // shape (weekly + reset wording), never a
+                  // bare date in chat. Cheap indexOf gates
+                  // first for low-end phones.
+                  try{
+                    if((tail.indexOf('weekly')>=0||
+                        tail.indexOf('mingguan')>=0)&&
+                       (tail.indexOf('reset')>=0||
+                        tail.indexOf('diatur ulang')>=0)&&
+                       (/weekly limit resets|batas mingguan|tidak pernah kedaluwarsa|never expires/.test(tail)||
+                        (/(weekly|mingguan)/.test(tail)&&
+                         /(additional tokens|token tambahan|referral bonus|bonus referral)/.test(tail)))){
+                      var vResetMs=parseWeeklyReset(tail,Date.now());
+                      if(vResetMs)vReset=vResetMs;
+                    }
+                  }catch(vre){}
                   if(tail.indexOf('video')>=0&&
                      (tail.indexOf('limit')>=0||
                       tail.indexOf('batas')>=0)){
@@ -30053,7 +30434,7 @@ class MainActivity : AppCompatActivity() {
               }
               return [stop?1:0,((allow&&deny)||waiting)?1:0,
                 composer?1:0,len,vBlock,vCount,vPath,
-                vClips,vNear].join(',');
+                vClips,vNear,vReset].join(',');
             }catch(e){return ''}})()
         """
 

@@ -878,8 +878,9 @@ fn apply_agent_signal(app: &AppHandle, account_id: &str, signal: radar::PageSign
             radar::PageSignal::VideoBlock {
                 window_hours,
                 count,
+                path,
                 ..
-            } => ledger.set_block(window_hours, count, now),
+            } => ledger.set_block(window_hours, count, &path, now),
             _ => unreachable!("matched above"),
         };
         if ledger.is_empty() {

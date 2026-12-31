@@ -98,7 +98,7 @@ const val VIDEO_THRESHOLD_MAX = 10_000
 val VIDEO_BLOCK_WINDOWS = setOf(1, 24, 168)
 
 /** Bentuk sidik jari hash src/path dari probe (hex pendek). */
-val VIDEO_KEY_REGEX = Regex("[0-9a-f]{1,8}")
+val VIDEO_KEY_REGEX = Regex("[0-9a-f]{1,16}")
 
 /** Durasi sah atau null: hingga, positif, tidak raksasa. */
 fun sanitizeVideoSeconds(raw: Double?): Double? =
@@ -149,11 +149,19 @@ fun sanitizeVideoLedger(
     val block = ledger.block?.takeIf {
         it.windowHours in VIDEO_BLOCK_WINDOWS &&
             it.sinceMs in oldest..newest &&
-            blockEstimateMs(events, it) > nowMs
+            blockExpiryMs(events, it) > nowMs
+    }
+    // Kedaluwarsa -> penekanan, supaya frasa riwayat yang
+    // sama tidak menandai ulang (paritas desktop).
+    val expiredSuppression = ledger.block?.takeIf {
+        it.windowHours in VIDEO_BLOCK_WINDOWS &&
+            blockExpiryMs(events, it) <= nowMs
+    }?.let {
+        VideoBlockSuppression(it.windowHours, 99, "")
     }
     val suppression = ledger.blockSuppression?.takeIf {
         it.windowHours in VIDEO_BLOCK_WINDOWS &&
-            it.count in 0..99 &&
+            it.count in 0..999 &&
             (it.pathKey.isEmpty() ||
                 it.pathKey.matches(VIDEO_KEY_REGEX))
     }
@@ -161,7 +169,7 @@ fun sanitizeVideoLedger(
         events = events,
         block = block,
         threshold7d = sanitizeVideoThreshold(ledger.threshold7d),
-        blockSuppression = suppression
+        blockSuppression = suppression ?: expiredSuppression
     )
 }
 
@@ -368,6 +376,11 @@ fun applyVideoBlock(
     if (current != null && current.windowHours == windowHours) {
         return clean
     }
+    if (current != null && current.windowHours > windowHours) {
+        // Jendela lebih pendek tidak memendekkan block aktif
+        // yang lebih panjang.
+        return clean
+    }
     // Kemunculan baru yang menandai melewati penekanan reset
     // manual: penekanannya selesai.
     return sanitizeVideoLedger(
@@ -408,7 +421,7 @@ fun clearVideoBlock(
         VideoBlockSuppression(
             windowHours = window,
             count = if (seenWindow == window) {
-                seenCount.coerceIn(0, 99)
+                seenCount.coerceIn(0, 999)
             } else {
                 1
             },
@@ -435,7 +448,7 @@ fun clearVideoBlock(
 private fun blockEstimateMs(
     events: List<VideoEvent>,
     block: VideoBlock
-): Long {
+): Long? {
     val windowMs = block.windowHours.toLong() * 60L * 60L * 1000L
     val oldestInWindow = events
         .filter {
@@ -443,8 +456,18 @@ private fun blockEstimateMs(
                 it.tsMs <= block.sinceMs
         }
         .minOfOrNull { it.tsMs }
-    return (oldestInWindow ?: block.sinceMs) + windowMs
+    // Tanpa jangkar klip tercatat: perkiraan tidak diketahui,
+    // bukan dikarang dari since (paritas desktop).
+    return oldestInWindow?.plus(windowMs)
 }
+
+/** Batas kedaluwarsa marker: perkiraan, atau since+jendela. */
+private fun blockExpiryMs(
+    events: List<VideoEvent>,
+    block: VideoBlock
+): Long = blockEstimateMs(events, block)
+    ?: (block.sinceMs +
+        block.windowHours.toLong() * 60L * 60L * 1000L)
 
 /** Perkiraan buka lagi block saat ini; null tanpa block. */
 fun videoBlockReopenEstimateMs(ledger: VideoLedger): Long? =
@@ -458,9 +481,9 @@ fun videoBlockReopenEstimateMs(ledger: VideoLedger): Long? =
  * `block != null`.
  */
 fun videoBlockActive(ledger: VideoLedger, nowMs: Long): Boolean {
-    val estimate = videoBlockReopenEstimateMs(ledger)
-        ?: return false
-    return estimate > nowMs
+    val block = ledger.block ?: return false
+    if (block.windowHours !in VIDEO_BLOCK_WINDOWS) return false
+    return blockExpiryMs(ledger.events, block) > nowMs
 }
 
 /**
@@ -537,27 +560,29 @@ const val VIDEO_SEEN_MAX = 1000
  * yang belum pernah terlihat = klip baru, HANYA bila halaman
  * dekat bawah (klip generasi muncul di bawah; selagi pengguna
  * scroll ke atas, klip "baru" adalah riwayat yang termuat
- * virtualisasi — tidak dicatat dan tidak ditanam, supaya
- * tetap bisa tercatat saat pengguna kembali ke bawah).
+ * virtualisasi — ditanam sebagai terlihat, tidak dicatat,
+ * dan tidak jadi baru saat pengguna kembali ke bawah).
  * Banjir klip baru sekaligus juga tidak dicatat (render
  * riwayat). Sinyal duplikat tidak menghitung dua kali.
  *
- * Remount blob: src blob: berganti hash tiap elemen dibuat
- * ulang, jadi klip blob "baru" yang durasi+dimensinya sama
- * dengan klip blob terlihat yang sudah tidak ada di halaman
+ * Remount: src berganti hash tiap elemen dibuat ulang /
+ * URL bertanda tangan berotasi, jadi klip "baru" yang
+ * durasi+dimensinya sama dengan klip terlihat yang sudah
+ * tidak ada di halaman
  * dianggap remount klip yang sama (dedupe sesi), bukan klip
  * baru. Bila klip lamanya masih di halaman, klip kedua
  * berdurasi sama tetap klip asli dan dicatat.
  *
- * Pesan block: hanya jumlah kemunculan yang NAIK dibanding
- * scan sebelumnya di path yang sama yang menandai (kemunculan
- * baru). Penekanan reset manual persisten dari ledger
+ * Pesan block: hanya jumlah kemunculan per jendela yang
+ * NAIK di atas high-water mark path yang sama yang menandai
+ * (kemunculan baru; hilang-lalu-kembali bukan baru). Penekanan reset manual persisten dari ledger
  * ([restoreSuppression]) ikut menahan: jumlah <= yang ditekan
  * tidak menandai walau aplikasi restart; jumlah naik
  * menandai lagi.
  */
 class VideoSeenTracker {
     private var baselined = false
+    private var settleScans = 0
     private var lastPathKey: String? = null
 
     // key -> durasi diketahui (null = belum terbaca).
@@ -567,9 +592,11 @@ class VideoSeenTracker {
     // "durasi|WxH" -> key terakhir yang memakainya.
     private val blobSignatures = LinkedHashMap<String, String>()
 
-    // Jumlah pesan block pada scan sebelumnya di path ini:
-    // hanya kenaikan di atasnya yang kemunculan baru.
-    private var prevBlockCount: Int = 0
+    // Jumlah pesan block per jendela pada scan sebelumnya
+    // di path ini: hanya kenaikan di atasnya yang
+    // kemunculan baru. Per jendela, supaya ganti jendela
+    // dengan jumlah total sama tetap terdeteksi.
+    private var prevBlockCounts: Map<Int, Int> = emptyMap()
 
     // Penekanan reset manual persisten (dari ledger/Store).
     private var suppression: VideoBlockSuppression? = null
@@ -627,7 +654,9 @@ class VideoSeenTracker {
 
     private fun blobSignature(clip: VideoClipSignal): String? {
         val seconds = clip.seconds ?: return null
-        if (!clip.blob || clip.width <= 0 || clip.height <= 0) {
+        // Remount blob maupun rotasi URL bertanda tangan:
+        // dimensi asli wajib, sidik 0x0 cocok ke semua klip.
+        if (clip.width <= 0 || clip.height <= 0) {
             return null
         }
         val rounded = Math.round(seconds * 10.0) / 10.0
@@ -647,7 +676,8 @@ class VideoSeenTracker {
         clips: List<VideoClipSignal>,
         blockWindowHours: Int,
         blockCount: Int,
-        nearBottom: Boolean = false
+        nearBottom: Boolean = false,
+        blockCounts: Map<Int, Int>? = null
     ): VideoScanResult {
         val bounded = clips
             .filter { it.key.isNotEmpty() }
@@ -665,9 +695,15 @@ class VideoSeenTracker {
         } else {
             0
         }
-        val count = blockCount.coerceIn(0, 99)
-        lastBlockWindow = window
-        lastBlockCount = count
+        val counts = (blockCounts ?: mapOf(window to blockCount))
+            .filterKeys { it in VIDEO_BLOCK_WINDOWS }
+            .mapValues { it.value.coerceIn(0, 999) }
+        val count = counts[window] ?: blockCount.coerceIn(0, 99)
+        // Jendela terpanjang yang terlihat = yang ditekan
+        // saat reset manual.
+        lastBlockWindow = counts.filterValues { it > 0 }
+            .keys.maxOrNull() ?: window
+        lastBlockCount = counts[lastBlockWindow] ?: count
         lastBlockPath = pathKey
 
         // Durasi baru terbaca untuk key yang durasinya belum
@@ -681,16 +717,33 @@ class VideoSeenTracker {
 
         val firstEver = !baselined
         val pathChanged = baselined && pathKey != lastPathKey
+        if (pathChanged) settleScans = 0
         lastPathKey = pathKey
-        baselined = true
 
         if (firstEver || pathChanged) {
+            // Scan kosong pertama bisa skeleton sebelum
+            // riwayat render: tanam ulang sekali lagi supaya
+            // riwayat asinkron tidak terhitung baru.
+            if (bounded.isEmpty() &&
+                counts.values.all { it == 0 } &&
+                settleScans < 1
+            ) {
+                settleScans += 1
+                prevBlockCounts = counts
+                return VideoScanResult(
+                    newClips = emptyList(),
+                    blockWindowHours = null,
+                    durationUpdates = durationUpdates
+                )
+            }
+            settleScans = 0
+            baselined = true
             // Baseline: tanam semua yang terlihat, hitung nol,
             // frasa block riwayat TIDAK ditandai — hanya
             // kemunculan bertambah sesudah ini yang menandai.
             remember(bounded)
             rememberBlobSignatures(bounded)
-            prevBlockCount = count
+            prevBlockCounts = counts
             return VideoScanResult(
                 newClips = emptyList(),
                 blockWindowHours = null,
@@ -722,9 +775,8 @@ class VideoSeenTracker {
 
         val newClips = when {
             // Scroll ke atas / posisi tak terdeteksi: klip
-            // "baru" adalah riwayat termuat. Tidak dicatat
-            // DAN tidak ditanam, supaya tercatat saat
-            // pengguna kembali ke bawah bila memang asli.
+            // "baru" adalah riwayat termuat, tidak dicatat
+            // (tetap ditanam di bawah).
             !nearBottom -> emptyList()
             // Banjir sekaligus = render riwayat: catat nol,
             // tanam semuanya supaya tidak dihitung belakangan.
@@ -734,31 +786,29 @@ class VideoSeenTracker {
             }
             else -> fresh.take(VIDEO_SCAN_MAX_NEW)
         }
-        if (nearBottom) {
-            // Yang terlihat dekat bawah ditanam semua (termasuk
-            // kelebihan di atas cap per scan).
-            remember(bounded)
-            rememberBlobSignatures(bounded)
-        } else {
-            // Selagi scroll ke atas hanya klip yang sudah
-            // dikenal yang diperbarui durasi/tanda tangannya;
-            // klip segar yang ditekan tidak ditanam.
-            remember(bounded.filter { it.key in seen })
-            rememberBlobSignatures(
-                bounded.filter { it.key in seen }
-            )
-        }
+        // Semua yang terlihat ditanam, termasuk klip segar
+        // selagi scroll ke atas: keputusan di first-sight,
+        // riwayat tidak jadi "baru" saat kembali ke bawah.
+        remember(bounded)
+        rememberBlobSignatures(bounded)
 
-        val clearsBlock = newClips.isNotEmpty() && nearBottom
-        val report = if (!clearsBlock && window != 0 &&
-            count > prevBlockCount &&
-            !isSuppressed(pathKey, window, count)
-        ) {
-            window
-        } else {
-            null
-        }
-        prevBlockCount = count
+        // Kemunculan block baru pada scan yang sama dengan
+        // klip baru: block menang (klip tetap dicatat, tapi
+        // tidak membersihkan tanda yang baru muncul).
+        val report = counts.entries
+            .filter { (w, c) ->
+                c > (prevBlockCounts[w] ?: 0) &&
+                    !isSuppressed(pathKey, w, c)
+            }
+            .maxByOrNull { it.key }?.key
+        val clearsBlock = newClips.isNotEmpty() &&
+            nearBottom && report == null
+        // High-water: frasa yang hilang (virtualisasi) lalu
+        // kembali adalah riwayat yang sama, bukan baru.
+        prevBlockCounts = (prevBlockCounts.keys + counts.keys)
+            .associateWith { w ->
+                maxOf(prevBlockCounts[w] ?: 0, counts[w] ?: 0)
+            }
         return VideoScanResult(
             newClips = newClips,
             blockWindowHours = report,

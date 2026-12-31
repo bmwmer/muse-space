@@ -67,6 +67,10 @@ pub struct VideoBlock {
     /// reset suppresses up to this count.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub count: u32,
+    /// Chat pathname hash the phrase was seen in (empty =
+    /// unknown/legacy, suppression then applies anywhere).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub path: String,
 }
 
 fn is_zero(value: &u32) -> bool {
@@ -82,6 +86,8 @@ pub struct BlockSuppression {
     pub window_hours: u32,
     pub count: u32,
     pub at: u64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub path: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
@@ -153,6 +159,11 @@ fn block_from_value(value: &serde_json::Value) -> Option<VideoBlock> {
         window_hours: value_u32(obj.get("windowHours")?)?,
         since: value_u64(obj.get("since")?)?,
         count: obj.get("count").and_then(value_u32).unwrap_or(0),
+        path: obj
+            .get("path")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_string(),
     })
 }
 
@@ -162,6 +173,11 @@ fn suppression_from_value(value: &serde_json::Value) -> Option<BlockSuppression>
         window_hours: value_u32(obj.get("windowHours")?)?,
         count: value_u32(obj.get("count")?)?,
         at: value_u64(obj.get("at")?)?,
+        path: obj
+            .get("path")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_string(),
     })
 }
 
@@ -261,18 +277,19 @@ impl VideoLedger {
     pub fn prune_expired_block(&mut self, now: u64) -> bool {
         if self.block.is_some() && !self.block_active(now) {
             if let Some(block) = self.block.take() {
-                self.suppress(block.window_hours, block.count, now);
+                self.suppress(block.window_hours, block.count, &block.path, now);
             }
             return true;
         }
         false
     }
 
-    fn suppress(&mut self, window_hours: u32, count: u32, now: u64) {
+    fn suppress(&mut self, window_hours: u32, count: u32, path: &str, now: u64) {
         self.block_suppression = Some(BlockSuppression {
             window_hours,
             count,
             at: now,
+            path: path.to_string(),
         });
     }
 
@@ -305,6 +322,11 @@ impl VideoLedger {
         if let Some(block) = &mut self.block {
             block.since = block.since.min(now);
             block.count = block.count.min(10_000);
+            if block.path.len() > 8
+                || !block.path.chars().all(|c| c.is_ascii_hexdigit())
+            {
+                block.path.clear();
+            }
         }
         self.threshold_7d = self
             .threshold_7d
@@ -317,6 +339,11 @@ impl VideoLedger {
         if let Some(suppression) = &mut self.block_suppression {
             suppression.at = suppression.at.min(now);
             suppression.count = suppression.count.min(10_000);
+            if suppression.path.len() > 8
+                || !suppression.path.chars().all(|c| c.is_ascii_hexdigit())
+            {
+                suppression.path.clear();
+            }
         }
         self.prune_expired_block(now);
         self
@@ -333,21 +360,15 @@ impl VideoLedger {
     /// A new clip the probe saw appear. Clears any block (the
     /// account demonstrably can make video again) into
     /// suppression, so the old phrase still on the page does
-    /// not re-mark. A duplicate signal — same duration within
-    /// 10s — is dropped; real generations are never that fast.
+    /// not re-mark. No same-duration dedupe here: the probe
+    /// already keys by src, and two genuine same-duration
+    /// clips drain 400ms apart — a 10s window silently ate
+    /// the second. The signal rate limit caps forgery.
     /// Returns true when the ledger changed.
     pub fn record_auto(&mut self, now: u64, seconds: Option<u32>) -> bool {
         let seconds = seconds.filter(|s| (1..=MAX_CLIP_SECONDS).contains(s));
-        let duplicate = self.events.last().is_some_and(|last| {
-            last.source == "auto" && last.seconds == seconds && now.saturating_sub(last.ts) <= 10
-        });
-        let mut changed = false;
         if let Some(block) = self.block.take() {
-            self.suppress(block.window_hours, block.count, now);
-            changed = true;
-        }
-        if duplicate {
-            return changed;
+            self.suppress(block.window_hours, block.count, &block.path, now);
         }
         self.events.push(VideoEvent {
             ts: now,
@@ -381,12 +402,22 @@ impl VideoLedger {
     /// Suppressed counts never re-mark; repeats of the same
     /// window keep the original `since` and raise the stored
     /// count. Returns true when the ledger changed.
-    pub fn set_block(&mut self, window_hours: u32, count: u32, now: u64) -> bool {
+    pub fn set_block(&mut self, window_hours: u32, count: u32, path: &str, now: u64) -> bool {
         if !matches!(window_hours, 1 | 24 | 168) {
             return false;
         }
         if let Some(suppression) = &self.block_suppression {
-            if suppression.window_hours == window_hours && count <= suppression.count {
+            if suppression.window_hours == window_hours
+                && count <= suppression.count
+                && (suppression.path.is_empty() || suppression.path == path)
+            {
+                return false;
+            }
+        }
+        // A shorter window never shortens an active longer
+        // block (a 1h quote must not erase a 7d marker).
+        if let Some(block) = &self.block {
+            if block.window_hours > window_hours && self.block_active(now) {
                 return false;
             }
         }
@@ -406,6 +437,7 @@ impl VideoLedger {
                     window_hours,
                     since: now,
                     count,
+                    path: path.to_string(),
                 });
                 true
             }
@@ -419,7 +451,7 @@ impl VideoLedger {
     pub fn reset_block(&mut self, now: u64) -> bool {
         match self.block.take() {
             Some(block) => {
-                self.suppress(block.window_hours, block.count, now);
+                self.suppress(block.window_hours, block.count, &block.path, now);
                 true
             }
             None => false,
@@ -607,6 +639,7 @@ mod tests {
                 window_hours: 48,
                 since: NOW,
                 count: 1,
+                path: String::new(),
             }),
             threshold_7d: Some(0),
             block_suppression: None,
@@ -637,6 +670,7 @@ mod tests {
                 window_hours: 24,
                 since: NOW - 3600,
                 count: 1,
+                path: String::new(),
             }),
             ..Default::default()
         };
@@ -659,6 +693,7 @@ mod tests {
                 window_hours: 24,
                 since: NOW - 25 * 3600,
                 count: 1,
+                path: String::new(),
             }),
             ..Default::default()
         };
@@ -670,6 +705,7 @@ mod tests {
                 window_hours: 24,
                 since: NOW - 3600,
                 count: 1,
+                path: String::new(),
             }),
             ..Default::default()
         };
@@ -686,39 +722,39 @@ mod tests {
         // C2 native half: same count never re-marks, a new
         // occurrence (count increase) does.
         let mut ledger = VideoLedger::default();
-        assert!(ledger.set_block(24, 2, NOW));
+        assert!(ledger.set_block(24, 2, "", NOW));
         assert!(ledger.reset_block(NOW + 10));
         assert!(ledger.block.is_none());
         assert!(!ledger.is_empty(), "suppression persists");
-        assert!(!ledger.set_block(24, 2, NOW + 20), "same history phrase");
-        assert!(!ledger.set_block(24, 1, NOW + 20), "fewer occurrences");
-        assert!(ledger.set_block(24, 3, NOW + 30), "new occurrence re-marks");
+        assert!(!ledger.set_block(24, 2, "", NOW + 20), "same history phrase");
+        assert!(!ledger.set_block(24, 1, "", NOW + 20), "fewer occurrences");
+        assert!(ledger.set_block(24, 3, "", NOW + 30), "new occurrence re-marks");
         assert_eq!(ledger.block.as_ref().unwrap().since, NOW + 30);
         assert!(ledger.block_suppression.is_none(), "consumed");
         // Repeat sighting raises count, keeps since.
-        assert!(ledger.set_block(24, 4, NOW + 600));
+        assert!(ledger.set_block(24, 4, "", NOW + 600));
         assert_eq!(ledger.block.as_ref().unwrap().since, NOW + 30);
-        assert!(!ledger.set_block(24, 4, NOW + 700));
+        assert!(!ledger.set_block(24, 4, "", NOW + 700));
     }
 
     #[test]
-    fn auto_clip_clears_block_into_suppression_and_dedupes() {
+    fn auto_clip_clears_block_into_suppression_no_duration_dedupe() {
         let mut ledger = VideoLedger::default();
-        assert!(ledger.set_block(24, 1, NOW));
+        assert!(ledger.set_block(24, 1, "", NOW));
         assert!(ledger.record_auto(NOW + 700, Some(10)));
         assert!(ledger.block.is_none(), "new clip clears the block");
         assert!(
-            !ledger.set_block(24, 1, NOW + 800),
+            !ledger.set_block(24, 1, "", NOW + 800),
             "old phrase on page does not re-mark"
         );
         assert_eq!(ledger.events.len(), 1);
-        // Duplicate signal, same duration within 10s: dropped.
-        assert!(!ledger.record_auto(NOW + 705, Some(10)));
-        assert_eq!(ledger.events.len(), 1);
-        // Different duration, or later: a real second clip.
+        // Same duration seconds later is a real second clip
+        // (probe keys by src; drain is 400ms apart).
+        assert!(ledger.record_auto(NOW + 705, Some(10)));
+        assert_eq!(ledger.events.len(), 2);
         assert!(ledger.record_auto(NOW + 706, Some(8)));
         assert!(ledger.record_auto(NOW + 800, Some(8)));
-        assert_eq!(ledger.events.len(), 3);
+        assert_eq!(ledger.events.len(), 4);
         // Over-cap duration records without seconds.
         assert!(ledger.record_auto(NOW + 900, Some(3601)));
         assert_eq!(ledger.events.last().unwrap().seconds, None);
@@ -747,10 +783,23 @@ mod tests {
     fn block_windows_whitelisted_and_rate_limited() {
         let mut ledger = VideoLedger::default();
         for bad in [0, 2, 48, 999] {
-            assert!(!ledger.set_block(bad, 1, NOW));
+            assert!(!ledger.set_block(bad, 1, "", NOW));
         }
-        assert!(ledger.set_block(168, 1, NOW));
-        assert!(ledger.set_block(1, 1, NOW + 5), "new window replaces");
+        assert!(ledger.set_block(168, 1, "", NOW));
+        assert!(
+            !ledger.set_block(1, 1, "", NOW + 5),
+            "shorter window never shortens an active longer block"
+        );
+        assert_eq!(ledger.block.as_ref().unwrap().window_hours, 168);
+        // Suppression is scoped to the chat path.
+        let mut scoped = VideoLedger::default();
+        assert!(scoped.set_block(24, 3, "aaaa", NOW));
+        assert!(scoped.reset_block(NOW + 10));
+        assert!(!scoped.set_block(24, 3, "aaaa", NOW + 20));
+        assert!(
+            scoped.set_block(24, 1, "bbbb", NOW + 30),
+            "genuine block in another chat still marks"
+        );
         let mut limiter = VideoSignalLimiter::default();
         for i in 0..MAX_AUTO_CLIPS_PER_HOUR {
             assert!(limiter.allow_clip("a", NOW + i as u64));

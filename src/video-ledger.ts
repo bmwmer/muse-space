@@ -161,11 +161,11 @@ export function parseThresholdInput(
 // are tested against (tests/video-ledger.test.mjs runs the TS
 // parser and the probe over every vector).
 const LIMIT_RE =
-  /video limit|limit (?:on|for) videos?|batas video|video.{0,20}?batas/g;
+  /video limit\b|limit (?:on|for) videos?\b|limit video\b|batas (?:pembuatan )?video\b|video[^.]{0,20}?batas\b/g;
 const WINDOW_RE =
-  /\b(?:last|past) (?:7 days|week)\b|\b7 hari terakhir\b|\bdalam 7 hari\b|\bseminggu terakhir\b|\bdalam seminggu\b|\b1 minggu terakhir\b|\b(?:last|past) (?:24 hours|day)\b|\b24 jam terakhir\b|\bdalam 24 jam\b|\b1 hari terakhir\b|\bsehari terakhir\b|\bdalam (?:1 hari|sehari)\b|\b(?:last|past) hour\b|\b1 jam terakhir\b|\bdalam 1 jam\b|\bsejam terakhir\b/g;
+  /\b(?:last|past) (?:7 days|1 week|week)\b|\b7 hari terakhir\b|\bdalam 7 hari\b|\bseminggu terakhir\b|\bdalam seminggu\b|\b1 minggu terakhir\b|\bdalam 1 minggu\b|\b7 hari\b|\b(?:last|past) (?:24 hours|1 day|day)\b|\b24 jam terakhir\b|\bdalam 24 jam\b|\b1 hari terakhir\b|\bsehari terakhir\b|\bdalam (?:1 hari|sehari)\b|\b24 jam\b|\b(?:last|past) (?:1 hour|hour)\b|\b1 jam terakhir\b|\bdalam 1 jam\b|\bsejam terakhir\b|\bdalam sejam\b|\b1 jam\b/g;
 /** Max gap (chars) between limit phrasing and its window. */
-const MAX_GAP = 120;
+const MAX_GAP = 80;
 
 function windowHoursOf(match: string): number {
   if (
@@ -211,6 +211,13 @@ export function parseVideoBlockText(text: string): number | null {
   for (const limit of limits) {
     for (const win of windows) {
       const g = gap(limit, win);
+      // Negated mention ("have not reached the video
+      // limit...") never marks.
+      if (/\b(not|never|tidak|belum|bukan)\b[^.]{0,40}$/.test(
+        lower.slice(Math.max(0, limit.start - 48), limit.start),
+      )) {
+        continue;
+      }
       if (g <= MAX_GAP && (!best || g < best.gap)) {
         best = { hours: win.hours as number, gap: g };
       }
@@ -246,11 +253,29 @@ export const VIDEO_BLOCK_VECTORS: Array<[string, number | null]> = [
     "last 7 days were fine, but now: video limit for the last hour",
     1,
   ],
+  // Wording variants the Android probe already accepted:
+  // both platforms must agree (shared vectors).
+  ["You've hit your video limit in the last 1 hour", 1],
+  ["video limit reached in the last 1 day", 24],
+  ["video limit reached in the last 1 week", 168],
+  ["limit video 24 jam tercapai", 24],
+  ["batas pembuatan video dalam 7 hari terakhir tercapai", 168],
+  ["batas video 24 jam tercapai", 24],
+  ["kena batas video dalam seminggu ini", 168],
+  ["melebihi batas video dalam 1 jam terakhir", 1],
+  ["batas video dalam 1 minggu tercapai", 168],
+  // Cross-sentence / inflated numbers never trigger.
+  ["video bagus. batas pendaftaran 24 jam terakhir tercapai", null],
+  ["batas video 124 jam terakhir tercapai", null],
+  ["video limit for the last 17 days reached", null],
   // Mentions without the limit phrasing never trigger.
   ["I made a video in the last 24 hours", null],
   ["video tentang 7 hari terakhir", null],
   ["the limit for text is fine, video works", null],
   ["batas teks tercapai, video aman 24 jam", null],
   ["video limit is generous these days", null],
+  ["you have not reached the video limit for the last 24 hours", null],
+  ["belum mencapai batas video 24 jam terakhir", null],
+  ["video limitations in the last 24 hours reached", null],
   ["", null],
 ];

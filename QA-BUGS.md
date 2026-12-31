@@ -9,6 +9,62 @@ Exhaustive/release runs re-run the regression scenarios for
 touched and critical surfaces. Verify note:
 `docs/verify.md` (critical-surface checklist + gates).
 
+## 2026-12-31 — Video detection adversarial round 2 (FP/FN sweep)
+
+- Surface: desktop radar probe + native ledger, Android
+  probe + VideoSeenTracker, shared parser. Severity: high
+  (count/block wrong in ordinary long chats).
+- Confirmed at fe8d0ed (fresh verifier, VM-reproduced):
+  desktop poll starved at >30 videos (pending cap filled
+  with seen history, oldest-first scan) and missed clips
+  past the first 100; async history after an empty skeleton
+  baseline counted/marked; Android near-bottom true for a
+  non-scrollable document / viewport history clip; scroll
+  judged at scan time not first sight (both directions);
+  block phrase vanish+return re-marked (baseline lowered);
+  composer draft, hidden template text, negated mention,
+  cross-sentence match and dialog-in-body double count
+  marked blocks; native 10s same-duration dedupe ate
+  genuine batch clips; desktop flood recorded 20; parser
+  divergence desktop body vs dialog/TS/Android (hit your,
+  melebihi, batas pembuatan, limit video, last 1 day/week,
+  bare 24 jam), multi-window flip-flop / aggregate count;
+  suppression global vs per-chat counts; signed-URL
+  rotation recounted, 0x0 fingerprint deduped genuine
+  clips; Android no-anchor estimate invented since+window,
+  expiry without suppression, shorter window shortened a
+  longer block; 32-bit clip/path hash.
+- Fix: newest-100 poll + unseen-only queue; empty-baseline
+  settle re-seed (desktop 2, Android 1); Android
+  scrollable-container decides near-bottom, viewport only
+  when nothing scrolls; first-sight scroll decision both
+  platforms (scrolled-up fresh seeds); per-window
+  high-water block counts, longest window reported once;
+  composer/hidden/dialog subtraction, negation guard,
+  word-boundary limit phrases, one parser spec + shared
+  vectors (38) on TS/desktop/Android; desktop flood guard
+  + max 2/scan like Android; native duration dedupe
+  removed; suppression scoped by chat path (desktop signal
+  carries path hash, legacy parses); remount dedupe any
+  src with real dimensions + 0.1s duration, fingerprint
+  refreshed while present; Android estimate unknown
+  without anchor, expiry into suppression, longest block
+  kept; Android 64-bit clip/path hash, count cap 999.
+  Copy now qualifies uploaded/previewed videos may count.
+- Known limits: full quoted block sentence in chat still
+  marks (indistinguishable); genuine clip/block during
+  empty-baseline settle seeds; batch >2/scan remainder
+  seeds, flood >5 records zero; identical
+  duration+dimensions clip after original unmount dedupes
+  as remount; live Muse block wording unproven; sleeping /
+  background accounts record nothing; cross-device ledgers
+  diverge. Physical A50/desktop proof still owed.
+- Regression: tests/video-ledger.test.mjs (17 checks),
+  tests/video-ledger-android.test.mjs (21), Kotlin
+  VideoLedgerTest (window switch, same-scan block wins,
+  signed remount), Rust video_ledger/radar unit tests.
+- Status: fixed in tree, unreleased; live-account proof owed.
+
 ## 2026-12-31 — Video ledger (desktop + Android present): honest counts, verifier round
 
 - Surface: desktop account row/modal/sort, radar probe,

@@ -36,7 +36,8 @@ function video(src, duration, width = 0, height = 0) {
            videoWidth: width, videoHeight: height };
 }
 function runProbe({ videos = [], bodyText = "", host = "muse.ai",
-                    path = "/thread/abc", scrolledUp = false } = {}) {
+                    path = "/thread/abc", scrolledUp = false,
+                    hiddenTexts = [], composers = [] } = {}) {
   const document = {
     body: { textContent: bodyText },
     documentElement: { clientHeight: 800 },
@@ -46,7 +47,13 @@ function runProbe({ videos = [], bodyText = "", host = "muse.ai",
       : { scrollHeight: 10000, scrollTop: 9200,
           clientHeight: 800 },
     querySelectorAll: (sel) =>
-      sel === "video" ? videos : [],
+      sel === "video" ? videos
+      : (sel.includes("script") || sel.includes("template") ||
+         sel.includes("textarea") ||
+         sel.includes("contenteditable"))
+        ? [...hiddenTexts.map((t) => ({ textContent: t })),
+           ...composers]
+      : [],
     querySelector: () => null,
   };
   const location = { hostname: host, pathname: path };
@@ -76,11 +83,11 @@ function runProbe({ videos = [], bodyText = "", host = "muse.ai",
   assert.ok(!out.includes("cdn.example"), "no clip host leaves page");
   const clips = parts[7].split(";").filter(Boolean);
   assert.equal(clips.length, 2, "dedupe by src, empty src skipped");
-  assert.match(clips[0], /^[0-9a-f]{1,8}:8\.3:0x0:0$/,
+  assert.match(clips[0], /^[0-9a-f]{16}:8\.3:0x0:0$/,
     "hash + rounded duration + dims + blob flag");
-  assert.match(clips[1], /^[0-9a-f]{1,8}:-1:0x0:0$/,
+  assert.match(clips[1], /^[0-9a-f]{16}:-1:0x0:0$/,
     "unknown duration reported as -1, never guessed");
-  assert.match(parts[6], /^[0-9a-f]{1,8}$/, "path hash only");
+  assert.match(parts[6], /^[0-9a-f]{16}$/, "path hash only");
   ok("probe reports src hash + duration, never the URL");
 }
 
@@ -113,7 +120,7 @@ function runProbe({ videos = [], bodyText = "", host = "muse.ai",
     videos: [video("blob:https://muse.ai/xyz", 8, 720, 1280)],
   });
   assert.match(out.split(",")[7],
-    /^[0-9a-f]{1,8}:8:720x1280:1$/, "blob dims + flag");
+    /^[0-9a-f]{16}:8:720x1280:1$/, "blob dims + flag");
   assert.ok(!out.includes("xyz"), "blob URL never leaves");
   const up = runProbe({
     videos: [video("a.mp4", 5)], scrolledUp: true,
@@ -153,7 +160,7 @@ for (const [text, window] of [
   const out = runProbe({ bodyText: text });
   const parts = out.split(",");
   assert.equal(parts[4], window, `block window for: ${text}`);
-  assert.equal(parts[5], "1", "one block message counted");
+  assert.match(parts[5], /^\d+-\d+-\d+$/, "per-window counts");
 }
 ok("block parser EN+ID: last hour/24h/7d, 1/24 jam, 7 hari");
 
@@ -164,7 +171,7 @@ ok("block parser EN+ID: last hour/24h/7d, 1/24 jam, 7 hari");
   const msg = "Video limit reached for the last 24 hours. ";
   const out = runProbe({ bodyText: msg.repeat(3) });
   assert.equal(out.split(",")[4], "24");
-  assert.equal(out.split(",")[5], "3");
+  assert.equal(out.split(",")[5], "0-3-0", "counts split per window");
   ok("repeated block messages counted");
 }
 
@@ -209,6 +216,36 @@ assert.ok(radar.includes("slice(-6000)"),
 assert.ok(radar.includes("vids.length-30"),
   "video scan starts at newest 30");
 ok("probe stays cheap: textContent tail, bounded video scan");
+
+
+// Adversarial 2026-12-31: multi-window counts stay split,
+// longest window reported; hidden/composer text never marks;
+// scrolled-up viewport clip does not fake near-bottom.
+{
+  const out = runProbe({ bodyText:
+    "reached the video limit for the last hour and " +
+    "reached the video limit for the last 7 days" });
+  assert.equal(out.split(",")[4], "168", "longest window wins");
+  assert.equal(out.split(",")[5], "1-0-1", "per-window counts");
+  const phrase =
+    "You've reached the video limit for the last 24 hours.";
+  const hidden = runProbe({ bodyText: phrase,
+    hiddenTexts: [phrase] });
+  assert.equal(hidden.split(",")[4], "0",
+    "hidden template text never marks");
+  const draft = runProbe({ bodyText: `chat ${phrase}`,
+    composers: [{ textContent: phrase, value: "" }] });
+  assert.equal(draft.split(",")[4], "0",
+    "composer draft never marks");
+  const up = runProbe({ scrolledUp: true, videos: [{
+    currentSrc: "a.mp4", src: "a.mp4", duration: 5,
+    videoWidth: 720, videoHeight: 1280, parentElement: null,
+    getBoundingClientRect: () => ({ top: 10, bottom: 300 }),
+  }] });
+  assert.equal(up.split(",")[8], "0",
+    "scrollable page scrolled up: viewport clip is history");
+  ok("adversarial: per-window, hidden/draft, near-bottom");
+}
 
 // ---- native wiring ------------------------------------------
 assert.ok(main.includes("handleVideoScan(account, host, parts)"),
@@ -288,7 +325,7 @@ ok("tour/whatsnew copy present");
 // active check, anchored at since with events <= since.
 assert.ok(ledgerKt.includes("fun videoBlockActive"),
   "single active-block check");
-assert.ok(ledgerKt.includes("blockEstimateMs(events, it) > nowMs"),
+assert.ok(ledgerKt.includes("blockExpiryMs(events, it) > nowMs"),
   "sanitize drops expired block");
 assert.ok(ledgerKt.includes("it.tsMs <= block.sinceMs"),
   "estimate anchors at since, events <= since");
@@ -302,7 +339,7 @@ ok("C1 block expiry: auto-clear, active-only badge/sort");
 
 // C2: baseline never reports history; only count increase;
 // manual-reset suppression persisted in Store.
-assert.ok(ledgerKt.includes("count > prevBlockCount"),
+assert.ok(ledgerKt.includes("prevBlockCounts"),
   "only occurrence increase after baseline marks");
 assert.ok(ledgerKt.includes("fun restoreSuppression"),
   "tracker restores persisted suppression");
@@ -332,8 +369,8 @@ ok("C3 clip false record guards");
 
 // I1/I2: parser windows + threshold >=.
 for (const needle of ["seminggu terakhir", "sehari terakhir",
-                      "1 hari terakhir", "(last|past) (1 )?week",
-                      "(last|past) (1 )?day"]) {
+                      "1 hari terakhir", "(7 days|1 week|week)",
+                      "(24 hours|1 day|day)"]) {
   assert.ok(radar.includes(needle), `parser window: ${needle}`);
 }
 assert.ok(ledgerKt.includes("videoCount7d(ledger, nowMs) >= threshold"),

@@ -289,6 +289,7 @@ class VideoLedgerTest {
     fun `banjir klip baru tidak dicatat cap per scan ketat`() {
         val tracker = VideoSeenTracker()
         tracker.onScan("p", emptyList(), 0, 0)
+        tracker.onScan("p", emptyList(), 0, 0)
         // Banjir sekaligus = render riwayat: catat nol.
         val flood = (0 until 30).map { clip("k$it") }
         val result = tracker.onScan(
@@ -321,19 +322,20 @@ class VideoLedgerTest {
         )
         assertTrue(scrolled.newClips.isEmpty())
         assertFalse(scrolled.clearsBlock)
-        // Kembali ke bawah: klip yang sama tetap bisa tercatat
-        // (tidak ditanam selagi ditekan) dan membersihkan block.
+        // Kembali ke bawah: klip riwayat yang pertama terlihat
+        // selagi scroll ke atas sudah ditanam, tidak jadi baru.
         val bottom = tracker.onScan(
             "p", listOf(clip("a"), clip("b")), 0, 0,
             nearBottom = true
         )
-        assertEquals(listOf("b"), bottom.newClips.map { it.key })
-        assertTrue(bottom.clearsBlock)
+        assertTrue(bottom.newClips.isEmpty())
+        assertFalse(bottom.clearsBlock)
     }
 
     @Test
     fun `durasi belakangan melengkapi tanpa hitung ulang`() {
         val tracker = VideoSeenTracker()
+        tracker.onScan("p", emptyList(), 0, 0)
         tracker.onScan("p", emptyList(), 0, 0)
         val fresh = tracker.onScan(
             "p", listOf(clip("a", null)), 0, 0,
@@ -381,6 +383,7 @@ class VideoLedgerTest {
             key, 8.0, width = 720, height = 1280, blob = true
         )
         val tracker = VideoSeenTracker()
+        tracker.onScan("p", emptyList(), 0, 0)
         tracker.onScan("p", emptyList(), 0, 0)
         val first = tracker.onScan(
             "p", listOf(blobClip("aa")), 0, 0,
@@ -571,6 +574,57 @@ class VideoLedgerTest {
         )
         assertEquals(1, fresh.newClips.size)
         assertNull(fresh.newClips[0].seconds)
+    }
+
+    @Test
+    fun `ganti jendela jumlah sama dan block menang scan sama`() {
+        val tracker = VideoSeenTracker()
+        tracker.onScan(
+            "p", emptyList(), 24, 1,
+            blockCounts = mapOf(24 to 1)
+        )
+        // Jendela berganti 24 -> 168, total sama: tetap
+        // kemunculan baru (hitungan per jendela).
+        val switched = tracker.onScan(
+            "p", emptyList(), 168, 1,
+            blockCounts = mapOf(168 to 1)
+        )
+        assertEquals(168, switched.blockWindowHours)
+        // Klip baru + kemunculan block baru scan sama:
+        // klip dicatat, block ditandai, tidak dibersihkan.
+        val both = tracker.onScan(
+            "p", listOf(clip("z")), 168, 2,
+            nearBottom = true,
+            blockCounts = mapOf(168 to 2)
+        )
+        assertEquals(1, both.newClips.size)
+        assertEquals(168, both.blockWindowHours)
+        assertFalse(both.clearsBlock)
+    }
+
+    @Test
+    fun `rotasi url bertanda tangan didedupe remount`() {
+        fun signed(key: String) = VideoClipSignal(
+            key, 8.0, width = 720, height = 1280, blob = false
+        )
+        val tracker = VideoSeenTracker()
+        tracker.onScan("p", emptyList(), 0, 0)
+        tracker.onScan("p", emptyList(), 0, 0)
+        assertEquals(
+            1,
+            tracker.onScan(
+                "p", listOf(signed("aa")), 0, 0,
+                nearBottom = true
+            ).newClips.size
+        )
+        // Src berganti (tanda tangan baru), klip lama hilang,
+        // durasi+dimensi sama: remount, bukan klip baru.
+        assertTrue(
+            tracker.onScan(
+                "p", listOf(signed("bb")), 0, 0,
+                nearBottom = true
+            ).newClips.isEmpty()
+        )
     }
 
     private fun hub(

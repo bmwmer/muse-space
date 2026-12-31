@@ -116,6 +116,11 @@ pub enum PageSignal {
     VideoBlock {
         window_hours: u32,
         count: u32,
+        /// Hash of the chat pathname: suppression is scoped
+        /// to the chat the phrase was seen in, so a reset in
+        /// one chat never suppresses a genuine block in
+        /// another. Empty = legacy signal without a path.
+        path: String,
         nonce: String,
     },
 }
@@ -189,9 +194,20 @@ pub fn parse_signal(url: &Url) -> Option<PageSignal> {
         });
     }
     if let Some(rest) = token.strip_prefix("video-block-") {
-        // video-block-<1|24|168>-<count>-<nonce>
+        // video-block-<1|24|168>-<count>-<pathhash>-<nonce>
+        // (legacy without pathhash still parses, path empty).
         let (window, rest) = rest.split_once('-')?;
-        let (count, nonce) = rest.split_once('-')?;
+        let (count, rest) = rest.split_once('-')?;
+        let (path, nonce) = match rest.split_once('-') {
+            Some((path, nonce))
+                if !path.is_empty()
+                    && path.len() <= 8
+                    && path.chars().all(|c| c.is_ascii_hexdigit()) =>
+            {
+                (path.to_string(), nonce)
+            }
+            _ => (String::new(), rest),
+        };
         if !valid_video_nonce(nonce) {
             return None;
         }
@@ -208,6 +224,7 @@ pub fn parse_signal(url: &Url) -> Option<PageSignal> {
         return Some(PageSignal::VideoBlock {
             window_hours,
             count,
+            path,
             nonce: nonce.to_string(),
         });
     }
@@ -880,7 +897,8 @@ const INIT_SCRIPT: &str = r#"(function () {
   // by navigating to a guessed signal path.
   var VIDEO_NONCE = '__VIDEO_NONCE__';
   var videoBaseline = false;
-  var videoHref = location.href;
+  var videoSettleScans = 0;
+  var videoHref = location.pathname || location.href;
   var seenVideoSrcs = [];
   var videoFingerprints = [];
   var pendingVideos = [];
@@ -896,7 +914,11 @@ const INIT_SCRIPT: &str = r#"(function () {
     for (var i = 0; i < pendingVideos.length; i++) {
       if (pendingVideos[i].el === el) return;
     }
-    pendingVideos.push({ el: el, since: Date.now() });
+    var wasScrolled = false;
+    try { wasScrolled = scrolledUp(el); } catch (e) {}
+    pendingVideos.push({
+      el: el, since: Date.now(), scrolled: wasScrolled
+    });
   }
 
   function videoInfo(el) {
@@ -907,6 +929,7 @@ const INIT_SCRIPT: &str = r#"(function () {
       dur > 0 && dur <= 3600;
     return {
       src: src,
+      fpDur: known ? String(Math.round(dur * 10) / 10) : null,
       part: known ? String(Math.max(1, Math.round(dur))) : 'n',
       settled: dur === Infinity ||
         (typeof dur === 'number' && isFinite(dur) && dur > 3600),
@@ -923,8 +946,10 @@ const INIT_SCRIPT: &str = r#"(function () {
   }
 
   function fingerprintOf(info) {
-    if (info.part === 'n') return null;
-    return info.part + 'x' + info.width + 'x' + info.height;
+    // Real dimensions only: a 0x0 fingerprint matches every
+    // clip of that duration and dedupes genuine generations.
+    if (!info.fpDur || !info.width || !info.height) return null;
+    return info.fpDur + 'x' + info.width + 'x' + info.height;
   }
 
   function rememberFingerprint(info) {
@@ -975,11 +1000,11 @@ const INIT_SCRIPT: &str = r#"(function () {
   // needs a reached/exceeded word near the phrase, so quoting
   // it in chat never blocks; dialogs/alerts are authoritative.
   var LIMIT_RE =
-    /video limit|limit (?:on|for) videos?|batas video|video.{0,20}?batas/g;
+    /video limit\b|limit (?:on|for) videos?\b|limit video\b|batas (?:pembuatan )?video\b|video[^.]{0,20}?batas\b/g;
   var WINDOW_RE =
-    /\b(?:last|past) (?:7 days|week)\b|\b7 hari terakhir\b|\bdalam 7 hari\b|\bseminggu terakhir\b|\bdalam seminggu\b|\b1 minggu terakhir\b|\b(?:last|past) (?:24 hours|day)\b|\b24 jam terakhir\b|\bdalam 24 jam\b|\b1 hari terakhir\b|\bsehari terakhir\b|\bdalam (?:1 hari|sehari)\b|\b(?:last|past) hour\b|\b1 jam terakhir\b|\bdalam 1 jam\b|\bsejam terakhir\b/g;
+    /\b(?:last|past) (?:7 days|1 week|week)\b|\b7 hari terakhir\b|\bdalam 7 hari\b|\bseminggu terakhir\b|\bdalam seminggu\b|\b1 minggu terakhir\b|\bdalam 1 minggu\b|\b7 hari\b|\b(?:last|past) (?:24 hours|1 day|day)\b|\b24 jam terakhir\b|\bdalam 24 jam\b|\b1 hari terakhir\b|\bsehari terakhir\b|\bdalam (?:1 hari|sehari)\b|\b24 jam\b|\b(?:last|past) (?:1 hour|hour)\b|\b1 jam terakhir\b|\bdalam 1 jam\b|\bsejam terakhir\b|\bdalam sejam\b|\b1 jam\b/g;
   var REACHED_RE =
-    /(reached|exceeded|hit the|tercapai|mencapai|kena batas)/;
+    /(reached|exceeded|hit (the|your)|tercapai|mencapai|kena batas|melebihi|melampaui)/;
 
   function windowHoursOf(text) {
     if (/7 days|week|7 hari|seminggu|1 minggu/.test(text)) return 168;
@@ -1008,11 +1033,16 @@ const INIT_SCRIPT: &str = r#"(function () {
         var gap = Math.max(0,
           Math.max(limit.start, windows[i].start) -
           Math.min(limit.end, windows[i].end));
-        if (gap <= 120 && (!best || gap < best.gap)) {
+        if (gap <= 80 && (!best || gap < best.gap)) {
           best = { hours: windows[i].hours, gap: gap };
         }
       }
       if (!best) continue;
+      if (/\b(not|never|tidak|belum|bukan)\b[^.]{0,40}$/.test(
+          lower.slice(Math.max(0, limit.start - 48),
+            limit.start))) {
+        continue;
+      }
       if (needReached && !REACHED_RE.test(lower.slice(
           Math.max(0, limit.start - 80), limit.end + 160))) {
         continue;
@@ -1025,12 +1055,43 @@ const INIT_SCRIPT: &str = r#"(function () {
     var counts = { body: {}, dialog: {} };
     var dialogs = document.querySelectorAll(
       '[role="dialog"], [role="alertdialog"], [role="alert"]');
+    var dialogTexts = [];
     for (var d = 0; d < dialogs.length && d < 20; d++) {
-      countBlockPhrasesIn(
-        (dialogs[d].innerText || '').slice(0, 4000),
-        false, counts.dialog);
+      // Hidden dialogs never mark.
+      if (dialogs[d].getClientRects &&
+          !dialogs[d].getClientRects().length) continue;
+      var dtext = (dialogs[d].innerText || '').slice(0, 4000);
+      if (!dtext) continue;
+      dialogTexts.push(dtext);
+      countBlockPhrasesIn(dtext, false, counts.dialog);
     }
     var body = (document.body && document.body.innerText) || '';
+    // Dialog text also sits inside body innerText: subtract
+    // it so one occurrence counts once, not twice.
+    for (var dt = 0; dt < dialogTexts.length; dt++) {
+      var dat = body.indexOf(dialogTexts[dt].trim());
+      if (dat >= 0 && dialogTexts[dt].trim().length >= 8) {
+        body = body.slice(0, dat) + ' ' +
+          body.slice(dat + dialogTexts[dt].trim().length);
+      }
+    }
+    // A composer draft quoting the phrase is the user typing,
+    // not Muse blocking: subtract one copy of each draft.
+    try {
+      var drafts = document.querySelectorAll(
+        'textarea, [contenteditable="true"]');
+      for (var c = 0; c < drafts.length && c < 5; c++) {
+        var draft = drafts[c].value || drafts[c].innerText || '';
+        draft = String(draft).trim();
+        if (draft.length >= 8) {
+          var at = body.indexOf(draft);
+          if (at >= 0) {
+            body = body.slice(0, at) + ' ' +
+              body.slice(at + draft.length);
+          }
+        }
+      }
+    } catch (e) {}
     // Newest messages only: deep history never counts, and
     // scroll-up lazy loads land above this tail.
     countBlockPhrasesIn(body.slice(-6000), true, counts.body);
@@ -1042,7 +1103,8 @@ const INIT_SCRIPT: &str = r#"(function () {
     // readyClips survive a chat switch: a clip already proven
     // new in the previous chat still records.
     var videos = document.querySelectorAll('video');
-    for (var i = 0; i < videos.length && i < 100; i++) {
+    var startAt = Math.max(0, videos.length - 100);
+    for (var i = startAt; i < videos.length; i++) {
       var info = videoInfo(videos[i]);
       if (!info) continue;
       rememberSrc(info.src);
@@ -1051,6 +1113,18 @@ const INIT_SCRIPT: &str = r#"(function () {
     blockBaseline = countBlockPhrases();
     blockSent = { body: {}, dialog: {} };
     lastBlockScanAt = Date.now();
+    // Empty first scan may be a skeleton before history
+    // renders: re-seed up to 2 more scans so async history
+    // seeds silently instead of counting as new.
+    var anyBlock = false;
+    for (var bw in blockBaseline.body) anyBlock = true;
+    for (var bd in blockBaseline.dialog) anyBlock = true;
+    if (videos.length === 0 && !anyBlock &&
+        videoSettleScans < 2) {
+      videoSettleScans += 1;
+      return;
+    }
+    videoSettleScans = 0;
     videoBaseline = true;
   }
 
@@ -1077,9 +1151,11 @@ const INIT_SCRIPT: &str = r#"(function () {
   function scanVideo() {
     // Chat switch: the other chat's clips and block phrases
     // are history again — reseed both baselines.
-    if (location.href !== videoHref) {
-      videoHref = location.href;
+    var videoPath = location.pathname || location.href;
+    if (videoPath !== videoHref) {
+      videoHref = videoPath;
       videoBaseline = false;
+      videoSettleScans = 0;
     }
     if (!videoBaseline) {
       seedVideoBaseline();
@@ -1093,24 +1169,15 @@ const INIT_SCRIPT: &str = r#"(function () {
       lastBlockScanAt = nowMs;
       var counts = countBlockPhrases();
       var windows = [1, 24, 168];
+      var reportHours = 0;
+      var reportCount = 0;
       for (var w = 0; w < windows.length; w++) {
         var hours = windows[w];
         var body = counts.body[hours] || 0;
         var dialog = counts.dialog[hours] || 0;
-        // A phrase that vanished lowers the bar again: its
-        // next appearance is a new occurrence.
-        if (body < (blockBaseline.body[hours] || 0)) {
-          blockBaseline.body[hours] = body;
-        }
-        if (body < (blockSent.body[hours] || 0)) {
-          blockSent.body[hours] = body;
-        }
-        if (dialog < (blockBaseline.dialog[hours] || 0)) {
-          blockBaseline.dialog[hours] = dialog;
-        }
-        if (dialog < (blockSent.dialog[hours] || 0)) {
-          blockSent.dialog[hours] = dialog;
-        }
+        // High-water mark: a phrase that vanishes
+        // (virtualization/tail window) and returns is the
+        // same history, never a new occurrence.
         var bodyNew = body > Math.max(
           blockBaseline.body[hours] || 0, blockSent.body[hours] || 0);
         var dialogNew = dialog > Math.max(
@@ -1119,23 +1186,49 @@ const INIT_SCRIPT: &str = r#"(function () {
         if (bodyNew || dialogNew) {
           blockSent.body[hours] = body;
           blockSent.dialog[hours] = dialog;
-          location.assign('/__muse-deck-agent/video-block-' +
-            hours + '-' + (body + dialog) + '-' + VIDEO_NONCE);
-          scheduleDrain();
-          return true;
+          // Longest increased window wins, reported once;
+          // the others are marked sent so the badge never
+          // flip-flops between windows on later scans.
+          if (hours > reportHours) {
+            reportHours = hours;
+            reportCount = body + dialog;
+          }
         }
+      }
+      if (reportHours) {
+        var pathHash = 2166136261;
+        var pathText = location.pathname || '';
+        for (var ph = 0; ph < pathText.length; ph++) {
+          pathHash ^= pathText.charCodeAt(ph);
+          pathHash = Math.imul(pathHash, 16777619);
+        }
+        location.assign('/__muse-deck-agent/video-block-' +
+          reportHours + '-' + reportCount + '-' +
+          (pathHash >>> 0).toString(16) + '-' + VIDEO_NONCE);
+        scheduleDrain();
+        return true;
       }
     }
     // Collect clips: observer-queued elements plus whatever
     // is on the page now (poll catches src set after insert).
     var videos = document.querySelectorAll('video');
     var currentSrcs = [];
-    for (var i = 0; i < videos.length && i < 100; i++) {
+    var pollStart = Math.max(0, videos.length - 100);
+    for (var i = pollStart; i < videos.length; i++) {
       var current = videoInfo(videos[i]);
-      if (current) currentSrcs.push(current.src);
-      queueVideo(videos[i]);
+      if (current) {
+        currentSrcs.push(current.src);
+        rememberFingerprint(current);
+      }
+      // Only unseen (or not-yet-loaded) elements queue: the
+      // 30-deep pending cap filled with already-seen history
+      // otherwise, and a new clip at the end never entered.
+      if (!current || seenVideoSrcs.indexOf(current.src) < 0) {
+        queueVideo(videos[i]);
+      }
     }
     var stillPending = [];
+    var freshClips = [];
     for (var q = 0; q < pendingVideos.length; q++) {
       var item = pendingVideos[q];
       if (item.el.isConnected === false) continue;
@@ -1152,18 +1245,21 @@ const INIT_SCRIPT: &str = r#"(function () {
         stillPending.push(item);
         continue;
       }
-      if (scrolledUp(item.el)) {
-        // Lazy-loaded history while reading up: seed only.
+      if (item.scrolled) {
+        // First seen while reading up: lazy history, seed
+        // only — judged at first sight, not scan time, so
+        // scrolling during the metadata wait changes nothing.
         rememberSrc(info.src);
         rememberFingerprint(info);
         continue;
       }
-      // Blob remount: new blob src, same duration+dimensions
-      // as a clip seen in the last 10 minutes whose element
-      // is no longer on the page.
+      // Remount: new src (blob remount or signed-URL
+      // rotation), same duration+dimensions as a clip seen
+      // in the last 10 minutes whose element is no longer
+      // on the page.
       var fp = fingerprintOf(info);
       var remount = false;
-      if (fp && info.src.indexOf('blob:') === 0) {
+      if (fp) {
         for (var f = 0; f < videoFingerprints.length; f++) {
           var seenFp = videoFingerprints[f];
           if (seenFp.fp === fp && seenFp.src !== info.src &&
@@ -1177,9 +1273,17 @@ const INIT_SCRIPT: &str = r#"(function () {
       rememberSrc(info.src);
       rememberFingerprint(info);
       if (remount) continue;
-      if (readyClips.length < 20) readyClips.push(info.part);
+      freshClips.push(info.part);
     }
     pendingVideos = stillPending;
+    // Flood guard (Android twin): >5 fresh at once is a
+    // history render, record zero (all seeded above); a
+    // small burst caps at 2 per scan, remainder seeded.
+    if (freshClips.length <= 5) {
+      for (var fc = 0; fc < freshClips.length && fc < 2; fc++) {
+        if (readyClips.length < 20) readyClips.push(freshClips[fc]);
+      }
+    }
     return drainReadyClip();
   }
   function scan() {

@@ -18166,9 +18166,23 @@ class MainActivity : AppCompatActivity() {
             return
         }
         val blockWindow = parts[4].toIntOrNull() ?: return
-        val blockCount = parts[5].toIntOrNull() ?: return
+        // Hitungan per jendela "1-24-168"; bentuk lama satu
+        // angka tetap diterima.
+        val countParts = parts[5].split("-")
+        val blockCounts = if (countParts.size == 3) {
+            val parsed = countParts.map { it.toIntOrNull() }
+            if (parsed.any { it == null }) return
+            mapOf(
+                1 to parsed[0]!!, 24 to parsed[1]!!,
+                168 to parsed[2]!!
+            )
+        } else {
+            val single = parts[5].toIntOrNull() ?: return
+            mapOf(blockWindow to single)
+        }
+        val blockCount = blockCounts[blockWindow] ?: 0
         val pathKey = parts[6]
-        if (!pathKey.matches(Regex("[0-9a-f]{1,8}"))) return
+        if (!pathKey.matches(Regex("[0-9a-f]{1,16}"))) return
         if (blockWindow != 0 &&
             blockWindow !in VIDEO_BLOCK_WINDOWS
         ) {
@@ -18188,7 +18202,7 @@ class MainActivity : AppCompatActivity() {
                     return@mapNotNull null
                 }
                 val key = split[0]
-                if (!key.matches(Regex("[0-9a-f]{1,8}"))) {
+                if (!key.matches(Regex("[0-9a-f]{1,16}"))) {
                     return@mapNotNull null
                 }
                 val seconds = split[1].toDoubleOrNull()
@@ -18224,7 +18238,8 @@ class MainActivity : AppCompatActivity() {
         )
         val result = tracker.onScan(
             pathKey, clips, blockWindow,
-            blockCount.coerceIn(0, 99), nearBottom
+            blockCount.coerceIn(0, 99), nearBottom,
+            blockCounts = blockCounts
         )
         val now = System.currentTimeMillis()
         // Sanitasi membuang block kedaluwarsa: perubahan itu
@@ -18464,7 +18479,9 @@ class MainActivity : AppCompatActivity() {
                     "plus koreksi manualmu, BUKAN sisa " +
                     "kuota: Meta tidak mempublikasikan " +
                     "batas video, jadi Deck tidak " +
-                    "mengarang angka sisa.",
+                    "mengarang angka sisa. Video unggahan/" +
+                    "pratinjau bisa ikut tercatat; koreksi " +
+                    "dengan +1/−1.",
                 "24 hours: ${videoCount24h(ledger, now)} " +
                     "clips · 7 days: " +
                     "${videoCount7d(ledger, now)} clips" +
@@ -18473,7 +18490,9 @@ class MainActivity : AppCompatActivity() {
                     "Deck plus your manual corrections, " +
                     "NOT remaining quota: Meta does not " +
                     "publish a video limit, so Deck does " +
-                    "not invent a remaining number."
+                    "not invent a remaining number. An " +
+                    "uploaded/previewed video can be " +
+                    "counted too; correct with +1/−1."
             ) + blockPart + thresholdPart
             recent.text = if (ledger.events.isEmpty()) {
                 s(
@@ -29553,19 +29572,25 @@ class MainActivity : AppCompatActivity() {
               // as new generations. This rides the existing
               // evaluateJavascript callback bound to this
               // account's WebView; no page-callable bridge.
-              var vBlock=0,vCount=0,vPath='',vClips='',vNear=0;
+              var vBlock=0,vCount='0-0-0',vPath='',vClips='',vNear=0;
               try{
                 var host=(typeof location!=='undefined'&&
                   location.hostname)||'';
                 if(host==='muse.ai'||
                    host.slice(-9)==='.muse.ai'){
                   function vhash(str){
-                    var h=2166136261;
+                    var h=2166136261,h2=4242424242;
                     for(var hi=0;hi<str.length;hi++){
                       h^=str.charCodeAt(hi);
                       h=Math.imul(h,16777619);
+                      h2^=str.charCodeAt(hi)+hi;
+                      h2=Math.imul(h2,16777619);
                     }
-                    return (h>>>0).toString(16);
+                    function pad(x){
+                      var t=(x>>>0).toString(16);
+                      return ('00000000'+t).slice(-8);
+                    }
+                    return pad(h)+pad(h2);
                   }
                   vPath=vhash(location.pathname||'');
                   var vids=document.querySelectorAll('video');
@@ -29589,12 +29614,11 @@ class MainActivity : AppCompatActivity() {
                       ':'+(vsrc.indexOf('blob:')===0?1:0));
                   }
                   vClips=vOut.join(';');
-                  // Near bottom: the document scroller, else
-                  // the newest video's own scroll container,
-                  // else the newest video sitting in/near the
-                  // viewport. Undetectable stays 0 (new clips
-                  // are then not recorded, only baselined
-                  // later at the bottom).
+                  // Near bottom: a scrollable container's
+                  // position decides. The viewport fallback
+                  // applies ONLY when nothing scrollable was
+                  // found -- a history clip visible while
+                  // scrolled up must not fake near-bottom.
                   try{
                     var vih=(typeof window!=='undefined'&&
                       window.innerHeight)||
@@ -29609,24 +29633,31 @@ class MainActivity : AppCompatActivity() {
                         (el.scrollTop||0)-ch<=
                         Math.max(600,ch);
                     }
+                    function vScrollable(el){
+                      return el&&
+                        typeof el.scrollHeight==='number'&&
+                        el.clientHeight&&
+                        el.scrollHeight>el.clientHeight+40;
+                    }
                     var vse=document.scrollingElement||
                       document.documentElement;
-                    if(vNearOf(vse))vNear=1;
-                    if(!vNear&&vids.length){
+                    var vDecided=false;
+                    if(vScrollable(vse)){
+                      vDecided=true;
+                      if(vNearOf(vse))vNear=1;
+                    }
+                    if(!vDecided&&vids.length){
                       var vlast=vids[vids.length-1];
-                      var vnode=vlast;
+                      var vnode=vlast.parentElement;
                       for(var vup=0;vnode&&vup<12;vup++){
-                        if(typeof vnode.scrollHeight===
-                             'number'&&
-                           vnode.clientHeight&&
-                           vnode.scrollHeight>
-                             vnode.clientHeight+40){
+                        if(vScrollable(vnode)){
+                          vDecided=true;
                           if(vNearOf(vnode))vNear=1;
                           break;
                         }
                         vnode=vnode.parentElement;
                       }
-                      if(!vNear&&vih&&
+                      if(!vDecided&&vih&&
                          vlast.getBoundingClientRect){
                         var vr=vlast.getBoundingClientRect();
                         if(vr&&vr.bottom>-400&&
@@ -29638,36 +29669,50 @@ class MainActivity : AppCompatActivity() {
                     (document.body.textContent||'')
                       .slice(-6000).toLowerCase()
                       .replace(/\s+/g,' '):'';
+                  // textContent includes hidden template /
+                  // script text and the composer draft; a
+                  // phrase there is not Muse blocking.
+                  // Subtract one copy of each (bounded).
+                  try{
+                    var vHide=document.querySelectorAll(
+                      'script,style,template,noscript,'+
+                      'textarea,[contenteditable="true"]');
+                    for(var vh=0;vh<vHide.length&&vh<25;vh++){
+                      var vht=String(vHide[vh].value||
+                        vHide[vh].textContent||'')
+                        .toLowerCase().replace(/\s+/g,' ')
+                        .trim();
+                      if(vht.length>=8){
+                        var vAt=tail.indexOf(vht);
+                        if(vAt>=0)tail=tail.slice(0,vAt)+' '+
+                          tail.slice(vAt+vht.length);
+                      }
+                    }
+                  }catch(vhe){}
                   if(tail.indexOf('video')>=0&&
                      (tail.indexOf('limit')>=0||
                       tail.indexOf('batas')>=0)){
-                    // Rolling windows, EN+ID. \b before digits
-                    // keeps "17 hari"/"124 jam" from matching
-                    // the 7-day/24-hour windows.
-                    var vWinPats=[
-                      [1,/\b(last|past) (1 )?hour\b|\b1 jam terakhir\b|\bdalam 1 jam\b|\bsejam terakhir\b|\bdalam sejam\b|\b1 jam\b/g],
-                      [24,/\b(last|past) 24 hours\b|\b(last|past) (1 )?day\b|\b24 jam terakhir\b|\bdalam 24 jam\b|\bsehari terakhir\b|\bdalam sehari\b|\b1 hari terakhir\b|\bdalam 1 hari\b|\b24 jam\b/g],
-                      [168,/\b(last|past) 7 days\b|\b(last|past) (1 )?week\b|\b7 hari terakhir\b|\bdalam 7 hari\b|\bseminggu terakhir\b|\bdalam seminggu\b|\b1 minggu terakhir\b|\bdalam 1 minggu\b|\b7 hari\b/g]
-                    ];
+                    // Same patterns as desktop/TS shared
+                    // vectors; counts split per window so a
+                    // window switch at the same total still
+                    // registers natively.
+                    var vWinRe=/\b(last|past) (7 days|1 week|week)\b|\b7 hari terakhir\b|\bdalam 7 hari\b|\bseminggu terakhir\b|\bdalam seminggu\b|\b1 minggu terakhir\b|\bdalam 1 minggu\b|\b7 hari\b|\b(last|past) (24 hours|1 day|day)\b|\b24 jam terakhir\b|\bdalam 24 jam\b|\b1 hari terakhir\b|\bsehari terakhir\b|\bdalam (1 hari|sehari)\b|\b24 jam\b|\b(last|past) (1 hour|hour)\b|\b1 jam terakhir\b|\bdalam 1 jam\b|\bsejam terakhir\b|\bdalam sejam\b|\b1 jam\b/g;
                     var vWins=[];
-                    for(var vwi=0;vwi<vWinPats.length;vwi++){
-                      var vwm;
-                      while((vwm=vWinPats[vwi][1].exec(tail))
-                            !==null){
-                        vWins.push({h:vWinPats[vwi][0],
-                          at:vwm.index,
-                          end:vwm.index+vwm[0].length});
-                      }
+                    var vwm;
+                    while((vwm=vWinRe.exec(tail))!==null){
+                      var vwt=vwm[0];
+                      var vwh=/7 days|week|7 hari|seminggu|1 minggu/.test(vwt)?168:
+                        /24 hours|day|24 jam|1 hari|sehari/.test(vwt)?24:1;
+                      vWins.push({h:vwh,at:vwm.index,
+                        end:vwm.index+vwt.length});
                     }
-                    var vLimRe=/video limit|limit (on|for) videos?|limit video|batas (pembuatan )?video|video[^.]{0,20}?batas/g;
+                    var vLimRe=/video limit\b|limit (on|for) videos?\b|limit video\b|batas (pembuatan )?video\b|video[^.]{0,20}?batas\b/g;
                     var vGate=/(reached|exceeded|hit (the|your)|tercapai|mencapai|kena batas|melebihi|melampaui)/;
+                    var vCounts={1:0,24:0,168:0};
                     var vlm;
-                    while((vlm=vLimRe.exec(tail))!==null&&
-                          vCount<99){
+                    while((vlm=vLimRe.exec(tail))!==null){
                       var vat=vlm.index;
                       var vend=vat+vlm[0].length;
-                      // Window before OR after the limit
-                      // phrase, nearest one wins.
                       var vBest=null,vBestDist=1000000;
                       for(var vj=0;vj<vWins.length;vj++){
                         var vw2=vWins[vj];
@@ -29678,15 +29723,23 @@ class MainActivity : AppCompatActivity() {
                         }
                       }
                       if(!vBest)continue;
+                      if(/\b(not|never|tidak|belum|bukan)\b[^.]{0,40}$/.test(
+                           tail.slice(Math.max(0,vat-48),vat)))
+                        continue;
                       var vgFrom=Math.max(0,
                         Math.min(vat,vBest.at)-80);
                       var vgTo=Math.min(tail.length,
                         Math.max(vend,vBest.end)+80);
                       if(!vGate.test(
                            tail.slice(vgFrom,vgTo)))continue;
-                      vCount++;
-                      vBlock=vBest.h;
+                      if(vCounts[vBest.h]<999)
+                        vCounts[vBest.h]++;
                     }
+                    vCount=vCounts[1]+'-'+vCounts[24]+'-'+
+                      vCounts[168];
+                    vBlock=vCounts[168]>0?168:
+                      vCounts[24]>0?24:
+                      vCounts[1]>0?1:0;
                   }
                 }
               }catch(ve){}

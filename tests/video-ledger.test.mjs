@@ -162,7 +162,7 @@ function runProbe() {
   let intervalFn = null;
   let observerFn = null;
   const state = {
-    videos: [], bodyText: "", dialogs: [],
+    videos: [], bodyText: "", dialogs: [], composers: [],
     href: "https://muse.ai/chat/1",
   };
   const sandbox = {
@@ -171,6 +171,7 @@ function runProbe() {
       hostname: "127.0.0.1",
       protocol: "http:",
       get href() { return state.href; },
+      get pathname() { return new URL(state.href).pathname; },
       assign: (url) => assigns.push(url),
     },
     document: {
@@ -181,6 +182,7 @@ function runProbe() {
       querySelectorAll: (sel) => {
         if (sel === "video") return state.videos;
         if (sel.includes("dialog") || sel.includes("alert")) return state.dialogs;
+        if (sel.includes("textarea") || sel.includes("contenteditable")) return state.composers;
         return [];
       },
     },
@@ -219,6 +221,7 @@ function runProbe() {
   return {
     assigns, state, video, addNode, textNode, flushTimers, clips, blocks,
     tick: () => intervalFn(),
+    settle: () => { intervalFn(); intervalFn(); intervalFn(); },
   };
 }
 
@@ -275,7 +278,8 @@ function runProbe() {
   p.addNode(p.textNode(phrase));
   p.state.bodyText = `old chat ${phrase} again ${phrase}`;
   p.tick();
-  assert.deepEqual(p.blocks(), [`/__muse-deck-agent/video-block-24-2-${NONCE}`]);
+  assert.match(p.blocks()[0], new RegExp(`video-block-24-2-[0-9a-f]{1,8}-${NONCE}$`));
+  assert.equal(p.blocks().length, 1);
   p.tick();
   assert.equal(p.blocks().length, 1, "same count does not re-report");
   // Chat switch: phrase in the other chat's history is baseline.
@@ -297,7 +301,7 @@ function runProbe() {
   // Quoted phrase without a reached/exceeded word in body text
   // never blocks; the ID real phrasing does (after baseline).
   const p = runProbe();
-  p.tick();
+  p.settle();
   p.addNode(p.textNode("my video from the last 24 hours is great"));
   p.state.bodyText = "my video from the last 24 hours is great";
   p.tick();
@@ -305,7 +309,8 @@ function runProbe() {
   p.addNode(p.textNode("batas video 24 jam terakhir tercapai"));
   p.state.bodyText = "Kamu mencapai batas video untuk 24 jam terakhir.";
   p.tick(); p.tick();
-  assert.deepEqual(p.blocks(), [`/__muse-deck-agent/video-block-24-1-${NONCE}`]);
+  assert.match(p.blocks()[0], new RegExp(`video-block-24-1-[0-9a-f]{1,8}-${NONCE}$`));
+  assert.equal(p.blocks().length, 1);
   ok("probe: quote gate + ID block after baseline");
 }
 {
@@ -313,7 +318,7 @@ function runProbe() {
   // appearing after an empty baseline).
   for (const [text, want] of VIDEO_BLOCK_VECTORS) {
     const p = runProbe();
-    p.tick();
+    p.settle();
     p.state.dialogs = [{ innerText: text }];
     p.addNode(p.textNode(text));
     p.tick();
@@ -330,7 +335,7 @@ function runProbe() {
   // C3 scroll guard: a clip lazy-loaded while scrolled up is
   // history — seeded, not recorded. Near the bottom it records.
   const p = runProbe();
-  p.tick();
+  p.settle();
   const scroller = {
     scrollHeight: 5000, clientHeight: 600, scrollTop: 0,
     parentElement: null,
@@ -354,7 +359,7 @@ function runProbe() {
   // with the same fingerprint while the first is still on the
   // page IS a new clip.
   const p = runProbe();
-  p.tick();
+  p.settle();
   const a = p.video("blob:https://muse.ai/aaa", 10, 1280, 720);
   p.state.videos = [a];
   p.addNode(a);
@@ -376,19 +381,103 @@ function runProbe() {
   // I8: ready clips drain on a fast timer (not one per 2s
   // scan) and the queue survives a chat switch.
   const p = runProbe();
-  p.tick();
+  p.settle();
   const a = p.video("https://x/a.mp4", 5);
   const b = p.video("https://x/b.mp4", 6);
-  const c = p.video("https://x/c.mp4", 7);
-  p.state.videos = [a, b, c];
-  p.addNode(a); p.addNode(b); p.addNode(c);
+  p.state.videos = [a, b];
+  p.addNode(a); p.addNode(b);
   p.tick();
   assert.equal(p.clips().length, 1, "one signal per navigation");
   p.state.href = "https://muse.ai/chat/2";
   p.state.videos = [];
   p.flushTimers();
-  assert.equal(p.clips().length, 3, "queue drains fast and survives chat switch");
+  assert.equal(p.clips().length, 2, "queue drains fast and survives chat switch");
   ok("I8 probe: readyClips drain timer + survive chat switch");
+}
+
+
+{
+  // Adversarial round 2026-12-31: newest videos, not oldest.
+  const p = runProbe();
+  p.state.videos = Array.from({ length: 150 }, (_, i) =>
+    p.video(`https://x/old-${i}.mp4`, 5));
+  p.tick();
+  p.state.videos.push(p.video("https://x/brand-new.mp4", 9));
+  p.tick(); p.flushTimers();
+  assert.equal(p.clips().length, 1, "clip past the first 100 still records");
+  // Query/hash churn on the same chat must not reseed.
+  p.state.href = "https://muse.ai/chat/1?ref=x#frag";
+  p.state.videos.push(p.video("https://x/after-hash.mp4", 7));
+  p.tick(); p.flushTimers();
+  assert.equal(p.clips().length, 2, "query/hash change is not a chat switch");
+  ok("adversarial: newest-100 scan + pathname baseline key");
+}
+{
+  // Flood of fresh clips = history render: record zero.
+  // A small burst caps at 2 per scan, rest seeded.
+  const p = runProbe();
+  p.settle();
+  p.state.videos = Array.from({ length: 6 }, (_, i) =>
+    p.video(`https://x/flood-${i}.mp4`, 5 + i));
+  p.tick(); p.flushTimers();
+  assert.deepEqual(p.clips(), [], "flood records zero");
+  p.state.videos.push(
+    p.video("https://x/burst-1.mp4", 5),
+    p.video("https://x/burst-2.mp4", 6),
+    p.video("https://x/burst-3.mp4", 7));
+  p.tick(); p.flushTimers();
+  assert.equal(p.clips().length, 2, "burst caps at 2 per scan");
+  p.tick(); p.flushTimers();
+  assert.equal(p.clips().length, 2, "capped remainder seeded, not later");
+  ok("adversarial: desktop flood guard + per-scan cap");
+}
+{
+  // Remount dedupe needs real dimensions; signed-URL rotation
+  // of the same clip (old src gone) dedupes like blob.
+  const p = runProbe();
+  p.settle();
+  const a = p.video("blob:https://muse.ai/a", 10, 0, 0);
+  p.state.videos = [a]; p.addNode(a); p.tick();
+  const b = p.video("blob:https://muse.ai/b", 10, 0, 0);
+  p.state.videos = [b]; p.addNode(b); p.tick(); p.flushTimers();
+  assert.equal(p.clips().length, 2, "0x0 fingerprint never dedupes");
+  const c = p.video("https://cdn/x.mp4?sig=1", 8, 720, 1280);
+  p.state.videos = [b, c]; p.addNode(c); p.tick(); p.flushTimers();
+  assert.equal(p.clips().length, 3);
+  const d = p.video("https://cdn/x.mp4?sig=2", 8, 720, 1280);
+  p.state.videos = [b, d]; p.addNode(d); p.tick(); p.flushTimers();
+  assert.equal(p.clips().length, 3, "signed-URL rotation dedupes");
+  ok("adversarial: fingerprint dims + signed-URL remount");
+}
+{
+  // Composer draft quoting the block phrase never marks;
+  // two windows in one scan report the longest once.
+  const phrase = "You've reached the video limit for the last 24 hours.";
+  const p = runProbe();
+  p.settle();
+  p.state.composers = [{ innerText: phrase, value: "" }];
+  p.state.bodyText = `chat ${phrase}`;
+  p.addNode(p.textNode(phrase));
+  p.tick();
+  assert.deepEqual(p.blocks(), [], "composer draft is not a block");
+  p.state.composers = [];
+  p.state.bodyText =
+    "reached the video limit for the last hour and " +
+    "reached the video limit for the last 7 days";
+  p.addNode(p.textNode("video limit"));
+  p.tick(); p.tick();
+  assert.equal(p.blocks().length, 1, "multi-window reports once");
+  assert.match(p.blocks()[0], /video-block-168-/, "longest window wins");
+  // Vanish + return of the same phrase: high-water, no re-mark.
+  p.state.bodyText = "chat";
+  p.tick();
+  p.state.bodyText =
+    "reached the video limit for the last hour and " +
+    "reached the video limit for the last 7 days";
+  p.addNode(p.textNode("video limit"));
+  p.tick();
+  assert.equal(p.blocks().length, 1, "vanish-return never re-marks");
+  ok("adversarial: composer exclusion + multi-window longest");
 }
 
 // --- wiring: persistence, commands, UI, honest copy ---

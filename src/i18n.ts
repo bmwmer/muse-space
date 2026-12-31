@@ -1225,8 +1225,8 @@ const STRINGS: Record<string, { en: string; id: string }> = {
   videoLedgerTitle: { en: "Video clips — {name}", id: "Klip video — {name}" },
   videoLedgerButton: { en: "Video clips", id: "Klip video" },
   videoRecordedNote: {
-    en: "Recorded in Deck, not remaining quota. Muse does not publish a video quota, so Deck counts clips it saw appear here (plus your manual corrections) and never invents a remaining number. Auto-record only catches a new clip appearing while this account is awake in Deck and the chat is near the bottom — history, scrolled-up reading, sleeping accounts, and clips made elsewhere can be missed, so correct with +1/−1.",
-    id: "Tercatat di Deck, bukan sisa kuota. Muse tidak mempublikasikan kuota video, jadi Deck menghitung klip yang terlihat muncul di sini (plus koreksi manualmu) dan tidak pernah mengarang angka sisa. Catatan otomatis hanya menangkap klip baru yang muncul saat akun ini bangun di Deck dan chat dekat bagian bawah — riwayat, membaca sambil scroll ke atas, akun tidur, dan klip dari tempat lain bisa terlewat, jadi koreksi dengan +1/−1.",
+    en: "Recorded in Deck, not remaining quota. Muse does not publish a video quota, so Deck counts clips it saw appear here (plus your manual corrections) and never invents a remaining number. Auto-record only catches a new clip appearing while this account is awake in Deck and the chat is near the bottom — history, scrolled-up reading, sleeping accounts, and clips made elsewhere can be missed, and an uploaded or previewed video can be counted too, so correct with +1/−1.",
+    id: "Tercatat di Deck, bukan sisa kuota. Muse tidak mempublikasikan kuota video, jadi Deck menghitung klip yang terlihat muncul di sini (plus koreksi manualmu) dan tidak pernah mengarang angka sisa. Catatan otomatis hanya menangkap klip baru yang muncul saat akun ini bangun di Deck dan chat dekat bagian bawah — riwayat, membaca sambil scroll ke atas, akun tidur, dan klip dari tempat lain bisa terlewat, dan video unggahan atau pratinjau bisa ikut tercatat, jadi koreksi dengan +1/−1.",
   },
   videoCounts: {
     en: "24h: {n24} clips · 7d: {n7} clips",

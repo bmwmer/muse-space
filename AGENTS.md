@@ -75,17 +75,29 @@ updating must never be forced through onboarding.
   both present, same rules + shared parser vectors
   `VIDEO_BLOCK_VECTORS`) is the honest ceiling: clips
   recorded in Deck per account. Probe baselines BOTH clips
-  and block phrases on first scan / chat switch / reload
-  (history never records or marks); only a new src (keyed by
-  src only, near-bottom — scrolled-up lazy history seeds,
-  blob remount dedupes by duration+dimensions) or a new
-  block-phrase occurrence (count increase / dialog appearing
-  after baseline) reports. Block estimate anchors at the
-  sighting (clips at/before `since` only; manual corrections
-  never extend; no anchor = unknown estimate, marker expires
-  by since+window, expired block auto-clears/hides). Manual
-  reset/auto clip/expiry persist suppression (window+count)
-  so history never re-marks. Video signals carry a
+  and block phrases on first scan / chat switch (pathname
+  key) / reload, re-seeding while the first scans are empty
+  (skeleton before async history); only a new src (newest
+  100 desktop / 30 Android, unseen queued first, flood >5
+  seeds zero, max 2 recorded per scan, first-sight
+  near-bottom — scrolled-up lazy history seeds, remount /
+  signed-URL rotation dedupes by duration+real dimensions
+  when the original is gone, no native same-duration
+  dedupe) or a new block-phrase occurrence (per-window
+  high-water count increase / dialog appearing after
+  baseline, longest window wins once, composer draft /
+  hidden template / dialog-in-body / negated mentions never
+  count, one parser spec on all three parsers) reports.
+  Block estimate anchors at the sighting (clips at/before
+  `since` only; manual corrections never extend; no anchor
+  = unknown estimate, marker expires by since+window,
+  expired block auto-clears/hides, shorter window never
+  shortens an active longer block). Manual reset/auto
+  clip/expiry persist suppression (window+count+chat path)
+  so history never re-marks. A full quoted block sentence
+  in chat can still mark (indistinguishable from Muse's
+  own notice) — manual reset is the correction, copy must
+  not claim quotes never mark. Video signals carry a
   per-webview nonce from the init-script closure + native
   rate limit (20 clips/h, 6 blocks/h) + locked rejection —
   page JS must not forge ledger entries. Manual +/-,

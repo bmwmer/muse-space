@@ -270,8 +270,8 @@ function runFinder(body, styleFor) {
 // 4. Radar classify scans the newest buttons: Stop and an
 // Allow/Deny pair at the end of a long transcript are seen.
 {
-  const script = radar.split('pub fn init_script() -> &\'static str {\n    r#"')[1]
-    .split('"#\n}')[0];
+  const script = radar.split('const INIT_SCRIPT: &str = r#"')[1]
+    .split('"#;')[0];
   const makeBody = (tailButtons) => {
     const body = new El("body");
     for (let i = 0; i < 500; i++) body.add(btn("Copy"));

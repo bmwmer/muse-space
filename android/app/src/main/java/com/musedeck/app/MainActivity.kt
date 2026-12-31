@@ -586,6 +586,11 @@ class MainActivity : AppCompatActivity() {
     private var hubFilter: HubFilter = HubFilter.ALL
     private var hubSort: HubSort = HubSort.NAME_ASC
     private val agentTracker = AgentTracker()
+    // Pelacak klip video terlihat per akun (baseline anti-
+    // riwayat + penekanan tanda block ulang). Di memori saja;
+    // ledgernya sendiri persisten di Store per akun.
+    private val videoTrackers =
+        mutableMapOf<String, VideoSeenTracker>()
     private var activityLog: List<ActivityEntry> = emptyList()
     private var activityResumed: Boolean = false
     private var agentProbeCursor: Int = 0
@@ -14057,8 +14062,9 @@ class MainActivity : AppCompatActivity() {
 
     // ---------------- Layar Akun full-screen ----------------
 
-    private fun hubAccounts(): List<HubAccount> =
-        accounts.mapIndexed { index, account ->
+    private fun hubAccounts(): List<HubAccount> {
+        val nowMs = System.currentTimeMillis()
+        return accounts.mapIndexed { index, account ->
             HubAccount(
                 id = account.id,
                 name = account.name,
@@ -14075,9 +14081,19 @@ class MainActivity : AppCompatActivity() {
                 folderId = account.folderId,
                 waitingExpired = agentTracker.isWaitingExpired(
                     account.id, System.currentTimeMillis()
+                ),
+                videoCount7d = videoCount7d(
+                    account.videoLedger, nowMs
+                ),
+                // Hanya block yang perkiraan buka laginya
+                // masih di masa depan yang mengurutkan akun
+                // ke bawah; block kedaluwarsa tidak.
+                videoBlocked = videoBlockActive(
+                    account.videoLedger, nowMs
                 )
             )
         }
+    }
 
     private fun visibleHubAccounts(): List<HubAccount> =
         visibleOrgAccounts(
@@ -14863,6 +14879,10 @@ class MainActivity : AppCompatActivity() {
         HubSort.NAME_ASC -> s("Nama A–Z", "Name A–Z")
         HubSort.RECENT -> s("Terakhir aktif", "Recently active")
         HubSort.STATUS -> s("Status", "Status")
+        HubSort.VIDEO_LEAST -> s(
+            "Video tercatat 7 hari paling sedikit",
+            "Fewest recorded videos (7d)"
+        )
     }
 
     private fun hubSortDialog() {
@@ -15015,6 +15035,7 @@ class MainActivity : AppCompatActivity() {
             val avatar: TextView,
             val name: TextView,
             val status: TextView,
+            val video: TextView,
             val country: TextView,
             val onOff: TextView,
             val switch: SwitchCompat,
@@ -15610,6 +15631,15 @@ class MainActivity : AppCompatActivity() {
                 }
                 val name = label("", 15f)
                 val status = label("", 12f, color = inkSecondary)
+                // Baris catatan video ringkas; GONE bila akun
+                // belum punya catatan/block/ambang. Target
+                // ketuknya sendiri >= 48dp (teks tetap ringkas,
+                // rata tengah vertikal di area ketuknya).
+                val video = label("", 12f, color = inkSecondary)
+                    .apply {
+                        minHeight = dp(48)
+                        gravity = Gravity.CENTER_VERTICAL
+                    }
                 val main = LinearLayout(this@MainActivity).apply {
                     orientation = LinearLayout.VERTICAL
                     layoutParams = LinearLayout.LayoutParams(
@@ -15617,6 +15647,7 @@ class MainActivity : AppCompatActivity() {
                     ).apply { marginStart = dp(10) }
                     addView(name)
                     addView(status)
+                    addView(video)
                 }
                 // Kode negara rute global (satu rute untuk
                 // semua akun), mis. SG.
@@ -15681,8 +15712,8 @@ class MainActivity : AppCompatActivity() {
                     )
                 }
                 holder = Holder(
-                    inner, dot, avatar, name, status, country,
-                    onOff, switch, menu
+                    inner, dot, avatar, name, status, video,
+                    country, onOff, switch, menu
                 )
                 row.tag = holder
             } else {
@@ -15767,6 +15798,43 @@ class MainActivity : AppCompatActivity() {
             holder.status.maxLines = 3
             holder.status.ellipsize =
                 android.text.TextUtils.TruncateAt.END
+            // Catatan video: hanya bila ada catatan/block/
+            // ambang. Ketuk membuka dialog ledger akun ini
+            // (anak clickable tidak menelan ketuk baris).
+            val videoLine = account?.let { videoLedgerLine(it) }
+            holder.video.text = videoLine ?: ""
+            holder.video.visibility =
+                if (videoLine == null) View.GONE else View.VISIBLE
+            holder.video.isSingleLine = false
+            holder.video.maxLines = 3
+            holder.video.ellipsize =
+                android.text.TextUtils.TruncateAt.END
+            holder.video.setTextColor(
+                when {
+                    account != null && videoBlockActive(
+                        account.videoLedger,
+                        System.currentTimeMillis()
+                    ) -> danger
+                    account != null && videoThresholdExceeded(
+                        account.videoLedger,
+                        System.currentTimeMillis()
+                    ) -> warning
+                    else -> inkSecondary
+                }
+            )
+            holder.video.contentDescription = videoLine?.let {
+                s(
+                    "$it. Ketuk untuk catatan video akun " +
+                        "${item.name}.",
+                    "$it. Tap for the video ledger of " +
+                        "${item.name}."
+                )
+            }
+            holder.video.setOnClickListener {
+                accounts.firstOrNull { it.id == item.id }?.let {
+                    videoLedgerDialog(it)
+                }
+            }
             val eff = currentEffectiveIsolation()
             val code = countryCodeForRoute(
                 eff.timeZone, eff.language
@@ -17727,7 +17795,18 @@ class MainActivity : AppCompatActivity() {
                 )
             )
             .setPositiveButton(s("Tidurkan", "Sleep")) { _, _ ->
-                executeBulkSleep(plan.sleepableIds, skipped)
+                // Cek ulang identitas saat konfirmasi: akun
+                // yang baru sibuk sejak dialog tampil tidak
+                // ikut ditidurkan, dilaporkan sebagai dilewati.
+                val fresh = bulkSleepPlan(visibleHubAccounts())
+                val stillSleepable = plan.sleepableIds.filter {
+                    it in fresh.sleepableIds
+                }
+                val newlyBusy = plan.sleepableIds.size -
+                    stillSleepable.size
+                executeBulkSleep(
+                    stillSleepable, skipped + newlyBusy
+                )
             }
             .setNegativeButton(s("Batal", "Cancel"), null)
             .show()
@@ -17774,12 +17853,13 @@ class MainActivity : AppCompatActivity() {
             .setPositiveButton(
                 s("Tidurkan semua", "Sleep all")
             ) { _, _ ->
-                // Hitung ulang saat konfirmasi: bila akun
-                // sibuk bertambah melebihi angka yang baru
-                // disetujui, tanya lagi dengan angka segar —
-                // jangan tidurkan kerja yang tak disetujui.
+                // Cek ulang IDENTITAS saat konfirmasi: akun
+                // sibuk/bangun baru yang tidak ada di daftar
+                // yang disetujui (walau jumlahnya sama) wajib
+                // ditanyakan lagi — jangan tidurkan kerja
+                // yang tak disetujui.
                 val fresh = sleepAllPlan(hubAccounts())
-                if (fresh.busyIds.size > plan.busyIds.size) {
+                if (sleepAllNeedsReconfirm(plan, fresh)) {
                     sleepAllAccounts()
                 } else {
                     executeBulkSleep(fresh.sleepIds, skipped = 0)
@@ -17796,8 +17876,15 @@ class MainActivity : AppCompatActivity() {
             val account = accounts.firstOrNull {
                 it.id == id
             } ?: continue
-            if (sleepAccountInternal(account)) slept++
+            // Tanpa commit per akun: satu saveAccounts()
+            // sesudah loop (commit sinkron per akun = jank
+            // di HP low-end). Mati di tengah loop hanya
+            // mengembalikan akun bangun, bukan kehilangan data.
+            if (sleepAccountInternal(account, save = false)) {
+                slept++
+            }
         }
+        if (slept > 0) saveAccounts()
         accounts.firstOrNull {
             it.id == activeAccountId
         }?.let { active ->
@@ -17983,10 +18070,21 @@ class MainActivity : AppCompatActivity() {
         web.evaluateJavascript(script) { raw ->
             val parts = raw?.trim('"')?.split(",")
                 ?: return@evaluateJavascript
-            if (parts.size != 4) return@evaluateJavascript
+            // 4 = radar saja (halaman lama); 9 = radar +
+            // catatan video (8 = bentuk lama tanpa posisi
+            // scroll, klip barunya tidak dicatat). Bentuk
+            // lain ditolak utuh.
+            if (parts.size != 4 && parts.size != 8 &&
+                parts.size != 9
+            ) {
+                return@evaluateJavascript
+            }
             val account = accounts.firstOrNull { it.id == accountId }
                 ?: return@evaluateJavascript
             if (account.sleeping) return@evaluateJavascript
+            if (parts.size == 8 || parts.size == 9) {
+                handleVideoScan(account, host, parts)
+            }
             val statusBefore = agentTracker.statusFor(
                 accountId, false, System.currentTimeMillis()
             )
@@ -18045,6 +18143,537 @@ class MainActivity : AppCompatActivity() {
                 this, store, account.id, account.name, event
             )
         }
+    }
+
+    // ---------------- Catatan video per akun ----------------
+    // Ledger jujur (VideoLedger.kt): klip tercatat di Deck,
+    // BUKAN sisa kuota — tidak ada sumber resmi batas video.
+
+    /**
+     * Satu scan video dari probe radar akun ini. Semua nilai
+     * halaman divalidasi ulang di native: host muse.ai saja,
+     * kunci klip hanya hash hex, durasi hingga + dibatasi,
+     * jumlah klip dibatasi, jendela block hanya 1/24/168.
+     * Sinyal duplikat/palsu tidak bisa mengarang catatan
+     * berulang: pelacak baseline + sidik jari src menahannya.
+     */
+    private fun handleVideoScan(
+        account: Account,
+        host: String,
+        parts: List<String>
+    ) {
+        if (host != "muse.ai" && !host.endsWith(".muse.ai")) {
+            return
+        }
+        val blockWindow = parts[4].toIntOrNull() ?: return
+        val blockCount = parts[5].toIntOrNull() ?: return
+        val pathKey = parts[6]
+        if (!pathKey.matches(Regex("[0-9a-f]{1,8}"))) return
+        if (blockWindow != 0 &&
+            blockWindow !in VIDEO_BLOCK_WINDOWS
+        ) {
+            return
+        }
+        // Posisi scroll terdeteksi probe: dekat bawah atau
+        // tidak. Bentuk payload lama tanpa field ini =
+        // tidak terdeteksi = klip baru tidak dicatat.
+        val nearBottom = parts.getOrNull(8) == "1"
+        val clips = parts[7].split(";")
+            .filter { it.isNotEmpty() }
+            .take(VIDEO_SCAN_MAX_CLIPS)
+            .mapNotNull { entry ->
+                // key:detik[:WxH:blob] — hash + angka saja.
+                val split = entry.split(":")
+                if (split.size != 2 && split.size != 4) {
+                    return@mapNotNull null
+                }
+                val key = split[0]
+                if (!key.matches(Regex("[0-9a-f]{1,8}"))) {
+                    return@mapNotNull null
+                }
+                val seconds = split[1].toDoubleOrNull()
+                    ?.takeIf { it >= 0.0 }
+                var width = 0
+                var height = 0
+                var blob = false
+                if (split.size == 4) {
+                    val dims = split[2].split("x")
+                    if (dims.size != 2) {
+                        return@mapNotNull null
+                    }
+                    width = dims[0].toIntOrNull()
+                        ?.takeIf { it in 0..10_000 }
+                        ?: return@mapNotNull null
+                    height = dims[1].toIntOrNull()
+                        ?.takeIf { it in 0..10_000 }
+                        ?: return@mapNotNull null
+                    blob = split[3] == "1"
+                }
+                VideoClipSignal(
+                    key, sanitizeVideoSeconds(seconds),
+                    width, height, blob
+                )
+            }
+        val tracker = videoTrackers.getOrPut(account.id) {
+            VideoSeenTracker()
+        }
+        // Penekanan reset manual persisten dari Store ikut
+        // menahan tanda ulang sesudah restart.
+        tracker.restoreSuppression(
+            account.videoLedger.blockSuppression
+        )
+        val result = tracker.onScan(
+            pathKey, clips, blockWindow,
+            blockCount.coerceIn(0, 99), nearBottom
+        )
+        val now = System.currentTimeMillis()
+        // Sanitasi membuang block kedaluwarsa: perubahan itu
+        // saja sudah layak disimpan walau scan ini kosong.
+        var ledger = sanitizeVideoLedger(account.videoLedger, now)
+        for (update in result.durationUpdates) {
+            ledger = updateVideoClipDuration(
+                ledger, update.key, update.seconds, now
+            )
+        }
+        for (clip in result.newClips) {
+            ledger = recordAutoVideoClip(
+                ledger, now, clip.seconds, clip.key,
+                clearsBlock = result.clearsBlock
+            )
+        }
+        // Hanya kemunculan pesan block yang bertambah sesudah
+        // baseline yang sampai ke sini (pelacak); klip baru
+        // dekat bawah pada scan yang sama membuktikan block
+        // lewat dan pelacak sudah menahan tandanya.
+        result.blockWindowHours?.let { window ->
+            ledger = applyVideoBlock(ledger, window, now)
+        }
+        if (ledger == account.videoLedger) return
+        account.videoLedger = ledger
+        saveAccounts()
+        if (currentTab == DeckTab.ACCOUNTS) refreshHub()
+    }
+
+    private fun videoClock(ms: Long): String =
+        SimpleDateFormat("HH:mm", Locale.US).format(Date(ms))
+
+    private fun videoDateTime(ms: Long): String =
+        SimpleDateFormat(
+            "d MMM HH:mm", Locale.getDefault()
+        ).format(Date(ms))
+
+    /** Label jendela block: "1 jam"/"24 jam"/"7 hari". */
+    private fun videoWindowLabel(windowHours: Int): String =
+        when (windowHours) {
+            1 -> s("1 jam", "1h")
+            24 -> s("24 jam", "24h")
+            else -> s("7 hari", "7d")
+        }
+
+    /**
+     * Baris ringkas catatan video untuk baris hub; null bila
+     * akun belum punya catatan/block/ambang (baris tetap
+     * ultra-compact). Angka = klip tercatat di Deck, bukan
+     * sisa kuota.
+     */
+    private fun videoLedgerLine(account: Account): String? {
+        val now = System.currentTimeMillis()
+        val ledger = sanitizeVideoLedger(account.videoLedger, now)
+        if (!videoLedgerVisible(ledger, now)) return null
+        val parts = mutableListOf<String>()
+        val seconds = videoKnownSeconds7d(ledger, now)
+        val secondsPart = if (seconds == null) {
+            ""
+        } else {
+            val rounded = Math.round(seconds)
+            s(" ($rounded dtk)", " (${rounded}s)")
+        }
+        parts.add(
+            s(
+                "🎬 24 jam ${videoCount24h(ledger, now)} · " +
+                    "7 hari ${videoCount7d(ledger, now)}" +
+                    secondsPart,
+                "🎬 24h ${videoCount24h(ledger, now)} · " +
+                    "7d ${videoCount7d(ledger, now)}$secondsPart"
+            )
+        )
+        ledger.block?.let { block ->
+            val estimate = videoBlockReopenEstimateMs(ledger)
+            val estimatePart = when {
+                // Block kedaluwarsa sudah dibuang sanitasi,
+                // jadi perkiraan di sini selalu di masa depan
+                // dan selalu ada (jangkar since). Tanggal ikut
+                // tampil: jam saja ambigu untuk jendela 7 hari.
+                estimate == null -> s(
+                    "perkiraan buka lagi tidak diketahui",
+                    "reopen estimate unknown"
+                )
+                else -> s(
+                    "perkiraan buka lagi " +
+                        videoDateTime(estimate),
+                    "est. reopen " + videoDateTime(estimate)
+                )
+            }
+            parts.add(
+                s(
+                    "⛔ ke-block video (jendela " +
+                        "${videoWindowLabel(block.windowHours)}, " +
+                        "sejak ${videoClock(block.sinceMs)}) · " +
+                        estimatePart,
+                    "⛔ video blocked (" +
+                        "${videoWindowLabel(block.windowHours)} " +
+                        "window, since " +
+                        "${videoClock(block.sinceMs)}) · " +
+                        estimatePart
+                )
+            )
+        }
+        if (videoThresholdExceeded(ledger, now)) {
+            parts.add(
+                s(
+                    "⚠ capai ambang 7 hari kamu " +
+                        "(${ledger.threshold7d})",
+                    "⚠ reached your 7d threshold " +
+                        "(${ledger.threshold7d})"
+                )
+            )
+        }
+        return parts.joinToString(" · ")
+    }
+
+    /**
+     * Dialog catatan video satu akun: hitungan tercatat di
+     * Deck (bukan sisa kuota), koreksi manual +/-, ambang
+     * peringatan pilihan pengguna, reset block, daftar
+     * terakhir. Semua perubahan langsung tersimpan.
+     */
+    private fun videoLedgerDialog(account: Account) {
+        if (isFinishing || isDestroyed) return
+        // Block kedaluwarsa dibersihkan + disimpan saat dialog
+        // dibuka, supaya dialog, baris hub, dan Store sepakat.
+        val cleanedOnOpen = sanitizeVideoLedger(
+            account.videoLedger, System.currentTimeMillis()
+        )
+        if (cleanedOnOpen != account.videoLedger) {
+            account.videoLedger = cleanedOnOpen
+            saveAccounts()
+            if (currentTab == DeckTab.ACCOUNTS) refreshHub()
+        }
+        val summary = label("", 15f).apply {
+            isSingleLine = false
+            ellipsize = null
+        }
+        val recent = label("", 14f, color = inkSecondary).apply {
+            isSingleLine = false
+            ellipsize = null
+            setPadding(0, dp(10), 0, 0)
+        }
+        val thresholdInput = EditText(this).apply {
+            hint = s(
+                "Ambang peringatan 7 hari (mis. 10)",
+                "7-day warning threshold (e.g. 10)"
+            )
+            contentDescription = hint
+            inputType = android.text.InputType.TYPE_CLASS_NUMBER
+            isSingleLine = true
+            minHeight = dp(52)
+            textSize = 16f
+            layoutParams = LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f
+            )
+        }
+        lateinit var minusButton: Button
+        lateinit var resetBlockButton: Button
+        fun refresh() {
+            val now = System.currentTimeMillis()
+            val ledger = sanitizeVideoLedger(
+                account.videoLedger, now
+            )
+            val seconds = videoKnownSeconds7d(ledger, now)
+            val secondsPart = if (seconds == null) {
+                ""
+            } else {
+                val rounded = Math.round(seconds)
+                s(" ($rounded dtk diketahui)",
+                    " (${rounded}s known)")
+            }
+            val blockPart = ledger.block?.let { block ->
+                val estimate =
+                    videoBlockReopenEstimateMs(ledger)
+                val estimatePart = when {
+                    estimate == null -> s(
+                        "Perkiraan buka lagi tidak diketahui " +
+                            "(tidak ada klip tercatat di " +
+                            "jendela itu).",
+                        "Reopen estimate unknown (no clips " +
+                            "recorded in that window)."
+                    )
+                    else -> s(
+                        "Perkiraan buka lagi " +
+                            "${videoDateTime(estimate)} " +
+                            "(perkiraan dari catatan Deck, " +
+                            "bukan janji reset resmi).",
+                        "Estimated reopen " +
+                            "${videoDateTime(estimate)} " +
+                            "(an estimate from Deck's " +
+                            "record, not an official reset " +
+                            "promise)."
+                    )
+                }
+                "\n" + s(
+                    "⛔ Ke-block video: jendela " +
+                        "${videoWindowLabel(block.windowHours)}, " +
+                        "terlihat sejak " +
+                        "${videoDateTime(block.sinceMs)}. ",
+                    "⛔ Video blocked: " +
+                        "${videoWindowLabel(block.windowHours)} " +
+                        "window, seen since " +
+                        "${videoDateTime(block.sinceMs)}. "
+                ) + estimatePart
+            } ?: ""
+            val thresholdPart = ledger.threshold7d?.let {
+                "\n" + s(
+                    "Ambang peringatanmu: $it klip / 7 hari" +
+                        if (videoThresholdExceeded(ledger, now)) {
+                            " — sudah tercapai ⚠"
+                        } else {
+                            "."
+                        },
+                    "Your warning threshold: $it clips / " +
+                        "7 days" +
+                        if (videoThresholdExceeded(ledger, now)) {
+                            " — already reached ⚠"
+                        } else {
+                            "."
+                        }
+                )
+            } ?: "\n" + s(
+                "Belum ada ambang peringatan (bawaan kosong; " +
+                    "Deck tidak memasang angka tebakan).",
+                "No warning threshold set (empty by " +
+                    "default; Deck does not install a " +
+                    "guessed number)."
+            )
+            summary.text = s(
+                "24 jam: ${videoCount24h(ledger, now)} klip · " +
+                    "7 hari: ${videoCount7d(ledger, now)} " +
+                    "klip$secondsPart — tercatat di Deck.\n" +
+                    "Ini catatan klip yang terlihat di Deck " +
+                    "plus koreksi manualmu, BUKAN sisa " +
+                    "kuota: Meta tidak mempublikasikan " +
+                    "batas video, jadi Deck tidak " +
+                    "mengarang angka sisa.",
+                "24 hours: ${videoCount24h(ledger, now)} " +
+                    "clips · 7 days: " +
+                    "${videoCount7d(ledger, now)} clips" +
+                    "$secondsPart — recorded in Deck.\n" +
+                    "This is a record of clips seen in " +
+                    "Deck plus your manual corrections, " +
+                    "NOT remaining quota: Meta does not " +
+                    "publish a video limit, so Deck does " +
+                    "not invent a remaining number."
+            ) + blockPart + thresholdPart
+            recent.text = if (ledger.events.isEmpty()) {
+                s(
+                    "Belum ada klip tercatat untuk akun " +
+                        "ini. Klip baru yang muncul di " +
+                        "halaman akun ini tercatat otomatis " +
+                        "(klip lama di riwayat tidak " +
+                        "dihitung); pakai +1 untuk klip di " +
+                        "luar Deck.",
+                    "No clips recorded for this account " +
+                        "yet. New clips appearing on this " +
+                        "account's page are recorded " +
+                        "automatically (old clips in " +
+                        "history are not counted); use +1 " +
+                        "for clips made outside Deck."
+                )
+            } else {
+                s("Terakhir tercatat:", "Recently recorded:") +
+                    "\n" + ledger.events.takeLast(10)
+                        .reversed()
+                        .joinToString("\n") { event ->
+                            val source = if (
+                                event.source ==
+                                VideoEventSource.AUTO
+                            ) {
+                                s("otomatis", "auto")
+                            } else {
+                                s("manual", "manual")
+                            }
+                            val secs = event.seconds?.let {
+                                val rounded = Math.round(it)
+                                s(" · $rounded dtk",
+                                    " · ${rounded}s")
+                            } ?: ""
+                            "• ${videoDateTime(event.tsMs)}" +
+                                " · $source$secs"
+                        }
+            }
+            minusButton.isEnabled = ledger.events.isNotEmpty()
+            minusButton.alpha =
+                if (minusButton.isEnabled) 1f else 0.4f
+            resetBlockButton.visibility =
+                if (ledger.block == null) {
+                    View.GONE
+                } else {
+                    View.VISIBLE
+                }
+        }
+        fun applyLedger(next: VideoLedger) {
+            account.videoLedger = next
+            saveAccounts()
+            refresh()
+            if (currentTab == DeckTab.ACCOUNTS) refreshHub()
+        }
+        val plusButton = smallButton(
+            s("+1 klip manual", "+1 manual clip")
+        ) {
+            applyLedger(
+                addManualVideoClip(
+                    account.videoLedger,
+                    System.currentTimeMillis()
+                )
+            )
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f
+            ).apply { marginEnd = dp(8) }
+        }
+        minusButton = smallButton(
+            s("−1 catatan terakhir", "−1 latest record")
+        ) {
+            val now = System.currentTimeMillis()
+            val before = sanitizeVideoLedger(
+                account.videoLedger, now
+            )
+            if (before.events.isEmpty()) {
+                toast(
+                    s(
+                        "Belum ada catatan untuk dikurangi.",
+                        "No recorded clip to remove yet."
+                    )
+                )
+            } else {
+                applyLedger(
+                    removeLatestVideoClip(before, now)
+                )
+            }
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f
+            )
+        }
+        val setThresholdButton = smallButton(
+            s("Atur ambang", "Set threshold")
+        ) {
+            val raw = thresholdInput.text.toString().trim()
+            val value = raw.toIntOrNull()
+            if (value == null ||
+                sanitizeVideoThreshold(value) == null
+            ) {
+                thresholdInput.error = s(
+                    "Isi angka 1–$VIDEO_THRESHOLD_MAX.",
+                    "Enter a number from 1 to " +
+                        "$VIDEO_THRESHOLD_MAX."
+                )
+            } else {
+                thresholdInput.error = null
+                applyLedger(
+                    setVideoThreshold(
+                        account.videoLedger, value,
+                        System.currentTimeMillis()
+                    )
+                )
+                toast(
+                    s(
+                        "Ambang peringatan diatur: $value " +
+                            "klip / 7 hari.",
+                        "Warning threshold set: $value " +
+                            "clips / 7 days."
+                    )
+                )
+            }
+        }
+        val clearThresholdButton = smallButton(
+            s("Hapus ambang", "Clear threshold")
+        ) {
+            thresholdInput.setText("")
+            thresholdInput.error = null
+            applyLedger(
+                setVideoThreshold(
+                    account.videoLedger, null,
+                    System.currentTimeMillis()
+                )
+            )
+        }
+        resetBlockButton = smallButton(
+            s("Reset tanda ke-block", "Reset blocked badge")
+        ) {
+            // Pesan block yang sama di halaman tidak boleh
+            // menandai ulang — penekanannya disimpan PERSISTEN
+            // di ledger (Store), bertahan melewati restart;
+            // kemunculan baru (jumlah naik) tetap menandai.
+            val tracker = videoTrackers[account.id]
+            tracker?.suppressCurrentBlock()
+            val suppression = tracker?.currentBlockSuppression()
+            applyLedger(
+                clearVideoBlock(
+                    account.videoLedger,
+                    System.currentTimeMillis(),
+                    seenWindow = suppression?.windowHours ?: 0,
+                    seenCount = suppression?.count ?: 0,
+                    seenPath = suppression?.pathKey ?: ""
+                )
+            )
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(8) }
+        }
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(8), dp(20), dp(4))
+            addView(summary)
+            addView(LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                setPadding(0, dp(10), 0, 0)
+                addView(plusButton)
+                addView(minusButton)
+            })
+            addView(LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(0, dp(8), 0, 0)
+                addView(thresholdInput)
+                addView(setThresholdButton)
+            })
+            addView(clearThresholdButton.apply {
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { topMargin = dp(8) }
+            })
+            addView(resetBlockButton)
+            addView(recent)
+        }
+        account.videoLedger.threshold7d?.let {
+            thresholdInput.setText(it.toString())
+        }
+        refresh()
+        AlertDialog.Builder(this)
+            .setTitle(
+                s(
+                    "🎬 Catatan video — ${account.name}",
+                    "🎬 Video ledger — ${account.name}"
+                )
+            )
+            .setView(ScrollView(this).apply {
+                addView(container)
+            })
+            .setNegativeButton(s("Tutup", "Close"), null)
+            .show()
     }
 
     private fun switchAccount(id: String) {
@@ -18144,10 +18773,13 @@ class MainActivity : AppCompatActivity() {
      * massal). Status radar dihapus: WebView mati tidak boleh
      * mengklaim agent selesai/macet/menunggu.
      */
-    private fun sleepAccountInternal(account: Account): Boolean {
+    private fun sleepAccountInternal(
+        account: Account,
+        save: Boolean = true
+    ): Boolean {
         if (account.sleeping) return false
         account.sleeping = true
-        saveAccounts()
+        if (save) saveAccounts()
         agentTracker.forget(account.id)
         webViews.remove(account.id)?.let { web ->
             (web.parent as? ViewGroup)?.removeView(web)
@@ -20221,7 +20853,17 @@ class MainActivity : AppCompatActivity() {
                     "dihapus. Titik radar + lonceng keputusan " +
                     "tetap ada; auto-approve ALL (DWYOR) " +
                     "mengklik kartu persetujuan untukmu, " +
-                    "matikan dari menu akun bila tidak mau.",
+                    "matikan dari menu akun bila tidak mau. " +
+                    "Baru: catatan video per akun — baris " +
+                    "akun menampilkan klip tercatat di Deck " +
+                    "24 jam/7 hari (bukan sisa kuota; Meta " +
+                    "tidak mempublikasikan batas video), " +
+                    "tanda ke-block bila pesan batas video " +
+                    "terlihat, dan urutan \"Video " +
+                    "tercatat 7 hari paling sedikit\". " +
+                    "Ketuk barisnya atau menu " +
+                    "akun → Catatan video untuk koreksi " +
+                    "manual dan ambang peringatan pilihanmu.",
                 "This Accounts screen: title + count, sticky " +
                     "search and filter chips, PIN group then " +
                     "A–Z letters, colored avatars, route country " +
@@ -20232,7 +20874,18 @@ class MainActivity : AppCompatActivity() {
                     "gone. Radar dots + the decision bell stay; " +
                     "auto-approve ALL (DWYOR) clicks approval " +
                     "cards for you; turn it off from the " +
-                    "account menu if you do not want that."
+                    "account menu if you do not want that. " +
+                    "New: a per-account video ledger — the " +
+                    "account row shows clips recorded in " +
+                    "Deck over 24h/7d (not remaining quota; " +
+                    "Meta does not publish a video limit), " +
+                    "a blocked badge when a video-limit " +
+                    "message is seen, and a \"Fewest " +
+                    "recorded videos (7d)\" sort. Tap the " +
+                    "line or use " +
+                    "account menu → Video ledger for manual " +
+                    "corrections and your own warning " +
+                    "threshold."
             )
         ),
         TourStep(
@@ -20504,7 +21157,11 @@ class MainActivity : AppCompatActivity() {
                     "RAM (login tetap tersimpan). Cari dan chip " +
                     "filter nempel di atas, grup PIN lalu A–Z, " +
                     "baris ultra-compact tetap ringan walau akun " +
-                    "puluhan.",
+                    "puluhan. Baris akun juga bisa menampilkan " +
+                    "catatan video (🎬 klip tercatat di Deck " +
+                    "24 jam/7 hari, bukan sisa kuota); ketuk " +
+                    "untuk koreksi manual dan ambang " +
+                    "peringatan pilihanmu.",
                 "This is your account list, full-screen. Each " +
                     "account signs in separately and they never " +
                     "mix; the status under the name is honest: " +
@@ -20514,7 +21171,11 @@ class MainActivity : AppCompatActivity() {
                     "stays saved). Search and filter chips stick " +
                     "at the top, PIN group then A–Z, and the " +
                     "ultra-compact rows stay light even with " +
-                    "dozens of accounts."
+                    "dozens of accounts. A row can also show a " +
+                    "video ledger (🎬 clips recorded in " +
+                    "Deck over 24h/7d, not remaining " +
+                    "quota); tap it for manual corrections " +
+                    "and your own warning threshold."
             )
         ),
         TourStep(
@@ -23984,6 +24645,7 @@ class MainActivity : AppCompatActivity() {
             s("Tambahkan ke layar utama", "Add to Home screen"),
             s("Email login", "Login email"),
             s("Cookie sesi", "Session cookies"),
+            s("Catatan video", "Video ledger"),
             when {
                 account.autoApprove.enabled &&
                     account.autoApprove.approveAll -> s(
@@ -24037,6 +24699,8 @@ class MainActivity : AppCompatActivity() {
                     s("Lepas pin", "Unpin") -> togglePin(account)
                     s("Email login", "Login email") -> emailDialog(account)
                     s("Cookie sesi", "Session cookies") -> cookieDialog(account)
+                    s("Catatan video", "Video ledger") ->
+                        videoLedgerDialog(account)
                     s(
                         "Auto-approve: nyala — ALL (DWYOR)",
                         "Auto-approve: on — approve ALL (DWYOR)"
@@ -24582,6 +25246,9 @@ class MainActivity : AppCompatActivity() {
         store.clearMediaDecisionsForAccount(account.id)
         store.deleteAccountCookies(account.id)
         agentTracker.forget(account.id)
+        // Ledger video ikut entri akun yang dihapus; pelacak
+        // terlihatnya juga dibuang.
+        videoTrackers.remove(account.id)
         activityLog = activityLog.filter {
             it.accountId != account.id
         }
@@ -28868,8 +29535,171 @@ class MainActivity : AppCompatActivity() {
                 'textarea,[contenteditable="true"]');
               var len=document.body?
                 (document.body.textContent||'').length:0;
+              // Video ledger (see VideoLedger.kt): bounded
+              // scan of the newest 30 <video> elements on
+              // muse.ai only. Only a hash of each src, its
+              // duration, dimensions and blob flag leave the
+              // page -- never the URL, never chat text. The
+              // block-phrase scan reads the cheap textContent
+              // tail (no innerText, no layout): a limit phrase
+              // AND its rolling window (before or after it,
+              // nearest wins) AND a reached/exceeded word must
+              // sit close together, so quoting "video limit
+              // last 24 hours" in chat never marks a block.
+              // Near-bottom detection rides along so history
+              // clips loaded while scrolled up are not recorded
+              // as new generations. This rides the existing
+              // evaluateJavascript callback bound to this
+              // account's WebView; no page-callable bridge.
+              var vBlock=0,vCount=0,vPath='',vClips='',vNear=0;
+              try{
+                var host=(typeof location!=='undefined'&&
+                  location.hostname)||'';
+                if(host==='muse.ai'||
+                   host.slice(-9)==='.muse.ai'){
+                  function vhash(str){
+                    var h=2166136261;
+                    for(var hi=0;hi<str.length;hi++){
+                      h^=str.charCodeAt(hi);
+                      h=Math.imul(h,16777619);
+                    }
+                    return (h>>>0).toString(16);
+                  }
+                  vPath=vhash(location.pathname||'');
+                  var vids=document.querySelectorAll('video');
+                  var vStart=Math.max(0,vids.length-30);
+                  var vSeen={},vOut=[];
+                  for(var vi=vStart;vi<vids.length;vi++){
+                    var vel=vids[vi];
+                    var vsrc=vel.currentSrc||vel.src||'';
+                    if(!vsrc)continue;
+                    var vkey=vhash(vsrc);
+                    if(vSeen[vkey])continue;
+                    vSeen[vkey]=1;
+                    var vdur=vel.duration;
+                    var vsec=(typeof vdur==='number'&&
+                      isFinite(vdur)&&vdur>0&&vdur<=3600)
+                      ?Math.round(vdur*10)/10:-1;
+                    var vw=vel.videoWidth|0,vh=vel.videoHeight|0;
+                    if(vw<0||vw>10000)vw=0;
+                    if(vh<0||vh>10000)vh=0;
+                    vOut.push(vkey+':'+vsec+':'+vw+'x'+vh+
+                      ':'+(vsrc.indexOf('blob:')===0?1:0));
+                  }
+                  vClips=vOut.join(';');
+                  // Near bottom: the document scroller, else
+                  // the newest video's own scroll container,
+                  // else the newest video sitting in/near the
+                  // viewport. Undetectable stays 0 (new clips
+                  // are then not recorded, only baselined
+                  // later at the bottom).
+                  try{
+                    var vih=(typeof window!=='undefined'&&
+                      window.innerHeight)||
+                      (document.documentElement&&
+                        document.documentElement.clientHeight)||0;
+                    function vNearOf(el){
+                      if(!el||typeof el.scrollHeight!=='number')
+                        return false;
+                      var ch=el.clientHeight||vih;
+                      if(!ch)return false;
+                      return el.scrollHeight-
+                        (el.scrollTop||0)-ch<=
+                        Math.max(600,ch);
+                    }
+                    var vse=document.scrollingElement||
+                      document.documentElement;
+                    if(vNearOf(vse))vNear=1;
+                    if(!vNear&&vids.length){
+                      var vlast=vids[vids.length-1];
+                      var vnode=vlast;
+                      for(var vup=0;vnode&&vup<12;vup++){
+                        if(typeof vnode.scrollHeight===
+                             'number'&&
+                           vnode.clientHeight&&
+                           vnode.scrollHeight>
+                             vnode.clientHeight+40){
+                          if(vNearOf(vnode))vNear=1;
+                          break;
+                        }
+                        vnode=vnode.parentElement;
+                      }
+                      if(!vNear&&vih&&
+                         vlast.getBoundingClientRect){
+                        var vr=vlast.getBoundingClientRect();
+                        if(vr&&vr.bottom>-400&&
+                           vr.top<vih+400)vNear=1;
+                      }
+                    }
+                  }catch(vne){}
+                  var tail=document.body?
+                    (document.body.textContent||'')
+                      .slice(-6000).toLowerCase()
+                      .replace(/\s+/g,' '):'';
+                  if(tail.indexOf('video')>=0&&
+                     (tail.indexOf('limit')>=0||
+                      tail.indexOf('batas')>=0)){
+                    // Rolling windows, EN+ID. \b before digits
+                    // keeps "17 hari"/"124 jam" from matching
+                    // the 7-day/24-hour windows.
+                    var vWinPats=[
+                      [1,/\b(last|past) (1 )?hour\b|\b1 jam terakhir\b|\bdalam 1 jam\b|\bsejam terakhir\b|\bdalam sejam\b|\b1 jam\b/g],
+                      [24,/\b(last|past) 24 hours\b|\b(last|past) (1 )?day\b|\b24 jam terakhir\b|\bdalam 24 jam\b|\bsehari terakhir\b|\bdalam sehari\b|\b1 hari terakhir\b|\bdalam 1 hari\b|\b24 jam\b/g],
+                      [168,/\b(last|past) 7 days\b|\b(last|past) (1 )?week\b|\b7 hari terakhir\b|\bdalam 7 hari\b|\bseminggu terakhir\b|\bdalam seminggu\b|\b1 minggu terakhir\b|\bdalam 1 minggu\b|\b7 hari\b/g]
+                    ];
+                    var vWins=[];
+                    for(var vwi=0;vwi<vWinPats.length;vwi++){
+                      var vwm;
+                      while((vwm=vWinPats[vwi][1].exec(tail))
+                            !==null){
+                        vWins.push({h:vWinPats[vwi][0],
+                          at:vwm.index,
+                          end:vwm.index+vwm[0].length});
+                      }
+                    }
+                    var vLimRe=/video limit|limit (on|for) videos?|limit video|batas (pembuatan )?video|video[^.]{0,20}?batas/g;
+                    var vGate=/(reached|exceeded|hit (the|your)|tercapai|mencapai|kena batas|melebihi|melampaui)/;
+                    var vlm;
+                    while((vlm=vLimRe.exec(tail))!==null&&
+                          vCount<99){
+                      var vat=vlm.index;
+                      var vend=vat+vlm[0].length;
+                      // Window before OR after the limit
+                      // phrase, nearest one wins.
+                      var vBest=null,vBestDist=1000000;
+                      for(var vj=0;vj<vWins.length;vj++){
+                        var vw2=vWins[vj];
+                        var vDist=vw2.end<vat?vat-vw2.end:
+                          (vw2.at>vend?vw2.at-vend:0);
+                        if(vDist<=80&&vDist<vBestDist){
+                          vBest=vw2;vBestDist=vDist;
+                        }
+                      }
+                      if(!vBest)continue;
+                      var vgFrom=Math.max(0,
+                        Math.min(vat,vBest.at)-80);
+                      var vgTo=Math.min(tail.length,
+                        Math.max(vend,vBest.end)+80);
+                      if(!vGate.test(
+                           tail.slice(vgFrom,vgTo)))continue;
+                      vCount++;
+                      vBlock=vBest.h;
+                    }
+                  }
+                }
+              }catch(ve){}
+              // Non-muse pages keep the legacy 4-field radar
+              // payload; muse.ai pages append the video
+              // fields (block window/count, path hash, clips,
+              // near-bottom flag).
+              if(!vPath){
+                return [stop?1:0,
+                  ((allow&&deny)||waiting)?1:0,
+                  composer?1:0,len].join(',');
+              }
               return [stop?1:0,((allow&&deny)||waiting)?1:0,
-                composer?1:0,len].join(',');
+                composer?1:0,len,vBlock,vCount,vPath,
+                vClips,vNear].join(',');
             }catch(e){return ''}})()
         """
 

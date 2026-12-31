@@ -5,6 +5,23 @@ All notable changes to Muse Deck. Release downloads and checksums are on
 
 ## Unreleased
 
+- **Video ledger (desktop + Android).** Muse publishes no
+  video quota and Usage shows weekly tokens only, so Deck
+  never invents a remaining number. Instead each account
+  can show clips recorded in Deck (24h / 7d + known recorded
+  seconds), counted when a new clip appears in an awake
+  account near the bottom of the chat (history already on
+  the page, and history lazy-loaded while scrolled up, is
+  not counted), with manual +/- corrections, a blocked
+  marker with an estimated reopen time when Muse reports
+  the video limit (last hour / 24 hours / 7 days; the
+  estimate is labelled unknown when no recorded clip
+  anchors it, and an expired marker clears itself), a
+  warning threshold you set yourself, and a persisted
+  "Video: least used" sort. Resetting a block marker sticks:
+  the same old message in history never re-marks it. English
+  / Bahasa Indonesia.
+
 - **Desktop: Downloads page.** A rail icon opens a full page
   listing the files directly inside your download folder
   (name, size, time, image thumbnail), with open file, open

@@ -1,6 +1,7 @@
 package com.musedeck.app
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -423,6 +424,35 @@ class AccountHubTest {
         assertEquals(listOf("1", "2", "4"), plan.sleepIds)
         assertEquals(setOf("2", "4"), plan.busyIds.toSet())
         assertTrue(sleepAllPlan(emptyList()).sleepIds.isEmpty())
+    }
+
+    @Test
+    fun `tidurkan semua cek ulang identitas bukan angka`() {
+        val approved = SleepAllPlan(
+            sleepIds = listOf("1", "2"), busyIds = listOf("2")
+        )
+        // Sama persis / sibuk berkurang: tidak tanya ulang.
+        assertFalse(sleepAllNeedsReconfirm(approved, approved))
+        assertFalse(
+            sleepAllNeedsReconfirm(
+                approved,
+                SleepAllPlan(listOf("1", "2"), emptyList())
+            )
+        )
+        // Sibuk berganti identitas walau jumlah sama: tanya lagi.
+        assertTrue(
+            sleepAllNeedsReconfirm(
+                approved,
+                SleepAllPlan(listOf("1", "2"), listOf("1"))
+            )
+        )
+        // Akun bangun baru di luar daftar disetujui: tanya lagi.
+        assertTrue(
+            sleepAllNeedsReconfirm(
+                approved,
+                SleepAllPlan(listOf("1", "2", "3"), listOf("2"))
+            )
+        )
     }
 
     @Test

@@ -23,6 +23,7 @@ mod sshroute;
 mod store;
 mod tunnel;
 mod update;
+mod video_ledger;
 mod wgconf;
 
 use forwarder::{Forwarder, Upstream};
@@ -323,6 +324,15 @@ struct AppState {
     /// Live per-account agent status from page signals (memory
     /// only; unknown after restart until pages report again).
     agent_radar: Mutex<radar::Tracker>,
+    /// Per-webview video-signal nonce (account id -> nonce),
+    /// embedded in that webview's radar init-script closure.
+    /// Video signals persist a ledger, so unlike status tokens
+    /// they must prove they came from our script, not from
+    /// page JS navigating to a guessed path. Rotated whenever
+    /// the webview is recreated; memory only.
+    video_nonces: Mutex<std::collections::HashMap<String, String>>,
+    /// Native rate limit for video clip/block signals.
+    video_signal_limiter: Mutex<video_ledger::VideoSignalLimiter>,
     /// Auto-approve cards waiting in the decision inbox (memory
     /// only; still-visible cards re-report after a restart).
     auto_approve_pending: Mutex<Vec<autoapprove::PendingCard>>,
@@ -451,6 +461,10 @@ struct AccountSnapshot {
     /// Unix seconds when the current agent status began; null
     /// while unknown.
     status_since: Option<u64>,
+    /// Clips recorded in Deck for this account (never a
+    /// remaining-quota number; see video_ledger.rs). Summary
+    /// + newest 10 only — the full ledger stays native.
+    video_summary: video_ledger::VideoSummary,
 }
 
 /// The in-flight new-side-chat capture, as the shell banner
@@ -696,6 +710,7 @@ fn sanitize_loaded_state(state: &mut store::State) {
         .auto_approve_log
         .retain(|entry| account_ids.contains(&entry.account_id));
     state.sanitize_organize();
+    state.sanitize_video_ledgers(now_secs());
     // A remembered previous route pointing at a deleted profile
     // must not be restored by the no-VPN toggle after a restart.
     state.sanitize_previous_route();
@@ -805,6 +820,70 @@ fn apply_agent_signal(app: &AppHandle, account_id: &str, signal: radar::PageSign
                 account.additional_millions = merged_additional;
                 changed = true;
             }
+        }
+        if changed {
+            let _ = store.save_state_best_effort();
+            drop(store);
+            emit_state(app);
+        }
+        return;
+    }
+    // Video ledger signals persist on the account's ledger,
+    // like usage; they are not radar status. Sleeping/unknown
+    // accounts were already refused above. Extra gates because
+    // these persist: locked app rejects, the per-webview nonce
+    // must match (page JS cannot forge a clip/block), and a
+    // native rate limit caps a looping/forged signal source.
+    if matches!(
+        signal,
+        radar::PageSignal::VideoClip { .. } | radar::PageSignal::VideoBlock { .. }
+    ) {
+        if *state.locked.lock().unwrap() {
+            return;
+        }
+        let (nonce, is_clip) = match &signal {
+            radar::PageSignal::VideoClip { nonce, .. } => (nonce, true),
+            radar::PageSignal::VideoBlock { nonce, .. } => (nonce, false),
+            _ => unreachable!("matched above"),
+        };
+        let nonce_ok = state
+            .video_nonces
+            .lock()
+            .unwrap()
+            .get(account_id)
+            .is_some_and(|expected| expected == nonce);
+        if !nonce_ok {
+            return;
+        }
+        let now = now_secs();
+        let allowed = {
+            let mut limiter = state.video_signal_limiter.lock().unwrap();
+            if is_clip {
+                limiter.allow_clip(account_id, now)
+            } else {
+                limiter.allow_block(account_id, now)
+            }
+        };
+        if !allowed {
+            return;
+        }
+        let mut store = state.store.lock().unwrap();
+        let ledger = store
+            .state
+            .video_ledgers
+            .entry(account_id.to_string())
+            .or_default();
+        let changed = match signal {
+            radar::PageSignal::VideoClip { seconds, .. } => ledger.record_auto(now, seconds),
+            radar::PageSignal::VideoBlock {
+                window_hours,
+                count,
+                ..
+            } => ledger.set_block(window_hours, count, now),
+            _ => unreachable!("matched above"),
+        };
+        if ledger.is_empty() {
+            store.state.video_ledgers.remove(account_id);
         }
         if changed {
             let _ = store.save_state_best_effort();
@@ -1341,7 +1420,16 @@ fn snapshot(app: &AppHandle) -> Snapshot {
     let pending_auto_approve = state.auto_approve_pending.lock().unwrap().clone();
     let now = now_secs();
     let new_chat_tracking = state.new_chat_tracking.lock().unwrap().clone();
-    let store = state.store.lock().unwrap();
+    let mut store = state.store.lock().unwrap();
+    // Expired video blocks auto-clear into suppression so the
+    // row hides and the same history phrase cannot re-mark.
+    let mut video_pruned = false;
+    for ledger in store.state.video_ledgers.values_mut() {
+        video_pruned |= ledger.prune_expired_block(now);
+    }
+    if video_pruned {
+        let _ = store.save_state_best_effort();
+    }
     let mut effective_isolation = current_effective(&store);
     if locked || matches!(phase, Phase::Connecting | Phase::Failed) {
         effective_isolation.block_voice_call = true;
@@ -1371,6 +1459,12 @@ fn snapshot(app: &AppHandle) -> Snapshot {
                     waiting_expired: !account.sleeping
                         && radar.is_expired_waiting(&account.id, now),
                     status_since,
+                    video_summary: store
+                        .state
+                        .video_ledgers
+                        .get(&account.id)
+                        .map(|ledger| ledger.summary(now))
+                        .unwrap_or_default(),
                     account: account.clone(),
                 }
             })
@@ -2069,6 +2163,14 @@ fn create_account_webview(app: &AppHandle, account: &Account) -> Result<(), Stri
     let app_load = app.clone();
     let popup_account = account.clone();
 
+    // Fresh per-webview nonce for video-ledger signals; the
+    // old webview (if any) is gone by the time we build here.
+    let video_nonce = uuid::Uuid::new_v4().to_string();
+    state
+        .video_nonces
+        .lock()
+        .unwrap()
+        .insert(account.id.clone(), video_nonce.clone());
     let (init_script, zoom) = {
         let store = state.store.lock().unwrap();
         (
@@ -2081,7 +2183,7 @@ fn create_account_webview(app: &AppHandle, account: &Account) -> Result<(), Stri
                     test_home_active(),
                 ),
                 extlink::init_script(),
-                radar::init_script(),
+                radar::init_script(&video_nonce),
                 // Auto-approve detection; only the on/off flag is
                 // seeded, trust lists never enter the page.
                 autoapprove::init_script(account.auto_approve.enabled, test_home_active(),)
@@ -4351,6 +4453,7 @@ async fn delete_account(app: AppHandle, account_id: String) -> Result<Snapshot, 
             .auto_approve_log
             .retain(|entry| entry.account_id != account_id);
         store.state.forget_account_references(&account_id);
+        store.state.video_ledgers.remove(&account_id);
         let was_active = store.state.active_account_id.as_deref() == Some(account_id.as_str());
         if was_active {
             // Prefer an awake account; deleting one account must
@@ -4384,6 +4487,15 @@ async fn delete_account(app: AppHandle, account_id: String) -> Result<Snapshot, 
         };
         (removed, next, persisted)
     };
+    {
+        let state = app.state::<AppState>();
+        state.video_nonces.lock().unwrap().remove(&account_id);
+        state
+            .video_signal_limiter
+            .lock()
+            .unwrap()
+            .forget(&account_id);
+    }
     if let Some(webview) = app.get_webview(&account_label(&account_id)) {
         let _ = webview.close();
     }
@@ -7683,6 +7795,102 @@ async fn clear_auto_approve_log(app: AppHandle, account_id: String) -> Result<Sn
     Ok(snapshot(&app))
 }
 
+/// Video ledger manual correction: +1 records a clip made
+/// outside Deck, -1 removes the newest recorded event.
+#[tauri::command]
+async fn video_ledger_adjust(
+    app: AppHandle,
+    account_id: String,
+    delta: i32,
+) -> Result<Snapshot, String> {
+    if *app.state::<AppState>().locked.lock().unwrap() {
+        return Err("Muse Deck is locked.".to_string());
+    }
+    if !matches!(delta, 1 | -1) {
+        return Err("Video correction must be +1 or -1.".to_string());
+    }
+    {
+        let state = app.state::<AppState>();
+        let mut store = state.store.lock().unwrap();
+        if !store.state.accounts.iter().any(|a| a.id == account_id) {
+            return Err("That account no longer exists.".to_string());
+        }
+        let ledger = store
+            .state
+            .video_ledgers
+            .entry(account_id.clone())
+            .or_default();
+        if delta > 0 {
+            ledger.record_manual(now_secs());
+        } else {
+            ledger.remove_newest();
+        }
+        if ledger.is_empty() {
+            store.state.video_ledgers.remove(&account_id);
+        }
+        store.save_state()?;
+    }
+    emit_state(&app);
+    Ok(snapshot(&app))
+}
+
+/// Set/clear the user's own 7-day video warning threshold.
+/// No default exists: Deck does not invent a quota.
+#[tauri::command]
+async fn video_ledger_set_threshold(
+    app: AppHandle,
+    account_id: String,
+    threshold: Option<u32>,
+) -> Result<Snapshot, String> {
+    if *app.state::<AppState>().locked.lock().unwrap() {
+        return Err("Muse Deck is locked.".to_string());
+    }
+    {
+        let state = app.state::<AppState>();
+        let mut store = state.store.lock().unwrap();
+        if !store.state.accounts.iter().any(|a| a.id == account_id) {
+            return Err("That account no longer exists.".to_string());
+        }
+        let ledger = store
+            .state
+            .video_ledgers
+            .entry(account_id.clone())
+            .or_default();
+        ledger.set_threshold(threshold)?;
+        if ledger.is_empty() {
+            store.state.video_ledgers.remove(&account_id);
+        }
+        store.save_state()?;
+    }
+    emit_state(&app);
+    Ok(snapshot(&app))
+}
+
+/// Clear a video-block marker by hand (the estimate was wrong,
+/// or video works again outside Deck). Persists suppression
+/// (window + phrase count) so the same history phrase does
+/// not re-mark after reload or a chat switch; only a new
+/// occurrence (count increase) marks again.
+#[tauri::command]
+async fn video_ledger_reset_block(app: AppHandle, account_id: String) -> Result<Snapshot, String> {
+    if *app.state::<AppState>().locked.lock().unwrap() {
+        return Err("Muse Deck is locked.".to_string());
+    }
+    {
+        let state = app.state::<AppState>();
+        let mut store = state.store.lock().unwrap();
+        if let Some(ledger) = store.state.video_ledgers.get_mut(&account_id) {
+            ledger.reset_block(now_secs());
+            if ledger.is_empty() {
+                store.state.video_ledgers.remove(&account_id);
+            }
+        }
+        store.save_state()?;
+    }
+    emit_state(&app);
+    Ok(snapshot(&app))
+}
+
 #[tauri::command]
 async fn complete_onboarding(app: AppHandle, tour_done: bool) -> Result<Snapshot, String> {
     let state = app.state::<AppState>();
@@ -9847,6 +10055,8 @@ pub fn run() {
                 media_once: Mutex::new(std::collections::HashMap::new()),
                 media_prompted: Mutex::new(std::collections::HashMap::new()),
                 agent_radar: Mutex::new(radar::Tracker::default()),
+                video_nonces: Mutex::new(std::collections::HashMap::new()),
+                video_signal_limiter: Mutex::new(video_ledger::VideoSignalLimiter::default()),
                 auto_approve_pending: Mutex::new(Vec::new()),
                 auto_approve_clicked: Mutex::new(std::collections::HashMap::new()),
                 auto_approve_approved: Mutex::new(std::collections::HashMap::new()),
@@ -10233,6 +10443,9 @@ pub fn run() {
             trust_auto_approve,
             untrust_auto_approve,
             clear_auto_approve_log,
+            video_ledger_adjust,
+            video_ledger_set_threshold,
+            video_ledger_reset_block,
             complete_onboarding,
             mark_whats_new_seen,
             set_view_bounds,

@@ -6,6 +6,10 @@ import {
   chimeChoiceFromStorage, copyTextToClipboard, initRoomchat, playChime,
 } from "./roomchat";
 import { shouldShowWhatsNew, WHATS_NEW_VERSION } from "./whatsnew";
+import {
+  compareVideoSummaries, parseThresholdInput,
+  type VideoSummary,
+} from "./video-ledger";
 import { placeTourCardRect, spotlightRect, tourRect, visibleIntersection } from "./tour-placement";
 import { ANNOUNCEMENT_JOIN_URL, ANNOUNCEMENT_SECTIONS } from "./announcement";
 import {
@@ -51,6 +55,8 @@ interface Account {
    *  until seen. Never estimated. */
   weeklyUsedPct?: number | null;
   additionalMillions?: number | null;
+  /** Clips recorded in Deck (never remaining quota). */
+  videoSummary?: VideoSummary;
   /** Auto-approve settings (on, approve ALL, by default). */
   autoApprove?: AutoApproveConfig;
   /** Folder grouping this account, or null/undefined ungrouped. */
@@ -289,7 +295,7 @@ let lastNoVpnAction: { enabled: boolean; at: number } | null = null;
 
 type PanelId = "accounts" | "projects" | "route" | "privacy" | "settings" | "room" | "downloads";
 type AccountFilter = "all" | "on" | "sleeping" | "pinned";
-type AccountSort = "name" | "recent" | "pinned";
+type AccountSort = "name" | "recent" | "pinned" | "video";
 type AgentStatusKind = "working" | "done" | "stuck" | "waiting-approval";
 
 interface AgentStatusInfo {
@@ -373,7 +379,12 @@ let lastRamMb: number | null = (() => {
 })();
 let accountQuery = "";
 let accountFilter: AccountFilter = "all";
-let accountSort: AccountSort = "name";
+let accountSort: AccountSort = (() => {
+  const saved = storageGet("muse-deck.accountSort");
+  return saved === "recent" || saved === "pinned" || saved === "video"
+    ? saved
+    : "name";
+})();
 let bulkBusy = false;
 let sheetAccountId: string | null = null;
 let inboxOpen = false;
@@ -2688,6 +2699,12 @@ function filteredAccounts(snap: Snapshot): Account[] {
     if (accountSort === "recent") {
       return (b.lastActiveAt ?? 0) - (a.lastActiveAt ?? 0) || byName(a, b);
     }
+    if (accountSort === "video") {
+      // Unblocked first, then fewest clips recorded in 7d;
+      // pinned still sits on top (handled above).
+      return compareVideoSummaries(a.videoSummary, b.videoSummary) ||
+        byName(a, b);
+    }
     return byName(a, b);
   });
   return list;
@@ -2873,13 +2890,16 @@ async function sleepAllAccounts() {
         // of sleeping work they never agreed to stop.
         if (!snapshot) return;
         const fresh = snapshot.accounts.filter((a) => !a.sleeping);
+        const approvedBusyIds = new Set(busy.map((a) => a.id));
         const freshBusy = fresh.filter((account) => {
           const kind = agentStatusFor(snapshot!, account)?.kind;
           return account.waitingExpired === true ||
             kind === "working" || kind === "waiting-approval" ||
             kind === "stuck";
         });
-        if (freshBusy.length > busy.length) {
+        // Identity, not count: a different account turning
+        // busy while another finished is still unapproved work.
+        if (freshBusy.some((a) => !approvedBusyIds.has(a.id))) {
           void sleepAllAccounts();
           return;
         }
@@ -2977,6 +2997,7 @@ function renderAccountHub(snap: Snapshot) {
         a.id, a.name, a.sleeping, a.sessionStatus, a.lastActiveAt,
         a.email, a.folderId ?? "", isPinned(a), info?.kind ?? "", info?.since ?? 0,
         a.weeklyUsedPct ?? null, a.additionalMillions ?? null,
+        a.videoSummary ?? null,
       ];
     }),
   ]);
@@ -3090,6 +3111,176 @@ function usageLine(account: Account, full = false): string {
   return parts.join(" · ");
 }
 
+
+/** Estimated reopen label: time only today, date+time when
+ *  the estimate lands on another day. */
+function formatBlockUntil(ts: number): string {
+  const date = new Date(ts * 1000);
+  const today = new Date();
+  const sameDay = date.getFullYear() === today.getFullYear() &&
+    date.getMonth() === today.getMonth() &&
+    date.getDate() === today.getDate();
+  return date.toLocaleString(undefined, sameDay
+    ? { hour: "2-digit", minute: "2-digit" }
+    : { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
+}
+
+function videoCountsText(sum: VideoSummary): string {
+  const counts = t("videoCounts", { n24: sum.count24, n7: sum.count7 });
+  // Known seconds only; never a fake "(0s)".
+  return sum.seconds7 === null
+    ? counts
+    : `${counts} · ${t("videoSecondsKnown", { secs: sum.seconds7 })}`;
+}
+
+function videoBlockedText(sum: VideoSummary): string {
+  return sum.blockUntil === null
+    ? t("videoBlockedUnknown")
+    : t("videoBlockedUntil", { time: formatBlockUntil(sum.blockUntil) });
+}
+
+/** Compact video-ledger line for the account row, or null
+ *  when the account has no recorded clips/active block/
+ *  threshold (no clutter). Short by design — it shares the
+ *  usage subline in the fixed-height row; the full counts and
+ *  the recorded-in-Deck qualification live in title/aria and
+ *  the modal. Never a remaining-quota claim. */
+function videoRowLine(account: Account): { text: string; full: string; warn: boolean; blocked: boolean } | null {
+  const sum = account.videoSummary;
+  if (!sum?.hasAny) return null;
+  const counts = videoCountsText(sum);
+  if (sum.blocked) {
+    return {
+      text: sum.blockUntil === null
+        ? `🎬 ${t("videoBlockedUnknownRow")}`
+        : `🎬 ${t("videoBlockedRow", { time: formatBlockUntil(sum.blockUntil) })}`,
+      full: `${videoBlockedText(sum)} · ${counts} · ${t("videoRecordedNote")}`,
+      warn: true,
+      blocked: true,
+    };
+  }
+  return {
+    text: t("videoRowCounts", { n24: sum.count24, n7: sum.count7 }),
+    full: `${counts} · ${t("videoRecordedNote")}`,
+    warn: sum.thresholdHit,
+    blocked: false,
+  };
+}
+
+function videoLedgerBodyHtml(account: Account): string {
+  const sum = account.videoSummary;
+  const counts = sum ? videoCountsText(sum) : t("videoCounts", { n24: 0, n7: 0 });
+  const blocked = sum?.blocked
+    ? `<p class="note video-blocked-note">${escapeHtml(videoBlockedText(sum))}</p>`
+    : "";
+  const recent = sum?.recent ?? [];
+  const recentHtml = recent.length
+    ? `<div class="video-recent">${recent.map((event) => {
+        const when = new Date(event.ts * 1000).toLocaleString(undefined, {
+          day: "numeric", month: "short", hour: "2-digit", minute: "2-digit",
+        });
+        const dur = typeof event.seconds === "number" ? ` · ${event.seconds}s` : "";
+        const src = event.source === "manual" ? t("videoSourceManual") : t("videoSourceAuto");
+        return `<p class="sheet-log-line">${escapeHtml(`${when}${dur} · ${src}`)}</p>`;
+      }).join("")}</div>`
+    : `<p class="note">${escapeHtml(t("videoEmpty"))}</p>`;
+  return `
+    <p>${escapeHtml(counts)}</p>
+    ${blocked}
+    <p class="note">${escapeHtml(t("videoRecordedNote"))}</p>
+    <div class="video-ledger-actions">
+      <button type="button" class="btn btn-secondary" data-video="add">${escapeHtml(t("videoAddClip"))}</button>
+      <button type="button" class="btn btn-secondary" data-video="remove" ${recent.length ? "" : "disabled"}>${escapeHtml(t("videoRemoveClip"))}</button>
+      ${sum?.blocked ? `<button type="button" class="btn btn-secondary" data-video="reset-block">${escapeHtml(t("videoResetBlock"))}</button>` : ""}
+    </div>
+    <label class="field-label" for="video-threshold">${escapeHtml(t("videoThresholdLabel"))}</label>
+    <div class="video-ledger-actions">
+      <input id="video-threshold" type="text" inputmode="numeric" autocomplete="off"
+        value="${sum?.threshold7d ?? ""}" placeholder="—">
+      <button type="button" class="btn btn-secondary" data-video="threshold-save">${escapeHtml(t("videoThresholdSave"))}</button>
+      <button type="button" class="btn btn-secondary" data-video="threshold-clear">${escapeHtml(t("videoThresholdClear"))}</button>
+    </div>
+    <p class="modal-error hidden" id="video-threshold-error">${escapeHtml(t("videoThresholdBad"))}</p>
+    <h4>${escapeHtml(t("videoRecent"))}</h4>
+    ${recentHtml}`;
+}
+
+function wireVideoLedger(accountId: string) {
+  const body = $("modal-body");
+  // Re-rendering the modal body must not steal focus or eat a
+  // half-typed threshold: remember both, restore after.
+  const refresh = (result: Snapshot, keepInput: boolean) => {
+    const active = document.activeElement as HTMLElement | null;
+    const focusKey = active?.dataset?.video ??
+      (active?.id === "video-threshold" ? "threshold-input" : null);
+    const typed = body.querySelector<HTMLInputElement>("#video-threshold")?.value;
+    render(result);
+    const fresh = result.accounts.find((a) => a.id === accountId);
+    if (!fresh) return;
+    body.innerHTML = videoLedgerBodyHtml(fresh);
+    wireVideoLedger(accountId);
+    if (keepInput && typed !== undefined) {
+      const input = body.querySelector<HTMLInputElement>("#video-threshold");
+      if (input) input.value = typed;
+    }
+    if (focusKey === "threshold-input") {
+      body.querySelector<HTMLInputElement>("#video-threshold")?.focus();
+    } else if (focusKey) {
+      body.querySelector<HTMLElement>(`[data-video="${focusKey}"]`)?.focus();
+    }
+    fitModal();
+  };
+  const run = async (
+    command: string,
+    args: Record<string, unknown>,
+    keepInput = true,
+  ) => {
+    try {
+      refresh(await invoke<Snapshot>(command, { accountId, ...args }), keepInput);
+    } catch (error) {
+      fail(error);
+    }
+  };
+  const saveThreshold = () => {
+    const input = body.querySelector<HTMLInputElement>("#video-threshold");
+    const parsed = parseThresholdInput(input?.value ?? "");
+    if (parsed === undefined) {
+      body.querySelector("#video-threshold-error")?.classList.remove("hidden");
+      input?.focus();
+      return;
+    }
+    void run("video_ledger_set_threshold", { threshold: parsed }, false);
+  };
+  body.querySelector('[data-video="add"]')?.addEventListener("click", () =>
+    void run("video_ledger_adjust", { delta: 1 }));
+  body.querySelector('[data-video="remove"]')?.addEventListener("click", () =>
+    void run("video_ledger_adjust", { delta: -1 }));
+  body.querySelector('[data-video="reset-block"]')?.addEventListener("click", () =>
+    void run("video_ledger_reset_block", {}));
+  body.querySelector('[data-video="threshold-clear"]')?.addEventListener("click", () =>
+    void run("video_ledger_set_threshold", { threshold: null }, false));
+  body.querySelector('[data-video="threshold-save"]')?.addEventListener(
+    "click", saveThreshold);
+  body.querySelector<HTMLInputElement>("#video-threshold")
+    ?.addEventListener("keydown", (event) => {
+      if (event.key === "Enter") {
+        event.preventDefault();
+        saveThreshold();
+      }
+    });
+}
+
+function showVideoLedger(account: Account) {
+  showModal({
+    title: t("videoLedgerTitle", { name: account.name }),
+    bodyHtml: videoLedgerBodyHtml(account),
+    okLabel: t("videoClose"),
+    cancelLabel: null,
+    onOk: () => {},
+  });
+  wireVideoLedger(account.id);
+}
+
 function buildAccountRow(account: Account, index: number, inFolder = false): HTMLLIElement {
   const snap = snapshot as Snapshot;
   const li = document.createElement("li");
@@ -3121,11 +3312,12 @@ function buildAccountRow(account: Account, index: number, inFolder = false): HTM
   // as "broken" — the short form fits the column, the full
   // instruction stays in title/aria-label.
   const usageHint = uiLanguage() === "id" ? "Buka Usage" : "Open Usage";
+  const video = videoRowLine(account);
   li.setAttribute(
     "aria-label",
-    `${account.name} — ${statusText} — ${usageFull || t("usageUnknown")}`,
+    `${account.name} — ${statusText} — ${usageFull || t("usageUnknown")}${video ? ` — ${video.full}` : ""}`,
   );
-  li.title = `${account.name} — ${statusText} — ${usageFull || t("usageUnknown")}`;
+  li.title = `${account.name} — ${statusText} — ${usageFull || t("usageUnknown")}${video ? ` — ${video.full}` : ""}`;
   const initial = escapeHtml(account.name.trim().charAt(0).toUpperCase() || "A");
   const on = !account.sleeping;
   li.innerHTML = `
@@ -3136,7 +3328,7 @@ function buildAccountRow(account: Account, index: number, inFolder = false): HTM
     </span>
     <span class="account-main">
       <span class="account-name">${escapeHtml(account.name)}</span>
-      <span class="account-usage" title="${escapeHtml(usageFull || t("usageUnknown"))}">${escapeHtml(usageLine(account) || usageHint)}</span>
+      <span class="account-subline"><span class="account-usage" title="${escapeHtml(usageFull || t("usageUnknown"))}">${escapeHtml(usageLine(account) || usageHint)}</span>${video ? `<button type="button" class="video-line${video.warn ? " video-warn" : ""}" data-action="video" title="${escapeHtml(video.full)}" aria-label="${escapeHtml(video.full)}">${escapeHtml(video.text)}</button>` : ""}</span>
     </span>
     <span class="country-code" aria-hidden="true">${escapeHtml(currentCountryCode || "—")}</span>
     <button class="pin-btn${pinned ? " pinned" : ""}" data-action="pin" type="button"
@@ -3176,6 +3368,9 @@ function buildAccountRow(account: Account, index: number, inFolder = false): HTM
   });
   li.querySelector('[data-action="menu"]')?.addEventListener("click", (event) => {
     showAccountSheet(account, event.currentTarget as HTMLElement);
+  });
+  li.querySelector('[data-action="video"]')?.addEventListener("click", () => {
+    showVideoLedger(account);
   });
   // Drag onto a folder header (or the No folder header) to move;
   // Move to folder in the account sheet is the accessible path.
@@ -5292,6 +5487,7 @@ function renderAccountSheet() {
     approve.enabled, approve.warned, approve.approveAll,
     approveLog.length,
     approveLog.length ? approveLog[approveLog.length - 1].ts : 0,
+    account.videoSummary ?? null,
   ]);
   if (sig === lastSheetSig) return;
   lastSheetSig = sig;
@@ -5325,12 +5521,14 @@ function renderAccountSheet() {
       ${detailRow(t("accountEmail"), account.email ?? "—")}
       ${detailRow(t("pinnedLabel"), pinned ? t("filterPinned") : "—")}
       ${detailRow(t("folderLabel"), folderNameOf(snap, account) ?? t("noFolder"))}
+      ${videoRowLine(account) ? detailRow(t("videoLedgerButton"), videoRowLine(account)?.text ?? "") : ""}
     </div>
     <div class="sheet-group">
       ${actionRow("open", t("openAccount"), "sheet-action-primary")}
       ${actionRow("pin", pinned ? t("unpinAccount") : t("pinAccount"))}
       ${actionRow("sleep", account.sleeping ? t("wakeAccount") : t("sleepAccount"))}
       ${actionRow("move-folder", t("moveToFolder"))}
+      ${actionRow("video", t("videoLedgerButton"))}
     </div>
     <div class="sheet-group">
       ${detailRow(t("autoApprove"), !approve.enabled ? t("autoApproveOff") : approve.approveAll === false ? t("autoApproveOnLegacy") : t("autoApproveOn"))}
@@ -5368,6 +5566,7 @@ function renderAccountSheet() {
     moveAccountMenu(target);
   });
   on("sleep", () => void toggleAccountSleeping(fresh()));
+  on("video", () => showVideoLedger(fresh()));
   on("auto-approve", () => {
     const target = fresh();
     void setAutoApprove(target, !autoApproveOf(target).enabled);
@@ -5454,6 +5653,7 @@ function wireAccountHub() {
     });
   $<HTMLSelectElement>("account-sort").addEventListener("change", (event) => {
     accountSort = (event.target as HTMLSelectElement).value as AccountSort;
+    storageSet("muse-deck.accountSort", accountSort);
     $("account-viewport").scrollTop = 0;
     if (snapshot) renderAccountHub(snapshot);
   });
@@ -6747,6 +6947,7 @@ const WHATS_NEW_STEPS: TourStep[] = [
     panel: "accounts",
     topic: "usage",
   },
+  { target: ".account-usage", fallbackTarget: "#add-account", titleKey: "whatsNewVideoTitle", bodyKey: "whatsNewVideoBody", panel: "accounts" },
   { target: "#rail-projects", titleKey: "tourProjectsTitle", bodyKey: "tourProjectsBody", panel: "projects", topic: "projects" },
   { target: "#projects-new", titleKey: "tourProjectNewTitle", bodyKey: "tourProjectNewBody", panel: "projects", topic: "projects" },
   { target: "#rail-room", titleKey: "tourRoomTitle", bodyKey: "tourRoomBody", panel: "room", topic: "room" },

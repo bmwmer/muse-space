@@ -1,0 +1,256 @@
+// Video ledger: clips recorded in Deck, per account.
+//
+// There is no published Muse video quota and no remaining-quota
+// source to read (the Usage screen shows weekly tokens only, and
+// the video limit is separate), so this ledger never claims a
+// remaining number. It counts clips Deck actually saw (plus the
+// user's manual corrections), marks a block when the page says
+// the video limit was reached, and warns at a threshold the user
+// set themselves. Pure logic; the Rust twin is
+// src-tauri/src/video_ledger.rs (validation/caps/summary there
+// for the snapshot, display math mirrored here — keep the
+// constants and the block-expiry rule in sync; the Android twin
+// follows the same rules).
+
+export interface VideoEvent {
+  /** Unix seconds when the clip was recorded. */
+  ts: number;
+  /** Clip duration in seconds, when the page exposed it. */
+  seconds?: number;
+  source: "auto" | "manual";
+}
+
+export interface VideoBlock {
+  /** Rolling window the block message named: 1, 24 or 168 hours. */
+  windowHours: number;
+  /** Unix seconds when Deck first saw the block message. */
+  since: number;
+  /** Phrase occurrences seen when it was marked (suppression). */
+  count?: number;
+}
+
+export interface VideoLedger {
+  events: VideoEvent[];
+  block?: VideoBlock | null;
+  /** User-set 7-day warning threshold; absent = no warning. */
+  threshold7d?: number | null;
+}
+
+/** What the snapshot sends per account: summary + newest 10
+ *  events for the modal, never the full 500-event ledger. */
+export interface VideoSummary {
+  count24: number;
+  count7: number;
+  /** Sum of known durations inside 7 days; null = none known. */
+  seconds7: number | null;
+  /** Any event/active block/threshold: only then a row line. */
+  hasAny: boolean;
+  blocked: boolean;
+  /** Estimated reopen time (unix secs), labelled an estimate;
+   *  null = unknown (no recorded clip anchors the window). */
+  blockUntil: number | null;
+  blockWindowHours: number | null;
+  thresholdHit: boolean;
+  threshold7d: number | null;
+  /** Newest first, at most 10. */
+  recent: VideoEvent[];
+}
+
+export type LedgerSummary = Omit<
+  VideoSummary,
+  "blockWindowHours" | "threshold7d" | "recent"
+>;
+
+export const MAX_THRESHOLD_7D = 10000;
+/** Duration cap, aligned with Android (VIDEO_MAX_SECONDS). */
+export const MAX_CLIP_SECONDS = 3600;
+const DAY = 86400;
+
+export function ledgerSummary(
+  ledger: VideoLedger | null | undefined,
+  nowSecs: number,
+): LedgerSummary {
+  const events = (ledger?.events ?? []).filter(
+    (e) => Number.isFinite(e.ts) && e.ts <= nowSecs && e.ts > nowSecs - 30 * DAY,
+  );
+  const inWindow = (hours: number) =>
+    events.filter((e) => e.ts > nowSecs - hours * 3600);
+  const week = inWindow(168);
+  const known = week
+    .map((e) => e.seconds)
+    .filter(
+      (s): s is number =>
+        typeof s === "number" && s >= 1 && s <= MAX_CLIP_SECONDS,
+    );
+  const block = ledger?.block ?? null;
+  let blockUntil: number | null = null;
+  let blocked = false;
+  if (block && [1, 24, 168].includes(block.windowHours)) {
+    const windowSecs = block.windowHours * 3600;
+    // Anchor at the block sighting: only clips recorded at or
+    // before `since`, inside (since-window, since], can age
+    // out and reopen the window. A manual correction added
+    // after the sighting must never extend the estimate, and
+    // with no anchoring clip the estimate is unknown (never
+    // invented from `since`); the marker then expires at
+    // since+window at the latest.
+    const anchored = events
+      .filter((e) => e.ts > block.since - windowSecs && e.ts <= block.since)
+      .sort((a, b) => a.ts - b.ts);
+    blockUntil = anchored.length ? anchored[0].ts + windowSecs : null;
+    blocked = blockUntil !== null
+      ? blockUntil > nowSecs
+      : block.since + windowSecs > nowSecs;
+  }
+  const threshold = ledger?.threshold7d ?? null;
+  return {
+    count24: inWindow(24).length,
+    count7: week.length,
+    seconds7: known.length ? known.reduce((a, b) => a + b, 0) : null,
+    // An expired block alone shows no row line.
+    hasAny: events.length > 0 || blocked || threshold !== null,
+    blocked,
+    blockUntil,
+    thresholdHit: threshold !== null && week.length >= threshold,
+  };
+}
+
+/** "Video: least used" order: unblocked first, then fewest
+ *  clips recorded in 7 days. Pinned-first stays the caller's
+ *  rule, applied before this. */
+export function compareVideoLeastUsed(
+  a: VideoLedger | null | undefined,
+  b: VideoLedger | null | undefined,
+  nowSecs: number,
+): number {
+  const sa = ledgerSummary(a, nowSecs);
+  const sb = ledgerSummary(b, nowSecs);
+  if (sa.blocked !== sb.blocked) return sa.blocked ? 1 : -1;
+  return sa.count7 - sb.count7;
+}
+
+/** Same order from snapshot summaries (the shell's shape). */
+export function compareVideoSummaries(
+  a: VideoSummary | null | undefined,
+  b: VideoSummary | null | undefined,
+): number {
+  const blockedA = a?.blocked ?? false;
+  const blockedB = b?.blocked ?? false;
+  if (blockedA !== blockedB) return blockedA ? 1 : -1;
+  return (a?.count7 ?? 0) - (b?.count7 ?? 0);
+}
+
+/** Threshold input: "" clears (null), a whole number 1..10000
+ *  sets it, anything else is invalid (undefined). */
+export function parseThresholdInput(
+  raw: string,
+): number | null | undefined {
+  const text = raw.trim();
+  if (!text) return null;
+  if (!/^\d+$/.test(text)) return undefined;
+  const value = Number(text);
+  return value >= 1 && value <= MAX_THRESHOLD_7D ? value : undefined;
+}
+
+// Block-message parser (EN + ID). The limit phrasing AND its
+// rolling window must appear close together; when several
+// windows are mentioned, the one NEAREST the limit phrasing
+// wins. The page probe in radar.rs carries the same patterns
+// in plain JS and the Android twin must match too —
+// VIDEO_BLOCK_VECTORS below is the shared vector set all three
+// are tested against (tests/video-ledger.test.mjs runs the TS
+// parser and the probe over every vector).
+const LIMIT_RE =
+  /video limit|limit (?:on|for) videos?|batas video|video.{0,20}?batas/g;
+const WINDOW_RE =
+  /\b(?:last|past) (?:7 days|week)\b|\b7 hari terakhir\b|\bdalam 7 hari\b|\bseminggu terakhir\b|\bdalam seminggu\b|\b1 minggu terakhir\b|\b(?:last|past) (?:24 hours|day)\b|\b24 jam terakhir\b|\bdalam 24 jam\b|\b1 hari terakhir\b|\bsehari terakhir\b|\bdalam (?:1 hari|sehari)\b|\b(?:last|past) hour\b|\b1 jam terakhir\b|\bdalam 1 jam\b|\bsejam terakhir\b/g;
+/** Max gap (chars) between limit phrasing and its window. */
+const MAX_GAP = 120;
+
+function windowHoursOf(match: string): number {
+  if (
+    /7 days|week|7 hari|seminggu|1 minggu/.test(match)
+  ) {
+    return 168;
+  }
+  if (/24 hours|day|24 jam|1 hari|sehari/.test(match)) return 24;
+  return 1;
+}
+
+interface Span {
+  start: number;
+  end: number;
+  hours?: number;
+}
+
+function spans(re: RegExp, text: string, withHours: boolean): Span[] {
+  const out: Span[] = [];
+  re.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(text)) !== null) {
+    out.push({
+      start: m.index,
+      end: m.index + m[0].length,
+      ...(withHours ? { hours: windowHoursOf(m[0]) } : {}),
+    });
+    if (m[0].length === 0) re.lastIndex += 1;
+  }
+  return out;
+}
+
+function gap(a: Span, b: Span): number {
+  return Math.max(0, Math.max(a.start, b.start) - Math.min(a.end, b.end));
+}
+
+export function parseVideoBlockText(text: string): number | null {
+  const lower = ` ${String(text ?? "").toLowerCase().replace(/\s+/g, " ")} `;
+  const limits = spans(LIMIT_RE, lower, false);
+  if (!limits.length) return null;
+  const windows = spans(WINDOW_RE, lower, true);
+  let best: { hours: number; gap: number } | null = null;
+  for (const limit of limits) {
+    for (const win of windows) {
+      const g = gap(limit, win);
+      if (g <= MAX_GAP && (!best || g < best.gap)) {
+        best = { hours: win.hours as number, gap: g };
+      }
+    }
+  }
+  return best?.hours ?? null;
+}
+
+/** Shared parser vectors: [text, windowHours | null]. Desktop
+ *  TS, desktop probe, and the Android twin must all agree. */
+export const VIDEO_BLOCK_VECTORS: Array<[string, number | null]> = [
+  ["You've reached the video limit for the last 24 hours.", 24],
+  ["Video limit reached for the last hour", 1],
+  ["video limit for the past 7 days — try again later", 168],
+  ["You've hit the video limit in the past day.", 24],
+  ["video limit reached in the past week", 168],
+  ["limit on videos for the last day reached", 24],
+  ["Kamu mencapai batas video untuk 24 jam terakhir.", 24],
+  ["Batas video 7 hari terakhir tercapai", 168],
+  ["batas video dalam 1 jam terakhir", 1],
+  ["batas video seminggu terakhir tercapai", 168],
+  ["mencapai batas video dalam seminggu", 168],
+  ["batas video sehari terakhir tercapai", 24],
+  ["mencapai batas video 1 hari terakhir", 24],
+  ["batas video dalam sehari tercapai", 24],
+  ["batas video 1 minggu terakhir tercapai", 168],
+  // Nearest window to the limit phrasing wins, not list order.
+  [
+    "video limit for the last 24 hours (not the last 7 days plan)",
+    24,
+  ],
+  [
+    "last 7 days were fine, but now: video limit for the last hour",
+    1,
+  ],
+  // Mentions without the limit phrasing never trigger.
+  ["I made a video in the last 24 hours", null],
+  ["video tentang 7 hari terakhir", null],
+  ["the limit for text is fine, video works", null],
+  ["batas teks tercapai, video aman 24 jam", null],
+  ["video limit is generous these days", null],
+  ["", null],
+];

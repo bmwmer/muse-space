@@ -216,7 +216,11 @@ html[data-theme="dark"] .ip-chip-failed { color: var(--danger); }
   font-size: 0.75rem;
 }
 .hub-sort {
-  flex: none; width: 68px; height: 22px; padding: 0 4px;
+  /* Fit the selected label ("Video: least used") instead of
+     truncating at a fixed 68px; capped so the head fits. */
+  flex: 0 1 auto; width: auto; min-width: 68px; max-width: 112px;
+  field-sizing: content;
+  height: 22px; padding: 0 4px;
   border: 1px solid var(--hairline); border-radius: 7px;
   background: var(--fill); color: var(--ink-2);
   font: inherit; font-size: 0.6875rem; font-weight: 600;
@@ -1468,3 +1472,20 @@ html[data-theme="dark"] .room-msg-name { color: hsl(var(--agent-hue, 210) 75% 72
   .downloads-head .btn { flex: 1 1 auto; }
 }
 #modal-title { overflow-wrap: anywhere; }
+
+/* Video ledger: short row line (counts only / blocked time)
+   shares the usage subline so the fixed 42px virtual row
+   height never grows; usage truncates first, video stays
+   readable. Full text is in title/aria + the modal. */
+.account-subline { display: flex; align-items: baseline; gap: 4px; min-width: 0; }
+.account-subline .account-usage { flex: 1 1 auto; min-width: 0; }
+.video-line {
+  flex: 0 0 auto; min-width: 0; padding: 0; border: none; background: none;
+  font: inherit; font-size: 0.625rem; color: var(--ink-2); text-align: left;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis; cursor: pointer;
+}
+.video-line:hover { color: var(--ink); text-decoration: underline; }
+.video-line.video-warn { color: var(--warning); font-weight: 600; }
+.video-ledger-actions { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0; align-items: center; }
+.video-ledger-actions input { width: 90px; }
+.video-blocked-note { color: var(--warning); font-weight: 600; }

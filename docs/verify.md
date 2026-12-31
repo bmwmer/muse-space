@@ -57,6 +57,17 @@ explicitly waived by Dre, waiver recorded here.
       streaming reply without heavy jank; sleeping
       account releases its WebView.
 - [ ] Room: join, send, reply, panel hide/show, leave.
+- [ ] Video ledger (desktop + Android): history clips AND
+      an old block message on first open / chat switch /
+      reload neither count nor mark; a new clip near the
+      bottom records once with duration, scrolled-up history
+      does not; a NEW block message marks blocked ~until
+      estimate (or unknown), expired marker clears/hides,
+      reset sticks against the same history message; manual
+      +/-, threshold warn at >=, least-used sort persists;
+      counts survive restart; copy never claims remaining
+      quota and qualifies auto-record limits. Live-account
+      proof owed (2026-12-31 entry).
 
 ## Gates
 

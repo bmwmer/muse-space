@@ -18,7 +18,7 @@ const read = (p) => readFileSync(new URL(`../${p}`, import.meta.url), "utf8");
 // ---- 1. Radar probe script, executed as the page runs it --------
 const radar = read("src-tauri/src/radar.rs");
 const scriptMatch = radar.match(
-  /pub fn init_script\(\)[^{]*\{\s*r#"([\s\S]*?)"#\s*\}/,
+  /const INIT_SCRIPT: &str = r#"([\s\S]*?)"#;/,
 );
 assert.ok(scriptMatch, "radar init_script not found");
 const probeScript = scriptMatch[1];

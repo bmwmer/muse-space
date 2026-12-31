@@ -37,7 +37,15 @@ data class Account(
     var autoApprove: AutoApproveConfig = AutoApproveConfig(),
     /** Folder pengelompok akun; null = tanpa folder. Hapus
      *  folder mengosongkan ini, akunnya tidak ikut terhapus. */
-    var folderId: String? = null
+    var folderId: String? = null,
+    /**
+     * Buku catatan video akun ini (klip tercatat di Deck +
+     * koreksi manual + tanda block + ambang pilihan pengguna).
+     * BUKAN sisa kuota: tidak ada sumber resmi untuk itu
+     * (lihat VideoLedger.kt). Ikut entri akun: hapus akun =
+     * hapus ledger, tidur tidak menyentuhnya.
+     */
+    var videoLedger: VideoLedger = VideoLedger()
 )
 
 /**
@@ -128,7 +136,13 @@ class Store(context: Context) {
                                 "autoApproveAllDefaultMigrated"
                             )
                         ),
-                        o.optString("folderId", "").ifBlank { null }
+                        o.optString("folderId", "").ifBlank { null },
+                        // Ledger video rusak = ledger kosong,
+                        // akunnya tetap masuk (satu field rusak
+                        // tidak membuang akun).
+                        parseVideoLedger(
+                            o.optJSONObject("videoLedger")
+                        )
                     )
                 )
             }
@@ -172,9 +186,144 @@ class Store(context: Context) {
                         JSONArray(a.autoApprove.trustedChats)
                     )
                     .put("folderId", a.folderId ?: "")
+                    .put(
+                        "videoLedger",
+                        videoLedgerJson(
+                            sanitizeVideoLedger(
+                                a.videoLedger,
+                                System.currentTimeMillis()
+                            )
+                        )
+                    )
             )
         }
         prefs.edit().putString(KEY_ACCOUNTS, arr.toString()).commit()
+    }
+
+    /**
+     * Baca ledger video tersimpan dengan tipe ketat: angka
+     * harus angka JSON (string "123" dari data rusak ditolak,
+     * bukan ditebak), sumber hanya auto/manual, sisanya
+     * disanitasi [sanitizeVideoLedger] (prune >30 hari, maks
+     * 500, masa depan jauh + durasi raksasa dibuang). Objek
+     * hilang/rusak = ledger kosong.
+     */
+    private fun parseVideoLedger(raw: JSONObject?): VideoLedger {
+        if (raw == null) return VideoLedger()
+        val events = mutableListOf<VideoEvent>()
+        val arr = raw.optJSONArray("events")
+        if (arr != null) {
+            // Baca paling banyak 2000 entri terakhir; sanitasi
+            // memangkas ke 500 terbaru. Array raksasa dari data
+            // rusak tidak boleh membebani muat akun.
+            val start = maxOf(0, arr.length() - 2000)
+            for (i in start until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                val ts = (o.opt("tsMs") as? Number)?.toLong()
+                    ?: continue
+                val source = when (o.optString("source", "")) {
+                    "auto" -> VideoEventSource.AUTO
+                    "manual" -> VideoEventSource.MANUAL
+                    else -> continue
+                }
+                val seconds = (o.opt("seconds") as? Number)
+                    ?.toDouble()
+                // Hash src klip otomatis (bukan URL) untuk
+                // pelengkapan durasi; bentuk lain dibuang
+                // sanitasi ledger.
+                val key = o.optString("key", "")
+                    .ifBlank { null }
+                events.add(VideoEvent(ts, seconds, source, key))
+            }
+        }
+        val blockRaw = raw.optJSONObject("block")
+        val block = if (blockRaw == null) {
+            null
+        } else {
+            val window = (blockRaw.opt("windowHours") as? Number)
+                ?.toInt()
+            val since = (blockRaw.opt("sinceMs") as? Number)
+                ?.toLong()
+            if (window != null && since != null) {
+                VideoBlock(window, since)
+            } else {
+                null
+            }
+        }
+        // Penekanan reset block manual persisten: pesan lama
+        // yang sama tidak menandai ulang sesudah restart.
+        val suppressionRaw = raw.optJSONObject("blockSuppression")
+        val suppression = if (suppressionRaw == null) {
+            null
+        } else {
+            val window = (suppressionRaw.opt("windowHours")
+                as? Number)?.toInt()
+            val count = (suppressionRaw.opt("count")
+                as? Number)?.toInt()
+            if (window != null && count != null) {
+                VideoBlockSuppression(
+                    window, count,
+                    suppressionRaw.optString("pathKey", "")
+                )
+            } else {
+                null
+            }
+        }
+        val thresholdNumber = raw.opt("threshold7d") as? Number
+        val threshold = thresholdNumber?.let {
+            val value = it.toDouble()
+            if (value == value.toInt().toDouble()) {
+                value.toInt()
+            } else {
+                null
+            }
+        }
+        return sanitizeVideoLedger(
+            VideoLedger(events, block, threshold, suppression),
+            System.currentTimeMillis()
+        )
+    }
+
+    /** Tulis ledger video: events {tsMs, seconds?, source,
+     *  key?}, block {windowHours, sinceMs}?, threshold7d?,
+     *  blockSuppression {windowHours, count, pathKey}?. */
+    private fun videoLedgerJson(ledger: VideoLedger): JSONObject {
+        val events = JSONArray()
+        for (event in ledger.events) {
+            val o = JSONObject()
+                .put("tsMs", event.tsMs)
+                .put(
+                    "source",
+                    if (event.source == VideoEventSource.AUTO) {
+                        "auto"
+                    } else {
+                        "manual"
+                    }
+                )
+            event.seconds?.let { o.put("seconds", it) }
+            event.key?.let { o.put("key", it) }
+            events.put(o)
+        }
+        val out = JSONObject().put("events", events)
+        ledger.block?.let { block ->
+            out.put(
+                "block",
+                JSONObject()
+                    .put("windowHours", block.windowHours)
+                    .put("sinceMs", block.sinceMs)
+            )
+        }
+        ledger.threshold7d?.let { out.put("threshold7d", it) }
+        ledger.blockSuppression?.let { suppression ->
+            out.put(
+                "blockSuppression",
+                JSONObject()
+                    .put("windowHours", suppression.windowHours)
+                    .put("count", suppression.count)
+                    .put("pathKey", suppression.pathKey)
+            )
+        }
+        return out
     }
 
     var activeAccountId: String?

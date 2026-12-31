@@ -67,8 +67,35 @@ updating must never be forced through onboarding.
   (www/api) variants for stored+live+imported names.
   The file + password are a sign-in key
   (never share, forgotten = no recovery) and the UI must say so.
-  No per-account quota/credit numbers: there is no stable supported
-  source, so session status + last active is the honest ceiling.
+  No per-account remaining-quota/credit numbers: there is no
+  stable supported source (Usage = weekly tokens only; the
+  video limit is separate and unpublished), so never invent
+  one. The video ledger (`src-tauri/src/video_ledger.rs` +
+  `src/video-ledger.ts` desktop, `VideoLedger.kt` Android —
+  both present, same rules + shared parser vectors
+  `VIDEO_BLOCK_VECTORS`) is the honest ceiling: clips
+  recorded in Deck per account. Probe baselines BOTH clips
+  and block phrases on first scan / chat switch / reload
+  (history never records or marks); only a new src (keyed by
+  src only, near-bottom — scrolled-up lazy history seeds,
+  blob remount dedupes by duration+dimensions) or a new
+  block-phrase occurrence (count increase / dialog appearing
+  after baseline) reports. Block estimate anchors at the
+  sighting (clips at/before `since` only; manual corrections
+  never extend; no anchor = unknown estimate, marker expires
+  by since+window, expired block auto-clears/hides). Manual
+  reset/auto clip/expiry persist suppression (window+count)
+  so history never re-marks. Video signals carry a
+  per-webview nonce from the init-script closure + native
+  rate limit (20 clips/h, 6 blocks/h) + locked rejection —
+  page JS must not forge ledger entries. Manual +/-,
+  user-set 7d threshold (no default, warns at >=), duration
+  cap 3600s, "Video: least used" sort (persisted). Snapshot
+  sends summary + newest 10, never the full ledger. Copy
+  always says recorded-in-Deck with auto-record limits
+  qualified, never remaining quota. Caps: 500 events/30d,
+  per-field tolerant deserialize + strict sanitize on load +
+  backup import, future ts clamp/reject.
 - Never bundle anyone's VPN account/config. Providers that cannot offer
   manual WireGuard configs (ExpressVPN, PIA) stay labeled "not supported
   yet" until a real OpenVPN engine exists — no fake importers.

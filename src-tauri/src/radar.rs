@@ -83,7 +83,7 @@ impl<T: Copy> UsageHalf<T> {
 /// One whitelisted token from the page script. `WorkingQuiet` is
 /// the working heartbeat that saw no DOM change; it never moves
 /// the last-change clock, which is what lets stuck be derived.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PageSignal {
     /// Usage screen values read off the page itself: weekly
     /// percent used and additional (referral/bonus) tokens left
@@ -98,10 +98,37 @@ pub enum PageSignal {
     WorkingQuiet,
     WaitingApproval,
     Done,
+    /// A new <video> clip appeared on the page after the
+    /// first-scan baseline (history is seeded, never counted).
+    /// Duration in seconds when the page exposed a finite one.
+    /// `nonce` is the per-webview secret embedded in the init
+    /// script closure: unlike status tokens, video signals
+    /// persist a ledger, so the page itself must not be able
+    /// to forge them by navigating to a guessed path.
+    VideoClip {
+        seconds: Option<u32>,
+        nonce: String,
+    },
+    /// The page reported a NEW video-limit phrase occurrence
+    /// for a rolling window (1, 24 or 168 hours); `count` is
+    /// the phrase occurrences on the page, for suppression.
+    /// No quota number rides along: none is published.
+    VideoBlock {
+        window_hours: u32,
+        count: u32,
+        nonce: String,
+    },
 }
 
 pub fn is_signal(url: &Url) -> bool {
     url.path().starts_with(SIGNAL_PREFIX)
+}
+
+/// Per-webview video-signal nonce shape (uuid text). The
+/// value itself is checked against the account's live nonce
+/// in lib.rs; this only rejects malformed tokens early.
+fn valid_video_nonce(nonce: &str) -> bool {
+    nonce.len() == 36 && nonce.chars().all(|c| c.is_ascii_hexdigit() || c == '-')
 }
 
 /// Parse the signal navigation. Exact token match only: extra path
@@ -137,6 +164,51 @@ pub fn parse_signal(url: &Url) -> Option<PageSignal> {
         return Some(PageSignal::Usage {
             weekly_used_pct: weekly,
             additional_millions: additional,
+        });
+    }
+    if let Some(rest) = token.strip_prefix("video-clip-") {
+        // video-clip-<seconds|n>-<nonce>: n = duration not
+        // readable. Over the 3600s cap is a broken read,
+        // refused whole (the probe sends n instead).
+        // Split from the left: the uuid nonce contains dashes.
+        let (value, nonce) = rest.split_once('-')?;
+        if !valid_video_nonce(nonce) {
+            return None;
+        }
+        let seconds = match value {
+            "n" => None,
+            v => Some(
+                v.parse::<u32>()
+                    .ok()
+                    .filter(|seconds| (1..=3600).contains(seconds))?,
+            ),
+        };
+        return Some(PageSignal::VideoClip {
+            seconds,
+            nonce: nonce.to_string(),
+        });
+    }
+    if let Some(rest) = token.strip_prefix("video-block-") {
+        // video-block-<1|24|168>-<count>-<nonce>
+        let (window, rest) = rest.split_once('-')?;
+        let (count, nonce) = rest.split_once('-')?;
+        if !valid_video_nonce(nonce) {
+            return None;
+        }
+        let window_hours = match window {
+            "1" => 1,
+            "24" => 24,
+            "168" => 168,
+            _ => return None,
+        };
+        let count = count
+            .parse::<u32>()
+            .ok()
+            .filter(|c| (1..=10000).contains(c))?;
+        return Some(PageSignal::VideoBlock {
+            window_hours,
+            count,
+            nonce: nonce.to_string(),
         });
     }
     match token {
@@ -239,8 +311,13 @@ impl Tracker {
             stuck_reported: false,
             waiting_expired_reported: false,
         });
+        let is_quiet = signal == PageSignal::WorkingQuiet;
         let next = match signal {
-            PageSignal::Usage { .. } => unreachable!("handled above"),
+            PageSignal::Usage { .. }
+            | PageSignal::VideoClip { .. }
+            | PageSignal::VideoBlock { .. } => {
+                unreachable!("handled by the caller, never radar state")
+            }
             PageSignal::Idle => AgentStatus::Idle,
             PageSignal::Working | PageSignal::WorkingQuiet => AgentStatus::Working,
             PageSignal::WaitingApproval => AgentStatus::WaitingApproval,
@@ -252,7 +329,7 @@ impl Tracker {
             entry.last_change_at = now;
             entry.stuck_reported = false;
             entry.waiting_expired_reported = false;
-        } else if signal != PageSignal::WorkingQuiet {
+        } else if !is_quiet {
             // Same status, but the page is visibly changing
             // (streaming heartbeat): the stuck clock restarts and
             // the working-since time is preserved.
@@ -360,8 +437,11 @@ impl Tracker {
 /// the DOM mutated since the previous heartbeat, `working-quiet`
 /// when it did not. Only muse.ai pages (or the loopback smoke
 /// home) run the script at all; Rust re-checks the host anyway.
-pub fn init_script() -> &'static str {
-    r#"(function () {
+pub fn init_script(video_nonce: &str) -> String {
+    INIT_SCRIPT.replace("__VIDEO_NONCE__", video_nonce)
+}
+
+const INIT_SCRIPT: &str = r#"(function () {
   // Top frame + https only: on Windows init scripts run in
   // every subframe, and a Muse Space (same-origin host frame +
   // blob: document) must never be navigated by our signals or
@@ -397,6 +477,30 @@ pub fn init_script() -> &'static str {
   try {
     new MutationObserver(function (records) {
       lastMutation = Date.now();
+      // Video ledger: remember added <video> elements (a clip
+      // can appear and leave between scans) and flag added
+      // text mentioning video for a block-phrase check. Cheap
+      // marker first; the text scan itself is gated below.
+      for (var vr = 0; vr < records.length && vr < 20; vr++) {
+        var vnodes = records[vr].addedNodes || [];
+        for (var vn = 0; vn < vnodes.length && vn < 10; vn++) {
+          var vnode = vnodes[vn];
+          try {
+            if (vnode.nodeName === 'VIDEO') queueVideo(vnode);
+            else if (vnode.querySelectorAll) {
+              var found = vnode.querySelectorAll('video');
+              for (var vf = 0; vf < found.length && vf < 10; vf++) {
+                queueVideo(found[vf]);
+              }
+            }
+          } catch (e) {}
+          var vtext = vnode.textContent || '';
+          if (vtext.length > 20000) vtext = vtext.slice(0, 20000);
+          if (/video/i.test(vtext) && /(limit|batas)/i.test(vtext)) {
+            blockCheckPending = true;
+          }
+        }
+      }
       // The Usage screen is inserted into the page (settings
       // overlay) and its numbers often fill in a beat later.
       // A 2s interval alone misses an open-glance-close visit,
@@ -757,6 +861,327 @@ pub fn init_script() -> &'static str {
     return true;
   }
 
+  // ---- video ledger probe ----
+  // Clips: first scan seeds a baseline of seen srcs WITHOUT
+  // recording (history is not new usage); a chat switch
+  // reseeds. Keyed by src only — a duration metadata update
+  // on the same src never recounts. A clip lazy-loaded while
+  // the user is scrolled up is history too: seeded only. A
+  // blob: remount (new blob src, same duration+dimensions,
+  // original element gone) dedupes instead of recounting.
+  // Block phrases: baseline counts per window (body tail and
+  // dialogs separately) seed silently on first scan, chat
+  // switch and reload; only a count increase after baseline,
+  // or a dialog/alert appearing after baseline, reports —
+  // with the total count, so native suppression after a
+  // manual reset can tell history from a new occurrence.
+  // Signals carry the per-webview nonce from this closure;
+  // the page cannot read it, so it cannot forge a clip/block
+  // by navigating to a guessed signal path.
+  var VIDEO_NONCE = '__VIDEO_NONCE__';
+  var videoBaseline = false;
+  var videoHref = location.href;
+  var seenVideoSrcs = [];
+  var videoFingerprints = [];
+  var pendingVideos = [];
+  var readyClips = [];
+  var drainTimer = null;
+  var blockCheckPending = false;
+  var lastBlockScanAt = 0;
+  var blockBaseline = { body: {}, dialog: {} };
+  var blockSent = { body: {}, dialog: {} };
+
+  function queueVideo(el) {
+    if (pendingVideos.length >= 30) return;
+    for (var i = 0; i < pendingVideos.length; i++) {
+      if (pendingVideos[i].el === el) return;
+    }
+    pendingVideos.push({ el: el, since: Date.now() });
+  }
+
+  function videoInfo(el) {
+    var src = el.currentSrc || el.src || '';
+    if (!src) return null;
+    var dur = el.duration;
+    var known = typeof dur === 'number' && isFinite(dur) &&
+      dur > 0 && dur <= 3600;
+    return {
+      src: src,
+      part: known ? String(Math.max(1, Math.round(dur))) : 'n',
+      settled: dur === Infinity ||
+        (typeof dur === 'number' && isFinite(dur) && dur > 3600),
+      width: el.videoWidth || 0,
+      height: el.videoHeight || 0
+    };
+  }
+
+  function rememberSrc(src) {
+    if (seenVideoSrcs.indexOf(src) < 0) {
+      seenVideoSrcs.push(src);
+      if (seenVideoSrcs.length > 500) seenVideoSrcs.shift();
+    }
+  }
+
+  function fingerprintOf(info) {
+    if (info.part === 'n') return null;
+    return info.part + 'x' + info.width + 'x' + info.height;
+  }
+
+  function rememberFingerprint(info) {
+    var fp = fingerprintOf(info);
+    if (!fp) return;
+    for (var i = 0; i < videoFingerprints.length; i++) {
+      if (videoFingerprints[i].fp === fp &&
+          videoFingerprints[i].src === info.src) {
+        videoFingerprints[i].at = Date.now();
+        return;
+      }
+    }
+    videoFingerprints.push({ fp: fp, src: info.src, at: Date.now() });
+    if (videoFingerprints.length > 200) videoFingerprints.shift();
+  }
+
+  // Scrolled up in the chat scroller = reading history; a
+  // clip appearing there is lazy-loaded history, not a fresh
+  // generation. No scrollable ancestor (dialog/preview) or
+  // near the bottom counts as live.
+  function scrolledUp(el) {
+    var node = el.parentElement;
+    for (var hop = 0; node && hop < 14; hop++) {
+      if (node.scrollHeight > node.clientHeight + 240) {
+        var overflow = '';
+        try {
+          overflow = getComputedStyle(node).overflowY || '';
+        } catch (e) {}
+        if (!overflow || overflow === 'auto' ||
+            overflow === 'scroll' || overflow === 'overlay') {
+          return node.scrollTop + node.clientHeight <
+            node.scrollHeight - 400;
+        }
+      }
+      node = node.parentElement;
+    }
+    var root = document.scrollingElement || document.documentElement;
+    if (root && root.scrollHeight > root.clientHeight + 240) {
+      return root.scrollTop + root.clientHeight <
+        root.scrollHeight - 400;
+    }
+    return false;
+  }
+
+  // Block phrase counts, EN + ID: limit phrasing with its
+  // rolling window nearest to it (twin of parseVideoBlockText
+  // in src/video-ledger.ts; shared vectors). Body text also
+  // needs a reached/exceeded word near the phrase, so quoting
+  // it in chat never blocks; dialogs/alerts are authoritative.
+  var LIMIT_RE =
+    /video limit|limit (?:on|for) videos?|batas video|video.{0,20}?batas/g;
+  var WINDOW_RE =
+    /\b(?:last|past) (?:7 days|week)\b|\b7 hari terakhir\b|\bdalam 7 hari\b|\bseminggu terakhir\b|\bdalam seminggu\b|\b1 minggu terakhir\b|\b(?:last|past) (?:24 hours|day)\b|\b24 jam terakhir\b|\bdalam 24 jam\b|\b1 hari terakhir\b|\bsehari terakhir\b|\bdalam (?:1 hari|sehari)\b|\b(?:last|past) hour\b|\b1 jam terakhir\b|\bdalam 1 jam\b|\bsejam terakhir\b/g;
+  var REACHED_RE =
+    /(reached|exceeded|hit the|tercapai|mencapai|kena batas)/;
+
+  function windowHoursOf(text) {
+    if (/7 days|week|7 hari|seminggu|1 minggu/.test(text)) return 168;
+    if (/24 hours|day|24 jam|1 hari|sehari/.test(text)) return 24;
+    return 1;
+  }
+
+  function countBlockPhrasesIn(text, needReached, counts) {
+    var lower = ' ' + String(text || '').toLowerCase()
+      .replace(/\s+/g, ' ') + ' ';
+    var windows = [];
+    var m;
+    WINDOW_RE.lastIndex = 0;
+    while ((m = WINDOW_RE.exec(lower)) !== null) {
+      windows.push({
+        start: m.index, end: m.index + m[0].length,
+        hours: windowHoursOf(m[0])
+      });
+    }
+    if (!windows.length) return;
+    LIMIT_RE.lastIndex = 0;
+    while ((m = LIMIT_RE.exec(lower)) !== null) {
+      var limit = { start: m.index, end: m.index + m[0].length };
+      var best = null;
+      for (var i = 0; i < windows.length; i++) {
+        var gap = Math.max(0,
+          Math.max(limit.start, windows[i].start) -
+          Math.min(limit.end, windows[i].end));
+        if (gap <= 120 && (!best || gap < best.gap)) {
+          best = { hours: windows[i].hours, gap: gap };
+        }
+      }
+      if (!best) continue;
+      if (needReached && !REACHED_RE.test(lower.slice(
+          Math.max(0, limit.start - 80), limit.end + 160))) {
+        continue;
+      }
+      counts[best.hours] = (counts[best.hours] || 0) + 1;
+    }
+  }
+
+  function countBlockPhrases() {
+    var counts = { body: {}, dialog: {} };
+    var dialogs = document.querySelectorAll(
+      '[role="dialog"], [role="alertdialog"], [role="alert"]');
+    for (var d = 0; d < dialogs.length && d < 20; d++) {
+      countBlockPhrasesIn(
+        (dialogs[d].innerText || '').slice(0, 4000),
+        false, counts.dialog);
+    }
+    var body = (document.body && document.body.innerText) || '';
+    // Newest messages only: deep history never counts, and
+    // scroll-up lazy loads land above this tail.
+    countBlockPhrasesIn(body.slice(-6000), true, counts.body);
+    return counts;
+  }
+
+  function seedVideoBaseline() {
+    pendingVideos = [];
+    // readyClips survive a chat switch: a clip already proven
+    // new in the previous chat still records.
+    var videos = document.querySelectorAll('video');
+    for (var i = 0; i < videos.length && i < 100; i++) {
+      var info = videoInfo(videos[i]);
+      if (!info) continue;
+      rememberSrc(info.src);
+      rememberFingerprint(info);
+    }
+    blockBaseline = countBlockPhrases();
+    blockSent = { body: {}, dialog: {} };
+    lastBlockScanAt = Date.now();
+    videoBaseline = true;
+  }
+
+  function scheduleDrain() {
+    if (!readyClips.length || drainTimer !== null ||
+        typeof setTimeout !== 'function') return;
+    drainTimer = setTimeout(function () {
+      drainTimer = null;
+      try { scanVideo(); } catch (e) {}
+    }, 400);
+  }
+
+  function drainReadyClip() {
+    if (!readyClips.length) return false;
+    var part = readyClips.shift();
+    var secs = part === 'n' ? 'n'
+      : (Number(part) >= 1 && Number(part) <= 3600 ? part : 'n');
+    location.assign('/__muse-deck-agent/video-clip-' + secs +
+      '-' + VIDEO_NONCE);
+    scheduleDrain();
+    return true;
+  }
+
+  function scanVideo() {
+    // Chat switch: the other chat's clips and block phrases
+    // are history again — reseed both baselines.
+    if (location.href !== videoHref) {
+      videoHref = location.href;
+      videoBaseline = false;
+    }
+    if (!videoBaseline) {
+      seedVideoBaseline();
+      return drainReadyClip();
+    }
+    // Block check on mutation flag, plus a slow periodic
+    // recount in case a mutation batch was capped away.
+    var nowMs = Date.now();
+    if (blockCheckPending || nowMs - lastBlockScanAt >= 15000) {
+      blockCheckPending = false;
+      lastBlockScanAt = nowMs;
+      var counts = countBlockPhrases();
+      var windows = [1, 24, 168];
+      for (var w = 0; w < windows.length; w++) {
+        var hours = windows[w];
+        var body = counts.body[hours] || 0;
+        var dialog = counts.dialog[hours] || 0;
+        // A phrase that vanished lowers the bar again: its
+        // next appearance is a new occurrence.
+        if (body < (blockBaseline.body[hours] || 0)) {
+          blockBaseline.body[hours] = body;
+        }
+        if (body < (blockSent.body[hours] || 0)) {
+          blockSent.body[hours] = body;
+        }
+        if (dialog < (blockBaseline.dialog[hours] || 0)) {
+          blockBaseline.dialog[hours] = dialog;
+        }
+        if (dialog < (blockSent.dialog[hours] || 0)) {
+          blockSent.dialog[hours] = dialog;
+        }
+        var bodyNew = body > Math.max(
+          blockBaseline.body[hours] || 0, blockSent.body[hours] || 0);
+        var dialogNew = dialog > Math.max(
+          blockBaseline.dialog[hours] || 0,
+          blockSent.dialog[hours] || 0);
+        if (bodyNew || dialogNew) {
+          blockSent.body[hours] = body;
+          blockSent.dialog[hours] = dialog;
+          location.assign('/__muse-deck-agent/video-block-' +
+            hours + '-' + (body + dialog) + '-' + VIDEO_NONCE);
+          scheduleDrain();
+          return true;
+        }
+      }
+    }
+    // Collect clips: observer-queued elements plus whatever
+    // is on the page now (poll catches src set after insert).
+    var videos = document.querySelectorAll('video');
+    var currentSrcs = [];
+    for (var i = 0; i < videos.length && i < 100; i++) {
+      var current = videoInfo(videos[i]);
+      if (current) currentSrcs.push(current.src);
+      queueVideo(videos[i]);
+    }
+    var stillPending = [];
+    for (var q = 0; q < pendingVideos.length; q++) {
+      var item = pendingVideos[q];
+      if (item.el.isConnected === false) continue;
+      var info = videoInfo(item.el);
+      if (!info) {
+        if (Date.now() - item.since < 30000) stillPending.push(item);
+        continue;
+      }
+      if (seenVideoSrcs.indexOf(info.src) >= 0) continue;
+      if (info.part === 'n' && !info.settled &&
+          Date.now() - item.since < 30000) {
+        // Metadata may still load; wait for a real duration,
+        // then record without seconds rather than invent one.
+        stillPending.push(item);
+        continue;
+      }
+      if (scrolledUp(item.el)) {
+        // Lazy-loaded history while reading up: seed only.
+        rememberSrc(info.src);
+        rememberFingerprint(info);
+        continue;
+      }
+      // Blob remount: new blob src, same duration+dimensions
+      // as a clip seen in the last 10 minutes whose element
+      // is no longer on the page.
+      var fp = fingerprintOf(info);
+      var remount = false;
+      if (fp && info.src.indexOf('blob:') === 0) {
+        for (var f = 0; f < videoFingerprints.length; f++) {
+          var seenFp = videoFingerprints[f];
+          if (seenFp.fp === fp && seenFp.src !== info.src &&
+              Date.now() - seenFp.at < 600000 &&
+              currentSrcs.indexOf(seenFp.src) < 0) {
+            remount = true;
+            break;
+          }
+        }
+      }
+      rememberSrc(info.src);
+      rememberFingerprint(info);
+      if (remount) continue;
+      if (readyClips.length < 20) readyClips.push(info.part);
+    }
+    pendingVideos = stillPending;
+    return drainReadyClip();
+  }
   function scan() {
     if (document.readyState !== 'complete') return;
     // Throttle, never skip outright: a hidden awake account
@@ -769,7 +1194,9 @@ pub fn init_script() -> &'static str {
     if (scanNow - lastScanAt < minScanGap) return;
     lastScanAt = scanNow;
     // One signal navigation per tick (see scanUsage): a usage
-    // send defers the status report to the next scan.
+    // send defers the status report to the next scan. Video
+    // ledger signals are rare and go first.
+    try { if (scanVideo()) return; } catch (e) {}
     try { if (scanUsage()) return; } catch (e) {}
     var raw = null;
     try { raw = classify(); } catch (e) { return; }
@@ -828,8 +1255,7 @@ pub fn init_script() -> &'static str {
   // from its own clock to keep the waiting heartbeat honest.
   window.__museDeckRadarPoke = function () { scan(); };
   setInterval(scan, 2000);
-})();"#
-}
+})();"#;
 
 /// Eval script the monitor loop uses to poke the radar scan
 /// from native code (see `__museDeckRadarPoke` above).
@@ -1120,8 +1546,56 @@ mod tests {
     }
 
     #[test]
+    fn video_signals_require_nonce_shape_and_caps() {
+        let nonce = "123e4567-e89b-12d3-a456-426614174000";
+        assert_eq!(
+            parse_signal(&url(&format!(
+                "https://muse.ai/__muse-deck-agent/video-clip-12-{nonce}"
+            ))),
+            Some(PageSignal::VideoClip {
+                seconds: Some(12),
+                nonce: nonce.to_string()
+            })
+        );
+        assert_eq!(
+            parse_signal(&url(&format!(
+                "https://muse.ai/__muse-deck-agent/video-clip-n-{nonce}"
+            ))),
+            Some(PageSignal::VideoClip {
+                seconds: None,
+                nonce: nonce.to_string()
+            })
+        );
+        assert_eq!(
+            parse_signal(&url(&format!(
+                "https://muse.ai/__muse-deck-agent/video-block-24-3-{nonce}"
+            ))),
+            Some(PageSignal::VideoBlock {
+                window_hours: 24,
+                count: 3,
+                nonce: nonce.to_string()
+            })
+        );
+        for raw in [
+            // No nonce: a guessed path from page JS never parses.
+            "https://muse.ai/__muse-deck-agent/video-clip-12".to_string(),
+            "https://muse.ai/__muse-deck-agent/video-block-24".to_string(),
+            format!("https://muse.ai/__muse-deck-agent/video-clip-3601-{nonce}"),
+            format!("https://muse.ai/__muse-deck-agent/video-clip-0-{nonce}"),
+            format!("https://muse.ai/__muse-deck-agent/video-block-48-1-{nonce}"),
+            format!("https://muse.ai/__muse-deck-agent/video-block-24-0-{nonce}"),
+            "https://muse.ai/__muse-deck-agent/video-clip-12-short".to_string(),
+        ] {
+            assert_eq!(parse_signal(&url(&raw)), None, "{raw}");
+        }
+        let script = init_script(nonce);
+        assert!(script.contains(nonce), "nonce rides the closure");
+        assert!(!script.contains("__VIDEO_NONCE__"));
+    }
+
+    #[test]
     fn script_carries_detection_and_signal() {
-        let script = init_script();
+        let script = init_script("123e4567-e89b-12d3-a456-426614174000");
         assert!(script.contains("/__muse-deck-agent/"));
         assert!(script.contains("waiting-approval"));
         assert!(script.contains("working-quiet"));

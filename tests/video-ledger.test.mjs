@@ -1,0 +1,447 @@
+// Video ledger (desktop): honest local clip counts, never a
+// remaining-quota claim. Pure logic from src/video-ledger.ts,
+// the radar probe executed in a VM (baseline seeding for clips
+// AND block phrases, new-clip signal, scroll guard, blob
+// remount dedupe, nonce), plus wiring proof.
+// VIDEO_BLOCK_VECTORS is the shared vector set: the TS parser,
+// the page probe, and the Android twin must all agree on it.
+// Run: node tests/video-ledger.test.mjs
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import vm from "node:vm";
+import {
+  compareVideoLeastUsed,
+  ledgerSummary,
+  parseThresholdInput,
+  parseVideoBlockText,
+  VIDEO_BLOCK_VECTORS,
+} from "../src/video-ledger.ts";
+
+const read = (p) => readFileSync(new URL(`../${p}`, import.meta.url), "utf8");
+let passed = 0;
+const ok = (label) => console.log(`PASS ${++passed} ${label}`);
+const NOW = 1_800_000_000;
+const H = 3600;
+const ev = (ageH, seconds, source = "auto") => ({
+  ts: NOW - ageH * H,
+  ...(seconds ? { seconds } : {}),
+  source,
+});
+const NONCE = "123e4567-e89b-12d3-a456-426614174000";
+
+// --- counts: 24h / 7d windows, seconds only from known durations ---
+let s = ledgerSummary(
+  { events: [ev(1, 10), ev(23, 5), ev(25, 7), ev(24 * 7 - 1), ev(24 * 8, 99)] },
+  NOW,
+);
+assert.equal(s.count24, 2);
+assert.equal(s.count7, 4);
+assert.equal(s.seconds7, 22);
+assert.equal(s.hasAny, true);
+assert.equal(s.blocked, false);
+assert.equal(ledgerSummary(undefined, NOW).hasAny, false);
+assert.equal(ledgerSummary({ events: [] }, NOW).hasAny, false);
+assert.equal(
+  ledgerSummary({ events: [], threshold7d: 5 }, NOW).hasAny,
+  true,
+  "threshold alone shows the line (user opted in)",
+);
+// No known duration = unknown seconds, never a fake 0s.
+assert.equal(ledgerSummary({ events: [ev(1), ev(2)] }, NOW).seconds7, null);
+// Duration cap aligned with Android: >3600s is not trusted.
+assert.equal(
+  ledgerSummary({ events: [ev(1, 3601), ev(2, 3600)] }, NOW).seconds7,
+  3600,
+);
+// Future/clock-skew events never count.
+s = ledgerSummary({ events: [{ ts: NOW + 9999, seconds: 5, source: "auto" }] }, NOW);
+assert.equal(s.count7, 0);
+ok("24h/7d counts + seconds (null unknown, 3600 cap), empty hidden, future ignored");
+
+// --- C1 block expiry: estimate anchored at `since`, events
+// after `since` (manual corrections) never extend it ---
+s = ledgerSummary(
+  {
+    events: [ev(20, 5), ev(2, 5)],
+    block: { windowHours: 24, since: NOW - H },
+  },
+  NOW,
+);
+assert.equal(s.blocked, true);
+assert.equal(s.blockUntil, NOW - 20 * H + 24 * H);
+// Manual clip recorded after the block sighting must not move
+// the anchor: oldest pre-since clip still decides.
+s = ledgerSummary(
+  {
+    events: [ev(20, 5), { ts: NOW - 60, source: "manual" }],
+    block: { windowHours: 24, since: NOW - H },
+  },
+  NOW,
+);
+assert.equal(s.blockUntil, NOW - 20 * H + 24 * H);
+// Only a post-since manual clip in the window: no anchor, so
+// the estimate is unknown (Android parity) — never invented
+// from the manual clip or from `since` itself.
+s = ledgerSummary(
+  {
+    events: [ev(30, 5), { ts: NOW - H, source: "manual" }],
+    block: { windowHours: 24, since: NOW - 2 * H },
+  },
+  NOW,
+);
+assert.equal(s.blockUntil, null, "no-clip estimate is unknown");
+assert.equal(s.blocked, true, "still blocked inside since+window");
+// No anchor and since+window passed: expired, row hides.
+s = ledgerSummary(
+  { events: [], block: { windowHours: 24, since: NOW - 25 * H } },
+  NOW,
+);
+assert.equal(s.blocked, false);
+assert.equal(s.hasAny, false, "only an expired block = no row");
+// Estimate already passed: expired even though the marker is
+// still stored; with no events/threshold the row hides.
+s = ledgerSummary(
+  { events: [ev(30, 5)], block: { windowHours: 24, since: NOW - 25 * H } },
+  NOW,
+);
+assert.equal(s.blocked, false);
+// Anchor event older than since-window does not count either.
+s = ledgerSummary(
+  { events: [ev(50, 5)], block: { windowHours: 24, since: NOW - H } },
+  NOW,
+);
+assert.equal(s.blockUntil, null);
+assert.equal(s.blocked, true);
+ok("C1 block expiry: since-anchored estimate, manual never extends, expired hides");
+
+// --- threshold: user-set only, warning at >=, strict input ---
+assert.equal(
+  ledgerSummary({ events: [ev(1), ev(2)], threshold7d: 2 }, NOW).thresholdHit,
+  true,
+  "threshold hits at >= (both platforms)",
+);
+assert.equal(
+  ledgerSummary({ events: [ev(1)], threshold7d: 2 }, NOW).thresholdHit,
+  false,
+);
+assert.equal(parseThresholdInput(""), null);
+assert.equal(parseThresholdInput(" 12 "), 12);
+for (const bad of ["0", "-3", "1.5", "abc", "10001", "999999999999"]) {
+  assert.equal(parseThresholdInput(bad), undefined, bad);
+}
+ok("threshold warning >= + input validation (0/negative/huge rejected)");
+
+// --- sort: unblocked first, then 7d count asc; expired block
+// does not sink the account ---
+const mk = (n, blocked) => ({
+  events: Array.from({ length: n }, (_, i) => ev(i + 1)),
+  ...(blocked ? { block: { windowHours: 24, since: NOW - 60 } } : {}),
+});
+const order = [mk(1, true), mk(5), mk(0), mk(2)]
+  .sort((a, b) => compareVideoLeastUsed(a, b, NOW))
+  .map((l) => ledgerSummary(l, NOW).count7);
+assert.deepEqual(order, [0, 2, 5, 1]);
+ok("least-used sort: blocked last, 7d ascending");
+
+// --- I1 block phrase parser: shared vectors, nearest window ---
+for (const [text, want] of VIDEO_BLOCK_VECTORS) {
+  assert.equal(parseVideoBlockText(text), want, text);
+}
+ok(`block parser shared vectors (${VIDEO_BLOCK_VECTORS.length}, EN/ID, nearest window)`);
+
+// --- radar probe in a VM ---
+const radar = read("src-tauri/src/radar.rs");
+const scriptMatch = radar.match(/r#"([\s\S]*?)"#;/);
+assert.ok(scriptMatch, "radar init script not found");
+const probeScript = scriptMatch[1].replaceAll("__VIDEO_NONCE__", NONCE);
+assert.ok(!probeScript.includes("__VIDEO_NONCE__"), "nonce placeholder replaced");
+
+function runProbe() {
+  const assigns = [];
+  const timers = [];
+  let intervalFn = null;
+  let observerFn = null;
+  const state = {
+    videos: [], bodyText: "", dialogs: [],
+    href: "https://muse.ai/chat/1",
+  };
+  const sandbox = {
+    console,
+    location: {
+      hostname: "127.0.0.1",
+      protocol: "http:",
+      get href() { return state.href; },
+      assign: (url) => assigns.push(url),
+    },
+    document: {
+      readyState: "complete",
+      hidden: false,
+      documentElement: { scrollHeight: 100, clientHeight: 100, scrollTop: 0 },
+      body: { get innerText() { return state.bodyText; } },
+      querySelectorAll: (sel) => {
+        if (sel === "video") return state.videos;
+        if (sel.includes("dialog") || sel.includes("alert")) return state.dialogs;
+        return [];
+      },
+    },
+    MutationObserver: class {
+      constructor(fn) { observerFn = fn; }
+      observe() {}
+    },
+    getComputedStyle: () => ({
+      display: "block", visibility: "visible", opacity: "1",
+      overflowY: "auto",
+    }),
+    setInterval: (fn) => { intervalFn = fn; return 1; },
+    setTimeout: (fn, ms) => { timers.push({ fn, ms }); return timers.length; },
+    Date,
+  };
+  sandbox.window = sandbox;
+  sandbox.window.top = sandbox;
+  sandbox.window.self = sandbox;
+  vm.createContext(sandbox);
+  vm.runInContext(probeScript, sandbox);
+  const video = (src, duration, w = 1280, h = 720, parent = null) => ({
+    nodeName: "VIDEO", currentSrc: src, src, duration,
+    videoWidth: w, videoHeight: h, parentElement: parent,
+    isConnected: true, querySelectorAll: () => [],
+  });
+  const addNode = (node) => observerFn([{ addedNodes: [node] }]);
+  const textNode = (text) => ({
+    nodeName: "DIV", textContent: text, querySelectorAll: () => [],
+  });
+  const flushTimers = () => {
+    let guard = 0;
+    while (timers.length && guard++ < 50) timers.shift().fn();
+  };
+  const clips = () => assigns.filter((a) => a.includes("video-clip"));
+  const blocks = () => assigns.filter((a) => a.includes("video-block"));
+  return {
+    assigns, state, video, addNode, textNode, flushTimers, clips, blocks,
+    tick: () => intervalFn(),
+  };
+}
+
+{
+  const p = runProbe();
+  // History present at first scan: baseline, never counted.
+  p.state.videos = [p.video("https://x/old.mp4", 10)];
+  p.tick(); p.tick();
+  assert.deepEqual(p.clips(), []);
+  // A genuinely new clip appears: recorded with duration, once,
+  // carrying the per-webview nonce.
+  const clip = p.video("https://x/new.mp4", 12.4);
+  p.state.videos.push(clip);
+  p.addNode(clip);
+  p.tick();
+  assert.deepEqual(p.clips(), [`/__muse-deck-agent/video-clip-12-${NONCE}`]);
+  p.tick(); p.tick();
+  assert.equal(p.clips().length, 1, "duplicate scans do not re-record");
+  // C3: same src, duration metadata updates later — keyed by
+  // src only, never a second count.
+  clip.duration = 13.1;
+  p.tick();
+  assert.equal(p.clips().length, 1, "duration update on same src does not recount");
+  // Chat switch: that chat's old videos are baseline, not new.
+  p.state.href = "https://muse.ai/chat/2";
+  p.state.videos = [p.video("https://x/other.mp4", 8)];
+  p.tick(); p.tick();
+  assert.equal(p.clips().length, 1);
+  // Huge/non-finite duration: recorded without seconds.
+  const weird = p.video("https://x/weird.mp4", Infinity);
+  p.state.videos.push(weird);
+  p.addNode(weird);
+  p.tick();
+  assert.ok(p.clips().includes(`/__muse-deck-agent/video-clip-n-${NONCE}`), p.assigns.join());
+  // Duration over the 3600 cap: no seconds claimed.
+  const long = p.video("https://x/long.mp4", 7200);
+  p.state.videos.push(long);
+  p.addNode(long);
+  p.tick();
+  assert.equal(p.clips().at(-1), `/__muse-deck-agent/video-clip-n-${NONCE}`);
+  ok("probe: baseline, new clip once w/ nonce, src-only key, chat reseed, duration cap");
+}
+{
+  // C2: block phrase already in history at first scan, after a
+  // chat switch, and on reload (fresh probe) never reports.
+  // Only a NEW occurrence (count increase) or a dialog/alert
+  // appearing after baseline reports.
+  const phrase = "You've reached the video limit for the last 24 hours.";
+  const p = runProbe();
+  p.state.bodyText = `old chat ${phrase}`;
+  p.tick(); p.tick();
+  assert.deepEqual(p.blocks(), [], "history phrase at first scan is baseline");
+  // A second occurrence appears after baseline: report w/ count.
+  p.addNode(p.textNode(phrase));
+  p.state.bodyText = `old chat ${phrase} again ${phrase}`;
+  p.tick();
+  assert.deepEqual(p.blocks(), [`/__muse-deck-agent/video-block-24-2-${NONCE}`]);
+  p.tick();
+  assert.equal(p.blocks().length, 1, "same count does not re-report");
+  // Chat switch: phrase in the other chat's history is baseline.
+  p.state.href = "https://muse.ai/chat/2";
+  p.state.bodyText = `history ${phrase}`;
+  p.tick(); p.tick();
+  assert.equal(p.blocks().length, 1, "chat-switch history does not report");
+  // Dialog appearing after baseline reports even at same total.
+  p.state.bodyText = "history";
+  p.tick();
+  p.state.dialogs = [{ innerText: phrase }];
+  p.addNode(p.textNode(phrase));
+  p.tick();
+  assert.equal(p.blocks().length, 2, "new dialog after baseline reports");
+  assert.match(p.blocks()[1], /video-block-24-1-/);
+  ok("C2 probe: baseline phrase silent, count increase + new dialog report");
+}
+{
+  // Quoted phrase without a reached/exceeded word in body text
+  // never blocks; the ID real phrasing does (after baseline).
+  const p = runProbe();
+  p.tick();
+  p.addNode(p.textNode("my video from the last 24 hours is great"));
+  p.state.bodyText = "my video from the last 24 hours is great";
+  p.tick();
+  assert.deepEqual(p.blocks(), []);
+  p.addNode(p.textNode("batas video 24 jam terakhir tercapai"));
+  p.state.bodyText = "Kamu mencapai batas video untuk 24 jam terakhir.";
+  p.tick(); p.tick();
+  assert.deepEqual(p.blocks(), [`/__muse-deck-agent/video-block-24-1-${NONCE}`]);
+  ok("probe: quote gate + ID block after baseline");
+}
+{
+  // Every shared vector through the probe dialog path (dialog
+  // appearing after an empty baseline).
+  for (const [text, want] of VIDEO_BLOCK_VECTORS) {
+    const p = runProbe();
+    p.tick();
+    p.state.dialogs = [{ innerText: text }];
+    p.addNode(p.textNode(text));
+    p.tick();
+    if (want === null) {
+      assert.deepEqual(p.blocks(), [], text);
+    } else {
+      assert.equal(p.blocks().length, 1, text);
+      assert.ok(p.blocks()[0].includes(`video-block-${want}-`), text);
+    }
+  }
+  ok("probe parser agrees with every shared vector");
+}
+{
+  // C3 scroll guard: a clip lazy-loaded while scrolled up is
+  // history — seeded, not recorded. Near the bottom it records.
+  const p = runProbe();
+  p.tick();
+  const scroller = {
+    scrollHeight: 5000, clientHeight: 600, scrollTop: 0,
+    parentElement: null,
+  };
+  const history = p.video("https://x/history.mp4", 9, 1280, 720, scroller);
+  p.state.videos = [history];
+  p.addNode(history);
+  p.tick();
+  assert.deepEqual(p.clips(), [], "scrolled-up lazy history is seeded only");
+  scroller.scrollTop = 4400; // at bottom now
+  const fresh = p.video("https://x/fresh.mp4", 9, 1280, 720, scroller);
+  p.state.videos.push(fresh);
+  p.addNode(fresh);
+  p.tick();
+  assert.equal(p.clips().length, 1, "near-bottom new clip records");
+  ok("C3 probe: scrolled-up seeds only, near-bottom records");
+}
+{
+  // C3 blob remount: same duration+dimensions, new blob src,
+  // old element gone = remount, not a new clip. A second clip
+  // with the same fingerprint while the first is still on the
+  // page IS a new clip.
+  const p = runProbe();
+  p.tick();
+  const a = p.video("blob:https://muse.ai/aaa", 10, 1280, 720);
+  p.state.videos = [a];
+  p.addNode(a);
+  p.tick();
+  assert.equal(p.clips().length, 1);
+  const b = p.video("blob:https://muse.ai/bbb", 10, 1280, 720);
+  p.state.videos = [a, b];
+  p.addNode(b);
+  p.tick();
+  assert.equal(p.clips().length, 2, "same fingerprint beside the original is new");
+  const c = p.video("blob:https://muse.ai/ccc", 10, 1280, 720);
+  p.state.videos = [c]; // both originals unmounted (rerender)
+  p.addNode(c);
+  p.tick();
+  assert.equal(p.clips().length, 2, "blob remount after unmount dedupes");
+  ok("C3 probe: blob remount dedupe by duration+dimensions");
+}
+{
+  // I8: ready clips drain on a fast timer (not one per 2s
+  // scan) and the queue survives a chat switch.
+  const p = runProbe();
+  p.tick();
+  const a = p.video("https://x/a.mp4", 5);
+  const b = p.video("https://x/b.mp4", 6);
+  const c = p.video("https://x/c.mp4", 7);
+  p.state.videos = [a, b, c];
+  p.addNode(a); p.addNode(b); p.addNode(c);
+  p.tick();
+  assert.equal(p.clips().length, 1, "one signal per navigation");
+  p.state.href = "https://muse.ai/chat/2";
+  p.state.videos = [];
+  p.flushTimers();
+  assert.equal(p.clips().length, 3, "queue drains fast and survives chat switch");
+  ok("I8 probe: readyClips drain timer + survive chat switch");
+}
+
+// --- wiring: persistence, commands, UI, honest copy ---
+const lib = read("src-tauri/src/lib.rs");
+const store = read("src-tauri/src/store.rs");
+const backup = read("src-tauri/src/backup.rs");
+const ledgerRs = read("src-tauri/src/video_ledger.rs");
+const main = read("src/main.ts");
+const i18n = read("src/i18n.ts");
+const index = read("index.html");
+const whatsnew = read("src/whatsnew.ts");
+assert.match(store, /video_ledgers/);
+assert.match(lib, /mod video_ledger;/);
+assert.match(lib, /video_ledger_adjust/);
+assert.match(lib, /video_ledger_set_threshold/);
+assert.match(lib, /video_ledger_reset_block/);
+assert.match(lib, /sanitize_video_ledgers/);
+assert.match(backup, /sanitize_video_ledgers/);
+// I7: snapshot carries summary + recent only, never full ledger.
+assert.match(lib, /video_summary/);
+assert.doesNotMatch(lib, /video_ledger: store/);
+assert.match(main, /videoSummary/);
+assert.match(main, /showVideoLedger/);
+assert.match(index, /value="video"/);
+// C4: nonce bound per webview + native rate limit + locked gate.
+assert.match(lib, /video_nonces/);
+assert.match(ledgerRs, /VideoSignalLimiter/);
+assert.match(lib, /allow_clip|allow_block/);
+// I2: sort persists.
+assert.match(main, /muse-deck\.accountSort/);
+// I5: what's-new version distinct from the shipped 0.5.5.
+assert.match(whatsnew, /WHATS_NEW_VERSION = "0\.5\.6"/);
+for (const key of [
+  "sortVideo", "videoLedgerTitle", "videoRecordedNote", "videoBlockedUntil",
+  "videoBlockedUnknown", "videoThresholdLabel", "videoResetBlock",
+  "videoEmpty", "videoClose", "videoRowCounts",
+]) {
+  const at = i18n.indexOf(`  ${key}:`);
+  assert.ok(at >= 0, `i18n ${key}`);
+  const entry = i18n.slice(at, at + 900);
+  assert.match(entry, /en: "/, `${key} EN`);
+  assert.match(entry, /id: "/, `${key} ID`);
+}
+// I2 ID row labels.
+assert.match(i18n, /24j \{n24\} · 7hari \{n7\}/);
+assert.match(i18n, /not remaining quota/);
+assert.match(i18n, /bukan sisa kuota/);
+assert.ok(!/sisa kuota video|remaining video quota/i.test(
+  main.replace(/not remaining quota|bukan sisa kuota/g, ""),
+), "no remaining-quota claim");
+// C3 copy qualifies auto-record limits (near bottom / awake).
+assert.match(i18n, /near the bottom/);
+assert.match(i18n, /dekat bagian bawah/);
+ok("wiring + EN/ID honest, qualified copy");
+
+console.log(`\nALL ${passed} CHECKS PASSED`);

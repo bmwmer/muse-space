@@ -9,6 +9,69 @@ Exhaustive/release runs re-run the regression scenarios for
 touched and critical surfaces. Verify note:
 `docs/verify.md` (critical-surface checklist + gates).
 
+## 2026-12-31 — Video ledger (desktop + Android present): honest counts, verifier round
+
+- Surface: desktop account row/modal/sort, radar probe,
+  persisted state + backup; Android twin present in tree
+  with the same rules. Severity: feature; main risk is a
+  dishonest number, so copy is pinned by test
+  ("recorded in Deck, not remaining quota" EN/ID, auto-record
+  limits qualified: awake + near bottom only).
+- Design: no published video quota exists to read (Usage =
+  weekly tokens; block message names a rolling window), so
+  the ledger counts clips the probe saw appear after a
+  baseline, manual +/- corrections, a block marker from the
+  EN/ID limit phrase (nearest window to the limit wording;
+  shared `VIDEO_BLOCK_VECTORS` for TS parser + probe +
+  Android twin), user-set 7d threshold (default none, warns
+  at >=), least-used sort (unblocked, then 7d asc, pinned
+  still top, persisted).
+- Verifier findings fixed (desktop): C1 block estimate
+  anchors at the sighting (clips at/before `since` only,
+  manual corrections never extend; no anchor = unknown
+  estimate, marker expires by since+window and auto-clears
+  into suppression, expired-only row hides). C2 probe
+  baselines block-phrase counts on first scan / chat switch
+  / reload — history and quotes never mark; only a count
+  increase or a dialog/alert appearing after baseline
+  reports, carrying the count; manual reset persists
+  suppression (window+count) so the same history phrase
+  never re-marks, a new occurrence does. C3 clips keyed by
+  src only (duration updates never recount), scrolled-up
+  lazy history seeds only, blob remount dedupes by
+  duration+dimensions when the original element is gone.
+  C4 video signals carry a per-webview nonce from the
+  init-script closure (page JS cannot forge by navigating
+  to a guessed path; status/usage tokens stay nonce-free),
+  native rate limit 20 clips/h + 6 blocks/h per account,
+  locked app rejects, 10s same-duration dedupe. I1 nearest
+  window + past day/week, seminggu/sehari/1 hari variants.
+  I2 threshold >=, duration cap 3600s, no-anchor estimate
+  unknown, sort persists, ID row labels 24j/7hari. I3
+  per-field tolerant ledger deserialize (one corrupt field
+  or event never nukes state). I4 short row line + sort
+  select fits its label. I5 what's-new 0.5.6. I6 sleep-all
+  busy recheck by account id set, not count. I7 snapshot
+  sends summary + newest 10, never the full ledger. I8
+  ready-clip queue drains on a 400ms timer and survives a
+  chat switch. Minor: no fake (0s), date in reopen
+  estimate, Enter saves threshold, modal focus/input kept
+  across re-renders.
+- Known limits (unproven on a live account): a genuinely
+  new clip appearing while scrolled up seeds instead of
+  recording (manual +1 corrects); two real blob clips with
+  identical duration+dimensions where the first unmounted
+  within 10 min dedupe as a remount; a reused src dedupes
+  away; block wording Muse actually ships may differ from
+  the parser variants; sleeping accounts record nothing.
+- Regression: tests/video-ledger.test.mjs (13 checks: pure
+  logic, shared vectors through TS + probe VM, baseline
+  phrase silence, count-increase/dialog report, scroll
+  guard, blob remount, drain/chat-switch queue, wiring) +
+  Rust unit tests in video_ledger.rs / radar.rs (expiry,
+  suppression, corrupt fields, rate limit, nonce shape).
+- Status: in tree, unreleased; live-account proof owed.
+
 ## 2026-12-30 — Downloads page lock race + thumbnail resource bounds (pre-handover, adversarial round)
 
 - Surface: desktop Downloads page (new). Severity: medium
@@ -339,9 +402,9 @@ touched and critical surfaces. Verify note:
   on deleted room. Fix: newest 200, lock raises.
 - Backup caps rejected own >100-account backup. Fix: caps raised.
 - Regression: tests/qa-sweep-2026-12-30.test.mjs.
-- Video quota tracking: NOT built — no proven Usage source
-  (AGENTS.md: no per-account quota numbers without stable
-  source). Needs a real Usage screen showing video quota.
+- Video quota tracking: remaining-quota still NOT built —
+  no proven source. Superseded 2026-12-31 by the honest
+  video ledger (recorded-in-Deck counts, see top entry).
 
 ## 2026-12-30 sweep AA — auto-approve ON (DWYOR) but cards never clicked (escaped, basic)
 

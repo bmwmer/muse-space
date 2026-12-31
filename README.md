@@ -85,6 +85,14 @@ proof). Installing over an older version keeps your accounts.
   **Sleep idle accounts**. The column hides behind ☰ and the
   window shrinks to phone width; on Android the account hub is a
   full screen. Home-screen shortcut per account (Android).
+- **Video ledger** (desktop + Android) — clips recorded in
+  Deck per account (24h / 7d), a blocked marker with
+  estimated reopen time, your own warning threshold, and a
+  least-used sort. Muse publishes no video quota, so Deck
+  counts what it saw instead of inventing a remaining
+  number. Auto-counting only catches new clips appearing
+  while the account is awake and the chat is near the
+  bottom; manual +/- corrects the rest.
 - **Weekly token usage** — under each account name: weekly % left
   plus referral/additional bonus when the account has any, read
   from that account's own Muse Usage screen. No invented numbers.

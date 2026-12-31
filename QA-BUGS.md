@@ -55,7 +55,11 @@ touched and critical surfaces. Verify note:
   2bf4a2b (verified red on clean HEAD): download slice
   window too short for the fail-closed gate, auto-approve
   pin still expecting `vpnState.blocked` after the gate
-  strengthened to `routeTrafficBlocked()`.
+  strengthened to `routeTrafficBlocked()`; plus a stale
+  Kotlin UpdateCheckTest still feeding example.com asset
+  URLs after the trusted-release-URL gate (red at 2bf4a2b,
+  Android CI unit tests), and a Rust test struct literal
+  missing the two new ledger fields (clippy --all-targets).
 - Known limits: live Usage reset wording/date format and
   live block wording unproven on a real account; physical
   desktop/A50 proof owed; cross-device ledgers diverge.

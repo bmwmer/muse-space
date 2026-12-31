@@ -862,6 +862,7 @@ mod tests {
             }),
             threshold_7d: Some(0),
             block_suppression: None,
+            ..Default::default()
         };
         for i in 0..(MAX_EVENTS + 50) {
             ledger

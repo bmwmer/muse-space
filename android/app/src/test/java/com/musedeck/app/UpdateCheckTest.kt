@@ -122,13 +122,22 @@ class UpdateCheckTest {
             [{"tag_name": "v0.3.6", "html_url": "https://example.com/r",
               "assets": [
                 {"name": "MuseDeck-0.3.6-android.apk",
-                 "browser_download_url": "https://example.com/a.apk"},
+                 "browser_download_url": "https://github.com/moccalatte/muse-deck/releases/download/v0.3.6/MuseDeck-0.3.6-android.apk"},
                 {"name": "SHA256SUMS.txt",
-                 "browser_download_url": "https://example.com/sums"}
+                 "browser_download_url": "https://github.com/moccalatte/muse-deck/releases/download/v0.3.6/SHA256SUMS.txt"}
               ]}]
         """.trimIndent()
         val release = parseReleasesJson(json).single()
-        assertEquals("https://example.com/a.apk", release.apkUrl)
-        assertEquals("https://example.com/sums", release.sumsUrl)
+        assertEquals(
+            "https://github.com/moccalatte/muse-deck/" +
+                "releases/download/v0.3.6/" +
+                "MuseDeck-0.3.6-android.apk",
+            release.apkUrl
+        )
+        assertEquals(
+            "https://github.com/moccalatte/muse-deck/" +
+                "releases/download/v0.3.6/SHA256SUMS.txt",
+            release.sumsUrl
+        )
     }
 }

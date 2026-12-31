@@ -1068,7 +1068,9 @@ mod tests {
         assert_eq!(ledger.observed_ceilings[0].clips, 2);
         assert_eq!(ledger.observed_ceilings[0].seconds, Some(15));
         assert_eq!(ledger.observed_ceilings[0].at, NOW);
-        assert!(!ledger.set_block(24, 2, "", NOW + 60));
+        // Repeat sighting may bump the phrase count, but the
+        // ceiling observation stays at the first sighting.
+        assert!(ledger.set_block(24, 2, "", NOW + 60));
         assert_eq!(ledger.observed_ceilings[0].at, NOW, "repeat keeps first");
         // Ceiling survives block expiry + sanitize round-trip.
         let clean = ledger.clone().sanitized(NOW + 25 * 3600);

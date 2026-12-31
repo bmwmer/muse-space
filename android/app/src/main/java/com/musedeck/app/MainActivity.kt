@@ -18606,11 +18606,11 @@ class MainActivity : AppCompatActivity() {
             val at = ledger.weeklyResetAtMs ?: return ""
             var out = "\n" + s(
                 "Reset token mingguan (dari Usage): " +
-                    ${videoResetDateTime(at)}. Ini milik batas " +
+                    "${videoResetDateTime(at)}. Ini milik batas " +
                     "token mingguan, terpisah dari video — " +
                     "bukan janji video terbuka lagi saat itu.",
                 "Weekly token reset (from Usage): " +
-                    ${videoResetDateTime(at)}. This belongs to " +
+                    "${videoResetDateTime(at)}. This belongs to " +
                     "the weekly token limit, separate from " +
                     "video — it does not promise video " +
                     "will reopen then."
@@ -18625,7 +18625,7 @@ class MainActivity : AppCompatActivity() {
                     "Dua perkiraan buka lagi, dua-duanya " +
                         "tidak pasti: klip tercatat rolling " +
                         "~$rollingText; reset token " +
-                        mingguan ${videoResetDateTime(at)}. " +
+                        "mingguan ${videoResetDateTime(at)}. " +
                         "Tanda tetap sampai perkiraan " +
                         "rolling lewat atau kamu reset " +
                         "manual — reset token saja tidak " +
@@ -18633,7 +18633,7 @@ class MainActivity : AppCompatActivity() {
                     "Two reopen estimates, neither " +
                         "guaranteed: rolling recorded " +
                         "clips ~$rollingText; weekly " +
-                        token reset ${videoResetDateTime(at)}. " +
+                        "token reset ${videoResetDateTime(at)}. " +
                         "The marker stays until the " +
                         "rolling estimate passes or you " +
                         "reset it by hand — the token " +

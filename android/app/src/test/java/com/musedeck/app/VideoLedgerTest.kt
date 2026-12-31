@@ -747,11 +747,13 @@ class VideoLedgerTest {
                 .weeklyResetAtMs
         )
         // Manual +1 berdetik + hitungan burst.
+        // Kronologis seperti pemakaian nyata: sanitasi
+        // membuang catatan masa depan relatif waktu catat.
         var manual = addManualVideoClip(
-            VideoLedger(), now - 1800_000L, 12.0
+            VideoLedger(), now - 2 * 3600_000L, 9999.0
         )
         manual = addManualVideoClip(
-            manual, now - 2 * 3600_000L, 9999.0
+            manual, now - 1800_000L, 12.0
         )
         assertEquals(1, videoCount1h(manual, now))
         assertEquals(12.0, videoKnownSeconds1h(manual, now)!!, 0.001)

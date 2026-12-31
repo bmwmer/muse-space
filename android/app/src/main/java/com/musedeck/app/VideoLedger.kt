@@ -458,6 +458,47 @@ private fun blockExpiryMs(
     ?: (block.sinceMs +
         block.windowHours.toLong() * 60L * 60L * 1000L)
 
+/** Kapan klip tercatat tertua keluar jendela (hitungan
+ * turun satu); null bila jendela kosong. Bukan janji reset. */
+fun videoNextFreeMs(
+    ledger: VideoLedger,
+    nowMs: Long,
+    windowMs: Long
+): Long? = ledger.events
+    .filter { it.tsMs > nowMs - windowMs }
+    .minOfOrNull { it.tsMs }
+    ?.plus(windowMs)
+
+/** Klip tercatat di dalam jendela block saat block pertama
+ * terlihat: plafon teramati dari catatan Deck. */
+fun videoBlockClipsAtBlock(ledger: VideoLedger): Int? {
+    val block = ledger.block ?: return null
+    val windowMs = block.windowHours.toLong() * 60L * 60L * 1000L
+    return ledger.events.count {
+        it.tsMs > block.sinceMs - windowMs &&
+            it.tsMs <= block.sinceMs
+    }
+}
+
+/** Detik diketahui dari klip-klip itu; null bila tak ada. */
+fun videoBlockSecondsAtBlock(ledger: VideoLedger): Double? {
+    val block = ledger.block ?: return null
+    val windowMs = block.windowHours.toLong() * 60L * 60L * 1000L
+    val known = ledger.events
+        .filter {
+            it.tsMs > block.sinceMs - windowMs &&
+                it.tsMs <= block.sinceMs
+        }
+        .mapNotNull { sanitizeVideoSeconds(it.seconds) }
+    return if (known.isEmpty()) null else known.sum()
+}
+
+/** Batas paling lambat tanda block bersih: since + jendela. */
+fun videoBlockLatestUntilMs(ledger: VideoLedger): Long? =
+    ledger.block?.let {
+        it.sinceMs + it.windowHours.toLong() * 60L * 60L * 1000L
+    }
+
 /** Perkiraan buka lagi block saat ini; null tanpa block. */
 fun videoBlockReopenEstimateMs(ledger: VideoLedger): Long? =
     ledger.block?.let { blockEstimateMs(ledger.events, it) }

@@ -3168,9 +3168,12 @@ function videoCountsText(sum: VideoSummary): string {
 }
 
 function videoBlockedText(sum: VideoSummary): string {
-  return sum.blockUntil === null
-    ? t("videoBlockedUnknown")
-    : t("videoBlockedUntil", { time: formatBlockUntil(sum.blockUntil) });
+  if (sum.blockUntil !== null) {
+    return t("videoBlockedUntil", { time: formatBlockUntil(sum.blockUntil) });
+  }
+  return sum.blockLatestUntil !== null
+    ? t("videoBlockedLatest", { time: formatBlockUntil(sum.blockLatestUntil) })
+    : t("videoBlockedUnknown");
 }
 
 /** Video-ledger line for the account row. ALWAYS rendered,
@@ -3184,6 +3187,8 @@ function videoRowLine(account: Account): { text: string; full: string; warn: boo
   const sum: VideoSummary = account.videoSummary ?? {
     count24: 0, count7: 0, seconds7: null, blocked: false,
     blockUntil: null, blockWindowHours: null,
+    nextFree24: null, nextFree7: null, blockLatestUntil: null,
+    blockClipsAtBlock: null, blockSecondsAtBlock: null,
     thresholdHit: false, threshold7d: null, recent: [],
   };
   const counts = videoCountsText(sum);
@@ -3210,8 +3215,34 @@ function videoLedgerBodyHtml(account: Account): string {
   const sum = account.videoSummary;
   const counts = sum ? videoCountsText(sum) : t("videoCounts", { n24: 0, n7: 0 });
   const blocked = sum?.blocked
-    ? `<p class="note video-blocked-note">${escapeHtml(videoBlockedText(sum))}</p>`
+    ? `<p class="note video-blocked-note">${escapeHtml(videoBlockedText(sum))}</p>` +
+      (sum.blockClipsAtBlock !== null
+        ? `<p class="note">${escapeHtml(t("videoBlockObserved", {
+            n: sum.blockClipsAtBlock,
+            secs: sum.blockSecondsAtBlock === null
+              ? ""
+              : t("videoBlockObservedSecs", { secs: sum.blockSecondsAtBlock }),
+          }))}</p>`
+        : "")
     : "";
+  const nextFree = sum && (sum.nextFree24 !== null || sum.nextFree7 !== null)
+    ? `<p class="note">${escapeHtml(t("videoNextFree", {
+        t24: sum.nextFree24 === null
+          ? t("videoNextFreeNone")
+          : formatBlockUntil(sum.nextFree24),
+        t7: sum.nextFree7 === null
+          ? t("videoNextFreeNone")
+          : formatBlockUntil(sum.nextFree7),
+      }))}</p>`
+    : "";
+  const markBlock = sum?.blocked
+    ? ""
+    : `<p class="note">${escapeHtml(t("videoMarkBlock"))}</p>
+    <div class="video-ledger-actions">
+      <button type="button" class="btn btn-secondary" data-video="mark-1">${escapeHtml(t("videoMark1h"))}</button>
+      <button type="button" class="btn btn-secondary" data-video="mark-24">${escapeHtml(t("videoMark24h"))}</button>
+      <button type="button" class="btn btn-secondary" data-video="mark-168">${escapeHtml(t("videoMark7d"))}</button>
+    </div>`;
   const recent = sum?.recent ?? [];
   const recentHtml = recent.length
     ? `<div class="video-recent">${recent.map((event) => {
@@ -3225,7 +3256,9 @@ function videoLedgerBodyHtml(account: Account): string {
     : `<p class="note">${escapeHtml(t("videoEmpty"))}</p>`;
   return `
     <p>${escapeHtml(counts)}</p>
+    ${nextFree}
     ${blocked}
+    ${markBlock}
     <p class="note">${escapeHtml(t("videoRecordedNote"))}</p>
     <div class="video-ledger-actions">
       <button type="button" class="btn btn-secondary" data-video="add">${escapeHtml(t("videoAddClip"))}</button>
@@ -3296,6 +3329,11 @@ function wireVideoLedger(accountId: string) {
     void run("video_ledger_adjust", { delta: -1 }));
   body.querySelector('[data-video="reset-block"]')?.addEventListener("click", () =>
     void run("video_ledger_reset_block", {}));
+  for (const hours of [1, 24, 168]) {
+    body.querySelector(`[data-video="mark-${hours}"]`)
+      ?.addEventListener("click", () =>
+        void run("video_ledger_mark_block", { windowHours: hours }));
+  }
   body.querySelector('[data-video="threshold-clear"]')?.addEventListener("click", () =>
     void run("video_ledger_set_threshold", { threshold: null }, false));
   body.querySelector('[data-video="threshold-save"]')?.addEventListener(

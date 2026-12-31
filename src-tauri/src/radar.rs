@@ -514,7 +514,7 @@ const INIT_SCRIPT: &str = r#"(function () {
           } catch (e) {}
           var vtext = vnode.textContent || '';
           if (vtext.length > 20000) vtext = vtext.slice(0, 20000);
-          if (/video/i.test(vtext) && /(limit|batas)/i.test(vtext)) {
+          if (/(video|额度|上限|한도)/i.test(vtext) && /(limit|batas|quota|kuota|额度|上限|한도|giới hạn|hạn mức|exhausted)/i.test(vtext)) {
             blockCheckPending = true;
           }
         }
@@ -995,21 +995,21 @@ const INIT_SCRIPT: &str = r#"(function () {
     return false;
   }
 
-  // Block phrase counts, EN + ID: limit phrasing with its
+  // Block phrase counts, EN + ID + zh/ja/ko/vi: limit phrasing with its
   // rolling window nearest to it (twin of parseVideoBlockText
   // in src/video-ledger.ts; shared vectors). Body text also
   // needs a reached/exceeded word near the phrase, so quoting
   // it in chat never blocks; dialogs/alerts are authoritative.
   var LIMIT_RE =
-    /video limit\b|limit (?:on|for) videos?\b|limit video\b|batas (?:pembuatan )?video\b|video[^.]{0,20}?batas\b/g;
+    /video (?:generation )?limit\b|video (?:generation )?quota\b|quota video\b|kuota video\b|limit (?:on|for) videos?\b|limit video\b|batas (?:pembuatan )?video\b|video[^.]{0,20}?batas\b|video_daily_budget_exhausted|视频额度|影片額度|视频生成上限|影片生成上限|视频上限|影片上限|本周额度|本週額度|動画生成上限|動画上限|동영상 생성 한도|비디오 생성 한도|giới hạn (?:tạo )?video|hạn mức (?:tạo )?video/g;
   var WINDOW_RE =
-    /\b(?:last|past) (?:7 days|1 week|week)\b|\b7 hari terakhir\b|\bdalam 7 hari\b|\bseminggu terakhir\b|\bdalam seminggu\b|\b1 minggu terakhir\b|\bdalam 1 minggu\b|\b7 hari\b|\b(?:last|past) (?:24 hours|1 day|day)\b|\b24 jam terakhir\b|\bdalam 24 jam\b|\b1 hari terakhir\b|\bsehari terakhir\b|\bdalam (?:1 hari|sehari)\b|\b24 jam\b|\b(?:last|past) (?:1 hour|hour)\b|\b1 jam terakhir\b|\bdalam 1 jam\b|\bsejam terakhir\b|\bdalam sejam\b|\b1 jam\b/g;
+    /\b(?:last|past) (?:7 days|1 week|week)\b|\bweekly\b|\b7 hari terakhir\b|\bdalam 7 hari\b|\bseminggu terakhir\b|\bdalam seminggu\b|\b1 minggu terakhir\b|\bdalam 1 minggu\b|\b7 hari\b|\bmingguan\b|本周|本週|每周|每週|週間|주간|hàng tuần|\b(?:last|past) (?:24 hours|1 day|day)\b|\bdaily\b|\b24 jam terakhir\b|\bdalam 24 jam\b|\b1 hari terakhir\b|\bsehari terakhir\b|\bdalam (?:1 hari|sehari)\b|\b24 jam\b|\bharian\b|每天|每日|24時間|_daily_|\b(?:last|past) (?:1 hour|hour)\b|\bhourly\b|\b1 jam terakhir\b|\bdalam 1 jam\b|\bsejam terakhir\b|\bdalam sejam\b|\b1 jam\b|每小时/g;
   var REACHED_RE =
-    /(reached|exceeded|hit (the|your)|tercapai|mencapai|kena batas|melebihi|melampaui)/;
+    /(reached|exceeded|exhausted|hit (the|your)|tercapai|mencapai|kena batas|melebihi|melampaui|habis|已用完|已達|达到|達到|上限|達しました|한도|đã đạt)/;
 
   function windowHoursOf(text) {
-    if (/7 days|week|7 hari|seminggu|1 minggu/.test(text)) return 168;
-    if (/24 hours|day|24 jam|1 hari|sehari/.test(text)) return 24;
+    if (/7 days|week|weekly|7 hari|seminggu|1 minggu|mingguan|本周|本週|每周|每週|週間|주간|tuần/.test(text)) return 168;
+    if (/24 hours|day|daily|24 jam|1 hari|sehari|harian|每天|每日|24時間/.test(text)) return 24;
     return 1;
   }
 

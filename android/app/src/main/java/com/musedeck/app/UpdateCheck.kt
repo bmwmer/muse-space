@@ -104,6 +104,10 @@ fun parseReleasesJson(json: String): List<ReleaseInfo> {
                 val asset = assets.optJSONObject(j) ?: continue
                 val name = asset.optString("name", "")
                 val download = asset.optString("browser_download_url", "")
+                // Hanya URL unduhan rilis repo ini yang
+                // dipercaya: APK+sums dari host lain akan
+                // "terverifikasi" terhadap sums-nya sendiri.
+                if (!isTrustedReleaseAssetUrl(download)) continue
                 when {
                     name.endsWith("-android.apk") -> {
                         apkUrl = download
@@ -117,6 +121,13 @@ fun parseReleasesJson(json: String): List<ReleaseInfo> {
     }
     return result
 }
+
+/** URL aset rilis tepercaya: https github.com repo ini. */
+fun isTrustedReleaseAssetUrl(url: String): Boolean =
+    url.startsWith(
+        "https://github.com/moccalatte/muse-deck/" +
+            "releases/download/"
+    )
 
 enum class UpdateFetchError { NOT_ACCESSIBLE, NETWORK, BAD_RESPONSE }
 

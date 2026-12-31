@@ -1257,6 +1257,27 @@ const STRINGS: Record<string, { en: string; id: string }> = {
     id: "Ambang harus bilangan bulat 1 sampai 10000, atau kosong.",
   },
   videoResetBlock: { en: "Reset block marker", id: "Reset tanda block" },
+  videoNextFree: {
+    en: "Oldest recorded clip ages out: 24h window {t24} · 7d window {t7} (when the recorded count drops — not a quota reset promise).",
+    id: "Klip tercatat tertua keluar jendela: 24 jam {t24} · 7 hari {t7} (saat hitungan tercatat turun — bukan janji reset kuota).",
+  },
+  videoNextFreeNone: { en: "—", id: "—" },
+  videoBlockObserved: {
+    en: "When this block was first seen, Deck had {n} clips recorded inside that window{secs} — your observed ceiling in Deck's record, not an official limit.",
+    id: "Saat block ini pertama terlihat, Deck mencatat {n} klip di dalam jendela itu{secs} — plafon teramati dari catatan Deck, bukan batas resmi.",
+  },
+  videoBlockObservedSecs: { en: " ({secs}s known)", id: " ({secs} dtk diketahui)" },
+  videoBlockedLatest: {
+    en: "Video blocked — reopen estimate unknown, marker clears by {time} at the latest.",
+    id: "Video ke-block — perkiraan buka lagi tidak diketahui, tanda bersih paling lambat {time}.",
+  },
+  videoMarkBlock: {
+    en: "Hit the limit outside Deck? Mark blocked:",
+    id: "Kena batas di luar Deck? Tandai ke-block:",
+  },
+  videoMark1h: { en: "1 hour", id: "1 jam" },
+  videoMark24h: { en: "24 hours", id: "24 jam" },
+  videoMark7d: { en: "7 days", id: "7 hari" },
   videoRecent: { en: "Recent recorded clips", id: "Klip tercatat terakhir" },
   videoEmpty: {
     en: "No clips recorded yet. A new clip appearing while this account is awake in Deck and the chat is near the bottom is counted automatically; history and clips made elsewhere are not — use +1 for those.",

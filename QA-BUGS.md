@@ -794,3 +794,33 @@ touched and critical surfaces. Verify note:
   VpnState/LeakProbe/ExternalLinks unit tests, node
   video/voice suites. Status: fixed in tree, CI + physical
   proof owed; NOT released.
+
+## 2026-12-31 video-quota research + adversarial sweep (unreleased)
+- Research verdict: no competitor has an accurate remaining
+  video quota. MuseMux/MuseHub track weekly token % only
+  (Usage dialog, history/sparkline, scheduled checks), no
+  video tracking. muse-switcher detects video-limit text
+  (multilingual) and marks adaptive cooldowns (1h/6h/24h,
+  weekly 7d) + manual mark; it counts no clips. Deck's
+  ledger (clips+seconds 24h/7d) stays the honest ceiling.
+- Adopted concepts (original code): multilingual block
+  phrasing on all 3 parsers + error-name, mutation
+  prefilter widened (quota wording without "limit" never
+  triggered a recount), next-free slot times, observed
+  ceiling at block sighting, latest-until for unanchored
+  markers, manual mark-block 1h/24h/7d both platforms.
+- HIGH extlink: native new-window opened external targets
+  with no gesture proof (script window.open / synthetic
+  form). Fix: desktop denies external new-window (trusted
+  click/auxclick/window.open signal is the only lane,
+  wrappers locked), Android onCreateWindow requires
+  isUserGesture + routeTrafficBlocked.
+- HIGH Android suspect: monitor-suspect freeze could be
+  resumed by renderState/configureWebView; auto-approve,
+  voice, popup gates ignored suspect. Fix: all use
+  routeTrafficBlocked()/!monitorSuspect.
+- MEDIUM Android update: download had no route gate and
+  asset URLs were untrusted. Fix: route gate at download,
+  only this repo's https release-download URLs parse.
+- Unproven: physical devices, real Muse block wording in
+  zh/ja/ko/vi, auth popup gesture on every provider.

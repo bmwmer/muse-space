@@ -118,6 +118,16 @@ pub struct VideoSummary {
     /// Estimated reopen (unix secs); None = unknown.
     pub block_until: Option<u64>,
     pub block_window_hours: Option<u32>,
+    /// When the oldest recorded clip ages out of each rolling
+    /// window (count drops by one; not a quota promise).
+    pub next_free24: Option<u64>,
+    pub next_free7: Option<u64>,
+    /// Latest the block marker can last (since + window).
+    pub block_latest_until: Option<u64>,
+    /// Clips recorded inside the block window when first
+    /// seen: the observed ceiling in Deck's record.
+    pub block_clips_at_block: Option<usize>,
+    pub block_seconds_at_block: Option<u32>,
     pub threshold_hit: bool,
     pub threshold_7d: Option<u32>,
     /// Newest first, at most 10.
@@ -494,7 +504,51 @@ impl VideoLedger {
             .filter(|seconds| (1..=MAX_CLIP_SECONDS).contains(seconds))
             .collect();
         let blocked = self.block_active(now);
+        let next_free = |hours: u64| {
+            events
+                .iter()
+                .filter(|event| event.ts + hours * 3600 > now)
+                .map(|event| event.ts + hours * 3600)
+                .min()
+        };
+        let (block_latest_until, block_clips_at_block, block_seconds_at_block) =
+            if blocked {
+                match &self.block {
+                    Some(block) => {
+                        let window_secs = u64::from(block.window_hours) * 3600;
+                        let at_block: Vec<&&VideoEvent> = events
+                            .iter()
+                            .filter(|event| {
+                                event.ts + window_secs > block.since
+                                    && event.ts <= block.since
+                            })
+                            .collect();
+                        let secs: Vec<u32> = at_block
+                            .iter()
+                            .filter_map(|event| event.seconds)
+                            .filter(|seconds| (1..=MAX_CLIP_SECONDS).contains(seconds))
+                            .collect();
+                        (
+                            Some(block.since + window_secs),
+                            Some(at_block.len()),
+                            if secs.is_empty() {
+                                None
+                            } else {
+                                Some(secs.iter().sum())
+                            },
+                        )
+                    }
+                    None => (None, None, None),
+                }
+            } else {
+                (None, None, None)
+            };
         VideoSummary {
+            next_free24: next_free(24),
+            next_free7: next_free(168),
+            block_latest_until,
+            block_clips_at_block,
+            block_seconds_at_block,
             count24: in_window(24),
             count7: week.len(),
             seconds7: if known.is_empty() {
@@ -782,6 +836,19 @@ mod tests {
         assert_eq!(summary.seconds7, None, "no known duration, no fake 0");
         assert!(summary.threshold_hit, "hits at >=");
         assert_eq!(summary.recent.len(), 1);
+        // Next-free: oldest clip ages out of each window.
+        assert_eq!(summary.next_free24, Some(NOW + 24 * 3600));
+        assert_eq!(summary.next_free7, Some(NOW + 168 * 3600));
+        assert_eq!(summary.block_clips_at_block, None);
+        // Observed ceiling at block sighting.
+        let mut blocked = VideoLedger::default();
+        blocked.record_auto(NOW - 20 * 3600, Some(5));
+        blocked.record_auto(NOW - 2 * 3600, Some(7));
+        assert!(blocked.set_block(24, 1, "", NOW - 3600));
+        let summary = blocked.summary(NOW);
+        assert_eq!(summary.block_clips_at_block, Some(2));
+        assert_eq!(summary.block_seconds_at_block, Some(12));
+        assert_eq!(summary.block_latest_until, Some(NOW - 3600 + 24 * 3600));
     }
 
     #[test]

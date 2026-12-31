@@ -424,6 +424,17 @@ pub fn init_script(nonce: &str) -> String {
   function signal(href) {
     location.assign('/__muse-deck-external/' + NONCE + '/' + encodeURIComponent(href));
   }
+  document.addEventListener('auxclick', function (event) {
+    if (event.defaultPrevented || event.button !== 1) return;
+    var node = event.target;
+    while (node && node.tagName !== 'A') node = node.parentElement;
+    if (!node || !node.href || node.hasAttribute('download')) return;
+    var href = isExternal(node.href);
+    if (!href || !event.isTrusted) return;
+    event.preventDefault();
+    event.stopPropagation();
+    signal(href);
+  }, true);
   document.addEventListener('click', function (event) {
     if (event.defaultPrevented || event.button !== 0) return;
     var node = event.target;
@@ -455,6 +466,33 @@ pub fn init_script(nonce: &str) -> String {
     }
     return nativeOpen.apply(window, arguments);
   };
+  // Lock the wrapper: delete window.open must not hand the
+  // native opener back to page script.
+  try {
+    Object.defineProperty(window, 'open', {
+      value: window.open, writable: false, configurable: false
+    });
+  } catch (e) {}
+  // Synthetic form target=_blank submits carry no gesture;
+  // a real submit to an external action signals instead.
+  try {
+    var nativeSubmit = HTMLFormElement.prototype.submit;
+    var wrappedSubmit = function () {
+      var href = this.target === '_blank'
+        ? isExternal(this.action || '') : null;
+      if (href) {
+        if (navigator.userActivation &&
+            navigator.userActivation.isActive) {
+          signal(href);
+        }
+        return;
+      }
+      return nativeSubmit.apply(this, arguments);
+    };
+    Object.defineProperty(HTMLFormElement.prototype, 'submit', {
+      value: wrappedSubmit, writable: false, configurable: false
+    });
+  } catch (e) {}
 })();"#
         .replace("__NONCE__", nonce)
 }

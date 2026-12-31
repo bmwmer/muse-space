@@ -141,6 +141,24 @@ const order = [mk(1, true), mk(5), mk(0), mk(2)]
 assert.deepEqual(order, [0, 2, 5, 1]);
 ok("least-used sort: blocked last, 7d ascending");
 
+// --- next-free + observed ceiling + latest-until ---
+s = ledgerSummary(
+  {
+    events: [ev(20, 5), ev(2, 7), ev(100, 3)],
+    block: { windowHours: 24, since: NOW - H },
+  },
+  NOW,
+);
+assert.equal(s.nextFree24, NOW - 20 * H + 24 * H);
+assert.equal(s.nextFree7, NOW - 100 * H + 168 * H);
+assert.equal(s.blockLatestUntil, NOW - H + 24 * H);
+assert.equal(s.blockClipsAtBlock, 2, "clips inside window at sighting");
+assert.equal(s.blockSecondsAtBlock, 12);
+s = ledgerSummary({ events: [] }, NOW);
+assert.equal(s.nextFree24, null);
+assert.equal(s.blockClipsAtBlock, null);
+ok("next-free, observed ceiling, latest-until (no invented quota)");
+
 // --- I1 block phrase parser: shared vectors, nearest window ---
 for (const [text, want] of VIDEO_BLOCK_VECTORS) {
   assert.equal(parseVideoBlockText(text), want, text);

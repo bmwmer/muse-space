@@ -48,6 +48,20 @@ export interface VideoSummary {
    *  null = unknown (no recorded clip anchors the window). */
   blockUntil: number | null;
   blockWindowHours: number | null;
+  /** When the oldest clip in each rolling window ages out
+   *  (unix secs); null = window empty. This is when the
+   *  recorded count drops by one — not a quota promise. */
+  nextFree24: number | null;
+  nextFree7: number | null;
+  /** Latest the block marker can last: since + window.
+   *  Shown when no clip anchors a tighter estimate. */
+  blockLatestUntil: number | null;
+  /** Clips recorded inside the block window when the block
+   *  was first seen — the account's observed ceiling in
+   *  Deck's record, never an official limit. */
+  blockClipsAtBlock: number | null;
+  /** Known seconds among those clips; null = none known. */
+  blockSecondsAtBlock: number | null;
   thresholdHit: boolean;
   threshold7d: number | null;
   /** Newest first, at most 10. */
@@ -101,7 +115,36 @@ export function ledgerSummary(
       : block.since + windowSecs > nowSecs;
   }
   const threshold = ledger?.threshold7d ?? null;
+  const nextFree = (hours: number) => {
+    const oldest = inWindow(hours).sort((a, b) => a.ts - b.ts)[0];
+    return oldest ? oldest.ts + hours * 3600 : null;
+  };
+  let blockLatestUntil: number | null = null;
+  let blockClipsAtBlock: number | null = null;
+  let blockSecondsAtBlock: number | null = null;
+  if (blocked && block) {
+    const windowSecs = block.windowHours * 3600;
+    blockLatestUntil = block.since + windowSecs;
+    const atBlock = events.filter(
+      (e) => e.ts > block.since - windowSecs && e.ts <= block.since,
+    );
+    blockClipsAtBlock = atBlock.length;
+    const secs = atBlock
+      .map((e) => e.seconds)
+      .filter(
+        (s): s is number =>
+          typeof s === "number" && s >= 1 && s <= MAX_CLIP_SECONDS,
+      );
+    blockSecondsAtBlock = secs.length
+      ? secs.reduce((a, b) => a + b, 0)
+      : null;
+  }
   return {
+    nextFree24: nextFree(24),
+    nextFree7: nextFree(168),
+    blockLatestUntil,
+    blockClipsAtBlock,
+    blockSecondsAtBlock,
     count24: inWindow(24).length,
     count7: week.length,
     seconds7: known.length ? known.reduce((a, b) => a + b, 0) : null,
@@ -151,7 +194,8 @@ export function parseThresholdInput(
   return value >= 1 && value <= MAX_THRESHOLD_7D ? value : undefined;
 }
 
-// Block-message parser (EN + ID). The limit phrasing AND its
+// Block-message parser (EN + ID + zh/ja/ko/vi phrasing
+// Muse shows in those UI languages). The limit phrasing AND its
 // rolling window must appear close together; when several
 // windows are mentioned, the one NEAREST the limit phrasing
 // wins. The page probe in radar.rs carries the same patterns
@@ -160,19 +204,19 @@ export function parseThresholdInput(
 // are tested against (tests/video-ledger.test.mjs runs the TS
 // parser and the probe over every vector).
 const LIMIT_RE =
-  /video limit\b|limit (?:on|for) videos?\b|limit video\b|batas (?:pembuatan )?video\b|video[^.]{0,20}?batas\b/g;
+  /video (?:generation )?limit\b|video (?:generation )?quota\b|quota video\b|kuota video\b|limit (?:on|for) videos?\b|limit video\b|batas (?:pembuatan )?video\b|video[^.]{0,20}?batas\b|video_daily_budget_exhausted|视频额度|影片額度|视频生成上限|影片生成上限|视频上限|影片上限|本周额度|本週額度|動画生成上限|動画上限|동영상 생성 한도|비디오 생성 한도|giới hạn (?:tạo )?video|hạn mức (?:tạo )?video/g;
 const WINDOW_RE =
-  /\b(?:last|past) (?:7 days|1 week|week)\b|\b7 hari terakhir\b|\bdalam 7 hari\b|\bseminggu terakhir\b|\bdalam seminggu\b|\b1 minggu terakhir\b|\bdalam 1 minggu\b|\b7 hari\b|\b(?:last|past) (?:24 hours|1 day|day)\b|\b24 jam terakhir\b|\bdalam 24 jam\b|\b1 hari terakhir\b|\bsehari terakhir\b|\bdalam (?:1 hari|sehari)\b|\b24 jam\b|\b(?:last|past) (?:1 hour|hour)\b|\b1 jam terakhir\b|\bdalam 1 jam\b|\bsejam terakhir\b|\bdalam sejam\b|\b1 jam\b/g;
+  /\b(?:last|past) (?:7 days|1 week|week)\b|\bweekly\b|\b7 hari terakhir\b|\bdalam 7 hari\b|\bseminggu terakhir\b|\bdalam seminggu\b|\b1 minggu terakhir\b|\bdalam 1 minggu\b|\b7 hari\b|\bmingguan\b|本周|本週|每周|每週|週間|주간|hàng tuần|\b(?:last|past) (?:24 hours|1 day|day)\b|\bdaily\b|\b24 jam terakhir\b|\bdalam 24 jam\b|\b1 hari terakhir\b|\bsehari terakhir\b|\bdalam (?:1 hari|sehari)\b|\b24 jam\b|\bharian\b|每天|每日|24時間|_daily_|\b(?:last|past) (?:1 hour|hour)\b|\bhourly\b|\b1 jam terakhir\b|\bdalam 1 jam\b|\bsejam terakhir\b|\bdalam sejam\b|\b1 jam\b|每小时/g;
 /** Max gap (chars) between limit phrasing and its window. */
 const MAX_GAP = 80;
 
 function windowHoursOf(match: string): number {
   if (
-    /7 days|week|7 hari|seminggu|1 minggu/.test(match)
+    /7 days|week|weekly|7 hari|seminggu|1 minggu|mingguan|本周|本週|每周|每週|週間|주간|tuần/.test(match)
   ) {
     return 168;
   }
-  if (/24 hours|day|24 jam|1 hari|sehari/.test(match)) return 24;
+  if (/24 hours|day|daily|24 jam|1 hari|sehari|harian|每天|每日|24時間/.test(match)) return 24;
   return 1;
 }
 
@@ -243,6 +287,17 @@ export const VIDEO_BLOCK_VECTORS: Array<[string, number | null]> = [
   ["mencapai batas video 1 hari terakhir", 24],
   ["batas video dalam sehari tercapai", 24],
   ["batas video 1 minggu terakhir tercapai", 168],
+  ["You have reached your weekly video generation limit", 168],
+  ["Daily video limit reached — try again tomorrow", 24],
+  ["hourly video quota exhausted", 1],
+  ["kuota video mingguan habis", 168],
+  ["batas video harian tercapai", 24],
+  ["video_daily_budget_exhausted", 24],
+  ["每週影片生成上限已達，請 7 天後重試", 168],
+  ["本周额度已用完", 168],
+  ["週間動画生成上限に達しました", 168],
+  ["주간 동영상 생성 한도에 도달했습니다", 168],
+  ["giới hạn tạo video hàng tuần đã đạt", 168],
   // Nearest window to the limit phrasing wins, not list order.
   [
     "video limit for the last 24 hours (not the last 7 days plan)",

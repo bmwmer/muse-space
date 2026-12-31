@@ -5,6 +5,22 @@ All notable changes to Muse Deck. Release downloads and checksums are on
 
 ## Unreleased
 
+- **Video ledger, sharper (desktop + Android).** Block
+  detection now also reads the phrasing Muse shows in
+  other UI languages (weekly/daily/hourly limits and
+  quota-exhausted wording in English, Bahasa Indonesia,
+  Chinese, Japanese, Korean, and Vietnamese, plus the
+  `video_daily_budget_exhausted` error name) on all three
+  parsers, with the same baseline/quote guards. The ledger
+  dialog shows when the oldest recorded clip ages out of
+  the 24h and 7d windows, how many clips/seconds Deck had
+  recorded inside the window when a block was first seen
+  (your observed ceiling, not an official limit), and the
+  latest time an unanchored block marker clears. You can
+  also mark an account blocked by hand (1 hour / 24 hours
+  / 7 days) when you hit the limit outside Deck. Still no
+  invented remaining-quota number.
+
 - **Video ledger (desktop + Android).** Muse publishes no
   video quota and Usage shows weekly tokens only, so Deck
   never invents a remaining number. Instead each account

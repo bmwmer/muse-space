@@ -2348,13 +2348,15 @@ fn create_account_webview(app: &AppHandle, account: &Account) -> Result<(), Stri
             if matches!(url.scheme(), "data" | "blob" | "about") {
                 return NewWindowResponse::Deny;
             }
-            // A new-window request is a user-gesture popup
-            // (target="_blank", middle/ctrl-click, window.open the
-            // init script did not claim), not a subframe load, so
-            // an external target belongs in the system browser —
-            // unlike the on_navigation fallback above (issue #1).
+            // External new-window targets are denied, never
+            // opened in the system browser: this handler gets
+            // no gesture proof, and page script can reach it
+            // without a click (native window.open recovered
+            // from an iframe, synthetic form target=_blank).
+            // Real user opens are claimed earlier by the
+            // extlink init script, which checks isTrusted /
+            // userActivation and signals with the nonce.
             if !navigation_allowed(&url) {
-                open_external_system(&app_popup, &url);
                 return NewWindowResponse::Deny;
             }
             // Connector/MCP OAuth popup (issue #5): an authorize
@@ -7896,6 +7898,44 @@ async fn video_ledger_reset_block(app: AppHandle, account_id: String) -> Result<
     Ok(snapshot(&app))
 }
 
+/// Mark a video block by hand (the user hit the limit
+/// outside Deck, or the probe missed the message). Same
+/// marker the probe sets; a shorter window never shortens
+/// an active longer block (set_block enforces it).
+#[tauri::command]
+async fn video_ledger_mark_block(
+    app: AppHandle,
+    account_id: String,
+    window_hours: u32,
+) -> Result<Snapshot, String> {
+    if *app.state::<AppState>().locked.lock().unwrap() {
+        return Err("Muse Deck is locked.".to_string());
+    }
+    if !matches!(window_hours, 1 | 24 | 168) {
+        return Err("Video block window must be 1, 24 or 168 hours.".to_string());
+    }
+    {
+        let state = app.state::<AppState>();
+        let mut store = state.store.lock().unwrap();
+        if !store.state.accounts.iter().any(|a| a.id == account_id) {
+            return Err("That account no longer exists.".to_string());
+        }
+        let ledger = store
+            .state
+            .video_ledgers
+            .entry(account_id.clone())
+            .or_default();
+        // Manual marks carry no phrase count/path: suppression
+        // from an earlier reset must not veto the user's own
+        // explicit mark, so clear it first.
+        ledger.block_suppression = None;
+        ledger.set_block(window_hours, 0, "", now_secs());
+        store.save_state()?;
+    }
+    emit_state(&app);
+    Ok(snapshot(&app))
+}
+
 #[tauri::command]
 async fn complete_onboarding(app: AppHandle, tour_done: bool) -> Result<Snapshot, String> {
     let state = app.state::<AppState>();
@@ -10491,6 +10531,7 @@ pub fn run() {
             video_ledger_adjust,
             video_ledger_set_threshold,
             video_ledger_reset_block,
+            video_ledger_mark_block,
             complete_onboarding,
             mark_whats_new_seen,
             set_view_bounds,

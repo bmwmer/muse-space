@@ -18432,6 +18432,68 @@ class MainActivity : AppCompatActivity() {
         }
         lateinit var minusButton: Button
         lateinit var resetBlockButton: Button
+        lateinit var markBlockRow: LinearLayout
+        fun nextFreePart(ledger: VideoLedger, now: Long): String {
+            val t24 = videoNextFreeMs(
+                ledger, now, VIDEO_WINDOW_24H_MS
+            )
+            val t7 = videoNextFreeMs(
+                ledger, now, VIDEO_WINDOW_7D_MS
+            )
+            if (t24 == null && t7 == null) return ""
+            fun fmt(t: Long?): String =
+                if (t == null) "—" else videoDateTime(t)
+            return "\n" + s(
+                "Klip tercatat tertua keluar jendela: " +
+                    "24 jam ${fmt(t24)} · 7 hari " +
+                    "${fmt(t7)} (saat hitungan tercatat " +
+                    "turun — bukan janji reset kuota).",
+                "Oldest recorded clip ages out: 24h " +
+                    "window ${fmt(t24)} · 7d window " +
+                    "${fmt(t7)} (when the recorded " +
+                    "count drops — not a quota reset " +
+                    "promise)."
+            )
+        }
+        fun observedPart(ledger: VideoLedger): String {
+            val n = videoBlockClipsAtBlock(ledger)
+                ?: return ""
+            val secs = videoBlockSecondsAtBlock(ledger)
+            val secsPart = if (secs == null) {
+                ""
+            } else {
+                val rounded = Math.round(secs)
+                s(" ($rounded dtk diketahui)",
+                    " (${rounded}s known)")
+            }
+            val latest = videoBlockLatestUntilMs(ledger)
+            val latestPart = if (
+                videoBlockReopenEstimateMs(ledger) == null &&
+                latest != null
+            ) {
+                s(
+                    " Tanda bersih paling lambat " +
+                        "${videoDateTime(latest)}.",
+                    " Marker clears by " +
+                        "${videoDateTime(latest)} " +
+                        "at the latest."
+                )
+            } else {
+                ""
+            }
+            return "\n" + s(
+                "Saat block ini pertama terlihat, Deck " +
+                    "mencatat $n klip di dalam jendela " +
+                    "itu$secsPart — plafon teramati " +
+                    "dari catatan Deck, bukan batas " +
+                    "resmi.",
+                "When this block was first seen, Deck " +
+                    "had $n clips recorded inside " +
+                    "that window$secsPart — your " +
+                    "observed ceiling in Deck's " +
+                    "record, not an official limit."
+            ) + latestPart
+        }
         fun refresh() {
             val now = System.currentTimeMillis()
             val ledger = sanitizeVideoLedger(
@@ -18524,7 +18586,8 @@ class MainActivity : AppCompatActivity() {
                     "not invent a remaining number. An " +
                     "uploaded/previewed video can be " +
                     "counted too; correct with +1/−1."
-            ) + blockPart + thresholdPart
+            ) + nextFreePart(ledger, now) + blockPart +
+                observedPart(ledger) + thresholdPart
             recent.text = if (ledger.events.isEmpty()) {
                 s(
                     "Belum ada klip tercatat untuk akun " +
@@ -18570,6 +18633,12 @@ class MainActivity : AppCompatActivity() {
                     View.GONE
                 } else {
                     View.VISIBLE
+                }
+            markBlockRow.visibility =
+                if (ledger.block == null) {
+                    View.VISIBLE
+                } else {
+                    View.GONE
                 }
         }
         fun applyLedger(next: VideoLedger) {
@@ -18684,6 +18753,38 @@ class MainActivity : AppCompatActivity() {
                 ViewGroup.LayoutParams.WRAP_CONTENT
             ).apply { topMargin = dp(8) }
         }
+        // Tandai ke-block manual (kena batas di luar Deck /
+        // probe melewatkan pesannya): tanda yang sama dengan
+        // yang dipasang probe, jendela pilihan pengguna.
+        fun markButton(labelText: String, hours: Int): Button =
+            smallButton(labelText) {
+                applyLedger(
+                    applyVideoBlock(
+                        account.videoLedger.copy(
+                            blockSuppression = null
+                        ),
+                        hours,
+                        System.currentTimeMillis()
+                    )
+                )
+            }.apply {
+                layoutParams = LinearLayout.LayoutParams(
+                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f
+                ).apply { marginEnd = dp(8) }
+            }
+        markBlockRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, dp(8), 0, 0)
+            addView(markButton(
+                s("Tandai 1 jam", "Mark 1 hour"), 1
+            ))
+            addView(markButton(
+                s("Tandai 24 jam", "Mark 24 hours"), 24
+            ))
+            addView(markButton(
+                s("Tandai 7 hari", "Mark 7 days"), 168
+            ))
+        }
         val container = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(20), dp(8), dp(20), dp(4))
@@ -18708,6 +18809,7 @@ class MainActivity : AppCompatActivity() {
                 ).apply { topMargin = dp(8) }
             })
             addView(resetBlockButton)
+            addView(markBlockRow)
             addView(recent)
         }
         account.videoLedger.threshold7d?.let {
@@ -19628,7 +19730,7 @@ class MainActivity : AppCompatActivity() {
         // Timers are process-global (see renderState): a WebView
         // created after the last one was destroyed while blocked
         // must not inherit the freeze once the route is proven.
-        if (!vpnState.blocked) web.resumeTimers()
+        if (!routeTrafficBlocked()) web.resumeTimers()
         web.webViewClient = DeckWebViewClient(accountId, isPopup)
         web.webChromeClient = DeckWebChromeClient(accountId, isPopup)
         web.setDownloadListener(DeckDownloadListener(accountId))
@@ -19680,12 +19782,15 @@ class MainActivity : AppCompatActivity() {
      * berganti, atau mode Direct/no-VPN eksplisit; blokir penuh
      * user selalu menang (voiceCallAllowed di Isolation.kt).
      */
-    private fun currentVoiceAllowed(): Boolean = voiceCallAllowed(
-        status = vpnState.status,
-        vpnDesiredOn = store.vpnDesiredOn,
-        ipProven = ipChangeProven(lastDirectIp ?: vpnState.ipBefore, vpnState.ipNow),
-        blockVoiceCall = store.isolation.blockVoiceCall
-    )
+    private fun currentVoiceAllowed(): Boolean =
+        !monitorSuspect && voiceCallAllowed(
+            status = vpnState.status,
+            vpnDesiredOn = store.vpnDesiredOn,
+            ipProven = ipChangeProven(
+                lastDirectIp ?: vpnState.ipBefore, vpnState.ipNow
+            ),
+            blockVoiceCall = store.isolation.blockVoiceCall
+        )
 
     private fun closeVoiceCalls() {
         val script =
@@ -22331,8 +22436,11 @@ class MainActivity : AppCompatActivity() {
             isUserGesture: Boolean,
             resultMsg: android.os.Message?
         ): Boolean {
-            if (vpnState.blocked) {
-                // Fail-closed: popup kosong yang tidak bisa dimuat
+            if (routeTrafficBlocked() || !isUserGesture) {
+                // Fail-closed + gesture: popup kosong yang tidak
+                // bisa dimuat, dan window.open tanpa ketukan
+                // pengguna tidak boleh melempar browser sistem
+                // ke IP asli lewat navigasi pertama popup.
                 // hanya membingungkan; tolak dan jelaskan.
                 toast(
                     s(
@@ -23816,7 +23924,7 @@ class MainActivity : AppCompatActivity() {
         val web = webViews[card.accountId]
         val host = web?.url?.let { Uri.parse(it).host }
         if (account == null || !account.autoApprove.enabled ||
-            account.sleeping || vpnState.blocked ||
+            account.sleeping || routeTrafficBlocked() ||
             keepAliveClickBlocked(
                 KeepAliveRuntime.stopped, activityResumed
             ) ||
@@ -23847,7 +23955,7 @@ class MainActivity : AppCompatActivity() {
 
     /** Nilai ulang kartu pending sesudah perubahan kepercayaan. */
     private fun reevaluatePendingAutoApprove(account: Account) {
-        if (account.sleeping || vpnState.blocked) return
+        if (account.sleeping || routeTrafficBlocked()) return
         if (keepAliveClickBlocked(
                 KeepAliveRuntime.stopped, activityResumed
             )
@@ -23913,7 +24021,7 @@ class MainActivity : AppCompatActivity() {
                 // fitur nyala di setelan tersimpan, halaman saat
                 // ini benar muse.ai. Chat diambil dari URL
                 // WebView sendiri, tidak pernah dari payload.
-                if (account.sleeping || vpnState.blocked) return
+                if (account.sleeping || routeTrafficBlocked()) return
                 // Stop keep-alive ditekan: laporan kartu yang
                 // antre dari latar tidak boleh jadi klik
                 // sesudah Stop. (clicked/gone tetap diproses:
@@ -28960,6 +29068,19 @@ class MainActivity : AppCompatActivity() {
      * tidak cocok = file dibuang, tidak ada yang dipasang.
      */
     private fun downloadInstallUpdate(latest: ReleaseInfo) {
+        // Rute bisa jatuh sesudah dialog update terbuka:
+        // unduhan tidak boleh lanjut direct ke IP asli.
+        if (routeTrafficBlocked()) {
+            toast(
+                s(
+                    "Unduhan ditahan: VPN belum terbukti " +
+                        "tersambung (fail-closed).",
+                    "Download held: the VPN is not proven " +
+                        "connected yet (fail-closed)."
+                )
+            )
+            return
+        }
         if (latest.apkUrl.isEmpty() || latest.sumsUrl.isEmpty()) {
             errorDialog(
                 s("Pembaruan", "Updates"),
@@ -29317,7 +29438,7 @@ class MainActivity : AppCompatActivity() {
         // probe is skipped while blocked for the same reason.
         val timerWebView = webViews.values.firstOrNull() ?: popupWebView
         if (timerWebView != null) {
-            if (vpnState.blocked) {
+            if (routeTrafficBlocked()) {
                 timerWebView.pauseTimers()
             } else {
                 timerWebView.resumeTimers()
@@ -29840,18 +29961,18 @@ class MainActivity : AppCompatActivity() {
                     // vectors; counts split per window so a
                     // window switch at the same total still
                     // registers natively.
-                    var vWinRe=/\b(last|past) (7 days|1 week|week)\b|\b7 hari terakhir\b|\bdalam 7 hari\b|\bseminggu terakhir\b|\bdalam seminggu\b|\b1 minggu terakhir\b|\bdalam 1 minggu\b|\b7 hari\b|\b(last|past) (24 hours|1 day|day)\b|\b24 jam terakhir\b|\bdalam 24 jam\b|\b1 hari terakhir\b|\bsehari terakhir\b|\bdalam (1 hari|sehari)\b|\b24 jam\b|\b(last|past) (1 hour|hour)\b|\b1 jam terakhir\b|\bdalam 1 jam\b|\bsejam terakhir\b|\bdalam sejam\b|\b1 jam\b/g;
+                    var vWinRe=/\b(last|past) (7 days|1 week|week)\b|\bweekly\b|\b7 hari terakhir\b|\bdalam 7 hari\b|\bseminggu terakhir\b|\bdalam seminggu\b|\b1 minggu terakhir\b|\bdalam 1 minggu\b|\b7 hari\b|\bmingguan\b|本周|本週|每周|每週|週間|주간|hàng tuần|\b(last|past) (24 hours|1 day|day)\b|\bdaily\b|\b24 jam terakhir\b|\bdalam 24 jam\b|\b1 hari terakhir\b|\bsehari terakhir\b|\bdalam (1 hari|sehari)\b|\b24 jam\b|\bharian\b|每天|每日|24時間|_daily_|\b(last|past) (1 hour|hour)\b|\bhourly\b|\b1 jam terakhir\b|\bdalam 1 jam\b|\bsejam terakhir\b|\bdalam sejam\b|\b1 jam\b|每小时/g;
                     var vWins=[];
                     var vwm;
                     while((vwm=vWinRe.exec(tail))!==null){
                       var vwt=vwm[0];
-                      var vwh=/7 days|week|7 hari|seminggu|1 minggu/.test(vwt)?168:
-                        /24 hours|day|24 jam|1 hari|sehari/.test(vwt)?24:1;
+                      var vwh=/7 days|week|weekly|7 hari|seminggu|1 minggu|mingguan|本周|本週|每周|每週|週間|주간|tuần/.test(vwt)?168:
+                        /24 hours|day|daily|24 jam|1 hari|sehari|harian|每天|每日|24時間/.test(vwt)?24:1;
                       vWins.push({h:vwh,at:vwm.index,
                         end:vwm.index+vwt.length});
                     }
-                    var vLimRe=/video limit\b|limit (on|for) videos?\b|limit video\b|batas (pembuatan )?video\b|video[^.]{0,20}?batas\b/g;
-                    var vGate=/(reached|exceeded|hit (the|your)|tercapai|mencapai|kena batas|melebihi|melampaui)/;
+                    var vLimRe=/video (generation )?limit\b|video (generation )?quota\b|quota video\b|kuota video\b|limit (on|for) videos?\b|limit video\b|batas (pembuatan )?video\b|video[^.]{0,20}?batas\b|video_daily_budget_exhausted|视频额度|影片額度|视频生成上限|影片生成上限|视频上限|影片上限|本周额度|本週額度|動画生成上限|動画上限|동영상 생성 한도|비디오 생성 한도|giới hạn (tạo )?video|hạn mức (tạo )?video/g;
+                    var vGate=/(reached|exceeded|exhausted|hit (the|your)|tercapai|mencapai|kena batas|melebihi|melampaui|habis|已用完|已達|达到|達到|上限|達しました|한도|đã đạt)/;
                     var vCounts={1:0,24:0,168:0};
                     var vlm;
                     while((vlm=vLimRe.exec(tail))!==null){

@@ -1715,7 +1715,8 @@ const PAGE_CORE: &str = r#"
           if (rootButtons[dd] && rootButtons[dd].disabled) rootDisabled++;
         }
         var rootText = textOf(markedRoot);
-        if (rootText.length < 10 || rootText.length > 4000) continue;
+        if (rootText.length < 10) continue;
+        if (rootText.length > 4000) rootText = rootText.slice(0, 4000);
         pushCard({
           container: markedRoot,
           allowBtn: bestBtn,
@@ -1752,7 +1753,9 @@ const PAGE_CORE: &str = r#"
       }
       if (!container || denyCount !== 1) continue;
       var cardText = textOf(container);
-      if (cardText.length < 10 || cardText.length > 1200) continue;
+      if (cardText.length < 10) continue;
+      var cardTextFull = cardText;
+      if (cardText.length > 1200) cardText = cardText.slice(0, 600) + ' … ' + cardText.slice(-600);
       var marked = !!(allowBtn.closest && allowBtn.closest(MARKER));
       var lower = contextText(cardText, containerButtons || []);
       var strong = STRONG_CONTEXT.test(lower);
@@ -1769,7 +1772,7 @@ const PAGE_CORE: &str = r#"
         allowBtn: allowBtn,
         rank: rank,
         text: cardText,
-        fingerprint: fingerprint(cardText + '|' + (containerButtons ? containerButtons.length : 0)) + '-' + instanceId(container)
+        fingerprint: fingerprint(cardText + '|' + cardTextFull.length + '|' + (containerButtons ? containerButtons.length : 0)) + '-' + instanceId(container)
       };
       if (existing >= 0) {
         if (rank < cards[existing].rank) cards[existing] = entry;

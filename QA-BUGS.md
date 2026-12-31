@@ -824,3 +824,27 @@ touched and critical surfaces. Verify note:
   only this repo's https release-download URLs parse.
 - Unproven: physical devices, real Muse block wording in
   zh/ja/ko/vi, auth popup gesture on every provider.
+- 2026-12-31 sweep round 2 (2 fresh verifiers): M1 long
+  approval card >4000/>1200 chars silently dropped (no click,
+  no inbox) -> truncate summary head+tail, fingerprint keeps
+  full length. M2 desktop pending refresh kept stale
+  generation/rank/destructive. M3 Downloads page opened
+  dmg/pkg/msix/deb/command/py etc without confirm. M6 Android
+  dedupe toast claimed "just saved" after a failed start.
+  M9 sleep-all loop slept work starting mid-loop (per-account
+  busy recheck + skipped toast). M10 keep-alive timeout stop
+  raced settle. Video negation: contractions ("haven't
+  reached") and post-posed Indonesian ("...belum tercapai")
+  marked blocked -> guard + vectors all 3 twins. Android
+  what's-new gate stayed 0.5.5 (video ledger never introduced)
+  -> 0.5.6 + step; desktop intro updated. Android wgconf
+  placeholder check rejected valid keys containing your/replace.
+  Regression: tests/qa-sweep-2026-12-31.test.mjs.
+  Still open (verifier, not fixed this round): M4 download
+  listing control-char/non-UTF8 names, M5 long-press zoom
+  probe + silent oversize drop, M7 Android session export
+  domain-cookie triplication/64 cap, M8 Android import
+  rollback unverified wording, M11 Android account row
+  320dp+font2.0 collapse, L1 thumbnail pixel cap, L2 banner
+  name truncation; route verifier MEDIUMs (ICMP-gated connect,
+  Worker isolation, reconnect reload-all, IPv6 baseline).

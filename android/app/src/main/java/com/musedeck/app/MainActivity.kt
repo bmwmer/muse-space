@@ -2475,8 +2475,8 @@ class MainActivity : AppCompatActivity() {
                     // nyala. Matikan service yang mungkin baru
                     // naik belakangan (toggle OFF membuatnya
                     // stopSelf di onStartCommand).
-                    KeepAliveService.stop(this)
                     settle(false)
+                    KeepAliveService.stop(this)
                 }
                 else -> {
                     // Toggle sudah dimatikan pengguna selagi
@@ -19581,9 +19581,10 @@ class MainActivity : AppCompatActivity() {
         val lastMs = recentMediaDownloads[dedupeKey]
         if (lastMs != null && nowMs - lastMs < 4_000L) {
             toast(s(
-                "File ini baru saja disimpan — tidak disimpan " +
-                    "dua kali.",
-                "This file was just saved — not saving it twice."
+                "File ini baru saja dimulai — tunggu sebentar, " +
+                    "tidak dimulai dua kali.",
+                "This file just started — wait a moment, not " +
+                    "starting it twice."
             ))
             return
         }
@@ -20912,6 +20913,35 @@ class MainActivity : AppCompatActivity() {
 
     /** Tour "Yang baru" sekali tampil untuk pengguna lama. */
     private fun whatsNewSteps(): List<TourStep> = listOf(
+        TourStep(
+            s(
+                "Yang baru: catatan video per akun",
+                "What's new: per-account video ledger"
+            ),
+            s(
+                "Baru di v0.5.6: tiap akun punya baris " +
+                    "\uD83C\uDFAC Video 24j / 7hari di daftar " +
+                    "akun — klip yang terlihat dibuat di Muse " +
+                    "Deck, bukan sisa kuota resmi (Muse tidak " +
+                    "menerbitkan angka sisa). Ketuk barisnya " +
+                    "untuk rincian, koreksi manual +/-, batas " +
+                    "peringatanmu sendiri, dan tanda bila akun " +
+                    "terkena batas video beserta perkiraan " +
+                    "kapan bisa lagi. Baru juga: tombol " +
+                    "tidurkan semua akun sekali ketuk.",
+                "New in v0.5.6: every account has a " +
+                    "\uD83C\uDFAC Video 24h / 7d line in the " +
+                    "account list — clips seen made in Muse " +
+                    "Deck, not an official remaining quota " +
+                    "(Muse publishes no remaining number). " +
+                    "Tap the line for details, manual +/- " +
+                    "correction, your own warning threshold, " +
+                    "and a marker when the account hits the " +
+                    "video limit with an estimated time it " +
+                    "can generate again. Also new: sleep all " +
+                    "accounts in one tap."
+            )
+        ),
         TourStep(
             s(
                 "Yang baru: chat layar penuh, bersih",
@@ -29988,8 +30018,12 @@ class MainActivity : AppCompatActivity() {
                         }
                       }
                       if(!vBest)continue;
-                      if(/\b(not|never|tidak|belum|bukan)\b[^.]{0,40}$/.test(
+                      if(/(?:\b(?:not|never|tidak|belum|bukan)\b|n['’]t\b)[^.]{0,40}$/.test(
                            tail.slice(Math.max(0,vat-48),vat)))
+                        continue;
+                      if(/^\s*(?:belum|tidak|not yet)\b/.test(
+                           tail.slice(Math.max(vend,vBest.end),
+                             Math.max(vend,vBest.end)+40)))
                         continue;
                       var vgFrom=Math.max(0,
                         Math.min(vat,vBest.at)-80);

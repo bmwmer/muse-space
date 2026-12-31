@@ -1314,6 +1314,9 @@ fn handle_auto_approve_signal(app: &AppHandle, account_id: &str, signal: autoapp
                         existing.chat = card.chat;
                         existing.summary = card.summary;
                         existing.checkout = card.checkout;
+                        existing.destructive = card.destructive;
+                        existing.rank = card.rank;
+                        existing.generation = card.generation;
                     } else {
                         // Cap rotates: the newest card evicts
                         // this account's oldest pending one

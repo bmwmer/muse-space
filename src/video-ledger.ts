@@ -256,8 +256,16 @@ export function parseVideoBlockText(text: string): number | null {
       const g = gap(limit, win);
       // Negated mention ("have not reached the video
       // limit...") never marks.
-      if (/\b(not|never|tidak|belum|bukan)\b[^.]{0,40}$/.test(
+      if (/(?:\b(?:not|never|tidak|belum|bukan)\b|n['’]t\b)[^.]{0,40}$/.test(
         lower.slice(Math.max(0, limit.start - 48), limit.start),
+      )) {
+        continue;
+      }
+      // Post-posed negation: "Batas video 24 jam terakhir
+      // belum tercapai."
+      if (/^\s*(?:belum|tidak|not yet)\b/.test(
+        lower.slice(Math.max(limit.end, win.end),
+          Math.max(limit.end, win.end) + 40),
       )) {
         continue;
       }
@@ -293,6 +301,9 @@ export const VIDEO_BLOCK_VECTORS: Array<[string, number | null]> = [
   ["kuota video mingguan habis", 168],
   ["batas video harian tercapai", 24],
   ["video_daily_budget_exhausted", 24],
+  ["You haven't reached the video limit for the last 24 hours yet.", null],
+  ["You didn't hit the video limit in the last 24 hours.", null],
+  ["Batas video 24 jam terakhir belum tercapai.", null],
   ["每週影片生成上限已達，請 7 天後重試", 168],
   ["本周额度已用完", 168],
   ["週間動画生成上限に達しました", 168],

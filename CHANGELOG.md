@@ -5,6 +5,21 @@ All notable changes to Muse Deck. Release downloads and checksums are on
 
 ## Unreleased
 
+- **Adversarial sweep fixes.** Long approval cards no longer
+  vanish silently (summary truncates instead of dropping the
+  card), pending-card refresh keeps the fresh click token,
+  the Downloads page confirms before opening installers and
+  scripts (dmg/pkg/msix/deb/command/py and friends), sleep-all
+  rechecks each account right before sleeping it, Android
+  keep-alive timeout cannot leave the service running with
+  the toggle off, the Android download dedupe message no
+  longer claims a file was saved when it only started,
+  negated video-limit mentions ("haven't reached…",
+  "…belum tercapai") never mark an account blocked, Android
+  what's-new introduces the video ledger, and a valid
+  WireGuard key containing "your"/"replace" imports on
+  Android too.
+
 - **Video ledger, sharper (desktop + Android).** Block
   detection now also reads the phrasing Muse shows in
   other UI languages (weekly/daily/hourly limits and

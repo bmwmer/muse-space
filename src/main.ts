@@ -1168,6 +1168,9 @@ const RISKY_DOWNLOAD_EXTS = new Set([
   "exe", "msi", "bat", "cmd", "com", "scr", "ps1", "vbs", "js", "jse",
   "wsf", "wsh", "sh", "bash", "zsh", "desktop", "appimage", "jar",
   "lnk", "url", "reg", "hta", "html", "htm", "svg", "xhtml",
+  "dmg", "pkg", "msix", "appx", "deb", "rpm", "command", "py",
+  "rb", "pl", "msc", "cpl", "chm", "pif", "vbe", "mht", "ins",
+  "sct", "wsc",
 ]);
 function isRiskyDownload(name: string): boolean {
   const dot = name.lastIndexOf(".");
@@ -2820,7 +2823,28 @@ async function runBulkSleeping(
   if (snapshot) renderAccountHub(snapshot);
   let done = 0;
   let failed = 0;
+  let skippedBusy = 0;
   for (const account of targets) {
+    // Recheck right before sleeping each account: work that
+    // started during the sequential loop must not be slept
+    // silently (the confirm only saw the click-time state).
+    if (sleeping && snapshot) {
+      const fresh = snapshot.accounts.find(
+        (item) => item.id === account.id,
+      );
+      const kindNow = fresh
+        ? agentStatusFor(snapshot, fresh)?.kind
+        : undefined;
+      if (
+        fresh && !fresh.sleeping &&
+        (kindNow === "working" ||
+          kindNow === "waiting-approval" ||
+          kindNow === "stuck")
+      ) {
+        skippedBusy += 1;
+        continue;
+      }
+    }
     try {
       await invoke("set_account_sleeping", {
         accountId: account.id,
@@ -2845,6 +2869,9 @@ async function runBulkSleeping(
       });
       toast(t(sleeping ? "bulkSleepDone" : "bulkWakeDone", { n: done }));
     }
+  }
+  if (skippedBusy > 0) {
+    toast(t("bulkSleepSkippedBusy", { n: skippedBusy }));
   }
   if (failed > 0) toast(t("bulkFailed", { n: failed }));
   if (snapshot) renderAccountHub(snapshot);

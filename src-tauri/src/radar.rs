@@ -1035,13 +1035,17 @@ const INIT_SCRIPT: &str = r#"(function () {
           Math.max(limit.start, windows[i].start) -
           Math.min(limit.end, windows[i].end));
         if (gap <= 80 && (!best || gap < best.gap)) {
-          best = { hours: windows[i].hours, gap: gap };
+          best = { hours: windows[i].hours, gap: gap, end: Math.max(limit.end, windows[i].end) };
         }
       }
       if (!best) continue;
-      if (/\b(not|never|tidak|belum|bukan)\b[^.]{0,40}$/.test(
+      if (/(?:\b(?:not|never|tidak|belum|bukan)\b|n['’]t\b)[^.]{0,40}$/.test(
           lower.slice(Math.max(0, limit.start - 48),
             limit.start))) {
+        continue;
+      }
+      if (/^\s*(?:belum|tidak|not yet)\b/.test(
+          lower.slice(best.end, best.end + 40))) {
         continue;
       }
       if (needReached && !REACHED_RE.test(lower.slice(

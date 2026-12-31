@@ -335,7 +335,7 @@ fun tourTopicStepIndices(topic: TourTopic): List<Int> = when (topic) {
  *  lebih ringan di HP kelas bawah (langkah pertama) —
  *  pengguna lama (termasuk yang sudah melihat 0.5.4)
  *  melihatnya sekali lagi. */
-const val WHATS_NEW_VERSION = "0.5.5"
+const val WHATS_NEW_VERSION = "0.5.6"
 
 /**
  * Tour "Yang baru" sekali tampil untuk pengguna lama hasil

@@ -8980,10 +8980,7 @@ async fn install_update(app: AppHandle) -> Result<(), String> {
     let _guard = Guard;
     let proxy = update_proxy_url(&app);
     let package = tauri::async_runtime::spawn_blocking(move || {
-        update::download_verified_update(
-            env!("CARGO_PKG_VERSION"),
-            proxy.as_deref(),
-        )
+        update::download_verified_update(env!("CARGO_PKG_VERSION"), proxy.as_deref())
     })
     .await
     .map_err(|e| e.to_string())??;
@@ -9706,19 +9703,12 @@ fn monitor_loop(app: AppHandle) {
                     // confirmed direct IP) drop.
                     let first = ip::probe_public_ip_quick(Some(proxy.as_str()));
                     let first = match first {
-                        Ok(ip)
-                            if monitor_probe_outcome(&state, &ip)
-                                == ProbeOutcome::Direct =>
-                        {
-                            std::thread::sleep(
-                                std::time::Duration::from_millis(1500),
-                            );
+                        Ok(ip) if monitor_probe_outcome(&state, &ip) == ProbeOutcome::Direct => {
+                            std::thread::sleep(std::time::Duration::from_millis(1500));
                             ip::probe_public_ip_quick(Some(proxy.as_str()))
                         }
                         Err(_) => {
-                            std::thread::sleep(
-                                std::time::Duration::from_millis(1500),
-                            );
+                            std::thread::sleep(std::time::Duration::from_millis(1500));
                             ip::probe_public_ip_quick(Some(proxy.as_str()))
                         }
                         other => other,

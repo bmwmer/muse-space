@@ -314,9 +314,7 @@ pub fn parse_signal(url: &Url, nonce: &str) -> Option<String> {
         return None;
     }
     let rest = url.path().strip_prefix(SIGNAL_PREFIX)?;
-    let encoded = rest
-        .strip_prefix(nonce)
-        .and_then(|r| r.strip_prefix('/'))?;
+    let encoded = rest.strip_prefix(nonce).and_then(|r| r.strip_prefix('/'))?;
     let decoded = percent_decode(encoded)?;
     let target = Url::parse(&decoded).ok()?;
     external_target(&target)
@@ -561,9 +559,14 @@ mod tests {
             .replace('?', "%3F")
             .replace('&', "%26")
             .replace('=', "%3D");
-        let signal = url(&format!("https://muse.ai{SIGNAL_PREFIX}test-nonce/{encoded}"));
+        let signal = url(&format!(
+            "https://muse.ai{SIGNAL_PREFIX}test-nonce/{encoded}"
+        ));
         assert!(is_signal(&signal));
-        assert_eq!(parse_signal(&signal, "test-nonce"), Some(target.to_string()));
+        assert_eq!(
+            parse_signal(&signal, "test-nonce"),
+            Some(target.to_string())
+        );
         // Forged signal without the nonce never opens.
         assert_eq!(parse_signal(&signal, "wrong"), None);
         assert_eq!(parse_signal(&signal, ""), None);
@@ -663,7 +666,8 @@ mod tests {
 
     #[test]
     fn signal_to_internal_or_scheme_is_refused() {
-        let signal = url("https://muse.ai/__muse-deck-external/test-nonce/https%3A%2F%2Fmuse.ai%2Fchat");
+        let signal =
+            url("https://muse.ai/__muse-deck-external/test-nonce/https%3A%2F%2Fmuse.ai%2Fchat");
         assert!(is_signal(&signal));
         assert_eq!(parse_signal(&signal, "test-nonce"), None);
         // No-nonce forge of a public target is refused too.

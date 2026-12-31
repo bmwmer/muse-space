@@ -94,8 +94,8 @@ pub fn check_for_update(
     current_version: &str,
     proxy_url: Option<&str>,
 ) -> Result<Option<UpdateInfo>, String> {
-    let agent = agent_for(proxy_url, 8)
-        .map_err(|e| e.replace("Download failed", "Update check failed"))?;
+    let agent =
+        agent_for(proxy_url, 8).map_err(|e| e.replace("Download failed", "Update check failed"))?;
     // Capped read like fetch_text: the release JSON is small and a
     // broken/hostile endpoint must not stream unbounded data.
     let body = {
@@ -186,10 +186,8 @@ fn agent_for(proxy_url: Option<&str>, read_secs: u64) -> Result<ureq::Agent, Str
         .timeout_read(std::time::Duration::from_secs(read_secs))
         .user_agent("MuseDeck update (+https://github.com/moccalatte/muse-deck)");
     if let Some(url) = proxy_url {
-        builder = builder.proxy(
-            ureq::Proxy::new(url)
-                .map_err(|e| format!("Download failed: {e}"))?,
-        );
+        builder =
+            builder.proxy(ureq::Proxy::new(url).map_err(|e| format!("Download failed: {e}"))?);
     }
     Ok(builder.build())
 }

@@ -695,7 +695,10 @@ mod tests {
         };
         assert_eq!(ledger.block_estimate(), None);
         assert!(!ledger.block_active(NOW));
-        assert!(!ledger.summary(NOW).blocked, "expired-only block is inactive");
+        assert!(
+            !ledger.summary(NOW).blocked,
+            "expired-only block is inactive"
+        );
         let ledger = VideoLedger {
             block: Some(VideoBlock {
                 window_hours: 24,

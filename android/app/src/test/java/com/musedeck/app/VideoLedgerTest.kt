@@ -190,12 +190,24 @@ class VideoLedgerTest {
             since - 20 * hour + 24 * hour,
             videoBlockReopenEstimateMs(ledger)
         )
-        // Tanpa klip tercatat di jendela: jangkar since +
-        // jendela (desktop sama), supaya block kedaluwarsa.
-        assertEquals(
-            since + 24 * hour,
+        // Tanpa klip tercatat di jendela: perkiraan tidak
+        // diketahui (paritas desktop), marker tetap
+        // kedaluwarsa di since+jendela.
+        assertNull(
             videoBlockReopenEstimateMs(
                 VideoLedger(block = VideoBlock(24, since))
+            )
+        )
+        assertTrue(
+            videoBlockActive(
+                VideoLedger(block = VideoBlock(24, since)),
+                since + hour
+            )
+        )
+        assertFalse(
+            videoBlockActive(
+                VideoLedger(block = VideoBlock(24, since)),
+                since + 25 * hour
             )
         )
         // Klip sesudah since tidak memperpanjang perkiraan.

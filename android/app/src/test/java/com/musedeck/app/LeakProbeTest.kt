@@ -142,8 +142,11 @@ class LeakProbeTest {
             WebViewProbeVerdict.LEAK,
             webViewProbeVerdict(
                 VpnStatus.CONNECTED,
-                probe("198.51.100.2",
-                    "2001:0db8:0000:0000:0000:0000:0000:0001"),
+                WebViewLeakProbe(
+                    "198.51.100.2",
+                    "2001:0db8:0000:0000:0000:0000:0000:0001",
+                    "Asia/Singapore", "en-SG", RtcProbeMode.TCP_ONLY
+                ),
                 "203.0.113.1", "2001:db8::1",
                 directBaselineKnown = true
             )

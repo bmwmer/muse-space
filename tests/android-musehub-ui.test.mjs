@@ -59,7 +59,7 @@ assert.match(hub, /if\(cur&&cur!==/);
 // fail-closed: VPN blocked means no JS injection at all
 assert.match(
   main,
-  /vpnState\.blocked[\s\S]{0,400}inject|inject[\s\S]{0,400}vpnState\.blocked/,
+  /routeTrafficBlocked\(\)[\s\S]{0,400}inject|inject[\s\S]{0,400}routeTrafficBlocked\(\)/,
 );
 // honest failure lines for sleeping / no WebView accounts
 assert.match(main, /akun tidur|sleeping/);

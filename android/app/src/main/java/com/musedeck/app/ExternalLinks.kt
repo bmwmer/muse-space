@@ -190,20 +190,41 @@ object ExternalLinks {
     private fun isPrivateOrLoopbackHost(raw: String): Boolean {
         val host = raw.lowercase().trimEnd('.').trim('[', ']')
         if (host == "localhost" || host.endsWith(".localhost") ||
-            host.endsWith(".local") ||
-            host.endsWith(".internal") || host == "::1"
+            host.endsWith(".local") || host.endsWith(".internal")
         ) return true
-        val parts = host.split(".").map { it.toIntOrNull() }
-        if (parts.size == 4 && parts.all { it != null && it in 0..255 }) {
-            val a = parts[0]!!; val b = parts[1]!!
-            return a == 10 || a == 127 || a == 0 ||
-                (a == 172 && b in 16..31) || (a == 192 && b == 168) ||
-                (a == 169 && b == 254) || (a == 100 && b in 64..127)
+        // Canonical bytes (IPv4-mapped folded): string prefixes
+        // missed ::ffff:192.168.1.1, NAT64-embedded private,
+        // documentation, multicast, benchmarking, fe81::/10.
+        // Desktop extlink.rs parity.
+        val bytes = IpProbe.canonicalIp(host) ?: return false
+        fun v4NonGlobal(b: ByteArray, off: Int): Boolean {
+            val a = b[off].toInt() and 0xff
+            val c = b[off + 1].toInt() and 0xff
+            return a == 0 || a == 10 || a == 127 ||
+                (a == 172 && c in 16..31) || (a == 192 && c == 168) ||
+                (a == 169 && c == 254) || (a == 100 && c in 64..127) ||
+                (a == 198 && c in 18..19) ||
+                (a == 192 && c == 0) || (a == 198 && c == 51) ||
+                (a == 203 && c == 0) || a >= 224
         }
-        // Awalan fc/fd/fe80 hanya untuk literal IPv6: domain
-        // biasa seperti fc.example.com bukan alamat privat.
-        return host.contains(':') && (host.startsWith("fe80:") ||
-            host.startsWith("fc") || host.startsWith("fd"))
+        if (bytes.size == 4) return v4NonGlobal(bytes, 0)
+        val seg = IntArray(8) {
+            ((bytes[it * 2].toInt() and 0xff) shl 8) or
+                (bytes[it * 2 + 1].toInt() and 0xff)
+        }
+        if (seg.all { it == 0 }) return true // ::
+        if (seg.copyOfRange(0, 7).all { it == 0 } && seg[7] == 1) {
+            return true // ::1
+        }
+        if (seg[0] in 0xfe80..0xfebf) return true // link-local /10
+        if (seg[0] and 0xfe00 == 0xfc00) return true // ULA
+        if (seg[0] and 0xff00 == 0xff00) return true // multicast
+        if (seg[0] == 0x2001 && seg[1] == 0x0db8) return true // doc
+        val nat64 = (seg.copyOfRange(0, 6)
+            .contentEquals(intArrayOf(0x64, 0xff9b, 0, 0, 0, 0))) ||
+            (seg[0] == 0x64 && seg[1] == 0xff9b && seg[2] == 1)
+        if (nat64) return v4NonGlobal(bytes, 12)
+        return false
     }
 
     fun isSignalPath(path: String?): Boolean =
@@ -220,10 +241,18 @@ object ExternalLinks {
     fun shouldOpenSignal(sourceHost: String?, hasGesture: Boolean): Boolean =
         isInAppHost(sourceHost) || hasGesture
 
-    /** Decode a signal path back into the validated external URL. */
-    fun parseSignal(path: String?): String? {
-        if (!isSignalPath(path)) return null
-        val encoded = path!!.removePrefix(SIGNAL_PREFIX)
+    /**
+     * Decode a signal path back into the validated external
+     * URL. The per-WebView [nonce] lives only in the init
+     * script closure: page script navigating straight to the
+     * signal path (no tap) cannot forge it and bounce the
+     * system browser — on the real IP — to an attacker URL.
+     */
+    fun parseSignal(path: String?, nonce: String): String? {
+        if (!isSignalPath(path) || nonce.isEmpty()) return null
+        val rest = path!!.removePrefix(SIGNAL_PREFIX)
+        if (!rest.startsWith("$nonce/")) return null
+        val encoded = rest.removePrefix("$nonce/")
         val decoded = try {
             URLDecoder.decode(encoded, "UTF-8")
         } catch (e: Exception) {
@@ -233,8 +262,9 @@ object ExternalLinks {
     }
 
     /** Document-start interceptor, appended to the isolation script. */
-    val initScript: String = """
+    fun initScript(nonce: String): String = """
 (function () {
+  var NONCE = '$nonce';
   if (window.top !== window.self) return;
   if (window.__museDeckExternalLinks) return;
   window.__museDeckExternalLinks = true;
@@ -302,7 +332,7 @@ object ExternalLinks {
     } catch (e) { return null; }
   }
   function signal(href) {
-    location.assign('/__muse-deck-external/' + encodeURIComponent(href));
+    location.assign('/__muse-deck-external/' + NONCE + '/' + encodeURIComponent(href));
   }
   document.addEventListener('click', function (event) {
     // Klik biasa, Ctrl/Cmd-klik, dan Shift-klik sama-sama tautan

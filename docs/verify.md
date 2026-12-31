@@ -42,6 +42,11 @@ explicitly waived by Dre, waiver recorded here.
 - [ ] Keep-alive opt-in off by default; on = survives
       swipe-away; Stop works.
 - [ ] Voice call through tunnel; Space pages load.
+- [ ] Leak: extlink signal forge without click refused;
+      leak test verdict measured (IP canonical/family, tz,
+      language, geo, UDP) never false-safe/false-LEAK;
+      update traffic follows route; monitor one flaky probe
+      does not drop/reload (confirm second probe).
 - [ ] Restart persistence: accounts, route mode, nav
       state, tour/what's-new once-only.
 - [ ] Narrow screen (360dp, 320dp), font 1.3/2.0 (header
@@ -66,8 +71,12 @@ explicitly waived by Dre, waiver recorded here.
       reset sticks against the same history message; manual
       +/-, threshold warn at >=, least-used sort persists;
       counts survive restart; copy never claims remaining
-      quota and qualifies auto-record limits. Live-account
-      proof owed (2026-12-31 entry).
+      quota and qualifies auto-record limits; the Video
+      line is ALWAYS visible per account including zero,
+      full-width under name/usage, unclipped at narrow
+      sidebar + large font + many accounts (A-Z rail) and
+      with blocked text. Live-account proof owed
+      (2026-12-31 entry).
 
 ## Gates
 

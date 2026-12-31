@@ -136,4 +136,45 @@ class LeakProbeTest {
             )
         )
     }
+    @Test
+    fun `ipv6 ejaan beda alamat sama adalah leak dan udp leak`() {
+        assertEquals(
+            WebViewProbeVerdict.LEAK,
+            webViewProbeVerdict(
+                VpnStatus.CONNECTED,
+                probe("198.51.100.2",
+                    "2001:0db8:0000:0000:0000:0000:0000:0001"),
+                "203.0.113.1", "2001:db8::1",
+                directBaselineKnown = true
+            )
+        )
+        assertEquals(
+            WebViewProbeVerdict.LEAK,
+            webViewProbeVerdict(
+                VpnStatus.CONNECTED,
+                WebViewLeakProbe(
+                    "198.51.100.2", null, "Asia/Singapore", "en-SG",
+                    RtcProbeMode.UDP_LEAK
+                ),
+                "203.0.113.1", null, directBaselineKnown = true
+            )
+        )
+    }
+
+    @Test
+    fun `signal verdict membandingkan tz bahasa terukur`() {
+        val ok = WebViewLeakProbe(
+            "198.51.100.2", null, "Asia/Singapore", "en-SG", null
+        )
+        assertEquals(SignalVerdict.MATCH,
+            signalVerdict(ok, "Asia/Singapore", "en-SG"))
+        assertEquals(SignalVerdict.MISMATCH,
+            signalVerdict(ok, "Asia/Jakarta", "en-SG"))
+        assertEquals(SignalVerdict.MISMATCH,
+            signalVerdict(ok, "Asia/Singapore", "id-ID"))
+        assertEquals(SignalVerdict.UNMEASURED,
+            signalVerdict(null, "Asia/Singapore", "en-SG"))
+        assertEquals(SignalVerdict.UNMEASURED,
+            signalVerdict(ok, null, null))
+    }
 }

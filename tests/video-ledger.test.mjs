@@ -10,6 +10,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import vm from "node:vm";
 import {
+  accountRowHeightPx,
   compareVideoLeastUsed,
   ledgerSummary,
   parseThresholdInput,
@@ -37,15 +38,13 @@ let s = ledgerSummary(
 assert.equal(s.count24, 2);
 assert.equal(s.count7, 4);
 assert.equal(s.seconds7, 22);
-assert.equal(s.hasAny, true);
 assert.equal(s.blocked, false);
-assert.equal(ledgerSummary(undefined, NOW).hasAny, false);
-assert.equal(ledgerSummary({ events: [] }, NOW).hasAny, false);
-assert.equal(
-  ledgerSummary({ events: [], threshold7d: 5 }, NOW).hasAny,
-  true,
-  "threshold alone shows the line (user opted in)",
-);
+// Escaped bug 2026-12-31: an empty ledger hid the tracker, so
+// the owner could not find the feature at all. The summary
+// must not carry a visibility gate; zero is a real state.
+assert.equal("hasAny" in s, false);
+assert.equal(ledgerSummary(undefined, NOW).count7, 0);
+assert.equal(ledgerSummary({ events: [] }, NOW).count24, 0);
 // No known duration = unknown seconds, never a fake 0s.
 assert.equal(ledgerSummary({ events: [ev(1), ev(2)] }, NOW).seconds7, null);
 // Duration cap aligned with Android: >3600s is not trusted.
@@ -56,7 +55,7 @@ assert.equal(
 // Future/clock-skew events never count.
 s = ledgerSummary({ events: [{ ts: NOW + 9999, seconds: 5, source: "auto" }] }, NOW);
 assert.equal(s.count7, 0);
-ok("24h/7d counts + seconds (null unknown, 3600 cap), empty hidden, future ignored");
+ok("24h/7d counts + seconds (null unknown, 3600 cap), zero visible, future ignored");
 
 // --- C1 block expiry: estimate anchored at `since`, events
 // after `since` (manual corrections) never extend it ---
@@ -96,8 +95,7 @@ s = ledgerSummary(
   { events: [], block: { windowHours: 24, since: NOW - 25 * H } },
   NOW,
 );
-assert.equal(s.blocked, false);
-assert.equal(s.hasAny, false, "only an expired block = no row");
+assert.equal(s.blocked, false, "expired block is not active; zero row still shows");
 // Estimate already passed: expired even though the marker is
 // still stored; with no events/threshold the row hides.
 s = ledgerSummary(
@@ -112,7 +110,7 @@ s = ledgerSummary(
 );
 assert.equal(s.blockUntil, null);
 assert.equal(s.blocked, true);
-ok("C1 block expiry: since-anchored estimate, manual never extends, expired hides");
+ok("C1 block expiry: since-anchored estimate, manual never extends, expired inactive");
 
 // --- threshold: user-set only, warning at >=, strict input ---
 assert.equal(
@@ -532,5 +530,60 @@ assert.ok(!/sisa kuota video|remaining video quota/i.test(
 assert.match(i18n, /near the bottom/);
 assert.match(i18n, /dekat bagian bawah/);
 ok("wiring + EN/ID honest, qualified copy");
+
+{
+  // Escaped UI bug 2026-12-31 (owner screenshot): every
+  // account had zero recorded clips, so no tracker existed
+  // anywhere in the list. It must always render, on its own
+  // full-width line under name/usage: sharing the ~81px
+  // usage column ellipsized the counts, and the A-Z rail
+  // (many accounts) shrinks that column further.
+  const css = read("src/styles.css");
+  assert.doesNotMatch(main, /hasAny|has_any/);
+  assert.doesNotMatch(read("src/video-ledger.ts"), /hasAny/);
+  assert.doesNotMatch(ledgerRs, /has_any/);
+  assert.match(main, /function videoRowLine\(account: Account\): \{[^}]+\} \{/);
+  assert.doesNotMatch(main, /video \? `<button[^`]*data-action="video"/);
+  assert.match(main, /<button type="button" class="video-line/);
+  assert.match(main, /accountRowHeightPx\(videoRowLine\(row\.account\)\.text, root\)/);
+  assert.match(css, /height: max\(58px, 3\.625rem\)/);
+  assert.match(css, /\.account-list li\.account-row \{[^}]*display: grid;/s);
+  assert.match(css, /\.video-line \{[^}]*grid-column: 1 \/ -1;/s);
+  assert.match(css, /\.video-line \{[^}]*white-space: normal;/s);
+  assert.doesNotMatch(css, /\.video-line \{[^}]*text-overflow: ellipsis;/s);
+  // Tour/whats-new point at the tracker itself, not usage.
+  assert.match(main, /target: "\.video-line", fallbackTarget: "#add-account", titleKey: "whatsNewVideoTitle"/);
+  assert.match(i18n, /videoRowCounts: \{ en: "🎬 Video 24h \{n24\} · 7d \{n7\}", id: "🎬 Video 24j \{n24\} · 7hari \{n7\}" \}/);
+  // Android twin: always-visible, own full-width line too.
+  const androidMain = read(
+    "android/app/src/main/java/com/musedeck/app/MainActivity.kt");
+  const androidLedger = read(
+    "android/app/src/main/java/com/musedeck/app/VideoLedger.kt");
+  assert.doesNotMatch(androidLedger, /fun videoLedgerVisible/);
+  assert.doesNotMatch(androidMain, /videoLedgerVisible/);
+  assert.match(androidMain, /private fun videoLedgerLine\(account: Account\): String \{/);
+  assert.match(androidMain, /holder\.video\.visibility = View\.VISIBLE/);
+  assert.match(androidMain, /"🎬 Video 24j /);
+  assert.match(androidMain, /"🎬 Video 24h /);
+  ok("visibility: zero-state tracker always renders full-width (desktop+Android)");
+}
+{
+  // Narrow sidebar + large font + many accounts (A-Z rail):
+  // row height grows with the wrapped Video text instead of
+  // clipping it inside a fixed virtual row.
+  const zero = "🎬 Video 24j 0 · 7hari 0";
+  const blocked =
+    "🎬 Video 24j 500 · 7hari 500 · ⛔ ke-block ~31 Des 23.59";
+  assert.equal(accountRowHeightPx(zero, 16), 58);
+  assert.ok(accountRowHeightPx(blocked, 16) > 58,
+    "blocked text gets wrapped lines, not clipping");
+  assert.ok(accountRowHeightPx(zero, 24) > accountRowHeightPx(zero, 16));
+  assert.ok(accountRowHeightPx(zero, 32) > accountRowHeightPx(zero, 24));
+  assert.ok(accountRowHeightPx(blocked, 32) >
+    accountRowHeightPx(blocked, 24));
+  assert.match(main, /orgRowOffsets/);
+  assert.doesNotMatch(main, /index \* rowHeightPx\(\)/);
+  ok("geometry: variable row height for narrow/large-font/blocked");
+}
 
 console.log(`\nALL ${passed} CHECKS PASSED`);

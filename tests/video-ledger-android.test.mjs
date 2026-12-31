@@ -298,7 +298,7 @@ ok("VIDEO_LEAST sort labelled EN/ID and persisted");
 
 // ---- honest UI copy ------------------------------------------
 for (const needle of [
-  "🎬 24 jam ", "7 hari ", "🎬 24h ", "tercatat di Deck",
+  "🎬 Video 24j ", "7hari ", "🎬 Video 24h ", "tercatat di Deck",
   "recorded in Deck", "BUKAN sisa",
   "NOT remaining quota", "perkiraan buka lagi",
   "est. reopen", "Catatan video", "Video ledger",
@@ -397,3 +397,9 @@ assert.ok(main.includes("if (slept > 0) saveAccounts()"),
 ok("I6 sleep-all identity + batch save");
 
 console.log(`\n${passed} checks passed`);
+
+// Zero-state + large-font: row always visible, wraps fully.
+assert.ok(main.includes("holder.video.maxLines = Int.MAX_VALUE") &&
+  main.includes("holder.video.ellipsize = null"),
+  "Android video line wraps fully at large font, no ellipsize");
+ok("Android video line zero-state wrap, no clipping gate");

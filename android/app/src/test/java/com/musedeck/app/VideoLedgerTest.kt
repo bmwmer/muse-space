@@ -226,20 +226,14 @@ class VideoLedgerTest {
     }
 
     @Test
-    fun `baris hub hanya tampil bila ada isi`() {
-        assertFalse(videoLedgerVisible(VideoLedger()))
-        assertTrue(
-            videoLedgerVisible(
-                VideoLedger(listOf(event(now)))
-            )
-        )
-        assertTrue(
-            videoLedgerVisible(
-                VideoLedger(block = VideoBlock(1, now))
-            )
-        )
-        assertTrue(
-            videoLedgerVisible(VideoLedger(threshold7d = 3))
+    fun `nol klip adalah keadaan nyata bukan gerbang sembunyi`() {
+        // Baris hub selalu tampil termasuk nol (bug lolos
+        // 2026-12-31: keadaan kosong menyembunyikan tracker).
+        assertEquals(0, videoCount24h(VideoLedger(), now))
+        assertEquals(0, videoCount7d(VideoLedger(), now))
+        assertFalse(videoBlockActive(VideoLedger(), now))
+        assertFalse(
+            videoThresholdExceeded(VideoLedger(), now)
         )
     }
 
@@ -516,15 +510,15 @@ class VideoLedgerTest {
             ledger, since + 5 * hour
         )
         assertNull(expired.block)
-        assertTrue(
-            videoLedgerVisible(expired, since + 5 * hour)
-        ) // catatan klipnya tetap tampil
+        assertEquals(
+            1, videoCount7d(expired, since + 5 * hour)
+        ) // catatan klipnya tetap terhitung
         val onlyBlock = VideoLedger(
             block = VideoBlock(1, since)
         )
         assertTrue(videoBlockActive(onlyBlock, since))
         assertFalse(
-            videoLedgerVisible(onlyBlock, since + 2 * hour)
+            videoBlockActive(onlyBlock, since + 2 * hour)
         )
         assertNull(
             sanitizeVideoLedger(onlyBlock, since + 2 * hour)

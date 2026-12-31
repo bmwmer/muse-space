@@ -95,7 +95,7 @@ assert.match(main, /Tap to preview \$\{meta\.name\}/);
 // Fail-closed: native room RPC still refuses while blocked, so
 // fetching attachment bytes can never leak past a dead tunnel.
 const rpc = slice(main, "private fun postRpcRaw", 900);
-assert.match(rpc, /vpnState\.blocked/);
+assert.match(rpc, /routeTrafficBlocked\(\)/);
 assert.match(rpc, /VPN blocked \(fail-closed\)/);
 ok("attachment one-tap direct save, clickable card, fail-closed RPC");
 

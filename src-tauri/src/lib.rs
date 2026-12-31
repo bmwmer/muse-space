@@ -2167,6 +2167,8 @@ fn create_account_webview(app: &AppHandle, account: &Account) -> Result<(), Stri
     // Fresh per-webview nonce for video-ledger signals; the
     // old webview (if any) is gone by the time we build here.
     let video_nonce = uuid::Uuid::new_v4().to_string();
+    let extlink_nonce = uuid::Uuid::new_v4().to_string();
+    let nav_extlink_nonce = extlink_nonce.clone();
     state
         .video_nonces
         .lock()
@@ -2183,7 +2185,7 @@ fn create_account_webview(app: &AppHandle, account: &Account) -> Result<(), Stri
                     account.email_autofill,
                     test_home_active(),
                 ),
-                extlink::init_script(),
+                extlink::init_script(&extlink_nonce),
                 radar::init_script(&video_nonce),
                 // Auto-approve detection; only the on/off flag is
                 // seeded, trust lists never enter the page.
@@ -2252,7 +2254,7 @@ fn create_account_webview(app: &AppHandle, account: &Account) -> Result<(), Stri
                     *state.locked.lock().unwrap() || *state.modal_open.lock().unwrap()
                 };
                 if !gated && radar::signal_host_allowed(url, test_home_active()) {
-                    if let Some(target) = extlink::parse_signal(url) {
+                    if let Some(target) = extlink::parse_signal(url, &nav_extlink_nonce) {
                         if let Ok(parsed) = Url::parse(&target) {
                             open_external_system(&app_nav, &parsed);
                         }
@@ -2383,6 +2385,8 @@ fn create_account_webview(app: &AppHandle, account: &Account) -> Result<(), Stri
                     ))
                 })
                 .unwrap_or((520.0, 720.0));
+            let popup_extlink_nonce = uuid::Uuid::new_v4().to_string();
+            let popup_nav_nonce = popup_extlink_nonce.clone();
             let popup_init = {
                 let state = app_popup.state::<AppState>();
                 let store = state.store.lock().unwrap();
@@ -2398,7 +2402,7 @@ fn create_account_webview(app: &AppHandle, account: &Account) -> Result<(), Stri
                         popup_account.email_autofill,
                         test_home_active(),
                     ),
-                    extlink::init_script()
+                    extlink::init_script(&popup_extlink_nonce)
                 )
             };
             let mut window_builder = tauri::WebviewWindowBuilder::new(
@@ -2430,7 +2434,7 @@ fn create_account_webview(app: &AppHandle, account: &Account) -> Result<(), Stri
                         *state.locked.lock().unwrap() || *state.modal_open.lock().unwrap()
                     };
                     if !gated && extlink::signal_host_allowed(url, test_home_active()) {
-                        if let Some(target) = extlink::parse_signal(url) {
+                        if let Some(target) = extlink::parse_signal(url, &popup_nav_nonce) {
                             if let Ok(parsed) = Url::parse(&target) {
                                 open_external_system(&app_close, &parsed);
                             }
@@ -8935,6 +8939,23 @@ async fn reset_app_data(app: AppHandle) -> Result<Snapshot, String> {
 /// the release SHA256SUMS.txt before anything runs, then the
 /// platform installer takes over and the app exits so it can be
 /// replaced (the helper relaunches Muse Deck afterwards).
+/// Update traffic follows the selected route: explicit Direct
+/// checks direct; any VPN/proxy route goes through the
+/// forwarder (Blocked while unproven = fail-closed, GitHub
+/// never sees the real IP behind a desired VPN).
+fn update_proxy_url(app: &AppHandle) -> Option<String> {
+    let state = app.state::<AppState>();
+    let direct = {
+        let store = state.store.lock().unwrap();
+        store.state.route.is_direct()
+    };
+    if direct {
+        None
+    } else {
+        Some(state.forwarder.proxy_url())
+    }
+}
+
 #[tauri::command]
 async fn install_update(app: AppHandle) -> Result<(), String> {
     if *app.state::<AppState>().locked.lock().unwrap() {
@@ -8957,8 +8978,12 @@ async fn install_update(app: AppHandle) -> Result<(), String> {
         }
     }
     let _guard = Guard;
-    let package = tauri::async_runtime::spawn_blocking(|| {
-        update::download_verified_update(env!("CARGO_PKG_VERSION"))
+    let proxy = update_proxy_url(&app);
+    let package = tauri::async_runtime::spawn_blocking(move || {
+        update::download_verified_update(
+            env!("CARGO_PKG_VERSION"),
+            proxy.as_deref(),
+        )
     })
     .await
     .map_err(|e| e.to_string())??;
@@ -8980,8 +9005,9 @@ async fn check_update(app: AppHandle, manual: bool) -> Result<Option<update::Upd
     if !manual && !enabled {
         return Ok(None);
     }
-    let result = tauri::async_runtime::spawn_blocking(|| {
-        update::check_for_update(env!("CARGO_PKG_VERSION"))
+    let proxy = update_proxy_url(&app);
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        update::check_for_update(env!("CARGO_PKG_VERSION"), proxy.as_deref())
     })
     .await
     .map_err(|e| e.to_string())?;
@@ -9038,7 +9064,7 @@ async fn open_leak_test(app: AppHandle) -> Result<Snapshot, String> {
                 .to_string(),
         );
     }
-    let (route_kind, direct_ip, expected_tz, active_id) = {
+    let (route_kind, direct_ip, expected_tz, expected_lang, expected_geo, active_id) = {
         let store = state.store.lock().unwrap();
         let eff = current_effective(&store);
         (
@@ -9049,7 +9075,9 @@ async fn open_leak_test(app: AppHandle) -> Result<Snapshot, String> {
                 other => other,
             },
             state.direct_ip.lock().unwrap().clone().unwrap_or_default(),
-            eff.timezone.unwrap_or_default(),
+            eff.timezone.clone().unwrap_or_default(),
+            eff.language.clone().unwrap_or_default(),
+            eff.geolocation.clone(),
             store.state.active_account_id.clone(),
         )
     };
@@ -9076,11 +9104,13 @@ async fn open_leak_test(app: AppHandle) -> Result<Snapshot, String> {
     }
     show_active_account_webview(&app);
     let url = format!(
-        "http://127.0.0.1:{}/leak?route={}&directIp={}&expectedTz={}",
+        "http://127.0.0.1:{}/leak?route={}&directIp={}&expectedTz={}&expectedLang={}&expectedGeo={}",
         state.leak_port,
         percent_encode(route_kind),
         percent_encode(&direct_ip),
-        percent_encode(&expected_tz)
+        percent_encode(&expected_tz),
+        percent_encode(&expected_lang),
+        percent_encode(&expected_geo)
     );
     let webview = app
         .get_webview(&account_label(&active_id))
@@ -9669,7 +9699,31 @@ fn monitor_loop(app: AppHandle) {
                 }
                 if has_tunnel && health.observe_pong(pong_ready) == HealthAction::CrossCheck {
                     let proxy = state.forwarder.proxy_url();
-                    match ip::probe_public_ip_quick(Some(proxy.as_str())) {
+                    // One quick probe must not drop a healthy
+                    // tunnel: echo timeouts/rate-limits during
+                    // the cross-check were a reconnect loop.
+                    // Retry once; only two failures (or a
+                    // confirmed direct IP) drop.
+                    let first = ip::probe_public_ip_quick(Some(proxy.as_str()));
+                    let first = match first {
+                        Ok(ip)
+                            if monitor_probe_outcome(&state, &ip)
+                                == ProbeOutcome::Direct =>
+                        {
+                            std::thread::sleep(
+                                std::time::Duration::from_millis(1500),
+                            );
+                            ip::probe_public_ip_quick(Some(proxy.as_str()))
+                        }
+                        Err(_) => {
+                            std::thread::sleep(
+                                std::time::Duration::from_millis(1500),
+                            );
+                            ip::probe_public_ip_quick(Some(proxy.as_str()))
+                        }
+                        other => other,
+                    };
+                    match first {
                         Ok(ip) => match monitor_probe_outcome(&state, &ip) {
                             ProbeOutcome::Changed => {
                                 if route_changed(&state) {

@@ -728,3 +728,69 @@ touched and critical surfaces. Verify note:
   red first) + tests/qa-sweep-desk2-2026-12-30.test.mjs.
 - Unproven: real dual-stack tunnel monitor cycles, real
   manual-proxy apply against a live proxy, physical device.
+
+## 2026-12-31 video tracker invisible at zero (escaped, basic)
+- Surface: desktop account list (owner screenshot), Android twin.
+- Repro: every account has zero recorded clips / no block /
+  no threshold -> no Video line anywhere; owner asked where
+  the tracker is. When it did show, it shared the ~81px
+  usage column and ellipsized (~65px with the A-Z rail).
+- Root cause: empty state hid the feature (`hasAny` /
+  `videoLedgerVisible` gates) to save clutter; discoverability
+  was never in the pass definition.
+- Why missed: charters tested counts/block/threshold states
+  and copy honesty, never the all-zero first-run list as a
+  first-time user, nor narrow sidebar + large font + many
+  accounts (A-Z rail) geometry.
+- Fix: Video line always renders (zero included), own
+  full-width line under name/usage both platforms, wraps
+  instead of ellipsizing; desktop virtual row height is
+  per-row (`accountRowHeightPx` + prefix-sum offsets) so
+  blocked text / large font grows the row, never clips;
+  tour/whats-new target the Video line itself; visibility
+  gates deleted (`hasAny`/`has_any`/`videoLedgerVisible`).
+- Regression: tests/video-ledger.test.mjs sections 18-19
+  (red first) + VideoLedgerTest zero-state case.
+- Status: fixed in tree; physical desktop/A50 proof owed.
+
+## 2026-12-31 leak/reconnect adversarial (fresh verifier)
+- Critical: external-link signal forgeable without a click
+  (page script navigated to the signal path -> system
+  browser on real IP), desktop + Android. Fix: per-webview
+  nonce in init-script closure, native validates; Android
+  no-gesture external navigation denied in place (was loaded
+  in-app), tel/sms/mailto gesture-only, openExternal private
+  target validation + IPv6 private parity (mapped/NAT64/doc/
+  multicast/benchmarking/link-local /10).
+- Important: Android string IP compare (IPv6 spelling =
+  false IP-changed proof); leak verdicts false-safe (probe
+  failure / tz-lang uncompared / GPS static / UDP ignored)
+  and false-LEAK (string compare, family mismatch, proxy
+  pool rotation); update traffic direct on desktop + manual
+  Android check while blocked; roomchat macOS/Linux direct
+  undisclosed; Auto isolation presented WireGuard profile
+  country on manual/Xray/SSH exits; Intl constructors +
+  Number/String locale defaults leaked system locale; local
+  Date construction/parse/setters leaked system zone.
+  Fixes: canonical IP everywhere, measured signal verdicts,
+  update via forwarder (fail-closed) / bypass confirm,
+  roomchat disclosure + Android RPC gate widened, Auto
+  neutral on manual routes, Intl/locale + Date field
+  interpretation in presented zone.
+- Reconnect report (VPN/proxy drops, stuck redirecting):
+  Android monitor failed route on ONE probe (20s) and
+  reload-all on reconnect restarted login flows; desktop
+  stale-pong cross-check dropped on one failed/direct
+  probe. Fix: freeze-then-confirm second probe both
+  platforms, canonical compare, Android 45s monitor,
+  active-page-only reload.
+- Residual/unproven: Accept-Language header (macOS/Linux
+  system, Windows frozen at startup), Temporal, shell
+  roomchat macOS/Linux direct (disclosed), voice SDP LAN
+  address in tcptype-active candidate (disclosed real-IP
+  lane; rewriting risks proven voice), physical devices,
+  reporter network/provider.
+- Regression: Rust extlink/isolation/leak tests, Android
+  VpnState/LeakProbe/ExternalLinks unit tests, node
+  video/voice suites. Status: fixed in tree, CI + physical
+  proof owed; NOT released.

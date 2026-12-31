@@ -1,8 +1,9 @@
 //! Update check against the public GitHub repo's latest release.
 //!
-//! Runs on the app's own direct connection (not through the account
-//! route/forwarder — the check must work while the route is blocked,
-//! and it sends nothing but a plain HTTPS GET to api.github.com).
+//! Runs through the account route forwarder whenever a
+//! non-direct route is selected (Blocked refuses, fail-closed),
+//! so GitHub never sees the real IP while a VPN/proxy route is
+//! desired; only an explicit Direct route checks direct.
 //! Never downloads or installs anything; the UI only offers a link
 //! to the release page. Failures (offline, rate limit) are silent
 //! unless the user asked manually.
@@ -89,8 +90,11 @@ pub fn parse_release_json(body: &str) -> Option<(String, String)> {
 
 /// Ok(Some) = newer release exists, Ok(None) = up to date,
 /// Err = check failed (caller decides whether to stay silent).
-pub fn check_for_update(current_version: &str) -> Result<Option<UpdateInfo>, String> {
-    let agent = ureq::AgentBuilder::new()
+pub fn check_for_update(
+    current_version: &str,
+    proxy_url: Option<&str>,
+) -> Result<Option<UpdateInfo>, String> {
+    let mut builder = ureq::AgentBuilder::new();
         .timeout_connect(std::time::Duration::from_secs(5))
         .timeout_read(std::time::Duration::from_secs(8))
         .user_agent("MuseDeck/0.1 (+https://github.com/moccalatte/muse-deck)")
@@ -179,13 +183,23 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     digest.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn fetch_text(url: &str) -> Result<String, String> {
-    use std::io::Read;
-    let agent = ureq::AgentBuilder::new()
+fn agent_for(proxy_url: Option<&str>, read_secs: u64) -> Result<ureq::Agent, String> {
+    let mut builder = ureq::AgentBuilder::new()
         .timeout_connect(std::time::Duration::from_secs(10))
-        .timeout_read(std::time::Duration::from_secs(30))
-        .user_agent("MuseDeck update (+https://github.com/moccalatte/muse-deck)")
-        .build();
+        .timeout_read(std::time::Duration::from_secs(read_secs))
+        .user_agent("MuseDeck update (+https://github.com/moccalatte/muse-deck)");
+    if let Some(url) = proxy_url {
+        builder = builder.proxy(
+            ureq::Proxy::new(url)
+                .map_err(|e| format!("Download failed: {e}"))?,
+        );
+    }
+    Ok(builder.build())
+}
+
+fn fetch_text(url: &str, proxy_url: Option<&str>) -> Result<String, String> {
+    use std::io::Read;
+    let agent = agent_for(proxy_url, 30)?;
     let response = agent
         .get(url)
         .set("Accept", "application/vnd.github+json")
@@ -202,13 +216,9 @@ fn fetch_text(url: &str) -> Result<String, String> {
     Ok(text)
 }
 
-fn fetch_bytes(url: &str) -> Result<Vec<u8>, String> {
+fn fetch_bytes(url: &str, proxy_url: Option<&str>) -> Result<Vec<u8>, String> {
     use std::io::Read;
-    let agent = ureq::AgentBuilder::new()
-        .timeout_connect(std::time::Duration::from_secs(10))
-        .timeout_read(std::time::Duration::from_secs(300))
-        .user_agent("MuseDeck update (+https://github.com/moccalatte/muse-deck)")
-        .build();
+    let agent = agent_for(proxy_url, 300)?;
     let response = agent
         .get(url)
         .call()
@@ -260,8 +270,11 @@ fn safe_asset_name(name: &str) -> Option<String> {
     }
 }
 
-pub fn download_verified_update(current_version: &str) -> Result<std::path::PathBuf, String> {
-    let body = fetch_text(LATEST_API)?;
+pub fn download_verified_update(
+    current_version: &str,
+    proxy_url: Option<&str>,
+) -> Result<std::path::PathBuf, String> {
+    let body = fetch_text(LATEST_API, proxy_url)?;
     let value: serde_json::Value =
         serde_json::from_str(&body).map_err(|_| "Release list unreadable.".to_string())?;
     let (tag, _url) =
@@ -294,10 +307,10 @@ pub fn download_verified_update(current_version: &str) -> Result<std::path::Path
                 .to_string(),
         );
     }
-    let sums = fetch_text(&sums_asset.url)?;
+    let sums = fetch_text(&sums_asset.url, proxy_url)?;
     let expected = expected_checksum(&sums, &asset.name)
         .ok_or_else(|| format!("{} is not listed in SHA256SUMS.txt.", asset.name))?;
-    let bytes = fetch_bytes(&asset.url)?;
+    let bytes = fetch_bytes(&asset.url, proxy_url)?;
     let actual = sha256_hex(&bytes);
     if actual != expected {
         return Err(format!(

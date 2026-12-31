@@ -492,10 +492,7 @@ pub struct EffectiveIsolation {
 
 pub fn effective(
     settings: &IsolationSettings,
-    // The route no longer influences Auto presentation: the selected
-    // profile (or the neutral pair) applies on every route, so pages
-    // cannot observe a fingerprint change when the VPN toggles.
-    _route: &RoutePref,
+    route: &RoutePref,
     selected_profile: Option<&VpnProfileMeta>,
 ) -> EffectiveIsolation {
     let settings = settings.clone().sanitized();
@@ -512,7 +509,22 @@ pub fn effective(
     // neutral built-in pair UTC + en-US until the user picks a
     // profile. System values appear only when the user explicitly
     // chooses System mode.
-    let (auto_place, auto_source): (Option<&Place>, String) = match selected_profile {
+    // A manual/Xray/SSH route exits wherever that endpoint is;
+    // presenting the selected WireGuard profile's country next
+    // to a different exit is a mismatched fingerprint. Auto on
+    // those routes presents the neutral pair (Custom can match
+    // the endpoint deliberately). Direct/VPN keep the profile
+    // pair so toggling never flips the fingerprint.
+    let manual_route = matches!(
+        route,
+        RoutePref::Manual { .. } | RoutePref::Xray { .. } | RoutePref::Ssh { .. }
+    );
+    let (auto_place, auto_source): (Option<&Place>, String) = if manual_route {
+        (
+            timezone_info("UTC"),
+            "Auto · manual route location unknown, neutral UTC (set Custom to match)".to_string(),
+        )
+    } else match selected_profile {
         Some(profile) => match detect_place(profile) {
             Some(place) => (Some(place), format!("Auto · {}", profile.name)),
             None => (
@@ -840,6 +852,66 @@ pub fn init_script(eff: &EffectiveIsolation) -> String {
     }};
     Intl.DateTimeFormat = DTF;
 
+    // Every other Intl constructor + locale-default methods:
+    // NumberFormat/Collator/etc resolvedOptions().locale and
+    // Number.toLocaleString() leaked the system locale next to
+    // the spoofed navigator.language.
+    ['NumberFormat', 'Collator', 'PluralRules',
+     'RelativeTimeFormat', 'ListFormat', 'DisplayNames',
+     'Segmenter'].forEach(function (name) {{
+      var Orig = Intl[name];
+      if (!Orig) return;
+      function Wrapped(locales, options) {{
+        var c = conf();
+        var loc = (locales === undefined || locales === null) &&
+          c.language ? c.language : locales;
+        return new Orig(loc, options);
+      }}
+      Wrapped.prototype = Object.create(Orig.prototype, {{
+        constructor: {{ value: Wrapped }}
+      }});
+      if (Orig.supportedLocalesOf) {{
+        Wrapped.supportedLocalesOf =
+          Orig.supportedLocalesOf.bind(Orig);
+      }}
+      var origRes = Orig.prototype.resolvedOptions;
+      if (origRes) {{
+        Orig.prototype.resolvedOptions = function () {{
+          var result = origRes.call(this);
+          var c = conf();
+          if (c.language && result && 'locale' in result) {{
+            result.locale = c.language;
+          }}
+          return result;
+        }};
+      }}
+      Intl[name] = Wrapped;
+    }});
+    var origNumLocale = Number.prototype.toLocaleString;
+    Number.prototype.toLocaleString = function (locales, options) {{
+      var c = conf();
+      var loc = (locales === undefined || locales === null) &&
+        c.language ? c.language : locales;
+      return origNumLocale.call(this, loc, options);
+    }};
+    if (typeof BigInt !== 'undefined' &&
+        BigInt.prototype.toLocaleString) {{
+      var origBigLocale = BigInt.prototype.toLocaleString;
+      BigInt.prototype.toLocaleString = function (locales, options) {{
+        var c = conf();
+        var loc = (locales === undefined || locales === null) &&
+          c.language ? c.language : locales;
+        return origBigLocale.call(this, loc, options);
+      }};
+    }}
+    var origLocaleCompare = String.prototype.localeCompare;
+    String.prototype.localeCompare = function (that, locales, options) {{
+      var c = conf();
+      var loc = (locales === undefined || locales === null) &&
+        c.language ? c.language : locales;
+      return origLocaleCompare.call(this, that, loc, options);
+    }};
+
     var partsFmt = {{}};
     function zonedParts(date, tz) {{
       var fmt = partsFmt[tz];
@@ -898,6 +970,86 @@ pub fn init_script(eff: &EffectiveIsolation) -> String {
     // toDateString/toTimeString/getYear read the system timezone
     // internally; leaving them native leaks the real offset next to
     // the spoofed getters above.
+
+    // Local construction/parsing/setters read the system zone:
+    // new Date(2026,0,1).getTime() and Date.parse(naive)
+    // revealed the real offset next to spoofed getters.
+    // Interpret local fields in the presented zone instead.
+    function zonedToUtc(year, month, day, hour, minute, second, ms, tz) {{
+      var guess = Date.UTC(year, month, day, hour, minute, second, ms);
+      var off = offsetMinutes(new OrigDate(guess), tz);
+      var utc = guess - off * 60000;
+      var off2 = offsetMinutes(new OrigDate(utc), tz);
+      if (off2 !== off) utc = guess - off2 * 60000;
+      return utc;
+    }}
+    var OrigDate = Date;
+    function DeckDate() {{
+      var c = conf();
+      if (!new.target) return new DeckDate().toString();
+      if (c.timezone && arguments.length >= 2) {{
+        var a = arguments;
+        var year = +a[0];
+        if (year >= 0 && year <= 99) year += 1900;
+        return new OrigDate(zonedToUtc(
+          year, +a[1], a.length > 2 ? +a[2] : 1,
+          a.length > 3 ? +a[3] : 0, a.length > 4 ? +a[4] : 0,
+          a.length > 5 ? +a[5] : 0, a.length > 6 ? +a[6] : 0,
+          c.timezone));
+      }}
+      return Reflect.construct(OrigDate, arguments, DeckDate);
+    }}
+    DeckDate.prototype = OrigDate.prototype;
+    DeckDate.now = OrigDate.now;
+    DeckDate.UTC = OrigDate.UTC;
+    var origParse = OrigDate.parse;
+    DeckDate.parse = function (text) {{
+      var c = conf();
+      if (c.timezone && typeof text === 'string') {{
+        var m = /^(\d{{4}})-(\d{{2}})-(\d{{2}})[T ](\d{{2}}):(\d{{2}})(?::(\d{{2}})(?:\.(\d{{1,3}}))?)?$/
+          .exec(text.trim());
+        if (m) {{
+          return zonedToUtc(+m[1], +m[2] - 1, +m[3], +m[4],
+            +m[5], +(m[6] || 0),
+            +((m[7] || '0').padEnd(3, '0')), c.timezone);
+        }}
+      }}
+      return origParse.call(OrigDate, text);
+    }};
+    window.Date = DeckDate;
+    var setters = {{
+      setFullYear: 'year', setMonth: 'month', setDate: 'day',
+      setHours: 'hour', setMinutes: 'minute',
+      setSeconds: 'second', setMilliseconds: 'ms'
+    }};
+    Object.keys(setters).forEach(function (name) {{
+      var orig = D[name];
+      D[name] = function () {{
+        var c = conf();
+        if (!c.timezone || isNaN(this.getTime())) {{
+          return orig.apply(this, arguments);
+        }}
+        var p = zonedParts(this, c.timezone);
+        var f = {{
+          year: +p.year, month: +p.month - 1, day: +p.day,
+          hour: +p.hour % 24, minute: +p.minute,
+          second: +p.second, ms: this.getMilliseconds()
+        }};
+        var order = ['year', 'month', 'day', 'hour', 'minute',
+          'second', 'ms'];
+        var start = order.indexOf(setters[name]);
+        for (var i = 0; i < arguments.length && start + i < 7; i++) {{
+          f[order[start + i]] = +arguments[i];
+        }}
+        if (name === 'setFullYear' && f.year >= 0 && f.year <= 99) {{
+          f.year += 1900;
+        }}
+        var utc = zonedToUtc(f.year, f.month, f.day, f.hour,
+          f.minute, f.second, f.ms, c.timezone);
+        this.setTime(utc);
+        return utc;
+      }};
+    }});
     var origToDateString = D.toDateString;
     D.toDateString = function () {{
       var c = conf();
@@ -1361,6 +1513,19 @@ mod tests {
         let eff = effective(&settings, &RoutePref::Direct, Some(&unknown));
         assert_eq!(eff.timezone.as_deref(), Some("UTC"));
         assert_eq!(eff.language.as_deref(), Some("en-US"));
+
+        // Manual route exits elsewhere: Auto must not present
+        // the WireGuard profile's country next to that exit.
+        let manual = RoutePref::Manual {
+            proxy_type: "socks5".into(),
+            host: "proxy.example.invalid".into(),
+            port: 1080,
+            username: String::new(),
+        };
+        let eff = effective(&settings, &manual, Some(&sg));
+        assert_eq!(eff.timezone.as_deref(), Some("UTC"));
+        assert_eq!(eff.language.as_deref(), Some("en-US"));
+        assert!(eff.source.contains("manual route"));
     }
 
     #[test]

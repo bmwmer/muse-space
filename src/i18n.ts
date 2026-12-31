@@ -1056,8 +1056,8 @@ const STRINGS: Record<string, { en: string; id: string }> = {
   },
   tourRoomSupabaseTitle: { en: "Room setup: Supabase (once)", id: "Setting Room: Supabase (sekali saja)" },
   tourRoomSupabaseBody: {
-    en: "Rooms live in your own free Supabase project. Once only: create the project, run roomchat/supabase/schema.sql in its SQL Editor, then paste the Project URL and the anon / publishable key here, press Save, then Test connection. Never paste the service_role / secret key.",
-    id: "Room tinggal di project Supabase gratis milikmu sendiri. Sekali saja: buat project-nya, jalankan roomchat/supabase/schema.sql di SQL Editor-nya, lalu tempel Project URL dan anon / publishable key di sini, tekan Simpan, lalu Tes koneksi. Jangan pernah tempel service_role / secret key.",
+    en: "Rooms live in your own free Supabase project. Once only: create the project, run roomchat/supabase/schema.sql in its SQL Editor, then paste the Project URL and the anon / publishable key here, press Save, then Test connection. Never paste the service_role / secret key. Honest routing: on Windows room traffic follows the account route; on macOS/Linux the shell talks to Supabase directly, so Supabase sees your real IP there even while accounts use the VPN.",
+    id: "Room tinggal di project Supabase gratis milikmu sendiri. Sekali saja: buat project-nya, jalankan roomchat/supabase/schema.sql di SQL Editor-nya, lalu tempel Project URL dan anon / publishable key di sini, tekan Simpan, lalu Tes koneksi. Jangan pernah tempel service_role / secret key. Routing jujur: di Windows trafik room mengikuti rute akun; di macOS/Linux shell bicara ke Supabase langsung, jadi Supabase melihat IP aslimu di sana walau akun memakai VPN.",
   },
   tourRoomCreateTitle: { en: "Create (or join) a room", id: "Buat (atau gabung) room" },
   tourRoomCreateBody: {
@@ -1233,7 +1233,7 @@ const STRINGS: Record<string, { en: string; id: string }> = {
     id: "24 jam: {n24} klip · 7 hari: {n7} klip",
   },
   videoSecondsKnown: { en: "{secs}s recorded", id: "{secs} dtk tercatat" },
-  videoRowCounts: { en: "🎬 24h {n24} · 7d {n7}", id: "🎬 24j {n24} · 7hari {n7}" },
+  videoRowCounts: { en: "🎬 Video 24h {n24} · 7d {n7}", id: "🎬 Video 24j {n24} · 7hari {n7}" },
   videoBlockedUntil: {
     en: "Video blocked ~until {time} (estimate)",
     id: "Video ke-block ~sampai {time} (perkiraan)",
@@ -1267,8 +1267,8 @@ const STRINGS: Record<string, { en: string; id: string }> = {
   videoClose: { en: "Close", id: "Tutup" },
   whatsNewVideoTitle: { en: "Video clips, counted honestly", id: "Klip video, dihitung jujur" },
   whatsNewVideoBody: {
-    en: "Muse does not publish a video quota, so Deck never shows a made-up remaining number. Instead each account can show clips recorded in Deck (24h / 7d), a blocked marker with an estimated reopen time when Muse reports the video limit, and a warning threshold you set yourself. Sort by “Video: least used” to pick the freshest account. Open it from the account menu › Video clips. Desktop and Android both have it.",
-    id: "Muse tidak mempublikasikan kuota video, jadi Deck tidak pernah menampilkan angka sisa karangan. Sebagai gantinya tiap akun bisa menampilkan klip tercatat di Deck (24 jam / 7 hari), tanda ke-block dengan perkiraan jam buka lagi saat Muse melaporkan batas video, dan ambang peringatan yang kamu atur sendiri. Urutkan dengan “Video: paling sedikit” untuk memilih akun paling segar. Buka dari menu akun › Klip video. Ada di desktop dan Android.",
+    en: "Muse does not publish a video quota, so Deck never shows a made-up remaining number. Instead every account always shows its Video line with clips recorded in Deck (24h / 7d, including zero), a blocked marker with an estimated reopen time when Muse reports the video limit, and a warning threshold you set yourself. Sort by “Video: least used” to pick the freshest account. Tap the Video line under an account to open it. Desktop and Android both have it.",
+    id: "Muse tidak mempublikasikan kuota video, jadi Deck tidak pernah menampilkan angka sisa karangan. Sebagai gantinya tiap akun selalu menampilkan baris Video berisi klip tercatat di Deck (24 jam / 7 hari, termasuk nol), tanda ke-block dengan perkiraan jam buka lagi saat Muse melaporkan batas video, dan ambang peringatan yang kamu atur sendiri. Urutkan dengan “Video: paling sedikit” untuk memilih akun paling segar. Ketuk baris Video di bawah akun untuk membukanya. Ada di desktop dan Android.",
   },
   quotaNote: {
     en: "Remaining quota isn't readable by other apps and Muse publishes no video quota — Deck shows session status, weekly tokens from Usage, and clips recorded in Deck instead of inventing a remaining number.",

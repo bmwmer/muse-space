@@ -102,8 +102,17 @@ updating must never be forced through onboarding.
   rate limit (20 clips/h, 6 blocks/h) + locked rejection —
   page JS must not forge ledger entries. Manual +/-,
   user-set 7d threshold (no default, warns at >=), duration
-  cap 3600s, "Video: least used" sort (persisted). Snapshot
-  sends summary + newest 10, never the full ledger. Copy
+  cap 3600s, "Video: least used" sort (persisted). The
+  row line is ALWAYS visible per account including zero
+  recorded clips (hiding the empty state made the feature
+  undiscoverable, owner screenshot 2026-12-31), on its own
+  full-width line under name/usage on both platforms
+  (never sharing the ~81px usage column, which ellipsizes,
+  worse with the A-Z rail); desktop virtual row height is
+  per-row (`accountRowHeightPx` + prefix-sum offsets) so
+  wrapped blocked text / large system font grows the row
+  instead of clipping. No visibility gate may return.
+  Snapshot sends summary + newest 10, never the full ledger. Copy
   always says recorded-in-Deck with auto-record limits
   qualified, never remaining quota. Caps: 500 events/30d,
   per-field tolerant deserialize + strict sanitize on load +

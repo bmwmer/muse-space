@@ -91,7 +91,7 @@ assert.match(stream, /downloadTreeUri/); // custom folder honoured
 assert.match(stream, /saveToMediaStoreDownloads/);
 assert.match(main, /uniqueDownloadName\(finalName\)/);
 const rpc = slice(main, "private fun postRpcRaw", 900);
-assert.match(rpc, /vpnState\.blocked/);
+assert.match(rpc, /routeTrafficBlocked\(\)/);
 // Failure stays honest + retryable, never a silent nothing.
 const failed = slice(main, "private fun onDownloadFailed", 2200);
 assert.match(failed, /downloadOutcomeMessage\(\s*false/);

@@ -213,22 +213,11 @@ fun videoKnownSeconds7d(
 }
 
 /**
- * Baris ringkas hub layak tampil: ada catatan, block yang
- * MASIH aktif (perkiraan buka lagi di masa depan), atau
- * ambang. Block kedaluwarsa saja tidak menampilkan apa pun.
- * [nowMs] null = pemanggil sudah menyanitasi ledgernya.
+ * Tidak ada gerbang visibilitas baris hub: nol klip tercatat
+ * adalah keadaan nyata yang SELALU tampil (menyembunyikan
+ * keadaan kosong membuat fiturnya tidak ketemu sama sekali,
+ * screenshot pemilik 2026-12-31; paritas desktop).
  */
-fun videoLedgerVisible(
-    ledger: VideoLedger,
-    nowMs: Long? = null
-): Boolean =
-    ledger.events.isNotEmpty() ||
-        ledger.threshold7d != null ||
-        if (nowMs == null) {
-            ledger.block != null
-        } else {
-            videoBlockActive(ledger, nowMs)
-        }
 
 /**
  * Peringatan ambang: catatan 7 hari MENCAPAI ambang pilihan

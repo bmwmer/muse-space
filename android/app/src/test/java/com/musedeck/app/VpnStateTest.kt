@@ -72,6 +72,15 @@ class VpnStateTest {
         // IPv4 vs IPv6 bukan bukti berganti lewat tunnel.
         assertFalse(ipChangeProven("203.0.113.1", "2001:db8::1"))
         assertTrue(ipChangeProven("2001:db8::1", "2001:db8::2"))
+        // Same IPv6, different spelling: NOT a change (false
+        // CONNECTED before canonical comparison).
+        assertFalse(ipChangeProven(
+            "2001:db8::1",
+            "2001:0db8:0000:0000:0000:0000:0000:0001"
+        ))
+        // IPv4-mapped IPv6 is the same IPv4 address.
+        assertFalse(ipChangeProven("203.0.113.1", "::ffff:203.0.113.1"))
+        assertTrue(IpProbe.sameIp("::ffff:203.0.113.1", "203.0.113.1"))
         // Refresh basi saat connecting tidak menimpa ipNow.
         val connecting = transition(
             VpnState(), VpnEvent.ConnectStart("p", "P", "203.0.113.1")

@@ -1238,6 +1238,55 @@ function installVoiceTcp(isBlocked, gumGate, allowUdp) {
         return result;
       };
       Intl.DateTimeFormat = PatchedDTF;
+
+      // Other Intl constructors + locale-default methods leak
+      // the system locale via resolvedOptions().locale /
+      // Number.toLocaleString() (desktop twin).
+      if (LANG) {
+        ['NumberFormat', 'Collator', 'PluralRules',
+         'RelativeTimeFormat', 'ListFormat', 'DisplayNames',
+         'Segmenter'].forEach(function (name) {
+          var Orig = Intl[name];
+          if (!Orig) return;
+          function Wrapped(locales, options) {
+            var loc = (locales === undefined ||
+              locales === null) ? LANG : locales;
+            return new Orig(loc, options);
+          }
+          Wrapped.prototype = Object.create(Orig.prototype, {
+            constructor: { value: Wrapped }
+          });
+          if (Orig.supportedLocalesOf) {
+            Wrapped.supportedLocalesOf =
+              Orig.supportedLocalesOf.bind(Orig);
+          }
+          var origRes = Orig.prototype.resolvedOptions;
+          if (origRes) {
+            Orig.prototype.resolvedOptions = function () {
+              var result = origRes.call(this);
+              if (result && 'locale' in result) {
+                result.locale = LANG;
+              }
+              return result;
+            };
+          }
+          Intl[name] = Wrapped;
+        });
+        var origNumLocale = Number.prototype.toLocaleString;
+        Number.prototype.toLocaleString =
+          function (locales, options) {
+            return origNumLocale.call(this,
+              (locales === undefined || locales === null)
+                ? LANG : locales, options);
+          };
+        var origLocaleCompare = String.prototype.localeCompare;
+        String.prototype.localeCompare =
+          function (that, locales, options) {
+            return origLocaleCompare.call(this, that,
+              (locales === undefined || locales === null)
+                ? LANG : locales, options);
+          };
+      }
       if (ZONE && offsetFor(new Date()) !== null) {
         Date.prototype.getTimezoneOffset = function () {
           var v = offsetFor(this);
@@ -1287,6 +1336,84 @@ function installVoiceTcp(isBlocked, gumGate, allowUdp) {
         // Date.toString()/toTimeString() bawaan memuat offset +
         // nama zona SISTEM ("GMT+07:00 (Waktu Indonesia Barat)"):
         // itu membocorkan zona asli walau Intl sudah dispoof.
+
+        // Local construction/parsing/setters read the system
+        // zone (desktop twin): interpret fields in ZONE.
+        var OrigDate = Date;
+        var zonedToUtc = function (y, mo, d, h, mi, sec, ms) {
+          var guess = Date.UTC(y, mo, d, h, mi, sec, ms);
+          var off = offsetFor(new OrigDate(guess));
+          if (off === null) return guess;
+          var utc = guess + off * 60000;
+          var off2 = offsetFor(new OrigDate(utc));
+          if (off2 !== null && off2 !== off) {
+            utc = guess + off2 * 60000;
+          }
+          return utc;
+        };
+        function DeckDate() {
+          if (!new.target) return new DeckDate().toString();
+          if (arguments.length >= 2) {
+            var a = arguments;
+            var year = +a[0];
+            if (year >= 0 && year <= 99) year += 1900;
+            return new OrigDate(zonedToUtc(
+              year, +a[1], a.length > 2 ? +a[2] : 1,
+              a.length > 3 ? +a[3] : 0,
+              a.length > 4 ? +a[4] : 0,
+              a.length > 5 ? +a[5] : 0,
+              a.length > 6 ? +a[6] : 0));
+          }
+          return Reflect.construct(OrigDate, arguments, DeckDate);
+        }
+        DeckDate.prototype = OrigDate.prototype;
+        DeckDate.now = OrigDate.now;
+        DeckDate.UTC = OrigDate.UTC;
+        var origParse = OrigDate.parse;
+        DeckDate.parse = function (text) {
+          if (typeof text === 'string') {
+            var m = /^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,3}))?)?$/
+              .exec(text.trim());
+            if (m) {
+              return zonedToUtc(+m[1], +m[2] - 1, +m[3], +m[4],
+                +m[5], +(m[6] || 0),
+                +((m[7] || '0').padEnd(3, '0')));
+            }
+          }
+          return origParse.call(OrigDate, text);
+        };
+        window.Date = DeckDate;
+        var setterFields = {
+          setFullYear: 'year', setMonth: 'month',
+          setDate: 'day', setHours: 'hour',
+          setMinutes: 'minute', setSeconds: 'second',
+          setMilliseconds: 'ms'
+        };
+        Object.keys(setterFields).forEach(function (name) {
+          var orig = Date.prototype[name];
+          Date.prototype[name] = function () {
+            if (isNaN(this.getTime())) {
+              return orig.apply(this, arguments);
+            }
+            var p = numericParts(this);
+            var f = {
+              year: +p.year, month: +p.month - 1, day: +p.day,
+              hour: +p.hour % 24, minute: +p.minute,
+              second: +p.second, ms: this.getMilliseconds()
+            };
+            var order = ['year', 'month', 'day', 'hour',
+              'minute', 'second', 'ms'];
+            var start = order.indexOf(setterFields[name]);
+            for (var i = 0;
+                 i < arguments.length && start + i < 7; i++) {
+              f[order[start + i]] = +arguments[i];
+            }
+            var utc = zonedToUtc(f.year, f.month, f.day, f.hour,
+              f.minute, f.second, f.ms);
+            this.setTime(utc);
+            return utc;
+          };
+        });
         var pad = function (n) { return (n < 10 ? '0' : '') + n; };
         var zonedParts = function (date) {
           var fmt = new OrigDTF('en-US', {

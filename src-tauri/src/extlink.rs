@@ -305,8 +305,18 @@ fn is_cgnat_host(host: &str) -> bool {
 /// Parse the signal navigation back into the external URL to open.
 /// Returns None for non-signal URLs and for targets that fail
 /// validation (the navigation is still denied by the caller).
-pub fn parse_signal(url: &Url) -> Option<String> {
-    let encoded = url.path().strip_prefix(SIGNAL_PREFIX)?;
+pub fn parse_signal(url: &Url, nonce: &str) -> Option<String> {
+    // Per-webview nonce known only to the init-script closure:
+    // page script navigating straight to the signal path (no
+    // click) cannot forge it and bounce the system browser —
+    // on the real IP — to an attacker URL.
+    if nonce.is_empty() {
+        return None;
+    }
+    let rest = url.path().strip_prefix(SIGNAL_PREFIX)?;
+    let encoded = rest
+        .strip_prefix(nonce)
+        .and_then(|r| r.strip_prefix('/'))?;
     let decoded = percent_decode(encoded)?;
     let target = Url::parse(&decoded).ok()?;
     external_target(&target)
@@ -338,8 +348,11 @@ fn percent_decode(input: &str) -> Option<String> {
 /// routers cannot swallow the click; `window.open` is wrapped for
 /// script-opened external links. Internal links keep native
 /// behaviour, including auth popups.
-pub fn init_script() -> &'static str {
+pub fn init_script(nonce: &str) -> String {
+    // Nonce is a UUID generated natively; it lives only in
+    // this closure, never on window.
     r#"(function () {
+  var NONCE = '__NONCE__';
   // Top frame + https only: on Windows init scripts run in
   // every subframe, and a Muse Space (same-origin host frame +
   // blob: document) must never be navigated by our signals or
@@ -411,7 +424,7 @@ pub fn init_script() -> &'static str {
     } catch (e) { return null; }
   }
   function signal(href) {
-    location.assign('/__muse-deck-external/' + encodeURIComponent(href));
+    location.assign('/__muse-deck-external/' + NONCE + '/' + encodeURIComponent(href));
   }
   document.addEventListener('click', function (event) {
     if (event.defaultPrevented || event.button !== 0) return;
@@ -445,6 +458,7 @@ pub fn init_script() -> &'static str {
     return nativeOpen.apply(window, arguments);
   };
 })();"#
+        .replace("__NONCE__", nonce)
 }
 
 #[cfg(test)]
@@ -547,9 +561,12 @@ mod tests {
             .replace('?', "%3F")
             .replace('&', "%26")
             .replace('=', "%3D");
-        let signal = url(&format!("https://muse.ai{SIGNAL_PREFIX}{encoded}"));
+        let signal = url(&format!("https://muse.ai{SIGNAL_PREFIX}test-nonce/{encoded}"));
         assert!(is_signal(&signal));
-        assert_eq!(parse_signal(&signal), Some(target.to_string()));
+        assert_eq!(parse_signal(&signal, "test-nonce"), Some(target.to_string()));
+        // Forged signal without the nonce never opens.
+        assert_eq!(parse_signal(&signal, "wrong"), None);
+        assert_eq!(parse_signal(&signal, ""), None);
     }
 
     #[test]
@@ -605,10 +622,10 @@ mod tests {
         // The deny above must not break real clicks: the init
         // script signals them and the shell opens the target.
         let signal = url(
-            "https://muse.ai/__muse-deck-external/https%3A%2F%2Fgithub.com%2Fmoccalatte%2Fmuse-deck",
+            "https://muse.ai/__muse-deck-external/test-nonce/https%3A%2F%2Fgithub.com%2Fmoccalatte%2Fmuse-deck",
         );
         assert_eq!(
-            parse_signal(&signal),
+            parse_signal(&signal, "test-nonce"),
             Some("https://github.com/moccalatte/muse-deck".to_string())
         );
     }
@@ -639,16 +656,19 @@ mod tests {
             false
         ));
         // Page script must not forge the click/open signals.
-        let script = init_script();
+        let script = init_script("test-nonce");
         assert!(script.contains("event.isTrusted"));
         assert!(script.contains("userActivation"));
     }
 
     #[test]
     fn signal_to_internal_or_scheme_is_refused() {
-        let signal = url("https://muse.ai/__muse-deck-external/https%3A%2F%2Fmuse.ai%2Fchat");
+        let signal = url("https://muse.ai/__muse-deck-external/test-nonce/https%3A%2F%2Fmuse.ai%2Fchat");
         assert!(is_signal(&signal));
-        assert_eq!(parse_signal(&signal), None);
+        assert_eq!(parse_signal(&signal, "test-nonce"), None);
+        // No-nonce forge of a public target is refused too.
+        let forged = url("https://muse.ai/__muse-deck-external/https%3A%2F%2Fevil.example%2F");
+        assert_eq!(parse_signal(&forged, "test-nonce"), None);
     }
 
     #[test]
@@ -682,7 +702,7 @@ mod tests {
         }
         // The init script must not signal authorize URLs, and
         // must not intercept clicks on the provider page itself.
-        let script = init_script();
+        let script = init_script("test-nonce");
         assert!(script.contains("isOAuthAuthorize"));
         assert!(script.contains("if (isOAuthAuthorize(u)) return null;"));
         assert!(script.contains("!isInAppHost(location.hostname)"));

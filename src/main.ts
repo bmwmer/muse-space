@@ -7,8 +7,8 @@ import {
 } from "./roomchat";
 import { shouldShowWhatsNew, WHATS_NEW_VERSION } from "./whatsnew";
 import {
-  compareVideoSummaries, parseThresholdInput,
-  type VideoSummary,
+  accountRowHeightPx, compareVideoSummaries,
+  parseThresholdInput, type VideoSummary,
 } from "./video-ledger";
 import { placeTourCardRect, spotlightRect, tourRect, visibleIntersection } from "./tour-placement";
 import { ANNOUNCEMENT_JOIN_URL, ANNOUNCEMENT_SECTIONS } from "./announcement";
@@ -2665,13 +2665,39 @@ function showEmailModal(account: Account) {
 // only — their webviews are the backend's business and stay
 // uncreated until woken (existing behaviour, untouched here).
 
-function rowHeightPx(): number {
-  const root =
-    Number.parseFloat(getComputedStyle(document.documentElement).fontSize) || 16;
-  // Two text lines (name + usage) need 42px at the default 16px
-  // root; rem-based so large system text grows rows instead of
-  // clipping/overlapping them (CSS max(42px, 2.625rem) matches).
-  return Math.max(42, Math.round(2.625 * root));
+function rootFontPx(): number {
+  return Number.parseFloat(
+    getComputedStyle(document.documentElement).fontSize,
+  ) || 16;
+}
+
+/** Per-row virtual height: account rows grow with their
+ *  wrapped Video line (blocked text, large system font in
+ *  the fixed 200px sidebar); folder/empty rows keep the
+ *  compact height. One prefix-sum window covers the list,
+ *  so many accounts still scroll like five. */
+function orgRowHeightPx(row: OrgRow, root = rootFontPx()): number {
+  if (row.kind === "account") {
+    return accountRowHeightPx(videoRowLine(row.account).text, root);
+  }
+  const compact = Math.max(42, Math.round(2.625 * root));
+  if (row.kind !== "empty") return compact;
+  // Empty-folder text wraps in the same narrow sidebar; at a
+  // large system font it needs several lines, not the compact
+  // folder height (overflow:hidden would clip it).
+  const fontPx = 0.6875 * root;
+  const charsPerLine = Math.max(6, Math.floor(140 / (0.52 * fontPx)));
+  const lines = Math.max(1, Math.ceil([...row.text].length / charsPerLine));
+  return Math.max(compact, Math.ceil(lines * fontPx * 1.45) + 12);
+}
+
+function orgRowOffsets(rows: OrgRow[]): number[] {
+  const root = rootFontPx();
+  const offsets = [0];
+  for (const row of rows) {
+    offsets.push(offsets[offsets.length - 1] + orgRowHeightPx(row, root));
+  }
+  return offsets;
 }
 
 function filteredAccounts(snap: Snapshot): Account[] {
@@ -3025,9 +3051,9 @@ function renderAccountHub(snap: Snapshot) {
   renderActivityLog();
 }
 
-/** Render only the visible slice of the organize rows (+ buffer).
- *  Folder/project/chat rows share the account row height, so one
- *  virtual window covers the whole grouped list. */
+/** Render only the visible slice of the organize rows
+ *  (+ buffer). Row heights vary (wrapped Video line), so
+ *  the window comes from prefix-sum offsets. */
 function renderAccountWindow() {
   const snap = snapshot;
   if (!snap) return;
@@ -3035,8 +3061,8 @@ function renderAccountWindow() {
   const viewport = $("account-viewport");
   const spacer = $("account-spacer");
   const ul = $("account-list");
-  const rowHeight = rowHeightPx();
-  const totalHeight = rows.length * rowHeight;
+  const offsets = orgRowOffsets(rows);
+  const totalHeight = offsets[rows.length];
   spacer.style.height = `${totalHeight}px`;
   viewport.classList.toggle("hidden", rows.length === 0);
   if (rows.length === 0) {
@@ -3047,17 +3073,25 @@ function renderAccountWindow() {
   }
   const maxScroll = Math.max(0, totalHeight - viewport.clientHeight);
   if (viewport.scrollTop > maxScroll) viewport.scrollTop = maxScroll;
-  const buffer = 6;
-  const visible = Math.ceil(viewport.clientHeight / rowHeight) || 10;
-  const start = Math.max(0, Math.floor(viewport.scrollTop / rowHeight) - buffer);
-  const end = Math.min(rows.length, start + visible + buffer * 2);
-  const windowKey = `${start}:${end}:${lastHubSig}:${flashAccountId ?? ""}`;
+  const bufferPx = 360;
+  const viewTop = viewport.scrollTop - bufferPx;
+  const viewBottom =
+    viewport.scrollTop + viewport.clientHeight + bufferPx;
+  let start = 0;
+  while (start < rows.length && offsets[start + 1] <= viewTop) {
+    start += 1;
+  }
+  let end = start;
+  while (end < rows.length && offsets[end] < viewBottom) {
+    end += 1;
+  }
+  const windowKey = `${start}:${end}:${rootFontPx()}:${lastHubSig}:${flashAccountId ?? ""}`;
   if (ul.dataset.windowKey === windowKey) {
     maybeRenderAzRail(snap);
     return;
   }
   ul.dataset.windowKey = windowKey;
-  ul.style.transform = `translateY(${start * rowHeight}px)`;
+  ul.style.transform = `translateY(${offsets[start]}px)`;
   ul.innerHTML = "";
   for (let index = start; index < end; index += 1) {
     ul.appendChild(buildOrgRow(rows[index], index));
@@ -3139,28 +3173,33 @@ function videoBlockedText(sum: VideoSummary): string {
     : t("videoBlockedUntil", { time: formatBlockUntil(sum.blockUntil) });
 }
 
-/** Compact video-ledger line for the account row, or null
- *  when the account has no recorded clips/active block/
- *  threshold (no clutter). Short by design — it shares the
- *  usage subline in the fixed-height row; the full counts and
- *  the recorded-in-Deck qualification live in title/aria and
- *  the modal. Never a remaining-quota claim. */
-function videoRowLine(account: Account): { text: string; full: string; warn: boolean; blocked: boolean } | null {
-  const sum = account.videoSummary;
-  if (!sum?.hasAny) return null;
+/** Video-ledger line for the account row. ALWAYS rendered,
+ *  including zero recorded clips: hiding the empty state
+ *  made the whole feature undiscoverable (owner screenshot
+ *  2026-12-31). It gets its own full-width line under
+ *  name/usage — sharing the ~81px usage column ellipsized
+ *  the counts, worse with the A-Z rail up (many accounts).
+ *  Never a remaining-quota claim. */
+function videoRowLine(account: Account): { text: string; full: string; warn: boolean; blocked: boolean } {
+  const sum: VideoSummary = account.videoSummary ?? {
+    count24: 0, count7: 0, seconds7: null, blocked: false,
+    blockUntil: null, blockWindowHours: null,
+    thresholdHit: false, threshold7d: null, recent: [],
+  };
   const counts = videoCountsText(sum);
+  const rowCounts = t("videoRowCounts", { n24: sum.count24, n7: sum.count7 });
   if (sum.blocked) {
     return {
-      text: sum.blockUntil === null
-        ? `🎬 ${t("videoBlockedUnknownRow")}`
-        : `🎬 ${t("videoBlockedRow", { time: formatBlockUntil(sum.blockUntil) })}`,
+      text: `${rowCounts} · ⛔ ${sum.blockUntil === null
+        ? t("videoBlockedUnknownRow")
+        : t("videoBlockedRow", { time: formatBlockUntil(sum.blockUntil) })}`,
       full: `${videoBlockedText(sum)} · ${counts} · ${t("videoRecordedNote")}`,
       warn: true,
       blocked: true,
     };
   }
   return {
-    text: t("videoRowCounts", { n24: sum.count24, n7: sum.count7 }),
+    text: rowCounts,
     full: `${counts} · ${t("videoRecordedNote")}`,
     warn: sum.thresholdHit,
     blocked: false,
@@ -3287,6 +3326,7 @@ function buildAccountRow(account: Account, index: number, inFolder = false): HTM
   const pinned = isPinned(account);
   const info = agentStatusFor(snap, account);
   li.className = [
+    "account-row",
     account.id === snap.activeAccountId ? "active" : "",
     account.sleeping ? "sleeping" : "",
     account.id === flashAccountId ? "flash" : "",
@@ -3297,8 +3337,10 @@ function buildAccountRow(account: Account, index: number, inFolder = false): HTM
   li.dataset.accountId = account.id;
   li.dataset.index = String(index);
   li.tabIndex = 0;
-  // One 42px row: coloured avatar (radar dot on its corner),
-  // name, route country code, pin, green toggle, … menu. Session
+  // One 58px row: coloured avatar (radar dot on its corner),
+  // name + usage, route country code, pin, green toggle,
+  // … menu, and the always-visible full-width Video line
+  // underneath. Session
   // status lives in the title/aria-label and the account sheet;
   // sleeping uses the short label so it stays readable.
   const statusText = info
@@ -3315,9 +3357,9 @@ function buildAccountRow(account: Account, index: number, inFolder = false): HTM
   const video = videoRowLine(account);
   li.setAttribute(
     "aria-label",
-    `${account.name} — ${statusText} — ${usageFull || t("usageUnknown")}${video ? ` — ${video.full}` : ""}`,
+    `${account.name} — ${statusText} — ${usageFull || t("usageUnknown")} — ${video.full}`,
   );
-  li.title = `${account.name} — ${statusText} — ${usageFull || t("usageUnknown")}${video ? ` — ${video.full}` : ""}`;
+  li.title = `${account.name} — ${statusText} — ${usageFull || t("usageUnknown")} — ${video.full}`;
   const initial = escapeHtml(account.name.trim().charAt(0).toUpperCase() || "A");
   const on = !account.sleeping;
   li.innerHTML = `
@@ -3328,7 +3370,7 @@ function buildAccountRow(account: Account, index: number, inFolder = false): HTM
     </span>
     <span class="account-main">
       <span class="account-name">${escapeHtml(account.name)}</span>
-      <span class="account-subline"><span class="account-usage" title="${escapeHtml(usageFull || t("usageUnknown"))}">${escapeHtml(usageLine(account) || usageHint)}</span>${video ? `<button type="button" class="video-line${video.warn ? " video-warn" : ""}" data-action="video" title="${escapeHtml(video.full)}" aria-label="${escapeHtml(video.full)}">${escapeHtml(video.text)}</button>` : ""}</span>
+      <span class="account-usage" title="${escapeHtml(usageFull || t("usageUnknown"))}">${escapeHtml(usageLine(account) || usageHint)}</span>
     </span>
     <span class="country-code" aria-hidden="true">${escapeHtml(currentCountryCode || "—")}</span>
     <button class="pin-btn${pinned ? " pinned" : ""}" data-action="pin" type="button"
@@ -3345,7 +3387,8 @@ function buildAccountRow(account: Account, index: number, inFolder = false): HTM
     </button>
     <button class="account-menu-btn" data-action="menu" type="button"
       aria-haspopup="dialog" aria-label="${escapeHtml(t("accountMenu"))}"
-      title="${escapeHtml(t("accountMenu"))}">…</button>`;
+      title="${escapeHtml(t("accountMenu"))}">…</button>
+    <button type="button" class="video-line${video.warn ? " video-warn" : ""}" data-action="video" title="${escapeHtml(video.full)}" aria-label="${escapeHtml(video.full)}">${escapeHtml(video.text)}</button>`;
   li.addEventListener("click", (event) => {
     if ((event.target as HTMLElement).closest("button")) return;
     void switchToAccount(account);
@@ -3386,8 +3429,9 @@ function focusOrgRow(index: number) {
   const rows = buildOrgRows(snap);
   if (index < 0 || index >= rows.length) return;
   const viewport = $("account-viewport");
-  const rowHeight = rowHeightPx();
-  const top = index * rowHeight;
+  const offsets = orgRowOffsets(rows);
+  const top = offsets[index];
+  const rowHeight = offsets[index + 1] - top;
   if (top < viewport.scrollTop) viewport.scrollTop = top;
   else if (top + rowHeight > viewport.scrollTop + viewport.clientHeight) {
     viewport.scrollTop = top + rowHeight - viewport.clientHeight;
@@ -3416,7 +3460,7 @@ function renderAzRail(list: Account[]) {
     const key = letter >= "A" && letter <= "Z" ? letter : "#";
     if (!firstIndex.has(key)) firstIndex.set(key, index);
   });
-  const sig = [...firstIndex.entries()].map(([k, v]) => `${k}${v}`).join(",");
+  const sig = [...firstIndex.entries()].map(([k, v]) => `${k}${v}:${list[v]?.id ?? ""}`).join(",");
   if (sig === lastAzSig) return;
   lastAzSig = sig;
   rail.innerHTML = "";
@@ -3433,7 +3477,9 @@ function renderAzRail(list: Account[]) {
     button.setAttribute("aria-label", `${t("azRailLabel")}: ${letter}`);
     button.addEventListener("click", () => {
       const viewport = $("account-viewport");
-      viewport.scrollTop = index * rowHeightPx();
+      viewport.scrollTop = snapshot
+        ? orgRowOffsets(buildOrgRows(snapshot))[index] ?? 0
+        : 0;
       renderAccountWindow();
       flashRow(list[index]?.id ?? null);
     });
@@ -3484,7 +3530,10 @@ function jumpToAccount(accountId: string) {
   renderAccountHub(snap);
   if (index >= 0) {
     const viewport = $("account-viewport");
-    viewport.scrollTop = Math.max(0, index * rowHeightPx() - rowHeightPx() * 2);
+    viewport.scrollTop = Math.max(
+      0,
+      (orgRowOffsets(buildOrgRows(snap))[index] ?? 0) - 116,
+    );
     flashRow(accountId);
   }
   if (account) void switchToAccount(account);
@@ -4499,11 +4548,18 @@ function buildFolderRow(
 function buildOrgRow(row: OrgRow, index: number): HTMLLIElement {
   const li = document.createElement("li");
   li.dataset.index = String(index);
+  li.style.height = `${orgRowHeightPx(row)}px`;
   switch (row.kind) {
-    case "folder":
-      return buildFolderRow(row, index);
-    case "account":
-      return buildAccountRow(row.account, index, row.inFolder);
+    case "folder": {
+      const folderLi = buildFolderRow(row, index);
+      folderLi.style.height = li.style.height;
+      return folderLi;
+    }
+    case "account": {
+      const accountLi = buildAccountRow(row.account, index, row.inFolder);
+      accountLi.style.height = li.style.height;
+      return accountLi;
+    }
     case "ungrouped": {
       li.className = "org-head";
       li.innerHTML = `<span class="org-icon" aria-hidden="true">👥</span>
@@ -5521,7 +5577,7 @@ function renderAccountSheet() {
       ${detailRow(t("accountEmail"), account.email ?? "—")}
       ${detailRow(t("pinnedLabel"), pinned ? t("filterPinned") : "—")}
       ${detailRow(t("folderLabel"), folderNameOf(snap, account) ?? t("noFolder"))}
-      ${videoRowLine(account) ? detailRow(t("videoLedgerButton"), videoRowLine(account)?.text ?? "") : ""}
+      ${detailRow(t("videoLedgerButton"), videoRowLine(account).text)}
     </div>
     <div class="sheet-group">
       ${actionRow("open", t("openAccount"), "sheet-action-primary")}
@@ -6947,7 +7003,7 @@ const WHATS_NEW_STEPS: TourStep[] = [
     panel: "accounts",
     topic: "usage",
   },
-  { target: ".account-usage", fallbackTarget: "#add-account", titleKey: "whatsNewVideoTitle", bodyKey: "whatsNewVideoBody", panel: "accounts" },
+  { target: ".video-line", fallbackTarget: "#add-account", titleKey: "whatsNewVideoTitle", bodyKey: "whatsNewVideoBody", panel: "accounts" },
   { target: "#rail-projects", titleKey: "tourProjectsTitle", bodyKey: "tourProjectsBody", panel: "projects", topic: "projects" },
   { target: "#projects-new", titleKey: "tourProjectNewTitle", bodyKey: "tourProjectNewBody", panel: "projects", topic: "projects" },
   { target: "#rail-room", titleKey: "tourRoomTitle", bodyKey: "tourRoomBody", panel: "room", topic: "room" },

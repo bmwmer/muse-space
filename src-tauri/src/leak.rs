@@ -232,28 +232,94 @@ const q = new URLSearchParams(location.search);
 const route = q.get('route') || 'direct';
 const directIp = q.get('directIp') || '';
 const expectedTz = q.get('expectedTz') || '';
+const expectedLang = q.get('expectedLang') || '';
+const expectedGeo = q.get('expectedGeo') || 'block';
 document.getElementById('route').textContent = route;
 document.getElementById('direct').textContent = directIp || 'unknown';
 const tz = Intl.DateTimeFormat().resolvedOptions().timeZone || 'unknown';
 document.getElementById('tz').textContent = tz + (expectedTz ? ' (expected ' + expectedTz + ')' : '');
 document.getElementById('offset').textContent = 'UTC' + (new Date().getTimezoneOffset() <= 0 ? '+' : '-') + Math.abs(new Date().getTimezoneOffset()/60) + 'h';
-document.getElementById('lang').textContent = navigator.language + ' [' + (navigator.languages||[]).join(', ') + ']';
+document.getElementById('lang').textContent = navigator.language + ' [' + (navigator.languages||[]).join(', ') + ']' + (expectedLang ? ' (expected ' + expectedLang + ')' : '');
 let exitIp = null, exitSameAsDirect = false, webIp = null, webDone = false;
+let exitDone = false, geoState = 'checking', rtcState = 'checking';
+// Canonical IP compare: IPv6 spelling variants and
+// IPv4-mapped forms are the same address; string inequality
+// false-flagged LEAK. Cross-family proves nothing either way.
+function canonIp(raw) {
+  if (!raw) return null;
+  let v = String(raw).trim().toLowerCase();
+  if (v.indexOf(':') < 0) {
+    const p = v.split('.');
+    return p.length === 4 && p.every(x => /^\d{1,3}$/.test(x) && +x <= 255)
+      ? '4:' + p.map(x => +x).join('.') : null;
+  }
+  if (v.indexOf('.') >= 0) {
+    const i = v.lastIndexOf(':');
+    const tail = canonIp(v.slice(i + 1));
+    if (!tail) return null;
+    const o = tail.slice(2).split('.').map(Number);
+    v = v.slice(0, i + 1) + ((o[0] << 8) | o[1]).toString(16) +
+      ':' + ((o[2] << 8) | o[3]).toString(16);
+  }
+  const halves = v.split('::');
+  if (halves.length > 2) return null;
+  const side = t => t === '' ? [] : t.split(':');
+  let groups;
+  if (halves.length === 2) {
+    const l = side(halves[0]), r = side(halves[1]);
+    if (l.length + r.length >= 8) return null;
+    groups = l.concat(Array(8 - l.length - r.length).fill('0'), r);
+  } else {
+    groups = side(v);
+    if (groups.length !== 8) return null;
+  }
+  if (!groups.every(g => /^[0-9a-f]{1,4}$/.test(g))) return null;
+  const nums = groups.map(g => parseInt(g, 16));
+  if (nums.slice(0, 5).every(n => n === 0) && nums[5] === 0xffff) {
+    return '4:' + [nums[6] >> 8, nums[6] & 255, nums[7] >> 8,
+      nums[7] & 255].join('.');
+  }
+  return '6:' + nums.join(':');
+}
+function sameIp(a, b) {
+  const x = canonIp(a), y = canonIp(b);
+  return !!x && x === y;
+}
+function sameFamily(a, b) {
+  const x = canonIp(a), y = canonIp(b);
+  return !!x && !!y && x[0] === y[0];
+}
 function verdict() {
   const el = document.getElementById('verdict');
-  if (!webDone) { el.textContent = 'Running checks…'; return; }
+  if (!webDone || !exitDone) { el.textContent = 'Running checks…'; return; }
   if (!exitIp) { el.textContent = 'Could not check the exit IP. If the route is blocked, that is the fail-closed protection working.'; el.className='warn'; return; }
+  const langBad = expectedLang &&
+    navigator.language.toLowerCase() !== expectedLang.toLowerCase();
   if (route === 'direct') {
     if (expectedTz && tz !== expectedTz) { el.textContent = 'Timezone leak: the page presents ' + tz + ' but Privacy isolation should present ' + expectedTz + ' (the selected VPN profile), even with the VPN off.'; el.className='bad'; return; }
+    if (langBad) { el.textContent = 'Language leak: the page presents ' + navigator.language + ' but Privacy isolation should present ' + expectedLang + ', even with the VPN off.'; el.className='bad'; return; }
     el.textContent = expectedTz
-      ? 'Direct route: websites see your real IP, and the presented timezone matches the selected VPN profile (' + expectedTz + '), as expected.'
+      ? 'Direct route: websites see your real IP, and the presented timezone/language match the selected VPN profile, as expected.'
       : 'Direct route: websites see your real IP and system timezone/language because Privacy isolation is set to System. In Auto mode this never happens.';
     el.className=''; return;
   }
-  if (webIp && exitIp && webIp !== exitIp) { el.textContent = 'LEAK: this webview itself exits from ' + webIp + ' but the app route exits from ' + exitIp + ' — page traffic is bypassing the VPN/proxy.'; el.className='bad'; return; }
-  if (directIp && exitSameAsDirect) { el.textContent = 'LEAK: the exit IP equals your direct IP while a VPN/proxy route is selected.'; el.className='bad'; return; }
+  if (directIp && (exitSameAsDirect || sameIp(webIp, directIp))) { el.textContent = 'LEAK: the exit IP equals your direct IP while a VPN/proxy route is selected.'; el.className='bad'; return; }
+  if (rtcState === 'udp') { el.textContent = 'LEAK: WebRTC UDP candidates are exposed outside the TCP-only voice wrapper.'; el.className='bad'; return; }
+  if (expectedGeo === 'block' && geoState === 'shared') { el.textContent = 'LEAK: geolocation was shared although Privacy isolation blocks it.'; el.className='bad'; return; }
+  if (!directIp) { el.textContent = 'Exit IP measured, but no direct-IP baseline is known, so a change cannot be proven. Reconnect the route and run again.'; el.className='warn'; return; }
+  if (!webIp) { el.textContent = 'Backend exit IP differs from direct, but the in-webview probe returned no IP, so the page path itself is unmeasured — not proven safe.'; el.className='warn'; return; }
   if (expectedTz && tz !== expectedTz) { el.textContent = 'IP is routed, but the presented timezone (' + tz + ') does not match the route location (' + expectedTz + '). Check Privacy isolation.'; el.className='warn'; return; }
-  el.textContent = 'Matches the route: exit IP differs from direct and the presented timezone fits.';
+  if (langBad) { el.textContent = 'IP is routed, but the presented language (' + navigator.language + ') does not match ' + expectedLang + '. Check Privacy isolation.'; el.className='warn'; return; }
+  if (!sameFamily(webIp, exitIp) || !sameIp(webIp, exitIp)) {
+    // Different exit than the backend probe is not by itself a
+    // leak: proxy pools rotate exits and families differ. Both
+    // differ from direct, so say exactly that, no checkmark.
+    el.textContent = 'Webview exit (' + webIp + ') differs from the backend exit (' + exitIp + ') — proxy pool rotation or IP-family difference. Both differ from your direct IP; no direct-IP leak measured.';
+    el.className='warn'; return;
+  }
+  if (rtcState !== 'tcp' && rtcState !== 'blocked') { el.textContent = 'IP/timezone/language match the route, but WebRTC gathering produced no candidates, so voice containment is unmeasured.'; el.className='warn'; return; }
+  if (geoState === 'checking') { el.textContent = 'IP/timezone/language match the route; geolocation check has not answered yet.'; el.className='warn'; return; }
+  el.textContent = 'Matches the route: webview and backend exit IP agree and differ from direct; timezone/language fit; no UDP candidates; geolocation not shared.';
   el.className='ok';
 }
 // The exit IP is measured by the app backend through the same
@@ -266,7 +332,7 @@ fetch('/exit-ip?r=' + Date.now() + '&directIp=' + encodeURIComponent(directIp), 
   document.getElementById('ip').textContent = exitIp;
   document.getElementById('iploc').textContent = d.location || 'unknown';
   verdict();
-}).catch(()=>{ document.getElementById('ip').textContent='check failed'; document.getElementById('iploc').textContent='unknown'; verdict(); });
+}).catch(()=>{ document.getElementById('ip').textContent='check failed'; document.getElementById('iploc').textContent='unknown'; }).finally(()=>{ exitDone = true; verdict(); });
 // In-webview probe (issue #3): fetch an IP echo from inside this
 // page, so it travels the exact path account pages travel. If the
 // webview bypasses the forwarder, this IP differs from the
@@ -277,18 +343,19 @@ fetch('https://api.ipify.org?format=json&r=' + Date.now(), {cache: 'no-store'}).
 }).catch(()=>{ document.getElementById('webip').textContent='check failed (blocked route is fail-closed working)'; }).finally(()=>{ webDone = true; verdict(); });
 if (navigator.geolocation) {
   navigator.geolocation.getCurrentPosition(
-    p=>{ document.getElementById('geo').textContent = 'shared: ' + p.coords.latitude.toFixed(3) + ', ' + p.coords.longitude.toFixed(3); },
-    e=>{ document.getElementById('geo').textContent = 'blocked / denied (' + e.message + ')'; },
+    p=>{ geoState = 'shared'; document.getElementById('geo').textContent = 'shared: ' + p.coords.latitude.toFixed(3) + ', ' + p.coords.longitude.toFixed(3); verdict(); },
+    e=>{ geoState = 'blocked'; document.getElementById('geo').textContent = 'blocked / denied (' + e.message + ')'; verdict(); },
     {timeout: 4000});
-} else { document.getElementById('geo').textContent = 'not available'; }
+} else { geoState = 'blocked'; document.getElementById('geo').textContent = 'not available'; }
 try {
   const pc = new RTCPeerConnection({iceServers:[{urls:'stun:stun.l.google.com:19302'}]});
   const transports = new Set();
   const finishRtc = () => {
     const el = document.getElementById('rtc');
-    if (transports.has('udp')) el.textContent = 'LEAK: UDP candidates exposed (' + [...transports].join(', ') + ')';
-    else if (transports.has('tcp')) el.textContent = 'TCP-only (voice call mode); no UDP candidates';
-    else el.textContent = 'no candidates gathered yet (TCP-only voice mode, or call blocked in Privacy)';
+    if (transports.has('udp')) { rtcState = 'udp'; el.textContent = 'LEAK: UDP candidates exposed (' + [...transports].join(', ') + ')'; }
+    else if (transports.has('tcp')) { rtcState = 'tcp'; el.textContent = 'TCP-only (voice call mode); no UDP candidates'; }
+    else { rtcState = 'none'; el.textContent = 'no candidates gathered yet (TCP-only voice mode, or call blocked in Privacy)'; }
+    verdict();
   };
   pc.onicecandidate = e => {
     if (e.candidate) {
@@ -298,7 +365,7 @@ try {
   };
   pc.createDataChannel('x'); pc.createOffer().then(o=>pc.setLocalDescription(o));
   setTimeout(finishRtc, 3500);
-} catch (e) { document.getElementById('rtc').textContent = 'blocked (full-block on in Privacy, or route not proven)'; }
+} catch (e) { rtcState = 'blocked'; document.getElementById('rtc').textContent = 'blocked (full-block on in Privacy, or route not proven)'; verdict(); }
 </script></body></html>"#;
 
 #[cfg(test)]
@@ -308,7 +375,9 @@ mod tests {
     #[test]
     fn page_probes_ip_inside_webview() {
         assert!(PAGE_HTML.contains("api.ipify.org"));
-        assert!(PAGE_HTML.contains("webIp !== exitIp"));
+        assert!(PAGE_HTML.contains("sameIp(webIp, directIp)"));
+        assert!(PAGE_HTML.contains("canonIp"));
+        assert!(!PAGE_HTML.contains("webIp !== exitIp"));
         assert!(PAGE_HTML.contains("cache: 'no-store'"));
     }
 

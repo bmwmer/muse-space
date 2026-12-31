@@ -114,7 +114,6 @@ pub struct VideoSummary {
     /// Sum of known durations in 7 days; None = none known
     /// (never a fake 0s).
     pub seconds7: Option<u32>,
-    pub has_any: bool,
     pub blocked: bool,
     /// Estimated reopen (unix secs); None = unknown.
     pub block_until: Option<u64>,
@@ -503,7 +502,6 @@ impl VideoLedger {
             } else {
                 Some(known.iter().sum())
             },
-            has_any: !events.is_empty() || blocked || self.threshold_7d.is_some(),
             blocked,
             block_until: self.block_estimate(),
             block_window_hours: if blocked {
@@ -697,7 +695,7 @@ mod tests {
         };
         assert_eq!(ledger.block_estimate(), None);
         assert!(!ledger.block_active(NOW));
-        assert!(!ledger.summary(NOW).has_any, "expired-only block hides");
+        assert!(!ledger.summary(NOW).blocked, "expired-only block is inactive");
         let ledger = VideoLedger {
             block: Some(VideoBlock {
                 window_hours: 24,

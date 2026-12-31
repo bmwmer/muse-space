@@ -439,6 +439,19 @@ class MainActivity : AppCompatActivity() {
     private var testArtifact = false
     private val isolationHandlers = mutableMapOf<WebView, ScriptHandler>()
     private val appliedIsolationScript = mutableMapOf<WebView, String>()
+    // Per-WebView external-link signal nonce (init-script
+    // closure only); page script cannot forge the signal.
+    private val extlinkNonces =
+        java.util.Collections.synchronizedMap(
+            java.util.WeakHashMap<WebView, String>()
+        )
+
+    private fun extlinkNonceFor(web: WebView): String =
+        synchronized(extlinkNonces) {
+            extlinkNonces.getOrPut(web) {
+                java.util.UUID.randomUUID().toString()
+            }
+        }
     // Keadaan jalur panggilan suara terakhir yang dipasang ke
     // halaman: transisi boleh->diblokir atau ganti rute menutup
     // panggilan yang sedang jalan (refreshIsolation).
@@ -5937,7 +5950,7 @@ class MainActivity : AppCompatActivity() {
             // Fail-closed covers native RPC too, not just WebView:
             // a dropped tunnel must never leak the room token from
             // the real IP.
-            if (this@MainActivity.vpnState.blocked) {
+            if (this@MainActivity.routeTrafficBlocked()) {
                 throw java.io.IOException("VPN blocked (fail-closed)")
             }
             val conn = java.net.URL(
@@ -7411,7 +7424,7 @@ class MainActivity : AppCompatActivity() {
                 // Fail-closed covers injection too: while the
                 // route is blocked nothing is typed into any
                 // account page, and the result says so.
-                if (this@MainActivity.vpnState.blocked) {
+                if (this@MainActivity.routeTrafficBlocked()) {
                     lines.add(
                         "✗ ${account.name} — " + s(
                             "rute VPN terblokir (fail-closed), tidak dikirim",
@@ -7486,7 +7499,7 @@ class MainActivity : AppCompatActivity() {
                 )
                 return
             }
-            if (this@MainActivity.vpnState.blocked) {
+            if (this@MainActivity.routeTrafficBlocked()) {
                 onLine(
                     "✗ ${account.name} — " + s(
                         "rute VPN terblokir (fail-closed), invite tidak dikirim (link tersimpan)",
@@ -7553,7 +7566,7 @@ class MainActivity : AppCompatActivity() {
                         // only then claim ✓. A route drop in
                         // between downgrades to not-verified.
                         Handler(Looper.getMainLooper()).postDelayed({
-                            if (this@MainActivity.vpnState.blocked) {
+                            if (this@MainActivity.routeTrafficBlocked()) {
                                 settle(
                                     "✗ ${account.name} — " + s(
                                         "invite mungkin sudah terkirim tapi rute terputus, tidak bisa diverifikasi (cek chat utama akun tersebut sebelum menempel apa pun lagi)",
@@ -15631,14 +15644,26 @@ class MainActivity : AppCompatActivity() {
                 }
                 val name = label("", 15f)
                 val status = label("", 12f, color = inkSecondary)
-                // Baris catatan video ringkas; GONE bila akun
-                // belum punya catatan/block/ambang. Target
-                // ketuknya sendiri >= 48dp (teks tetap ringkas,
-                // rata tengah vertikal di area ketuknya).
-                val video = label("", 12f, color = inkSecondary)
+                // Baris catatan video: SELALU tampil (nol
+                // termasuk) selebar baris akun di bawah
+                // nama/status. Di kolom main yang sempit
+                // (kontrol kanan makan ~190dp) teksnya
+                // ter-ellipsize; selebar baris ia wrap utuh
+                // walau font besar. Target ketuk >= 48dp.
+                val video = label("", 12f, bold = true)
                     .apply {
                         minHeight = dp(48)
                         gravity = Gravity.CENTER_VERTICAL
+                        background = roundedBg(fillControl, 8)
+                        setPadding(dp(8), dp(4), dp(8), dp(4))
+                        layoutParams = LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.WRAP_CONTENT
+                        ).apply {
+                            marginStart = dp(8)
+                            marginEnd = dp(8)
+                            bottomMargin = dp(4)
+                        }
                     }
                 val main = LinearLayout(this@MainActivity).apply {
                     orientation = LinearLayout.VERTICAL
@@ -15647,7 +15672,6 @@ class MainActivity : AppCompatActivity() {
                     ).apply { marginStart = dp(10) }
                     addView(name)
                     addView(status)
-                    addView(video)
                 }
                 // Kode negara rute global (satu rute untuk
                 // semua akun), mis. SG.
@@ -15686,7 +15710,7 @@ class MainActivity : AppCompatActivity() {
                     background = roundedBg(Color.TRANSPARENT, 10)
                     setPadding(dp(4), dp(2), dp(4), dp(2))
                 }
-                val inner = LinearLayout(this@MainActivity).apply {
+                val topRow = LinearLayout(this@MainActivity).apply {
                     orientation = LinearLayout.HORIZONTAL
                     gravity = Gravity.CENTER_VERTICAL
                     setPadding(dp(8), dp(3), dp(2), dp(3))
@@ -15697,6 +15721,11 @@ class MainActivity : AppCompatActivity() {
                     addView(onOff)
                     addView(switch)
                     addView(menu)
+                }
+                val inner = LinearLayout(this@MainActivity).apply {
+                    orientation = LinearLayout.VERTICAL
+                    addView(topRow)
+                    addView(video)
                 }
                 row = FrameLayout(this@MainActivity).apply {
                     setPadding(
@@ -15798,17 +15827,22 @@ class MainActivity : AppCompatActivity() {
             holder.status.maxLines = 3
             holder.status.ellipsize =
                 android.text.TextUtils.TruncateAt.END
-            // Catatan video: hanya bila ada catatan/block/
-            // ambang. Ketuk membuka dialog ledger akun ini
-            // (anak clickable tidak menelan ketuk baris).
+            // Catatan video: selalu tampil, nol termasuk.
+            // Ketuk membuka dialog ledger akun ini (anak
+            // clickable tidak menelan ketuk baris).
             val videoLine = account?.let { videoLedgerLine(it) }
-            holder.video.text = videoLine ?: ""
-            holder.video.visibility =
-                if (videoLine == null) View.GONE else View.VISIBLE
+                ?: s(
+                    "🎬 Video 24j 0 · 7hari 0",
+                    "🎬 Video 24h 0 · 7d 0"
+                )
+            holder.video.text = videoLine
+            holder.video.visibility = View.VISIBLE
             holder.video.isSingleLine = false
-            holder.video.maxLines = 3
-            holder.video.ellipsize =
-                android.text.TextUtils.TruncateAt.END
+            holder.video.maxLines = Int.MAX_VALUE
+            // Blocked/threshold text is long; at font scale 2.0
+            // it needs many lines. Wrap fully, never ellipsize
+            // the reopen time away.
+            holder.video.ellipsize = null
             holder.video.setTextColor(
                 when {
                     account != null && videoBlockActive(
@@ -15819,17 +15853,15 @@ class MainActivity : AppCompatActivity() {
                         account.videoLedger,
                         System.currentTimeMillis()
                     ) -> warning
-                    else -> inkSecondary
+                    else -> ink
                 }
             )
-            holder.video.contentDescription = videoLine?.let {
-                s(
-                    "$it. Ketuk untuk catatan video akun " +
-                        "${item.name}.",
-                    "$it. Tap for the video ledger of " +
-                        "${item.name}."
-                )
-            }
+            holder.video.contentDescription = s(
+                "$videoLine. Ketuk untuk catatan video akun " +
+                    "${item.name}.",
+                "$videoLine. Tap for the video ledger of " +
+                    "${item.name}."
+            )
             holder.video.setOnClickListener {
                 accounts.firstOrNull { it.id == item.id }?.let {
                     videoLedgerDialog(it)
@@ -18286,15 +18318,14 @@ class MainActivity : AppCompatActivity() {
         }
 
     /**
-     * Baris ringkas catatan video untuk baris hub; null bila
-     * akun belum punya catatan/block/ambang (baris tetap
-     * ultra-compact). Angka = klip tercatat di Deck, bukan
-     * sisa kuota.
+     * Baris catatan video untuk baris hub; SELALU ada,
+     * termasuk nol klip (keadaan kosong yang disembunyikan
+     * membuat fiturnya tidak ketemu). Angka = klip tercatat
+     * di Deck, bukan sisa kuota.
      */
-    private fun videoLedgerLine(account: Account): String? {
+    private fun videoLedgerLine(account: Account): String {
         val now = System.currentTimeMillis()
         val ledger = sanitizeVideoLedger(account.videoLedger, now)
-        if (!videoLedgerVisible(ledger, now)) return null
         val parts = mutableListOf<String>()
         val seconds = videoKnownSeconds7d(ledger, now)
         val secondsPart = if (seconds == null) {
@@ -18305,10 +18336,10 @@ class MainActivity : AppCompatActivity() {
         }
         parts.add(
             s(
-                "🎬 24 jam ${videoCount24h(ledger, now)} · " +
-                    "7 hari ${videoCount7d(ledger, now)}" +
+                "🎬 Video 24j ${videoCount24h(ledger, now)} · " +
+                    "7hari ${videoCount7d(ledger, now)}" +
                     secondsPart,
-                "🎬 24h ${videoCount24h(ledger, now)} · " +
+                "🎬 Video 24h ${videoCount24h(ledger, now)} · " +
                     "7d ${videoCount7d(ledger, now)}$secondsPart"
             )
         )
@@ -19687,7 +19718,7 @@ class MainActivity : AppCompatActivity() {
         if (!WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) return
         val script = isolationScript(
             currentEffectiveIsolation(), currentVoiceAllowed()
-        ) + ExternalLinks.initScript
+        ) + ExternalLinks.initScript(extlinkNonceFor(web))
         appliedIsolationScript[web] = script
         isolationHandlers.remove(web)?.remove()
         isolationHandlers[web] =
@@ -19721,18 +19752,22 @@ class MainActivity : AppCompatActivity() {
         }
         lastVoiceAllowed = allowed
         lastVoiceRouteKey = routeKey
-        val script = isolationScript(
+        val baseScript = isolationScript(
             currentEffectiveIsolation(), allowed
-        ) + ExternalLinks.initScript
+        )
+        fun scriptFor(web: WebView) =
+            baseScript + ExternalLinks.initScript(extlinkNonceFor(web))
         // Per WebView, bukan satu bendera global: WebView baru yang
         // sudah memakai script baru tidak boleh membuat akun lama
         // yang masih memakai script sebelumnya terlewat.
         val stale = webViews.values.filter {
-            appliedIsolationScript[it] != script
+            appliedIsolationScript[it] != scriptFor(it)
         }
         for (web in stale) applyIsolation(web)
         popupWebView?.let {
-            if (appliedIsolationScript[it] != script) applyIsolation(it)
+            if (appliedIsolationScript[it] != scriptFor(it)) {
+                applyIsolation(it)
+            }
         }
         // Reload akun yang script-nya berubah, bukan cuma yang aktif:
         // akun lain yang sudah terbuka tidak boleh tetap melaporkan
@@ -20142,8 +20177,8 @@ class MainActivity : AppCompatActivity() {
                 stateChanged ->
                     s("Keadaan VPN berubah selagi memeriksa. Jalankan tes lagi.",
                         "The VPN state changed while checking. Run the test again.")
-                state.status == VpnStatus.CONNECTED && ip != null &&
-                    lastDirectIp != null && ip == lastDirectIp ->
+                state.status == VpnStatus.CONNECTED &&
+                    IpProbe.sameIp(ip, lastDirectIp) ->
                     s("⚠ IP sama dengan IP asli padahal VPN terhubung!",
                         "⚠ IP is the same as your real IP even though the VPN is connected!")
                 state.status == VpnStatus.CONNECTED && ip == null ->
@@ -20153,9 +20188,19 @@ class MainActivity : AppCompatActivity() {
                     !ipChangeProven(lastDirectIp, ip) ->
                     s("IP terlihat, tapi perubahan dari IP asli belum terbukti (keluarga IP berbeda/baseline tidak ada).",
                         "An IP is visible, but a change from the real IP is not proven (different IP family or no baseline).")
+                state.status == VpnStatus.CONNECTED &&
+                    signalVerdict(probe, eff.timeZone, eff.language) ==
+                        SignalVerdict.MISMATCH ->
+                    s("⚠ IP keluar lewat VPN, tapi timezone/bahasa halaman TIDAK mengikuti profil — lihat nilai terukur di atas.",
+                        "⚠ IP exits via the VPN, but page timezone/language do NOT follow the profile — see the measured values above.")
+                state.status == VpnStatus.CONNECTED &&
+                    signalVerdict(probe, eff.timeZone, eff.language) ==
+                        SignalVerdict.MATCH ->
+                    s("✓ IP keluar lewat VPN, timezone/bahasa halaman terukur mengikuti profil.",
+                        "✓ IP exits via the VPN, page timezone/language measured following the profile.")
                 state.status == VpnStatus.CONNECTED ->
-                    s("✓ IP keluar lewat VPN, timezone/bahasa halaman mengikuti profil.",
-                        "✓ IP exits via the VPN, page timezone/language follow the profile.")
+                    s("IP keluar lewat VPN; timezone/bahasa halaman belum terukur cocok dengan profil.",
+                        "IP exits via the VPN; page timezone/language not measured matching the profile.")
                 state.blocked ->
                     s("✓ Trafik akun diblokir (fail-closed), tidak ada yang bocor.",
                         "✓ Account traffic is blocked (fail-closed), nothing leaks.")
@@ -20224,7 +20269,7 @@ class MainActivity : AppCompatActivity() {
                         "Page language: ${probe?.language ?: eff.language ?: "phone system"}"
                     )
                 )
-                appendLine(s("Lokasi GPS: diblokir", "GPS location: blocked"))
+                appendLine(s("Lokasi GPS: diblokir oleh pengaturan aplikasi (tidak diukur probe ini)", "GPS location: blocked by app configuration (not measured by this probe)"))
                 appendLine(
                     when (probe?.rtcMode) {
                         RtcProbeMode.BLOCKED -> s(
@@ -22063,7 +22108,10 @@ class MainActivity : AppCompatActivity() {
                         request?.hasGesture() == true
                     )
                 ) {
-                    ExternalLinks.parseSignal(url.path)?.let {
+                    ExternalLinks.parseSignal(
+                        url.path,
+                        view?.let { extlinkNonceFor(it) } ?: ""
+                    )?.let {
                         // File links (zip/pdf/…) download in-app
                         // through the VPN; only pages leave.
                         if (!maybeDownloadInApp(accountId, it)) {
@@ -22124,7 +22172,9 @@ class MainActivity : AppCompatActivity() {
                 // Deep-link intent:// (mis. ajakan buka aplikasi Muse)
                 // jangan lempar keluar: sesi akun harus tetap di sini.
                 if (url.scheme == "intent") return true
-                openExternal(url)
+                // tel:/sms:/mailto: only on a real tap; page
+                // script must not spawn dialer/mail intents.
+                if (request?.hasGesture() == true) openExternal(url)
                 return true
             }
             if (isInAppHost(url.host)) return false
@@ -22138,12 +22188,14 @@ class MainActivity : AppCompatActivity() {
                 return false
             }
             if (isPopup && popupOAuthFlow) return false
-            // Redirect otomatis (tanpa sentuhan pengguna) ke host luar
-            // jangan melempar ke browser sistem: halaman pendaratan
-            // muse.ai bisa redirect sendiri dan sesi akun hilang dari
-            // aplikasi. Ketukan pengguna pada tautan luar tetap dibuka
-            // di browser sistem.
-            if (request?.hasGesture() != true) return false
+            // Redirect otomatis (tanpa sentuhan pengguna) ke host
+            // luar ditolak di tempat: jangan lempar ke browser
+            // sistem (IP asli) dan jangan muat di WebView akun
+            // (halaman luar menggantikan Muse = phishing di
+            // dalam sesi). Desktop menolak yang sama. Ketukan
+            // pengguna pada tautan luar tetap dibuka di browser
+            // sistem.
+            if (request?.hasGesture() != true) return true
             // Cross-origin <a download> to a file: Chromium
             // ignores the download attribute and this navigation
             // is all we get — claim it in-app instead of sending
@@ -22205,7 +22257,9 @@ class MainActivity : AppCompatActivity() {
                     isolationScript(
                         currentEffectiveIsolation(),
                         currentVoiceAllowed()
-                    ) + ExternalLinks.initScript,
+                    ) + ExternalLinks.initScript(
+                        extlinkNonceFor(view)
+                    ),
                     null
                 )
             }
@@ -23562,6 +23616,13 @@ class MainActivity : AppCompatActivity() {
         // boleh mati diam-diam). Skema lain (file:, intent:,
         // handler sembarang) ditolak.
         if (uri.scheme !in setOf("http", "https", "mailto", "tel", "sms")) {
+            return
+        }
+        // Never bounce the system browser at LAN/loopback on
+        // the real network (router admin, local services).
+        if ((uri.scheme == "http" || uri.scheme == "https") &&
+            ExternalLinks.externalTarget(uri.toString()) == null
+        ) {
             return
         }
         try {
@@ -25565,7 +25626,8 @@ class MainActivity : AppCompatActivity() {
      * desire counts beside the in-memory status.
      */
     private fun routeTrafficBlocked(): Boolean =
-        trafficBlocked(vpnState.status, store.vpnDesiredOn)
+        monitorSuspect ||
+            trafficBlocked(vpnState.status, store.vpnDesiredOn)
 
     /**
      * Service-worker fetches do not go through
@@ -25888,7 +25950,7 @@ class MainActivity : AppCompatActivity() {
                 if (!isCurrent(vpnState, generation)) return@runOnUiThread
                 dispatch(VpnEvent.IpRefresh(ip))
                 renderState()
-                for (w in webViews.values) if (w.url != null) w.reload()
+                activeWebView()?.let { if (it.url != null) it.reload() }
                 // Akun aktif yang belum pernah dimuat (startup
                 // fail-closed lalu VPN dimatikan) tidak boleh
                 // tertinggal halaman kosong.
@@ -26003,17 +26065,24 @@ class MainActivity : AppCompatActivity() {
                                 this@MainActivity, store
                             )
                         }
+                        monitorSuspect = false
                         dispatch(VpnEvent.ConnectOk(verifiedIp))
                         renderState()
                         startMonitor(generation)
                         val web = activeWebView()
                         if (web?.url == null) web?.loadUrl(HOME_URL)
-                        // Semua akun On reload dengan isolation profil
-                        // baru, bukan cuma akun aktif.
-                        for (w in webViews.values) if (w.url != null) w.reload()
+                        // Only the active page reloads (recovery
+                        // from the blocked/frozen state).
+                        // Reloading every awake account on each
+                        // reconnect restarted login/redirect
+                        // flows app-wide; inactive pages resume
+                        // timers and reconnect sockets, and
+                        // refreshIsolation already reloads any
+                        // page whose isolation script changed.
+                        else web.reload()
                     } else {
                         val reason = when {
-                            lastSeenIp != null && lastSeenIp == lastDirectIp -> s(
+                            IpProbe.sameIp(lastSeenIp, lastDirectIp) -> s(
                                 "IP tidak berubah setelah tunnel naik ($lastSeenIp). " +
                                     "Trafik tetap diblokir. Periksa lokasi/port .conf, " +
                                     "lalu Coba lagi atau matikan VPN.",
@@ -26071,6 +26140,12 @@ class MainActivity : AppCompatActivity() {
 
     private var monitorGeneration: Long = -1
     @Volatile private var monitorProbeInFlight = false
+    // First suspicion (tunnel down / direct IP) freezes traffic
+    // while a confirming probe runs; only a confirmed second
+    // reading drops the route. One flaky probe used to fail the
+    // route, stop loading, and reload every page on reconnect —
+    // the reported reconnect/redirect loop.
+    @Volatile private var monitorSuspect = false
 
     private fun startMonitor(generation: Long) {
         monitorGeneration = generation
@@ -26091,8 +26166,8 @@ class MainActivity : AppCompatActivity() {
                 monitorProbeInFlight = true
                 vpnIo.execute {
                     try {
-                        val up = tunnelManager.isUp()
-                        val ip = if (up) {
+                        var up = tunnelManager.isUp()
+                        var ip = if (up) {
                             IpProbe.fetchPublicIp(
                                 timeoutMs = 5_000,
                                 shouldContinue = {
@@ -26102,6 +26177,50 @@ class MainActivity : AppCompatActivity() {
                             )
                         } else {
                             null
+                        }
+                        val suspect = !up || IpProbe.sameIp(ip, lastDirectIp)
+                        if (suspect &&
+                            monitorGeneration == generation &&
+                            vpnState.status == VpnStatus.CONNECTED
+                        ) {
+                            // Freeze first (fail-closed), then
+                            // confirm: transient tunnel-state
+                            // reads and one echo answer on the
+                            // direct family must not drop a
+                            // healthy route.
+                            monitorSuspect = true
+                            runOnUiThread {
+                                stopAllLoading()
+                                // Freeze page timers too: a live
+                                // WebSocket reconnect must not
+                                // race the confirming probe.
+                                (webViews.values.firstOrNull()
+                                    ?: popupWebView)?.pauseTimers()
+                            }
+                            Thread.sleep(1_500)
+                            up = tunnelManager.isUp()
+                            ip = if (up) {
+                                IpProbe.fetchPublicIp(
+                                    timeoutMs = 5_000,
+                                    shouldContinue = {
+                                        monitorGeneration == generation &&
+                                            vpnState.status ==
+                                                VpnStatus.CONNECTED
+                                    }
+                                )
+                            } else {
+                                null
+                            }
+                            if (up && !IpProbe.sameIp(ip, lastDirectIp)) {
+                                monitorSuspect = false
+                                runOnUiThread {
+                                    if (!vpnState.blocked) {
+                                        (webViews.values.firstOrNull()
+                                            ?: popupWebView)
+                                            ?.resumeTimers()
+                                    }
+                                }
+                            }
                         }
                         runOnUiThread {
                             if (monitorGeneration != generation ||
@@ -26129,7 +26248,7 @@ class MainActivity : AppCompatActivity() {
                                     stopAllLoading()
                                     renderState()
                                 }
-                                ip != null && lastDirectIp != null && ip == lastDirectIp -> {
+                                IpProbe.sameIp(ip, lastDirectIp) -> {
                                     vpnWasFailed = true
                                     EventNotifications.notifyVpnDropped(
                                         this@MainActivity, store
@@ -26166,6 +26285,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun stopMonitor() {
         monitorGeneration = -1
+        monitorSuspect = false
     }
 
     private fun refreshDirectIp() {
@@ -28658,13 +28778,37 @@ class MainActivity : AppCompatActivity() {
         checkForUpdates(manual = false)
     }
 
-    private fun checkForUpdates(manual: Boolean) {
+    private fun checkForUpdates(
+        manual: Boolean,
+        bypassConfirmed: Boolean = false
+    ) {
         // The automatic check must not phone home over the real
         // IP while the VPN is desired but unproven (startup runs
         // it beside the reconnect). It stays due and retries on
-        // a later launch; a manual tap is the user's explicit
-        // choice and still works.
+        // a later launch. A manual tap while blocked would also
+        // leave direct (tunnel down), so it needs an explicit
+        // bypass confirmation first — never silent.
         if (!manual && routeTrafficBlocked()) return
+        if (manual && routeTrafficBlocked() && !bypassConfirmed) {
+            AlertDialog.Builder(this)
+                .setTitle(s("Rute VPN terblokir", "VPN route blocked"))
+                .setMessage(s(
+                    "VPN diinginkan tapi belum terbukti terhubung. " +
+                        "Cek pembaruan sekarang akan keluar lewat " +
+                        "koneksi langsung dan GitHub melihat IP asli " +
+                        "HP ini. Lanjutkan?",
+                    "The VPN is wanted but not proven connected. " +
+                        "Checking for updates now leaves over the " +
+                        "direct connection and GitHub sees this " +
+                        "phone's real IP. Continue?"
+                ))
+                .setPositiveButton(s("Ya, cek langsung", "Yes, check direct")) { _, _ ->
+                    checkForUpdates(manual = true, bypassConfirmed = true)
+                }
+                .setNegativeButton(s("Batal", "Cancel"), null)
+                .show()
+            return
+        }
         var checkingDismissed = false
         val checking = if (manual) {
             AlertDialog.Builder(this)
@@ -29812,7 +29956,7 @@ class MainActivity : AppCompatActivity() {
         /** Jeda cek pesan room selagi proses hidup. */
         private const val ROOM_NOTIFY_INTERVAL_MS = 60_000L
         private const val CONNECT_TIMEOUT_MS = 30_000L
-        private const val MONITOR_INTERVAL_MS = 20_000L
+        private const val MONITOR_INTERVAL_MS = 45_000L
         private const val UPDATE_CHECK_INTERVAL_MS = 24L * 60 * 60 * 1000
 
         // Domain yang boleh navigasi di dalam WebView akun: Muse + login.

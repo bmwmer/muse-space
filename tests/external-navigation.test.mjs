@@ -32,7 +32,8 @@ ok("account + auth navigation share the silent-deny policy");
 
 // Genuine clicks still open externally: extlink signal in both
 // webviews, plus the user-gesture new-window handler.
-assert.equal(lib.split("extlink::parse_signal(url)").length - 1, 2);
+assert.equal(lib.split("extlink::parse_signal(url, &").length - 1, 2,
+  "signal requires per-webview nonce (forge refused)");
 assert.ok(lib.includes("open_external_system(&app_popup, &url)"));
 assert.match(extlink, /__muse-deck-external\//);
 ok("clicked external links still open via signal + new-window handler");

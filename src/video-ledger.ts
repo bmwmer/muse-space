@@ -43,8 +43,6 @@ export interface VideoSummary {
   count7: number;
   /** Sum of known durations inside 7 days; null = none known. */
   seconds7: number | null;
-  /** Any event/active block/threshold: only then a row line. */
-  hasAny: boolean;
   blocked: boolean;
   /** Estimated reopen time (unix secs), labelled an estimate;
    *  null = unknown (no recorded clip anchors the window). */
@@ -107,8 +105,9 @@ export function ledgerSummary(
     count24: inWindow(24).length,
     count7: week.length,
     seconds7: known.length ? known.reduce((a, b) => a + b, 0) : null,
-    // An expired block alone shows no row line.
-    hasAny: events.length > 0 || blocked || threshold !== null,
+    // No visibility gate: zero recorded clips is a real,
+    // always-rendered state (owner could not find the
+    // tracker when the empty state hid it).
     blocked,
     blockUntil,
     thresholdHit: threshold !== null && week.length >= threshold,
@@ -279,3 +278,34 @@ export const VIDEO_BLOCK_VECTORS: Array<[string, number | null]> = [
   ["video limitations in the last 24 hours reached", null],
   ["", null],
 ];
+
+/** Desktop account-row height for the virtual list. The
+ *  sidebar is a fixed 200px while fonts are rem-based, so
+ *  large system text wraps the full-width Video line to
+ *  more lines; a fixed row height would clip the counts
+ *  (or the name/usage above them). Estimate conservatively
+ *  for the worst width (A-Z rail up with many accounts, or
+ *  folder indent — never both): ~140px of text width.
+ *  Zero counts at the default 16px root = the compact
+ *  58px row; blocked/large-font rows grow instead of
+ *  ellipsizing. */
+export function accountRowHeightPx(
+  videoText: string,
+  rootPx: number,
+): number {
+  const root = Number.isFinite(rootPx) && rootPx > 0 ? rootPx : 16;
+  const top = Math.ceil(1.75 * root); // name + usage lines
+  const fontPx = 0.6875 * root;
+  const charsPerLine = Math.max(
+    6,
+    Math.floor(140 / (0.52 * fontPx)),
+  );
+  // Emoji render wider than a digit; count them double-ish.
+  const effectiveChars = [...videoText].reduce(
+    (n, ch) => n + (ch.codePointAt(0)! > 0x2000 ? 2 : 1),
+    0,
+  );
+  const lines = Math.max(1, Math.ceil(effectiveChars / charsPerLine));
+  const video = Math.ceil(lines * fontPx * 1.3) + 8;
+  return Math.max(58, top + video);
+}

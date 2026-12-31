@@ -648,10 +648,6 @@ class VideoSeenTracker {
         suppression = value
     }
 
- else {
-            null
-        }
-
     private fun isSuppressed(
         path: String,
         window: Int,

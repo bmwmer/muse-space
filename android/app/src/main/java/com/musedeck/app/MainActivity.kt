@@ -18347,6 +18347,8 @@ class MainActivity : AppCompatActivity() {
      * peringatan pilihan pengguna, reset block, daftar
      * terakhir. Semua perubahan langsung tersimpan.
      */
+    // UI strings are bilingual in-code via s(); no resource strings.
+    @SuppressLint("SetTextI18n")
     private fun videoLedgerDialog(account: Account) {
         if (isFinishing || isDestroyed) return
         // Block kedaluwarsa dibersihkan + disimpan saat dialog

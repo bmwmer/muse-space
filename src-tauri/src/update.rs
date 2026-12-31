@@ -94,11 +94,8 @@ pub fn check_for_update(
     current_version: &str,
     proxy_url: Option<&str>,
 ) -> Result<Option<UpdateInfo>, String> {
-    let mut builder = ureq::AgentBuilder::new();
-        .timeout_connect(std::time::Duration::from_secs(5))
-        .timeout_read(std::time::Duration::from_secs(8))
-        .user_agent("MuseDeck/0.1 (+https://github.com/moccalatte/muse-deck)")
-        .build();
+    let agent = agent_for(proxy_url, 8)
+        .map_err(|e| e.replace("Download failed", "Update check failed"))?;
     // Capped read like fetch_text: the release JSON is small and a
     // broken/hostile endpoint must not stream unbounded data.
     let body = {

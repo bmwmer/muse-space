@@ -84,10 +84,61 @@ assert.match(main, /dlDeleteFailedAll/);
 ok("delete confirms, is permanent-worded, sends confirmed names only");
 
 // Opening a program/page-like file confirms first; plain files
-// open directly through the backend opener.
+// open directly through the backend opener. Behavioural: run
+// the real set + predicate extracted from main.ts.
 assert.match(main, /RISKY_DOWNLOAD_EXTS/);
-for (const ext of ["exe", "bat", "ps1", "sh", "lnk", "html", "svg"]) {
-  assert.ok(main.includes(`"${ext}"`), `risky ext ${ext} missing`);
+{
+  const riskySrc = main
+    .split("const RISKY_DOWNLOAD_EXTS")[1]
+    .split("\nfunction downloadThumbKey")[0]
+    .replace("(name: string): boolean", "(name)");
+  const isRiskyDownload = new Function(
+    `const RISKY_DOWNLOAD_EXTS${riskySrc}; return isRiskyDownload;`,
+  )();
+  for (const name of [
+    // Executables / installers / packages.
+    "setup.exe", "setup.MSI", "patch.msp", "app.msixbundle",
+    "app.appinstaller", "tool.apk", "tool.deb", "tool.AppImage",
+    "lib.dll", "core.jar", "boot.efi.exe",
+    // Browser / editor extension packages install code.
+    "ext.vsix", "ext.crx", "ext.xpi", "ext.VSIX",
+    // Scripts.
+    "run.bat", "run.ps1", "run.psm1", "run.vbs", "run.js",
+    "run.mjs", "run.sh", "run.fish", "run.py", "run.php",
+    "run.command", "run.applescript", "run.workflow",
+    // Launchers / shortcuts / shell integration.
+    "open.lnk", "open.url", "open.webloc", "open.desktop",
+    "open.scf", "open.library-ms", "open.search-ms",
+    "open.settingcontent-ms", "open.appref-ms", "fix.reg",
+    "fix.inf", "theme.themepack", "help.chm",
+    // Macro-carrying documents.
+    "invoice.docm", "invoice.xlsm", "invoice.xlsb",
+    "invoice.pptm", "legacy.doc", "legacy.xls", "legacy.ppt",
+    "addin.xlam", "addin.xll", "data.accdb", "doc.odt",
+    "sheet.ods", "note.rtf",
+    // Disk / VM images.
+    "disk.iso", "disk.img", "disk.dmg", "disk.vhd",
+    "disk.vhdx", "disk.vmdk", "disk.qcow2", "disk.wim",
+    "disk.ova",
+    // Page-like + certificate imports.
+    "page.html", "page.mhtml", "page.svg", "page.xml",
+    "mail.eml", "cert.cer", "cert.pfx",
+    // No extension / disguised extension: binaries and
+    // shebang scripts arrive nameless on Linux/macOS, and
+    // Windows strips trailing dots/spaces off "setup.exe.".
+    "payload", ".hidden", "setup.exe.", "setup.exe ",
+    "notes.txt:payload", "photo.jpg.exe", "archive.zip.scr",
+  ]) {
+    assert.equal(isRiskyDownload(name), true, `${name} must confirm`);
+  }
+  for (const name of [
+    "report.pdf", "report.docx", "sheet.xlsx", "slides.pptx",
+    "photo.jpg", "photo.png", "clip.mp4", "song.mp3",
+    "archive.zip", "archive.tar.gz", "notes.txt", "data.csv",
+    "data.json", "book.epub",
+  ]) {
+    assert.equal(isRiskyDownload(name), false, `${name} opens directly`);
+  }
 }
 assert.match(main, /title: t\("dlRiskyTitle", \{ name: entry\.name \}\)/);
 assert.match(main, /invoke\("open_download_file", \{/);

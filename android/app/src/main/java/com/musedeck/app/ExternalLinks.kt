@@ -192,39 +192,17 @@ object ExternalLinks {
         if (host == "localhost" || host.endsWith(".localhost") ||
             host.endsWith(".local") || host.endsWith(".internal")
         ) return true
-        // Canonical bytes (IPv4-mapped folded): string prefixes
-        // missed ::ffff:192.168.1.1, NAT64-embedded private,
-        // documentation, multicast, benchmarking, fe81::/10.
+        // Same non-global verdict as in-app downloads
+        // (isNonGlobalIpBytes): string prefixes missed
+        // ::ffff:192.168.1.1, NAT64-embedded private,
+        // documentation, multicast, benchmarking, fe81::/10,
+        // site-local fec0::/10, ORCHIDv2, and the mapped form
+        // embedding even a public IPv4. IPv6 literals are
+        // judged unfolded so the mapped form stays visible.
         // Desktop extlink.rs parity.
-        val bytes = IpProbe.canonicalIp(host) ?: return false
-        fun v4NonGlobal(b: ByteArray, off: Int): Boolean {
-            val a = b[off].toInt() and 0xff
-            val c = b[off + 1].toInt() and 0xff
-            return a == 0 || a == 10 || a == 127 ||
-                (a == 172 && c in 16..31) || (a == 192 && c == 168) ||
-                (a == 169 && c == 254) || (a == 100 && c in 64..127) ||
-                (a == 198 && c in 18..19) ||
-                (a == 192 && c == 0) || (a == 198 && c == 51) ||
-                (a == 203 && c == 0) || a >= 224
-        }
-        if (bytes.size == 4) return v4NonGlobal(bytes, 0)
-        val seg = IntArray(8) {
-            ((bytes[it * 2].toInt() and 0xff) shl 8) or
-                (bytes[it * 2 + 1].toInt() and 0xff)
-        }
-        if (seg.all { it == 0 }) return true // ::
-        if (seg.copyOfRange(0, 7).all { it == 0 } && seg[7] == 1) {
-            return true // ::1
-        }
-        if (seg[0] in 0xfe80..0xfebf) return true // link-local /10
-        if (seg[0] and 0xfe00 == 0xfc00) return true // ULA
-        if (seg[0] and 0xff00 == 0xff00) return true // multicast
-        if (seg[0] == 0x2001 && seg[1] == 0x0db8) return true // doc
-        val nat64 = (seg.copyOfRange(0, 6)
-            .contentEquals(intArrayOf(0x64, 0xff9b, 0, 0, 0, 0))) ||
-            (seg[0] == 0x64 && seg[1] == 0xff9b && seg[2] == 1)
-        if (nat64) return v4NonGlobal(bytes, 12)
-        return false
+        val bytes = ipv6LiteralBytes(host)
+            ?: IpProbe.canonicalIp(host) ?: return false
+        return isNonGlobalIpBytes(bytes)
     }
 
     fun isSignalPath(path: String?): Boolean =

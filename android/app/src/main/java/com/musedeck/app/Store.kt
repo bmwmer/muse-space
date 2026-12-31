@@ -39,8 +39,8 @@ data class Account(
      *  folder mengosongkan ini, akunnya tidak ikut terhapus. */
     var folderId: String? = null,
     /**
-     * Buku catatan video akun ini (klip tercatat di Deck +
-     * koreksi manual + tanda block + ambang pilihan pengguna).
+     * Buku catatan video akun ini (klip tercatat otomatis di
+     * Deck + tanda block).
      * BUKAN sisa kuota: tidak ada sumber resmi untuk itu
      * (lihat VideoLedger.kt). Ikut entri akun: hapus akun =
      * hapus ledger, tidur tidak menyentuhnya.
@@ -203,7 +203,7 @@ class Store(context: Context) {
     /**
      * Baca ledger video tersimpan dengan tipe ketat: angka
      * harus angka JSON (string "123" dari data rusak ditolak,
-     * bukan ditebak), sumber hanya auto/manual, sisanya
+     * bukan ditebak), sumber hanya auto/manual lama, sisanya
      * disanitasi [sanitizeVideoLedger] (prune >30 hari, maks
      * 500, masa depan jauh + durasi raksasa dibuang). Objek
      * hilang/rusak = ledger kosong.
@@ -250,7 +250,7 @@ class Store(context: Context) {
                 null
             }
         }
-        // Penekanan reset block manual persisten: pesan lama
+        // Penekanan block kedaluwarsa persisten: pesan lama
         // yang sama tidak menandai ulang sesudah restart.
         val suppressionRaw = raw.optJSONObject("blockSuppression")
         val suppression = if (suppressionRaw == null) {
@@ -265,15 +265,6 @@ class Store(context: Context) {
                     window, count,
                     suppressionRaw.optString("pathKey", "")
                 )
-            } else {
-                null
-            }
-        }
-        val thresholdNumber = raw.opt("threshold7d") as? Number
-        val threshold = thresholdNumber?.let {
-            val value = it.toDouble()
-            if (value == value.toInt().toDouble()) {
-                value.toInt()
             } else {
                 null
             }
@@ -302,16 +293,19 @@ class Store(context: Context) {
             ?.toLong()
         return sanitizeVideoLedger(
             VideoLedger(
-                events, block, threshold, suppression,
-                ceilings, weeklyReset
+                events = events, block = block,
+                blockSuppression = suppression,
+                observedCeilings = ceilings,
+                weeklyResetAtMs = weeklyReset
             ),
             System.currentTimeMillis()
         )
     }
 
     /** Tulis ledger video: events {tsMs, seconds?, source,
-     *  key?}, block {windowHours, sinceMs}?, threshold7d?,
-     *  blockSuppression {windowHours, count, pathKey}?. */
+     *  key?}, block {windowHours, sinceMs}?,
+     *  blockSuppression {windowHours, count, pathKey}?. Ambang
+     *  lama (threshold7d) tidak lagi dibaca/ditulis. */
     private fun videoLedgerJson(ledger: VideoLedger): JSONObject {
         val events = JSONArray()
         for (event in ledger.events) {
@@ -338,7 +332,6 @@ class Store(context: Context) {
                     .put("sinceMs", block.sinceMs)
             )
         }
-        ledger.threshold7d?.let { out.put("threshold7d", it) }
         ledger.blockSuppression?.let { suppression ->
             out.put(
                 "blockSuppression",

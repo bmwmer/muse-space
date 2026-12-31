@@ -331,10 +331,10 @@ fun tourTopicStepIndices(topic: TourTopic): List<Int> = when (topic) {
 }
 
 /** Versi tour "Yang baru" Android saat ini.
- *  Naik ke 0.5.5: unduhan satu ketuk + chat layar penuh +
- *  lebih ringan di HP kelas bawah (langkah pertama) —
- *  pengguna lama (termasuk yang sudah melihat 0.5.4)
- *  melihatnya sekali lagi. */
+ *  Naik ke 0.5.6: catatan video hanya-otomatis +
+ *  tidurkan semua + perbaikan rute/privasi (langkah
+ *  pertama) — pengguna lama (termasuk yang sudah melihat
+ *  0.5.5) melihatnya sekali lagi. */
 const val WHATS_NEW_VERSION = "0.5.6"
 
 /**

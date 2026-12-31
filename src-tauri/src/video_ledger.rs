@@ -4,10 +4,15 @@
 //! remaining-quota source (Usage shows weekly tokens only; the
 //! video limit is separate and its block message names a
 //! rolling window: last hour / 24 hours / 7 days). So Deck
-//! never invents a remaining number: it records clips its own
-//! page probe saw appear (plus manual +/- corrections for clips
-//! made elsewhere), marks a block when the page reports the
-//! limit, and warns at a threshold the user set. Display math
+//! never invents a remaining number: automatic-only on both platforms
+//! — it records clips its own page probe saw appear and marks
+//! a block when the page reports the limit. There is no manual
+//! editing anywhere (no +1/-1, manual seconds, manual
+//! mark/reset of a block, ceiling reset, or user threshold).
+//! Historical events recorded manually before this change
+//! keep their source label until they age out; a stored
+//! legacy threshold is
+//! ignored on load and dropped on the next save. Display math
 //! is mirrored in `src/video-ledger.ts`; validation, caps,
 //! suppression, rate limits and the snapshot summary live here
 //! — keep the constants and the block-expiry rule in sync
@@ -17,14 +22,14 @@
 //! on the page (first scan, chat switch, reload) and only
 //! reports a NEW occurrence (count increase, or a dialog/alert
 //! appearing after baseline), carrying the occurrence count.
-//! A manual reset (or an auto clip, or expiry) persists a
-//! suppression (window + count) so the same history phrase
-//! never re-marks; a count increase past it re-marks. The
-//! reopen estimate anchors at the block sighting: oldest clip
-//! in (since-window, since] + window; clips recorded after
-//! `since` (manual corrections) never extend it, and with no
-//! anchoring clip the estimate is unknown — the marker still
-//! expires by since+window and an expired block hides the row.
+//! An auto clip or expiry persists a suppression (window +
+//! count) so the same history phrase never re-marks; a count
+//! increase past it re-marks. The reopen estimate anchors at
+//! the block sighting (oldest clip in (since-window, since],
+//! plus the window); clips recorded after `since` never
+//! extend it, and with no anchoring clip the estimate is
+//! unknown — the marker still expires by since+window and
+//! an expired block hides the row.
 
 use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::{BTreeMap, HashMap};
@@ -35,7 +40,6 @@ pub const RETAIN_SECS: u64 = 30 * 86400;
 /// A clip longer than an hour is a broken duration read, not
 /// data. Aligned with Android's VIDEO_MAX_SECONDS.
 pub const MAX_CLIP_SECONDS: u32 = 3600;
-pub const MAX_THRESHOLD_7D: u32 = 10000;
 /// Clock-skew allowance on load/backup: a timestamp slightly in
 /// the future clamps to now, anything further is rejected.
 const FUTURE_SKEW_SECS: u64 = 300;
@@ -52,7 +56,8 @@ pub struct VideoEvent {
     pub ts: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seconds: Option<u32>,
-    /// "auto" (probe saw the clip appear) | "manual" (+ correction).
+    /// "auto" (probe saw the clip appear) | "manual"
+    /// (historical only; no new manual events are recorded).
     pub source: String,
 }
 
@@ -63,8 +68,8 @@ pub struct VideoBlock {
     pub window_hours: u32,
     /// When Deck first saw the block message (unix secs).
     pub since: u64,
-    /// Phrase occurrences on the page when marked; a manual
-    /// reset suppresses up to this count.
+    /// Phrase occurrences on the page when marked; suppression
+    /// after expiry/an auto clip covers up to this count.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub count: u32,
     /// Chat pathname hash the phrase was seen in (empty =
@@ -77,8 +82,8 @@ fn is_zero(value: &u32) -> bool {
     *value == 0
 }
 
-/// Persisted "do not re-mark this phrase" state after a manual
-/// reset / auto clip / expiry. Only a phrase count above
+/// Persisted "do not re-mark this phrase" state after an
+/// auto clip / expiry. Only a phrase count above
 /// `count` for the same window marks again.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -111,10 +116,6 @@ pub struct VideoLedger {
     pub events: Vec<VideoEvent>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub block: Option<VideoBlock>,
-    /// User-set 7-day warning threshold; None = no warning.
-    /// Never defaulted from community numbers.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub threshold_7d: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub block_suppression: Option<BlockSuppression>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -158,8 +159,6 @@ pub struct VideoSummary {
     /// seen: the observed ceiling in Deck's record.
     pub block_clips_at_block: Option<usize>,
     pub block_seconds_at_block: Option<u32>,
-    pub threshold_hit: bool,
-    pub threshold_7d: Option<u32>,
     /// Newest first, at most 10.
     pub recent: Vec<VideoEvent>,
 }
@@ -248,7 +247,6 @@ impl<'de> Deserialize<'de> for VideoLedger {
                 .map(|events| events.iter().filter_map(event_from_value).collect())
                 .unwrap_or_default(),
             block: obj.get("block").and_then(block_from_value),
-            threshold_7d: obj.get("threshold7d").and_then(value_u32),
             block_suppression: obj.get("blockSuppression").and_then(suppression_from_value),
             observed_ceilings: obj
                 .get("observedCeilings")
@@ -285,11 +283,10 @@ where
 
 impl VideoLedger {
     pub fn is_empty(&self) -> bool {
-        // A suppression alone still persists (reset must stick
+        // A suppression alone still persists (it must stick
         // across restarts) even though it shows no row line.
         self.events.is_empty()
             && self.block.is_none()
-            && self.threshold_7d.is_none()
             && self.block_suppression.is_none()
             && self.observed_ceilings.is_empty()
             && self.weekly_reset_at.is_none()
@@ -383,9 +380,6 @@ impl VideoLedger {
                 block.path.clear();
             }
         }
-        self.threshold_7d = self
-            .threshold_7d
-            .filter(|threshold| (1..=MAX_THRESHOLD_7D).contains(threshold));
         self.block_suppression = self.block_suppression.filter(|suppression| {
             matches!(suppression.window_hours, 1 | 24 | 168)
                 && suppression.at <= now + FUTURE_SKEW_SECS
@@ -453,13 +447,6 @@ impl VideoLedger {
         }
         self.weekly_reset_at = Some(at);
         true
-    }
-
-    /// Manual reset of the observed-ceiling standard.
-    pub fn clear_observed_ceilings(&mut self) -> bool {
-        let had = !self.observed_ceilings.is_empty();
-        self.observed_ceilings.clear();
-        had
     }
 
     /// Fold a first block sighting into the persistent
@@ -539,24 +526,6 @@ impl VideoLedger {
         true
     }
 
-    /// Manual + correction (clip made outside Deck). Does not
-    /// clear or extend a block: a correction is not proof
-    /// video works, and the estimate anchors at `since`.
-    pub fn record_manual(&mut self, now: u64, seconds: Option<u32>) {
-        self.events.push(VideoEvent {
-            ts: now,
-            seconds: seconds.filter(|v| (1..=MAX_CLIP_SECONDS).contains(v)),
-            source: "manual".to_string(),
-        });
-        self.prune(now);
-    }
-
-    /// Manual − correction: removes the newest event, whatever
-    /// its source. False on an empty ledger (nothing to remove).
-    pub fn remove_newest(&mut self) -> bool {
-        self.events.pop().is_some()
-    }
-
     /// The page reported a NEW block-phrase occurrence (the
     /// probe baselines history and reports count increases).
     /// Suppressed counts never re-mark; repeats of the same
@@ -609,36 +578,8 @@ impl VideoLedger {
         }
     }
 
-    /// Manual reset: clear the marker and persist suppression
-    /// (window + count) so the same history phrase does not
-    /// re-mark after reload/chat switch. A later count
-    /// increase still marks. True when changed.
-    pub fn reset_block(&mut self, now: u64) -> bool {
-        match self.block.take() {
-            Some(block) => {
-                self.suppress(block.window_hours, block.count, &block.path, now);
-                true
-            }
-            None => false,
-        }
-    }
-
-    /// Set/clear the user threshold. Err on out-of-range so the
-    /// shell can say so instead of silently storing nonsense.
-    pub fn set_threshold(&mut self, threshold: Option<u32>) -> Result<(), String> {
-        if let Some(value) = threshold {
-            if !(1..=MAX_THRESHOLD_7D).contains(&value) {
-                return Err(format!(
-                    "The warning threshold must be between 1 and {MAX_THRESHOLD_7D}."
-                ));
-            }
-        }
-        self.threshold_7d = threshold;
-        Ok(())
-    }
-
-    /// Snapshot summary: counts, block state, threshold, and
-    /// the newest 10 events. Mirrors `ledgerSummary` in TS.
+    /// Snapshot summary: counts, block state, and the newest
+    /// 10 events. Mirrors `ledgerSummary` in TS.
     pub fn summary(&self, now: u64) -> VideoSummary {
         let mut events: Vec<&VideoEvent> = self
             .events
@@ -732,10 +673,6 @@ impl VideoLedger {
             } else {
                 None
             },
-            threshold_hit: self
-                .threshold_7d
-                .is_some_and(|threshold| week.len() >= threshold as usize),
-            threshold_7d: self.threshold_7d,
             recent: events
                 .iter()
                 .rev()
@@ -818,7 +755,8 @@ mod tests {
         assert_eq!(ledger.events.len(), 2, "good events survive");
         assert_eq!(ledger.events[0].seconds, None, "bad seconds drop alone");
         assert!(ledger.block.is_none());
-        assert_eq!(ledger.threshold_7d, Some(7));
+        // Legacy threshold7d in stored JSON is ignored
+        // (automatic-only; no threshold is read back).
         // Whole-ledger garbage and wrong-typed fields: empty, no error.
         let ledger: VideoLedger = serde_json::from_str(r#""garbage""#).unwrap();
         assert!(ledger.is_empty());
@@ -839,7 +777,10 @@ mod tests {
         assert!(wrapper.video_ledgers.is_empty());
         let wrapper: Wrapper =
             serde_json::from_str(r#"{"videoLedgers":{"a":{"threshold7d":3},"b":42}}"#).unwrap();
-        assert_eq!(wrapper.video_ledgers["a"].threshold_7d, Some(3));
+        assert!(
+            wrapper.video_ledgers["a"].is_empty(),
+            "legacy threshold-only ledger drops to empty"
+        );
         assert!(wrapper.video_ledgers["b"].is_empty());
     }
 
@@ -860,7 +801,6 @@ mod tests {
                 count: 1,
                 path: String::new(),
             }),
-            threshold_7d: Some(0),
             block_suppression: None,
             ..Default::default()
         };
@@ -876,13 +816,12 @@ mod tests {
             .seconds
             .is_none_or(|s| (1..=MAX_CLIP_SECONDS).contains(&s))));
         assert!(clean.block.is_none(), "window 48 is not a real window");
-        assert!(clean.threshold_7d.is_none(), "threshold 0 dropped");
         assert!(clean.events.windows(2).all(|w| w[0].ts <= w[1].ts));
         assert_eq!(clean.events.last().unwrap().ts, NOW);
     }
 
     #[test]
-    fn block_expiry_anchors_at_since_and_manual_never_extends() {
+    fn block_expiry_anchors_at_since_and_later_clip_never_extends() {
         // C1: estimate from oldest clip in (since-window, since].
         let mut ledger = VideoLedger {
             events: vec![event(NOW - 20 * 3600, Some(5), "auto")],
@@ -896,8 +835,9 @@ mod tests {
         };
         assert_eq!(ledger.block_estimate(), Some(NOW - 20 * 3600 + 24 * 3600));
         assert!(ledger.block_active(NOW));
-        // Manual correction after the sighting: no extension.
-        ledger.record_manual(NOW, None);
+        // A clip recorded after the sighting (incl. a historical
+        // manual event): no extension.
+        ledger.events.push(event(NOW, None, "manual"));
         assert_eq!(ledger.block_estimate(), Some(NOW - 20 * 3600 + 24 * 3600));
         // Past the estimate: expired, prunes into suppression,
         // summary hides the row when nothing else remains.
@@ -941,12 +881,13 @@ mod tests {
     }
 
     #[test]
-    fn reset_suppression_persists_until_count_increases() {
+    fn expiry_suppression_persists_until_count_increases() {
         // C2 native half: same count never re-marks, a new
-        // occurrence (count increase) does.
+        // occurrence (count increase) does. Desktop has no
+        // manual reset: expiry into suppression is the path.
         let mut ledger = VideoLedger::default();
-        assert!(ledger.set_block(24, 2, "", NOW));
-        assert!(ledger.reset_block(NOW + 10));
+        assert!(ledger.set_block(24, 2, "", NOW - 25 * 3600));
+        assert!(ledger.prune_expired_block(NOW));
         assert!(ledger.block.is_none());
         assert!(!ledger.is_empty(), "suppression persists");
         assert!(
@@ -990,21 +931,13 @@ mod tests {
     }
 
     #[test]
-    fn manual_corrections_threshold_and_summary() {
+    fn auto_summary_counts_and_next_free() {
         let mut ledger = VideoLedger::default();
-        assert!(!ledger.remove_newest(), "minus on empty is a no-op");
-        ledger.record_manual(NOW, None);
-        ledger.record_auto(NOW + 10, Some(5));
-        assert!(ledger.remove_newest());
+        ledger.record_auto(NOW, None);
         assert_eq!(ledger.events.len(), 1);
-        assert!(ledger.set_threshold(Some(1)).is_ok());
-        assert!(ledger.set_threshold(Some(0)).is_err());
-        assert!(ledger.set_threshold(Some(MAX_THRESHOLD_7D + 1)).is_err());
-        assert_eq!(ledger.threshold_7d, Some(1), "failed set keeps old");
         let summary = ledger.summary(NOW + 20);
         assert_eq!(summary.count7, 1);
         assert_eq!(summary.seconds7, None, "no known duration, no fake 0");
-        assert!(summary.threshold_hit, "hits at >=");
         assert_eq!(summary.recent.len(), 1);
         // Next-free: oldest clip ages out of each window.
         assert_eq!(summary.next_free24, Some(NOW + 24 * 3600));
@@ -1035,8 +968,8 @@ mod tests {
         assert_eq!(ledger.block.as_ref().unwrap().window_hours, 168);
         // Suppression is scoped to the chat path.
         let mut scoped = VideoLedger::default();
-        assert!(scoped.set_block(24, 3, "aaaa", NOW));
-        assert!(scoped.reset_block(NOW + 10));
+        assert!(scoped.set_block(24, 3, "aaaa", NOW - 25 * 3600));
+        assert!(scoped.prune_expired_block(NOW));
         assert!(!scoped.set_block(24, 3, "aaaa", NOW + 20));
         assert!(
             scoped.set_block(24, 1, "bbbb", NOW + 30),
@@ -1057,9 +990,9 @@ mod tests {
         assert!(limiter.allow_block("a", NOW + 100));
     }
     #[test]
-    fn accuracy_round_ceilings_reset_manual_seconds() {
+    fn accuracy_round_ceilings_and_historical_manual_seconds() {
         // Persistent observed ceiling: maximum sighting kept,
-        // repeat sighting does not move it, manual reset clears.
+        // repeat sighting does not move it (no manual reset).
         let mut ledger = VideoLedger::default();
         ledger.record_auto(NOW - 2 * 3600, Some(10));
         ledger.record_auto(NOW - 3600, Some(5));
@@ -1076,9 +1009,6 @@ mod tests {
         let clean = ledger.clone().sanitized(NOW + 25 * 3600);
         assert_eq!(clean.observed_ceilings.len(), 1);
         assert!(clean.block.is_none());
-        let mut clean = clean;
-        assert!(clean.clear_observed_ceilings());
-        assert!(!clean.clear_observed_ceilings());
         // Crafted ceilings/reset dropped by sanitize.
         let crafted: VideoLedger = serde_json::from_str(
             r#"{"events":[],"observedCeilings":[
@@ -1110,16 +1040,23 @@ mod tests {
         let summary = ledger.summary(NOW);
         assert!(summary.blocked);
         assert_eq!(summary.weekly_reset_at, Some(NOW - 3600));
-        // Manual seconds + burst/24h summary fields.
+        // Historical manual seconds still count until they age
+        // out; burst/24h summary fields.
         let mut ledger = VideoLedger::default();
-        ledger.record_manual(NOW - 1800, Some(12));
-        ledger.record_manual(NOW - 2 * 3600, Some(9999));
+        ledger.events.push(event(NOW - 1800, Some(12), "manual"));
+        ledger
+            .events
+            .push(event(NOW - 2 * 3600, Some(9999), "manual"));
         ledger.record_auto(NOW - 23 * 3600, Some(7));
         let summary = ledger.summary(NOW);
         assert_eq!(summary.count1, 1);
         assert_eq!(summary.seconds1, Some(12));
         assert_eq!(summary.count24, 3);
-        assert_eq!(summary.seconds24, Some(19), "over-cap manual secs dropped");
+        assert_eq!(
+            summary.seconds24,
+            Some(19),
+            "over-cap historical secs dropped"
+        );
         assert_eq!(summary.last_recorded_at, Some(NOW - 1800));
     }
 }

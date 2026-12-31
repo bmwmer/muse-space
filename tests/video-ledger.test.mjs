@@ -13,7 +13,6 @@ import {
   accountRowHeightPx,
   compareVideoLeastUsed,
   ledgerSummary,
-  parseThresholdInput,
   parseVideoBlockText,
   VIDEO_BLOCK_VECTORS,
 } from "../src/video-ledger.ts";
@@ -58,7 +57,7 @@ assert.equal(s.count7, 0);
 ok("24h/7d counts + seconds (null unknown, 3600 cap), zero visible, future ignored");
 
 // --- C1 block expiry: estimate anchored at `since`, events
-// after `since` (manual corrections) never extend it ---
+// after `since` never extend it ---
 s = ledgerSummary(
   {
     events: [ev(20, 5), ev(2, 5)],
@@ -68,8 +67,8 @@ s = ledgerSummary(
 );
 assert.equal(s.blocked, true);
 assert.equal(s.blockUntil, NOW - 20 * H + 24 * H);
-// Manual clip recorded after the block sighting must not move
-// the anchor: oldest pre-since clip still decides.
+// A clip recorded after the block sighting (incl. a historical
+// manual event) must not move the anchor.
 s = ledgerSummary(
   {
     events: [ev(20, 5), { ts: NOW - 60, source: "manual" }],
@@ -78,9 +77,9 @@ s = ledgerSummary(
   NOW,
 );
 assert.equal(s.blockUntil, NOW - 20 * H + 24 * H);
-// Only a post-since manual clip in the window: no anchor, so
-// the estimate is unknown (Android parity) — never invented
-// from the manual clip or from `since` itself.
+// Only a post-since clip in the window: no anchor, so the
+// estimate is unknown — never invented from that clip or
+// from `since` itself.
 s = ledgerSummary(
   {
     events: [ev(30, 5), { ts: NOW - H, source: "manual" }],
@@ -97,7 +96,7 @@ s = ledgerSummary(
 );
 assert.equal(s.blocked, false, "expired block is not active; zero row still shows");
 // Estimate already passed: expired even though the marker is
-// still stored; with no events/threshold the row hides.
+// still stored; the zero Video row still shows.
 s = ledgerSummary(
   { events: [ev(30, 5)], block: { windowHours: 24, since: NOW - 25 * H } },
   NOW,
@@ -110,24 +109,19 @@ s = ledgerSummary(
 );
 assert.equal(s.blockUntil, null);
 assert.equal(s.blocked, true);
-ok("C1 block expiry: since-anchored estimate, manual never extends, expired inactive");
+ok("C1 block expiry: since-anchored estimate, later clip never extends, expired inactive");
 
-// --- threshold: user-set only, warning at >=, strict input ---
-assert.equal(
-  ledgerSummary({ events: [ev(1), ev(2)], threshold7d: 2 }, NOW).thresholdHit,
-  true,
-  "threshold hits at >= (both platforms)",
-);
-assert.equal(
-  ledgerSummary({ events: [ev(1)], threshold7d: 2 }, NOW).thresholdHit,
-  false,
-);
-assert.equal(parseThresholdInput(""), null);
-assert.equal(parseThresholdInput(" 12 "), 12);
-for (const bad of ["0", "-3", "1.5", "abc", "10001", "999999999999"]) {
-  assert.equal(parseThresholdInput(bad), undefined, bad);
+// --- automatic-only both platforms: no threshold in the summary,
+// a legacy stored threshold is ignored, historical manual
+// events still count until they age out ---
+{
+  const legacy = ledgerSummary(
+    { events: [ev(1), ev(2, 9, "manual")], threshold7d: 1 }, NOW);
+  assert.equal(legacy.count7, 2, "historical manual event counts");
+  assert.equal("thresholdHit" in legacy, false);
+  assert.equal("threshold7d" in legacy, false);
 }
-ok("threshold warning >= + input validation (0/negative/huge rejected)");
+ok("desktop auto-only summary: legacy threshold ignored, historical manual counts");
 
 // --- sort: unblocked first, then 7d count asc; expired block
 // does not sink the account ---
@@ -507,9 +501,13 @@ const index = read("index.html");
 const whatsnew = read("src/whatsnew.ts");
 assert.match(store, /video_ledgers/);
 assert.match(lib, /mod video_ledger;/);
-assert.match(lib, /video_ledger_adjust/);
-assert.match(lib, /video_ledger_set_threshold/);
-assert.match(lib, /video_ledger_reset_block/);
+for (const cmd of [
+  "video_ledger_adjust", "video_ledger_set_threshold",
+  "video_ledger_reset_block", "video_ledger_mark_block",
+  "video_ledger_reset_ceilings",
+]) {
+  assert.ok(!lib.includes(cmd), `desktop manual command gone: ${cmd}`);
+}
 assert.match(lib, /sanitize_video_ledgers/);
 assert.match(backup, /sanitize_video_ledgers/);
 // I7: snapshot carries summary + recent only, never full ledger.
@@ -528,7 +526,7 @@ assert.match(main, /muse-deck\.accountSort/);
 assert.match(whatsnew, /WHATS_NEW_VERSION = "0\.5\.6"/);
 for (const key of [
   "sortVideo", "videoLedgerTitle", "videoRecordedNote", "videoBlockedUntil",
-  "videoBlockedUnknown", "videoThresholdLabel", "videoResetBlock",
+  "videoBlockedUnknown", "videoCeiling", "videoWeeklyReset",
   "videoEmpty", "videoClose", "videoRowCounts",
 ]) {
   const at = i18n.indexOf(`  ${key}:`);
@@ -602,6 +600,86 @@ ok("wiring + EN/ID honest, qualified copy");
   assert.match(main, /orgRowOffsets/);
   assert.doesNotMatch(main, /index \* rowHeightPx\(\)/);
   ok("geometry: variable row height for narrow/large-font/blocked");
+}
+
+
+{
+  // Regression (owner order 2026-12-31): desktop video quota
+  // editing is gone entirely — tracker automatic only, like
+  // muse2api. No +1/-1, manual seconds, manual mark/reset
+  // block, ceiling reset, or threshold, in UI, copy, TS
+  // helpers, or Tauri commands.
+  const ledgerTs = read("src/video-ledger.ts");
+  const css = read("src/styles.css");
+  const modal = main.slice(
+    main.indexOf("function videoLedgerBodyHtml"),
+    main.indexOf("function buildAccountRow"),
+  );
+  assert.ok(modal.length > 0, "video modal found");
+  assert.doesNotMatch(modal, /<button|<input|data-video=/,
+    "desktop video dialog is read-only: no buttons, no inputs");
+  for (const needle of [
+    "videoAddClip", "videoRemoveClip", "videoManualSeconds",
+    "videoThreshold", "videoMarkBlock", "videoMark1h",
+    "videoMark24h", "videoMark7d", "videoResetBlock",
+    "videoResetCeilings", "video-manual-seconds",
+    "video-threshold", "wireVideoLedger",
+    "video_ledger_adjust", "video_ledger_set_threshold",
+    "video_ledger_mark_block", "video_ledger_reset_block",
+    "video_ledger_reset_ceilings", "parseManualSecondsInput",
+    "parseThresholdInput", "thresholdHit", "threshold7d",
+  ]) {
+    assert.ok(!main.includes(needle), `main.ts manual gone: ${needle}`);
+    assert.ok(!i18n.includes(needle), `i18n manual gone: ${needle}`);
+    assert.ok(!lib.includes(needle), `lib.rs manual gone: ${needle}`);
+  }
+  for (const needle of [
+    "parseManualSecondsInput", "parseThresholdInput",
+    "MAX_THRESHOLD_7D", "thresholdHit", "threshold7d",
+  ]) {
+    assert.ok(!ledgerTs.includes(needle),
+      `video-ledger.ts manual gone: ${needle}`);
+  }
+  for (const needle of [
+    "+1 clip", "−1 (remove newest)", "Save threshold",
+    "Reset block marker", "Reset observed ceilings",
+    "Mark blocked", "correct with +1",
+    "+1 klip", "Simpan ambang", "Reset tanda block",
+    "Reset plafon teramati", "Tandai ke-block",
+    "koreksi dengan +1", "pakai +1",
+  ]) {
+    assert.ok(!i18n.includes(needle), `desktop copy gone: ${needle}`);
+  }
+  assert.ok(!css.includes(".video-ledger-actions"),
+    "dead manual-actions CSS gone");
+  // The automatic tracker itself stays: counts, ceilings,
+  // weekly token reset, recent clips, honest note.
+  for (const needle of [
+    "videoCountsText(sum)", "videoCeiling", "videoWeeklyReset",
+    "videoRecent", "videoRecordedNote", "videoEmpty",
+  ]) {
+    assert.ok(modal.includes(needle), `auto tracker stays: ${needle}`);
+  }
+  // And the Video line is ALWAYS visible, never clipped:
+  // unconditional full-width row button (zero counts too),
+  // wrapping text, per-row height that grows with font/block.
+  assert.match(main,
+    /<button type="button" class="video-line\$\{video\.warn \? " video-warn" : ""\}" data-action="video"/);
+  assert.doesNotMatch(main, /video \? `<button[^`]*data-action="video"/);
+  assert.match(main, /count1: 0, count24: 0, count7: 0/);
+  assert.match(i18n, /videoRowCounts: \{ en: "🎬 Video 24h \{n24\} · 7d \{n7\}"/);
+  assert.match(css, /\.video-line \{[^}]*grid-column: 1 \/ -1;/s);
+  assert.match(css, /\.video-line \{[^}]*white-space: normal;/s);
+  assert.match(css, /\.video-line \{[^}]*overflow-wrap: anywhere;/s);
+  assert.doesNotMatch(css, /\.video-line \{[^}]*text-overflow: ellipsis;/s);
+  assert.equal(accountRowHeightPx("🎬 Video 24j 0 · 7hari 0", 16), 58);
+  assert.ok(accountRowHeightPx(
+    "🎬 Video 24j 500 · 7hari 500 · ⛔ ke-block ~31 Des 23.59", 16) > 58);
+  assert.ok(accountRowHeightPx("🎬 Video 24j 0 · 7hari 0", 32) > 58,
+    "large font grows the row instead of clipping the Video line");
+  assert.equal(ledgerSummary(undefined, NOW).count24, 0,
+    "zero state is a real, rendered state");
+  ok("regression: desktop manual video editing gone, Video line always visible unclipped");
 }
 
 console.log(`\nALL ${passed} CHECKS PASSED`);

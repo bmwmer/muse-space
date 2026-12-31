@@ -3,10 +3,13 @@
 // There is no published Muse video quota and no remaining-quota
 // source to read (the Usage screen shows weekly tokens only, and
 // the video limit is separate), so this ledger never claims a
-// remaining number. It counts clips Deck actually saw (plus the
-// user's manual corrections), marks a block when the page says
-// the video limit was reached, and warns at a threshold the user
-// set themselves. Pure logic; the Rust twin is
+// remaining number. Automatic-only on both platforms: it counts clips
+// Deck actually saw and marks a block when the page says the
+// video limit was reached — no manual editing (+1/-1, manual
+// seconds/block/ceiling resets, threshold) exists anywhere.
+// Historical events recorded manually before this
+// change keep their source label until they age out.
+// Pure logic; the Rust twin is
 // src-tauri/src/video_ledger.rs (validation/caps/summary there
 // for the snapshot, display math mirrored here — keep the
 // constants and the block-expiry rule in sync; the Android twin
@@ -45,8 +48,6 @@ export interface ObservedCeiling {
 export interface VideoLedger {
   events: VideoEvent[];
   block?: VideoBlock | null;
-  /** User-set 7-day warning threshold; absent = no warning. */
-  threshold7d?: number | null;
   observedCeilings?: ObservedCeiling[];
   /** Weekly TOKEN reset read off the Usage screen (unix
    *  secs). Separate from the video limit: it never clears
@@ -89,18 +90,15 @@ export interface VideoSummary {
   blockClipsAtBlock: number | null;
   /** Known seconds among those clips; null = none known. */
   blockSecondsAtBlock: number | null;
-  thresholdHit: boolean;
-  threshold7d: number | null;
   /** Newest first, at most 10. */
   recent: VideoEvent[];
 }
 
 export type LedgerSummary = Omit<
   VideoSummary,
-  "blockWindowHours" | "threshold7d" | "recent"
+  "blockWindowHours" | "recent"
 >;
 
-export const MAX_THRESHOLD_7D = 10000;
 /** Duration cap, aligned with Android (VIDEO_MAX_SECONDS). */
 export const MAX_CLIP_SECONDS = 3600;
 const DAY = 86400;
@@ -131,8 +129,8 @@ export function ledgerSummary(
     const windowSecs = block.windowHours * 3600;
     // Anchor at the block sighting: only clips recorded at or
     // before `since`, inside (since-window, since], can age
-    // out and reopen the window. A manual correction added
-    // after the sighting must never extend the estimate, and
+    // out and reopen the window. A clip recorded after the
+    // sighting must never extend the estimate, and
     // with no anchoring clip the estimate is unknown (never
     // invented from `since`); the marker then expires at
     // since+window at the latest.
@@ -144,7 +142,6 @@ export function ledgerSummary(
       ? blockUntil > nowSecs
       : block.since + windowSecs > nowSecs;
   }
-  const threshold = ledger?.threshold7d ?? null;
   const nextFree = (hours: number) => {
     const oldest = inWindow(hours).sort((a, b) => a.ts - b.ts)[0];
     return oldest ? oldest.ts + hours * 3600 : null;
@@ -198,7 +195,6 @@ export function ledgerSummary(
     // tracker when the empty state hid it).
     blocked,
     blockUntil,
-    thresholdHit: threshold !== null && week.length >= threshold,
   };
 }
 
@@ -233,18 +229,6 @@ export function compareVideoSummaries(
     (a?.count1 ?? 0) - (b?.count1 ?? 0) ||
     (a?.lastRecordedAt ?? 0) - (b?.lastRecordedAt ?? 0)
   );
-}
-
-/** Threshold input: "" clears (null), a whole number 1..10000
- *  sets it, anything else is invalid (undefined). */
-export function parseThresholdInput(
-  raw: string,
-): number | null | undefined {
-  const text = raw.trim();
-  if (!text) return null;
-  if (!/^\d+$/.test(text)) return undefined;
-  const value = Number(text);
-  return value >= 1 && value <= MAX_THRESHOLD_7D ? value : undefined;
 }
 
 /** Sanitize persisted observed ceilings (load/backup/snapshot
@@ -315,20 +299,6 @@ export function sanitizeWeeklyResetAt(
     raw <= nowSecs + 8 * DAY + 300
     ? raw
     : null;
-}
-
-/** Optional manual-clip seconds: "" = unknown (null), a
- *  whole number 1..3600 sets it, anything else invalid. */
-export function parseManualSecondsInput(
-  raw: string,
-): number | null | undefined {
-  const text = raw.trim();
-  if (!text) return null;
-  if (!/^\d+$/.test(text)) return undefined;
-  const value = Number(text);
-  return value >= 1 && value <= MAX_CLIP_SECONDS
-    ? value
-    : undefined;
 }
 
 // Weekly TOKEN reset date parser (EN/ID) for the Usage

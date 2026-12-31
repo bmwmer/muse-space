@@ -1,7 +1,7 @@
 package com.musedeck.app
 
 /**
- * Papan pengumuman v0.5.5 (announcement board).
+ * Papan pengumuman v0.5.6 (announcement board).
  *
  * Sengaja TIDAK digerbangi penanda "sudah dilihat" tersimpan
  * (beda dengan tour "Yang baru" di UiLanguage.kt): papan tampil
@@ -14,7 +14,7 @@ package com.musedeck.app
  * desktop: src/announcement.ts + copy di src/i18n.ts — id dan
  * isi jaga tetap sinkron (tests/announcement-board.test.mjs).
  */
-const val ANNOUNCEMENT_VERSION = "0.5.5"
+const val ANNOUNCEMENT_VERSION = "0.5.6"
 
 /** Tautan gabung komunitas, dibuka di browser sistem. */
 const val ANNOUNCEMENT_JOIN_URL = "https://lynk.id/morphosis"
@@ -35,6 +35,34 @@ data class AnnouncementSection(
 )
 
 val ANNOUNCEMENT_SECTIONS: List<AnnouncementSection> = listOf(
+    AnnouncementSection(
+        id = "v056",
+        titleId = "Baru & diperbaiki di v0.5.6",
+        titleEn = "New & fixed in v0.5.6",
+        items = listOf(
+            AnnouncementItem(
+                id = "video-ledger-auto",
+                titleId = "Catatan video: hanya otomatis",
+                titleEn = "Video ledger: automatic only",
+                bodyId = "Tiap akun sekarang menampilkan baris 🎬 Video 24j / 7hari — klip yang terlihat dibuat di sini, plus detik diketahui, tanda ke-block dengan perkiraan kapan bisa lagi saat Muse melaporkan batas video, plafon teramati dari block sebelumnya, dan urutan paling sedikit dipakai. Muse tidak menerbitkan kuota video, jadi Deck tidak pernah mengarang angka sisa. Pencatatannya hanya otomatis di desktop dan Android: tidak ada edit manual (+1/-1, detik, reset block, atau ambang), dan dialognya hanya tampilan. Klip dari tempat lain, saat akun tidur, atau di riwayat bisa terlewat, dan generasi gagal/draft bisa menguras anggaran tersembunyi tanpa tercatat.",
+                bodyEn = "Every account now shows a 🎬 Video 24h / 7d line — clips Deck saw made here, with known seconds, a blocked marker with an estimated reopen time when Muse reports the video limit, your observed ceiling from past blocks, and a least-used sort. Muse publishes no video quota, so Deck never invents a remaining number. Tracking is automatic only on desktop and Android: there is no manual editing (+1/-1, seconds, block reset, or threshold), and the dialog is read-only. Clips made elsewhere, while an account sleeps, or in history can be missed, and a failed/draft generation may drain the hidden budget unrecorded."
+            ),
+            AnnouncementItem(
+                id = "downloads-page",
+                titleId = "Halaman Unduhan desktop + tidurkan semua",
+                titleEn = "Desktop Downloads page + sleep all",
+                bodyId = "Desktop dapat halaman Unduhan: file langsung di dalam folder unduhanmu dengan nama, ukuran, waktu, dan thumbnail gambar — buka file atau foldernya, hapus satu atau semua di balik konfirmasi yang bilang hapusnya permanen. Hanya folder itu yang bisa dijangkau, dan membuka file program/halaman (installer, script, dokumen makro, disk image, file tanpa ekstensi, dan sejenisnya) bertanya dulu. Android tetap satu ketuk. Tidurkan semua akun sekali klik/ketuk juga bisa, untuk melepas RAM.",
+                bodyEn = "Desktop gets a Downloads page: the files directly inside your download folder with name, size, time, and image thumbnails — open a file or the folder, delete one or all behind a confirmation that says the delete is permanent. Only that one folder is reachable, and opening a program/page-like file (installers, scripts, macro documents, disk images, extensionless files, and friends) asks first. Android keeps its one-tap flow. Sleep all accounts in one click/press too, to free RAM."
+            ),
+            AnnouncementItem(
+                id = "sweep-fixes",
+                titleId = "Perbaikan rute & privasi",
+                titleEn = "Route & privacy fixes",
+                bodyId = "Cek/unduh update mengecek ulang rute (dan kunci, di desktop) di setiap koneksi, redirect, dan chunk, lalu berhenti — membuang unduhan parsial — bila rute terblokir di tengah jalan. Isolasi privasi membaca tanggal tanpa zona di zona waktu yang ditampilkan dan menjaga locale Intl tetap jujur. Kartu persetujuan panjang sidik jarinya tetap beda, unduhan Android hanya menyambung ke alamat https publik terverifikasi (target privat/LAN ditolak), freeze rute suspect hanya lepas dengan bukti, dan baris akun membungkus penuh di layar sempit / font besar.",
+                bodyEn = "Update checks/downloads re-check the route (and lock, on desktop) at every connection, redirect, and chunk, and abort — discarding partial downloads — if the route blocks mid-transfer. Privacy isolation parses naive date strings in the presented timezone and keeps Intl locale handling honest. Long approval cards keep distinct fingerprints, Android downloads connect only to verified public https addresses (private/LAN targets refused), a suspect-route freeze only clears on proof, and account rows wrap in full at narrow width / large font."
+            )
+        )
+    ),
     AnnouncementSection(
         id = "v055",
         titleId = "Baru & diperbaiki di v0.5.5",

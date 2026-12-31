@@ -311,6 +311,11 @@ struct AppState {
     reconnect_attempts: Mutex<u32>,
     leak_port: u16,
     locked: Mutex<bool>,
+    /// Bumped on every lock, so work that started unlocked
+    /// (an update download) can tell a lock happened mid-flight
+    /// even if the user already unlocked again — the bare
+    /// `locked` flag would read false and let it proceed.
+    lock_generation: AtomicU64,
     lock_attempts: Mutex<u32>,
     lockout_until: Mutex<Option<std::time::Instant>>,
     last_activity: Mutex<std::time::Instant>,
@@ -7834,169 +7839,6 @@ async fn clear_auto_approve_log(app: AppHandle, account_id: String) -> Result<Sn
     Ok(snapshot(&app))
 }
 
-/// Video ledger manual correction: +1 records a clip made
-/// outside Deck, -1 removes the newest recorded event.
-#[tauri::command]
-async fn video_ledger_adjust(
-    app: AppHandle,
-    account_id: String,
-    delta: i32,
-    seconds: Option<u32>,
-) -> Result<Snapshot, String> {
-    if *app.state::<AppState>().locked.lock().unwrap() {
-        return Err("Muse Deck is locked.".to_string());
-    }
-    if !matches!(delta, 1 | -1) {
-        return Err("Video correction must be +1 or -1.".to_string());
-    }
-    if seconds.is_some_and(|v| !(1..=3600).contains(&v)) {
-        return Err("Clip seconds must be between 1 and 3600.".to_string());
-    }
-    {
-        let state = app.state::<AppState>();
-        let mut store = state.store.lock().unwrap();
-        if !store.state.accounts.iter().any(|a| a.id == account_id) {
-            return Err("That account no longer exists.".to_string());
-        }
-        let ledger = store
-            .state
-            .video_ledgers
-            .entry(account_id.clone())
-            .or_default();
-        if delta > 0 {
-            ledger.record_manual(now_secs(), seconds);
-        } else {
-            ledger.remove_newest();
-        }
-        if ledger.is_empty() {
-            store.state.video_ledgers.remove(&account_id);
-        }
-        store.save_state()?;
-    }
-    emit_state(&app);
-    Ok(snapshot(&app))
-}
-
-/// Set/clear the user's own 7-day video warning threshold.
-/// No default exists: Deck does not invent a quota.
-#[tauri::command]
-async fn video_ledger_set_threshold(
-    app: AppHandle,
-    account_id: String,
-    threshold: Option<u32>,
-) -> Result<Snapshot, String> {
-    if *app.state::<AppState>().locked.lock().unwrap() {
-        return Err("Muse Deck is locked.".to_string());
-    }
-    {
-        let state = app.state::<AppState>();
-        let mut store = state.store.lock().unwrap();
-        if !store.state.accounts.iter().any(|a| a.id == account_id) {
-            return Err("That account no longer exists.".to_string());
-        }
-        let ledger = store
-            .state
-            .video_ledgers
-            .entry(account_id.clone())
-            .or_default();
-        ledger.set_threshold(threshold)?;
-        if ledger.is_empty() {
-            store.state.video_ledgers.remove(&account_id);
-        }
-        store.save_state()?;
-    }
-    emit_state(&app);
-    Ok(snapshot(&app))
-}
-
-/// Clear a video-block marker by hand (the estimate was wrong,
-/// or video works again outside Deck). Persists suppression
-/// (window + phrase count) so the same history phrase does
-/// not re-mark after reload or a chat switch; only a new
-/// occurrence (count increase) marks again.
-#[tauri::command]
-async fn video_ledger_reset_block(app: AppHandle, account_id: String) -> Result<Snapshot, String> {
-    if *app.state::<AppState>().locked.lock().unwrap() {
-        return Err("Muse Deck is locked.".to_string());
-    }
-    {
-        let state = app.state::<AppState>();
-        let mut store = state.store.lock().unwrap();
-        if let Some(ledger) = store.state.video_ledgers.get_mut(&account_id) {
-            ledger.reset_block(now_secs());
-            if ledger.is_empty() {
-                store.state.video_ledgers.remove(&account_id);
-            }
-        }
-        store.save_state()?;
-    }
-    emit_state(&app);
-    Ok(snapshot(&app))
-}
-
-/// Mark a video block by hand (the user hit the limit
-/// outside Deck, or the probe missed the message). Same
-/// marker the probe sets; a shorter window never shortens
-/// an active longer block (set_block enforces it).
-#[tauri::command]
-async fn video_ledger_mark_block(
-    app: AppHandle,
-    account_id: String,
-    window_hours: u32,
-) -> Result<Snapshot, String> {
-    if *app.state::<AppState>().locked.lock().unwrap() {
-        return Err("Muse Deck is locked.".to_string());
-    }
-    if !matches!(window_hours, 1 | 24 | 168) {
-        return Err("Video block window must be 1, 24 or 168 hours.".to_string());
-    }
-    {
-        let state = app.state::<AppState>();
-        let mut store = state.store.lock().unwrap();
-        if !store.state.accounts.iter().any(|a| a.id == account_id) {
-            return Err("That account no longer exists.".to_string());
-        }
-        let ledger = store
-            .state
-            .video_ledgers
-            .entry(account_id.clone())
-            .or_default();
-        // Manual marks carry no phrase count/path: suppression
-        // from an earlier reset must not veto the user's own
-        // explicit mark, so clear it first.
-        ledger.block_suppression = None;
-        ledger.set_block(window_hours, 0, "", now_secs());
-        store.save_state()?;
-    }
-    emit_state(&app);
-    Ok(snapshot(&app))
-}
-
-/// Clear the persistent observed-ceiling standard (the
-/// user wants a fresh personal measurement).
-#[tauri::command]
-async fn video_ledger_reset_ceilings(
-    app: AppHandle,
-    account_id: String,
-) -> Result<Snapshot, String> {
-    if *app.state::<AppState>().locked.lock().unwrap() {
-        return Err("Muse Deck is locked.".to_string());
-    }
-    {
-        let state = app.state::<AppState>();
-        let mut store = state.store.lock().unwrap();
-        if let Some(ledger) = store.state.video_ledgers.get_mut(&account_id) {
-            ledger.clear_observed_ceilings();
-            if ledger.is_empty() {
-                store.state.video_ledgers.remove(&account_id);
-            }
-        }
-        store.save_state()?;
-    }
-    emit_state(&app);
-    Ok(snapshot(&app))
-}
-
 #[tauri::command]
 async fn complete_onboarding(app: AppHandle, tour_done: bool) -> Result<Snapshot, String> {
     let state = app.state::<AppState>();
@@ -8744,6 +8586,7 @@ fn lock_app(app: &AppHandle) {
         return;
     }
     *state.locked.lock().unwrap() = true;
+    state.lock_generation.fetch_add(1, Ordering::SeqCst);
     // A decrypted session waiting for import confirmation does
     // not survive a lock.
     state.parked_session_imports.lock().unwrap().clear();
@@ -9040,21 +8883,19 @@ async fn reset_app_data(app: AppHandle) -> Result<Snapshot, String> {
 /// the release SHA256SUMS.txt before anything runs, then the
 /// platform installer takes over and the app exits so it can be
 /// replaced (the helper relaunches Muse Deck afterwards).
-/// Update traffic follows the selected route: explicit Direct
-/// checks direct; any VPN/proxy route goes through the
-/// forwarder (Blocked while unproven = fail-closed, GitHub
-/// never sees the real IP behind a desired VPN).
-fn update_proxy_url(app: &AppHandle) -> Option<String> {
-    let state = app.state::<AppState>();
-    let direct = {
-        let store = state.store.lock().unwrap();
-        store.state.route.is_direct()
-    };
-    if direct {
-        None
-    } else {
-        Some(state.forwarder.proxy_url())
-    }
+/// Update traffic always goes through the forwarder — an
+/// explicit Direct route is dialed direct by the forwarder
+/// itself. Returning "no proxy" for Direct pinned the whole
+/// download to the real IP: switching to a VPN (or locking,
+/// which blocks the forwarder) mid-download changed nothing,
+/// and the installer still launched behind the lock screen.
+/// Through the forwarder a route/lock change aborts the live
+/// connection, and `install_update`'s guard stops the next
+/// stage and the installer launch (Blocked while unproven =
+/// fail-closed, GitHub never sees the real IP behind a
+/// desired VPN).
+fn update_proxy_url(app: &AppHandle) -> String {
+    app.state::<AppState>().forwarder.proxy_url()
 }
 
 #[tauri::command]
@@ -9080,11 +8921,61 @@ async fn install_update(app: AppHandle) -> Result<(), String> {
     }
     let _guard = Guard;
     let proxy = update_proxy_url(&app);
+    // Snapshot the route + lock generations the user approved
+    // this download under. Any route request (even to Direct)
+    // or any lock landing mid-download stops it: the next
+    // stage must not leave on a route the download did not
+    // start on — Direct would expose the real IP — and the
+    // installer must never launch behind the lock screen,
+    // even after a lock/unlock cycle during the download.
+    let route_generation = app.state::<AppState>().route_gate.current();
+    let lock_generation = app
+        .state::<AppState>()
+        .lock_generation
+        .load(Ordering::SeqCst);
+    let still_allowed = {
+        let app = app.clone();
+        move || {
+            let state = app.state::<AppState>();
+            if *state.locked.lock().unwrap()
+                || state.lock_generation.load(Ordering::SeqCst) != lock_generation
+            {
+                return Err(
+                    "Muse Deck was locked while the update was downloading; nothing was installed. Unlock and try again."
+                        .to_string(),
+                );
+            }
+            if !state.route_gate.is_current(route_generation) {
+                return Err(
+                    "The route changed while the update was downloading; the download was stopped so it could not continue on the new route, and nothing was installed. Try again."
+                        .to_string(),
+                );
+            }
+            Ok(())
+        }
+    };
     let package = tauri::async_runtime::spawn_blocking(move || {
-        update::download_verified_update(env!("CARGO_PKG_VERSION"), proxy.as_deref())
+        update::download_verified_update(env!("CARGO_PKG_VERSION"), Some(&proxy), &still_allowed)
     })
     .await
     .map_err(|e| e.to_string())??;
+    // Re-check immediately before the installer runs: the
+    // download can finish a moment before a lock/route change
+    // lands, and that change still stops the install. The
+    // staged package is discarded, never left to run later.
+    let state = app.state::<AppState>();
+    if *state.locked.lock().unwrap()
+        || state.lock_generation.load(Ordering::SeqCst) != lock_generation
+        || !state.route_gate.is_current(route_generation)
+    {
+        if let Some(staging) = package.parent() {
+            let _ = std::fs::remove_dir_all(staging);
+        }
+        return Err(
+            "The route changed or Muse Deck was locked before the installer could start; nothing was installed. Try again."
+                .to_string(),
+        );
+    }
     update::launch_installer(&package)?;
     app.exit(0);
     Ok(())
@@ -9105,7 +8996,7 @@ async fn check_update(app: AppHandle, manual: bool) -> Result<Option<update::Upd
     }
     let proxy = update_proxy_url(&app);
     let result = tauri::async_runtime::spawn_blocking(move || {
-        update::check_for_update(env!("CARGO_PKG_VERSION"), proxy.as_deref())
+        update::check_for_update(env!("CARGO_PKG_VERSION"), Some(&proxy))
     })
     .await
     .map_err(|e| e.to_string())?;
@@ -10195,6 +10086,7 @@ pub fn run() {
                 reconnect_attempts: Mutex::new(0),
                 leak_port,
                 locked: Mutex::new(start_locked),
+                lock_generation: AtomicU64::new(0),
                 lock_attempts: Mutex::new(0),
                 lockout_until: Mutex::new(None),
                 last_activity: Mutex::new(std::time::Instant::now()),
@@ -10589,11 +10481,6 @@ pub fn run() {
             trust_auto_approve,
             untrust_auto_approve,
             clear_auto_approve_log,
-            video_ledger_adjust,
-            video_ledger_set_threshold,
-            video_ledger_reset_block,
-            video_ledger_mark_block,
-            video_ledger_reset_ceilings,
             complete_onboarding,
             mark_whats_new_seen,
             set_view_bounds,

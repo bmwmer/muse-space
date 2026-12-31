@@ -166,7 +166,7 @@ for (const [text, window] of [
 ok("block parser EN+ID: last hour/24h/7d, 1/24 jam, 7 hari");
 
 // Repeated block messages are counted (new message = count+1,
-// which is how a genuine re-block beats manual-reset
+// which is how a genuine re-block beats expiry
 // suppression in VideoSeenTracker).
 {
   const msg = "Video limit reached for the last 24 hours. ";
@@ -271,7 +271,7 @@ ok("native validation + no page-callable bridge");
 for (const key of ['"videoLedger"', '"events"', '"tsMs"',
                    '"seconds"', '"source"', '"key"', '"block"',
                    '"windowHours"', '"sinceMs"',
-                   '"threshold7d"', '"blockSuppression"',
+                   '"blockSuppression"',
                    '"count"', '"pathKey"']) {
   assert.ok(storeKt.includes(key), `Store persists ${key}`);
 }
@@ -283,8 +283,10 @@ assert.ok(ledgerKt.includes("VIDEO_LEDGER_RETENTION_MS"),
   "30d prune in pure logic");
 assert.ok(ledgerKt.includes("VIDEO_LEDGER_MAX_EVENTS = 500"),
   "500 event cap");
-assert.ok(ledgerKt.includes("threshold7d: Int? = null"),
-  "threshold default none (no community-number default)");
+assert.ok(!ledgerKt.includes("threshold7d"),
+  "no threshold field (manual options removed, automatic only)");
+assert.ok(!storeKt.includes('out.put("threshold7d"'),
+  "legacy threshold7d is never written back");
 ok("persisted per account in Store, corrupt-safe, capped");
 
 // ---- sort ----------------------------------------------------
@@ -303,8 +305,6 @@ for (const needle of [
   "recorded in Deck", "BUKAN sisa",
   "NOT remaining quota", "perkiraan buka lagi",
   "est. reopen", "Catatan video", "Video ledger",
-  "+1 klip manual", "+1 manual clip",
-  "Reset tanda ke-block", "Reset blocked badge",
   "Belum ada klip tercatat", "No clips recorded",
 ]) {
   assert.ok(main.includes(needle), `UI copy: ${needle}`);
@@ -339,7 +339,7 @@ assert.ok(main.includes("videoDateTime(estimate)"),
 ok("C1 block expiry: auto-clear, active-only badge/sort");
 
 // C2: baseline never reports history; only count increase;
-// manual-reset suppression persisted in Store.
+// expiry suppression persisted in Store.
 assert.ok(ledgerKt.includes("prevBlockCounts"),
   "only occurrence increase after baseline marks");
 assert.ok(ledgerKt.includes("fun restoreSuppression"),
@@ -368,17 +368,16 @@ assert.ok(main.includes("clearsBlock = result.clearsBlock"),
   "native wires near-bottom clear");
 ok("C3 clip false record guards");
 
-// I1/I2: parser windows + threshold >=.
+// I1: parser windows. (Threshold/manual options removed:
+// automatic only, regression block below.)
 for (const needle of ["seminggu terakhir", "sehari terakhir",
                       "1 hari terakhir", "(7 days|1 week|week)",
                       "(24 hours|1 day|day)"]) {
   assert.ok(radar.includes(needle), `parser window: ${needle}`);
 }
-assert.ok(ledgerKt.includes("videoCount7d(ledger, nowMs) >= threshold"),
-  "threshold warning at >= like desktop");
 assert.ok(ledgerKt.includes("VIDEO_MAX_SECONDS = 3600.0"),
   "duration cap 3600");
-ok("I1 parser twin windows + I2 threshold >=");
+ok("I1 parser twin windows");
 
 // I4: video line tap target >= 48dp.
 assert.ok(main.includes("minHeight = dp(48)"),
@@ -404,3 +403,49 @@ assert.ok(main.includes("holder.video.maxLines = Int.MAX_VALUE") &&
   main.includes("holder.video.ellipsize = null"),
   "Android video line wraps fully at large font, no ellipsize");
 ok("Android video line zero-state wrap, no clipping gate");
+
+// ---- automatic only: no manual edit options (2026-12-31) ---
+// +1/-1, manual seconds, mark block, reset block/ceiling and
+// threshold must not exist in Android UI or ledger logic.
+for (const gone of [
+  "+1 klip manual", "+1 manual clip",
+  "−1 catatan terakhir", "−1 latest record",
+  "Detik klip +1", "+1 clip seconds",
+  "Atur ambang", "Set threshold",
+  "Hapus ambang", "Clear threshold",
+  "Ambang peringatan 7 hari", "7-day warning threshold",
+  "Tandai 1 jam", "Tandai 24 jam", "Tandai 7 hari",
+  "Mark 1 hour", "Mark 24 hours", "Mark 7 days",
+  "Reset tanda ke-block", "Reset blocked badge",
+  "Reset plafon teramati", "Reset observed ceilings",
+  "manualSecondsInput", "thresholdInput",
+  "addManualVideoClip", "removeLatestVideoClip",
+  "setVideoThreshold", "videoThresholdExceeded",
+  "clearVideoBlock", "clearObservedCeilings",
+  "koreksi manual", "manual corrections",
+  "your own warning threshold",
+]) {
+  assert.ok(!main.includes(gone),
+    `manual option gone from Android UI: ${gone}`);
+  assert.ok(!ledgerKt.includes(gone),
+    `manual option gone from Android ledger: ${gone}`);
+}
+ok("automatic only: manual video options absent (Android)");
+
+// Video row always visible incl. zero, wraps at large font /
+// 320dp: full-width line under name/status, no single-line
+// ellipsize, height grows (WRAP_CONTENT), tap target >= 48dp.
+assert.ok(main.includes("holder.video.visibility = View.VISIBLE"),
+  "video row always visible, zero included");
+assert.ok(main.includes('"🎬 Video 24h 0 · 7d 0"'),
+  "zero state line present");
+assert.ok(main.includes("holder.video.isSingleLine = false"),
+  "video row not single-line (wraps at large font)");
+const videoLabel = main.slice(
+  main.indexOf("val video = label("),
+  main.indexOf("val video = label(") + 900);
+assert.ok(videoLabel.includes("MATCH_PARENT") &&
+  videoLabel.includes("WRAP_CONTENT") &&
+  videoLabel.includes("minHeight = dp(48)"),
+  "video row full width (320dp) + wrap height + 48dp target");
+ok("video row always visible + wraps large font/320dp");

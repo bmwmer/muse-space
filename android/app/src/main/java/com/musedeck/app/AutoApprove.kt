@@ -1086,15 +1086,22 @@ private val PAGE_CORE = """
         for (var dd = 0; dd < rootButtons.length; dd++) {
           if (rootButtons[dd] && rootButtons[dd].disabled) rootDisabled++;
         }
-        var rootText = textOf(markedRoot);
-        if (rootText.length < 10) continue;
-        if (rootText.length > 4000) rootText = rootText.slice(0, 4000);
+        var rootTextFull = textOf(markedRoot);
+        if (rootTextFull.length < 10) continue;
+        // Summary stays capped at 4000 for transport, but the
+        // fingerprint binds the FULL text plus its length:
+        // hashing only the capped head made two long cards
+        // differing past the cap (or only in the tail) share
+        // one fingerprint, so the second stalled behind the
+        // first card's clicked state.
+        var rootText = rootTextFull.length > 4000
+          ? rootTextFull.slice(0, 4000) : rootTextFull;
         pushCard({
           container: markedRoot,
           allowBtn: bestBtn,
           rank: bestRank,
           text: rootText,
-          fingerprint: fingerprint(rootText + '|' + rootButtons.length + '|' + rootDenies + '|' + rootDisabled) + '-' + instanceId(markedRoot)
+          fingerprint: fingerprint(rootTextFull + '|' + rootTextFull.length + '|' + rootButtons.length + '|' + rootDenies + '|' + rootDisabled) + '-' + instanceId(markedRoot)
         });
         continue;
       }
@@ -1144,7 +1151,10 @@ private val PAGE_CORE = """
         allowBtn: allowBtn,
         rank: rank,
         text: cardText,
-        fingerprint: fingerprint(cardText + '|' + cardTextFull.length + '|' + (containerButtons ? containerButtons.length : 0)) + '-' + instanceId(container)
+        // Full text + length, not the head/tail summary:
+        // a long card differing only in the middle must
+        // not share the clicked fingerprint.
+        fingerprint: fingerprint(cardTextFull + '|' + cardTextFull.length + '|' + (containerButtons ? containerButtons.length : 0)) + '-' + instanceId(container)
       };
       if (existing >= 0) {
         if (rank < cards[existing].rank) cards[existing] = entry;

@@ -1,8 +1,9 @@
 // Video ledger accuracy round (2026-12-31): 1h burst +
 // 24h seconds, persistent observed ceilings, weekly TOKEN
 // reset date (separate label, fail-safe block expiry),
-// least-used sort chain, manual +1 seconds, honest
-// draft/failed copy. Shared WEEKLY_RESET_VECTORS run
+// least-used sort chain, automatic-only both platforms (no manual
+// editing), honest draft/failed copy. Shared
+// WEEKLY_RESET_VECTORS run
 // through the TS parser, the desktop probe parser and the
 // Android probe parser — all three must agree.
 // Run: node tests/video-ledger-accuracy.test.mjs
@@ -11,7 +12,6 @@ import { readFileSync } from "node:fs";
 import {
   compareVideoSummaries,
   ledgerSummary,
-  parseManualSecondsInput,
   parseWeeklyResetText,
   sanitizeObservedCeilings,
   sanitizeWeeklyResetAt,
@@ -199,16 +199,17 @@ const androidProbe = extractProbeParser(
   ok("least-used sort: blocked > 7d > 24h > 1h > LRU, both platforms");
 }
 
-// 5. Manual seconds input validation.
+// 5. Desktop automatic-only: historical manual events still
+// count (with capped seconds); no threshold/manual input.
 {
-  assert.equal(parseManualSecondsInput(""), null);
-  assert.equal(parseManualSecondsInput(" 10 "), 10);
-  assert.equal(parseManualSecondsInput("1"), 1);
-  assert.equal(parseManualSecondsInput("3600"), 3600);
-  for (const bad of ["0", "3601", "-5", "1.5", "10s", "abc", "1e3"]) {
-    assert.equal(parseManualSecondsInput(bad), undefined, bad);
-  }
-  ok("manual +1 seconds: optional, whole 1..3600 only");
+  const s = ledgerSummary(
+    { events: [ev(0.5, 12, "manual"), ev(2, 9999, "manual"), ev(3, 7)] },
+    NOW,
+  );
+  assert.equal(s.count24, 3);
+  assert.equal(s.seconds24, 19, "over-cap historical seconds dropped");
+  assert.equal("thresholdHit" in s, false);
+  ok("historical manual events count; desktop summary has no threshold");
 }
 
 // 6. Wiring + honest copy on both platforms.
@@ -222,13 +223,27 @@ const androidProbe = extractProbeParser(
   const ledgerKt = read(
     "android/app/src/main/java/com/musedeck/app/VideoLedger.kt");
   const storeKt = read("android/app/src/main/java/com/musedeck/app/Store.kt");
-  // Dialog shows burst + ceilings + separate token reset.
+  // Dialog shows burst + ceilings + separate token reset,
+  // and no manual editing controls at all on desktop.
   for (const needle of [
-    "videoManualSecondsLabel", "videoResetCeilings",
     "videoWeeklyReset", "videoBlockBothEstimates",
-    "video_ledger_reset_ceilings", "parseManualSecondsInput",
+    "videoCeiling", "videoRecent",
   ]) {
     assert.ok(main.includes(needle), `desktop dialog: ${needle}`);
+  }
+  for (const needle of [
+    "videoManualSecondsLabel", "videoResetCeilings",
+    "videoAddClip", "videoRemoveClip", "videoThresholdLabel",
+    "videoResetBlock", "videoMarkBlock", "data-video=",
+    "video-manual-seconds", "video-threshold",
+    "video_ledger_adjust", "video_ledger_set_threshold",
+    "video_ledger_mark_block", "video_ledger_reset_block",
+    "video_ledger_reset_ceilings", "parseManualSecondsInput",
+    "parseThresholdInput",
+  ]) {
+    assert.ok(!main.includes(needle), `desktop manual UI gone: ${needle}`);
+    assert.ok(!i18n.includes(needle), `desktop manual copy gone: ${needle}`);
+    assert.ok(!lib.includes(needle), `desktop manual command gone: ${needle}`);
   }
   for (const needle of [
     "failed or draft", "gagal atau masih draft",
@@ -237,34 +252,34 @@ const androidProbe = extractProbeParser(
     "Reset token mingguan (dari Usage)",
     "never clears it early",
     "tidak pernah membersihkannya lebih awal",
-    "Seconds must be a whole number from 1 to 3600",
-    "Detik harus bilangan bulat 1 sampai 3600",
+    "Tracking is automatic only, on desktop and Android",
+    "Pencatatannya hanya otomatis, di desktop dan Android",
   ]) {
     assert.ok(i18n.includes(needle), `desktop copy: ${needle}`);
   }
   for (const needle of [
     "videoCount1h(ledger, now)", "ceilingsPart(ledger, now)",
-    "weeklyResetPart(ledger)", "clearObservedCeilings",
-    "manualSecondsInput", "failed or draft",
+    "weeklyResetPart(ledger)", "failed or draft",
     "gagal atau masih draft",
-    "Reset plafon teramati", "Reset observed ceilings",
     "setWeeklyResetAt(ledger, resetMs, now)",
   ]) {
     assert.ok(android.includes(needle), `android dialog: ${needle}`);
   }
   // Persistence + sanitize/backup paths carry the new fields.
   for (const needle of ["observedCeilings", "weeklyResetAt",
-                        "observe_ceiling", "clear_observed_ceilings",
-                        "set_weekly_reset_at"]) {
+                        "observe_ceiling", "set_weekly_reset_at"]) {
     assert.ok(ledgerRs.includes(needle), `rust ledger: ${needle}`);
   }
-  assert.ok(lib.includes("video_ledger_reset_ceilings"));
-  assert.ok(lib.includes("ledger.record_manual(now_secs(), seconds)"));
+  for (const needle of ["clear_observed_ceilings", "record_manual",
+                        "remove_newest", "set_threshold",
+                        "threshold_7d", "threshold_hit"]) {
+    assert.ok(!ledgerRs.includes(needle),
+      `rust manual/threshold gone: ${needle}`);
+  }
   for (const needle of ['"observedCeilings"', '"weeklyResetAtMs"',
                         '"atMs"', '"clips"']) {
     assert.ok(storeKt.includes(needle), `android store: ${needle}`);
   }
-  assert.ok(ledgerKt.includes("fun clearObservedCeilings"));
   assert.ok(ledgerKt.includes("fun setWeeklyResetAt"));
   // Row stays compact: 24h/7d only, no burst/ceiling clutter.
   assert.ok(i18n.includes('"🎬 Video 24h {n24} · 7d {n7}"'),

@@ -831,15 +831,34 @@ pub fn init_script(eff: &EffectiveIsolation) -> String {
   try {{
     var OrigDTF = Intl.DateTimeFormat;
     var explicit = new WeakMap();
+    var explicitLocale = new WeakMap();
+    // An empty locale list chooses nothing (native falls back to
+    // the system locale), so it counts as no explicit locale.
+    function hasLocale(locales) {{
+      return locales !== undefined && locales !== null &&
+        !(Array.isArray(locales) && locales.length === 0);
+    }}
     function DTF(locales, options) {{
       var c = conf();
       var opts = options ? Object.assign({{}}, options) : {{}};
       var hadTz = !!opts.timeZone;
       if (c.timezone && !hadTz) opts.timeZone = c.timezone;
+      var hadLocale = hasLocale(locales);
       var loc = locales;
-      if (c.language && (loc === undefined || loc === null)) loc = c.language;
+      if (c.language && !hadLocale) loc = c.language;
       var instance = new OrigDTF(loc, opts);
       explicit.set(instance, hadTz);
+      explicitLocale.set(instance, hadLocale);
+      // Returning a native instance as-is left
+      // `instance instanceof Intl.DateTimeFormat` false.
+      // Re-prototype onto the wrapper (or the subclass being
+      // constructed); internal slots survive, and the wrapper
+      // prototype chains to the native one for the methods.
+      var proto = new.target && new.target.prototype;
+      try {{
+        Object.setPrototypeOf(instance,
+          proto && typeof proto === 'object' ? proto : DTF.prototype);
+      }} catch (e) {{}}
       return instance;
     }}
     DTF.prototype = Object.create(OrigDTF.prototype, {{ constructor: {{ value: DTF }} }});
@@ -849,7 +868,9 @@ pub fn init_script(eff: &EffectiveIsolation) -> String {
       var result = origResolved.call(this);
       var c = conf();
       if (c.timezone && !explicit.get(this)) result.timeZone = c.timezone;
-      if (c.language) result.locale = c.language;
+      // An explicitly requested locale is the page's choice,
+      // not a leak: report it as resolved, extensions included.
+      if (c.language && !explicitLocale.get(this)) result.locale = c.language;
       return result;
     }};
     Intl.DateTimeFormat = DTF;
@@ -863,11 +884,19 @@ pub fn init_script(eff: &EffectiveIsolation) -> String {
      'Segmenter'].forEach(function (name) {{
       var Orig = Intl[name];
       if (!Orig) return;
+      var explicitLoc = new WeakMap();
       function Wrapped(locales, options) {{
         var c = conf();
-        var loc = (locales === undefined || locales === null) &&
-          c.language ? c.language : locales;
-        return new Orig(loc, options);
+        var hadLocale = hasLocale(locales);
+        var loc = !hadLocale && c.language ? c.language : locales;
+        var instance = new Orig(loc, options);
+        explicitLoc.set(instance, hadLocale);
+        var proto = new.target && new.target.prototype;
+        try {{
+          Object.setPrototypeOf(instance,
+            proto && typeof proto === 'object' ? proto : Wrapped.prototype);
+        }} catch (e) {{}}
+        return instance;
       }}
       Wrapped.prototype = Object.create(Orig.prototype, {{
         constructor: {{ value: Wrapped }}
@@ -881,7 +910,8 @@ pub fn init_script(eff: &EffectiveIsolation) -> String {
         Orig.prototype.resolvedOptions = function () {{
           var result = origRes.call(this);
           var c = conf();
-          if (c.language && result && 'locale' in result) {{
+          if (c.language && !explicitLoc.get(this) &&
+              result && 'locale' in result) {{
             result.locale = c.language;
           }}
           return result;
@@ -986,20 +1016,167 @@ pub fn init_script(eff: &EffectiveIsolation) -> String {
       return utc;
     }}
     var OrigDate = Date;
+    // Naive date strings (no zone designator) are parsed by
+    // the native parser in the SYSTEM zone, so
+    // new Date('Jan 15, 2026 12:00') and Date.parse of the
+    // common naive formats revealed the real offset next to
+    // the spoofed getters. Interpret the common naive
+    // formats in the presented zone instead. Strings with an
+    // explicit zone (Z, +07:00, GMT, PST, ...) and strict ISO
+    // date-only forms (UTC by spec) return null here and keep
+    // native parsing; a matched-but-invalid naive string
+    // returns NaN, like native.
+    var MONTH_NAMES = {{
+      jan: 0, feb: 1, mar: 2, apr: 3, may: 4, jun: 5,
+      jul: 6, aug: 7, sep: 8, sept: 8, oct: 9, nov: 10,
+      dec: 11, january: 0, february: 1, march: 2, april: 3,
+      june: 5, july: 6, august: 7, september: 8, october: 9,
+      november: 10, december: 11
+    }};
+    var NAIVE_TIME = '(?:(?:[T ]|\\s*,\\s*)(\\d{{1,2}}):(\\d{{1,2}})' +
+      '(?::(\\d{{1,2}})(?:\\.(\\d+))?)?\\s*([AaPp][Mm])?)?';
+    function expandYear(text) {{
+      var year = +text;
+      if (text.length === 2) year += year <= 49 ? 2000 : 1900;
+      return year;
+    }}
+    function naiveFields(year, month, day, m, at, tz) {{
+      var hour = +(m[at] || 0);
+      var minute = +(m[at + 1] || 0);
+      var second = +(m[at + 2] || 0);
+      var frac = m[at + 3] || '';
+      var ms = frac ? +((frac + '000').slice(0, 3)) : 0;
+      var ampm = m[at + 4] ? m[at + 4].toLowerCase() : null;
+      if (month < 0 || month > 11 || day < 1 || day > 31 ||
+          minute > 59 || second > 59) return NaN;
+      if (ampm) {{
+        if (hour > 12) return NaN;
+        if (ampm === 'pm' && hour < 12) hour += 12;
+        if (ampm === 'am' && hour === 12) hour = 0;
+      }} else if (hour > 24 ||
+          (hour === 24 && (minute || second || ms))) {{
+        return NaN;
+      }}
+      return zonedToUtc(year, month, day, hour, minute, second, ms, tz);
+    }}
+    function naiveParse(text, tz) {{
+      var s = text.trim();
+      // Trailing parenthetical zone name without an offset,
+      // e.g. 'Thu Jan 15 2026 12:00:00 (Eastern Time)': the
+      // native parser treats it as local time.
+      var paren = /\(([^()]*)\)\s*$/.exec(s);
+      if (paren && !/(GMT|UTC|[+-]\d)/i.test(paren[1])) {{
+        s = s.slice(0, paren.index).trim();
+      }}
+      // Optional weekday prefix; native ignores a mismatch.
+      s = s.replace(/^(?:Mon|Tue|Tues|Wed|Thu|Thur|Thurs|Fri|Sat|Sun|Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday)\b[,.]?\s+/i, '');
+      var m;
+      // Year first: 2026-01-15[T ]12:00, 2026/01/15, 2026.1.5
+      m = new RegExp('^(\\d{{4}})([-/.])(\\d{{1,2}})\\2(\\d{{1,2}})' +
+        NAIVE_TIME + '$').exec(s);
+      if (m) {{
+        // Strict ISO date-only is UTC by spec, not local.
+        if (m[5] === undefined && m[2] === '-' &&
+            m[3].length === 2 && m[4].length === 2) return null;
+        return naiveFields(+m[1], +m[3] - 1, +m[4], m, 5, tz);
+      }}
+      // Month first: 01/15/2026, 1-5-26 1:02 PM
+      m = new RegExp('^(\\d{{1,2}})([/.-])(\\d{{1,2}})\\2(\\d{{2}}|\\d{{4}})' +
+        NAIVE_TIME + '$').exec(s);
+      if (m) {{
+        return naiveFields(expandYear(m[4]), +m[1] - 1, +m[3], m, 5, tz);
+      }}
+      // Month names: Jan 15, 2026 / 15 Jan 2026 / 2026 Jan 15
+      m = new RegExp('^([A-Za-z]+)\\.?[\\s-]+(\\d{{1,2}})' +
+        '(?:st|nd|rd|th)?,?[\\s-]+(\\d{{2}}|\\d{{4}})' +
+        NAIVE_TIME + '$', 'i').exec(s);
+      if (m && MONTH_NAMES[m[1].toLowerCase()] !== undefined) {{
+        return naiveFields(expandYear(m[3]),
+          MONTH_NAMES[m[1].toLowerCase()], +m[2], m, 4, tz);
+      }}
+      m = new RegExp('^(\\d{{1,2}})(?:st|nd|rd|th)?[\\s-]+' +
+        '([A-Za-z]+)\\.?[\\s,-]+(\\d{{2}}|\\d{{4}})' +
+        NAIVE_TIME + '$', 'i').exec(s);
+      if (m && MONTH_NAMES[m[2].toLowerCase()] !== undefined) {{
+        return naiveFields(expandYear(m[3]),
+          MONTH_NAMES[m[2].toLowerCase()], +m[1], m, 4, tz);
+      }}
+      m = new RegExp('^(\\d{{4}})[\\s-]+([A-Za-z]+)\\.?[\\s-]+' +
+        '(\\d{{1,2}})(?:st|nd|rd|th)?' + NAIVE_TIME + '$', 'i').exec(s);
+      if (m && MONTH_NAMES[m[2].toLowerCase()] !== undefined) {{
+        return naiveFields(+m[1],
+          MONTH_NAMES[m[2].toLowerCase()], +m[3], m, 4, tz);
+      }}
+      return null;
+    }}
+    function primitiveValue(value) {{
+      var toPrim = value[Symbol.toPrimitive];
+      if (typeof toPrim === 'function') {{
+        return toPrim.call(value, 'number');
+      }}
+      if (toPrim !== undefined) {{
+        throw new TypeError('Cannot convert object to primitive value');
+      }}
+      var valueOf = value.valueOf;
+      if (typeof valueOf === 'function') {{
+        var v = valueOf.call(value);
+        if (v === null ||
+            (typeof v !== 'object' && typeof v !== 'function')) return v;
+      }}
+      var toString = value.toString;
+      if (typeof toString === 'function') {{
+        var str = toString.call(value);
+        if (str === null ||
+            (typeof str !== 'object' && typeof str !== 'function')) return str;
+      }}
+      throw new TypeError('Cannot convert object to primitive value');
+    }}
     function DeckDate() {{
       var c = conf();
       if (!new.target) return new DeckDate().toString();
+      var target = new.target;
+      function finish(date) {{
+        var proto = target && target.prototype;
+        if (proto && typeof proto === 'object' &&
+            proto !== OrigDate.prototype) {{
+          try {{ Object.setPrototypeOf(date, proto); }} catch (e) {{}}
+        }}
+        return date;
+      }}
       if (c.timezone && arguments.length >= 2) {{
         var a = arguments;
         var year = +a[0];
         if (year >= 0 && year <= 99) year += 1900;
-        return new OrigDate(zonedToUtc(
+        return finish(new OrigDate(zonedToUtc(
           year, +a[1], a.length > 2 ? +a[2] : 1,
           a.length > 3 ? +a[3] : 0, a.length > 4 ? +a[4] : 0,
           a.length > 5 ? +a[5] : 0, a.length > 6 ? +a[6] : 0,
-          c.timezone));
+          c.timezone)));
       }}
-      return Reflect.construct(OrigDate, arguments, DeckDate);
+      if (c.timezone && arguments.length === 1) {{
+        var value = arguments[0];
+        if (typeof value === 'string') {{
+          var parsed = naiveParse(value, c.timezone);
+          if (parsed !== null) return finish(new OrigDate(parsed));
+        }} else if (value &&
+            (typeof value === 'object' ||
+             typeof value === 'function') &&
+            !(value instanceof OrigDate)) {{
+          // The native constructor ToPrimitives the value and
+          // parses a string result as a date string, so an
+          // object wrapping a naive string must not fall
+          // through to the system-zone native parse. The
+          // primitive is read once and used for both paths.
+          var prim = primitiveValue(value);
+          if (typeof prim === 'string') {{
+            var p2 = naiveParse(prim, c.timezone);
+            return finish(new OrigDate(
+              p2 !== null ? p2 : origParse.call(OrigDate, prim)));
+          }}
+          return Reflect.construct(OrigDate, [prim], target);
+        }}
+      }}
+      return Reflect.construct(OrigDate, arguments, target);
     }}
     DeckDate.prototype = OrigDate.prototype;
     DeckDate.now = OrigDate.now;
@@ -1007,14 +1184,18 @@ pub fn init_script(eff: &EffectiveIsolation) -> String {
     var origParse = OrigDate.parse;
     DeckDate.parse = function (text) {{
       var c = conf();
-      if (c.timezone && typeof text === 'string') {{
-        var m = /^(\d{{4}})-(\d{{2}})-(\d{{2}})[T ](\d{{2}}):(\d{{2}})(?::(\d{{2}})(?:\.(\d{{1,3}}))?)?$/
-          .exec(text.trim());
-        if (m) {{
-          return zonedToUtc(+m[1], +m[2] - 1, +m[3], +m[4],
-            +m[5], +(m[6] || 0),
-            +((m[7] || '0').padEnd(3, '0')), c.timezone);
+      if (c.timezone) {{
+        if (typeof text === 'symbol') {{
+          throw new TypeError(
+            'Cannot convert a Symbol value to a string');
         }}
+        // Coerce once: re-coercing the original in the native
+        // fallback would let a flipping toString smuggle a
+        // naive string past the check into the system zone.
+        var coerced = String(text);
+        var parsed = naiveParse(coerced, c.timezone);
+        if (parsed !== null) return parsed;
+        return origParse.call(OrigDate, coerced);
       }}
       return origParse.call(OrigDate, text);
     }};

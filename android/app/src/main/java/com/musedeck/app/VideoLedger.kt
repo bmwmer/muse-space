@@ -6,23 +6,24 @@ package com.musedeck.app
  * Meta tidak mempublikasikan batas video dan halaman Usage hanya
  * memuat token mingguan, jadi Deck TIDAK pernah menampilkan "sisa
  * kuota". Yang dicatat hanya klip yang benar-benar terlihat di
- * Deck (otomatis dari probe halaman akun itu sendiri) plus
- * koreksi manual pengguna untuk klip di luar Deck. Label UI wajib
+ * Deck (otomatis dari probe halaman akun itu sendiri saja;
+ * tidak ada opsi edit manual). Label UI wajib
  * "tercatat di Deck", bukan sisa kuota.
  *
  * Modul murni (tanpa Android) supaya semua aturan bisa
  * di-unit-test: sanitasi data tersimpan, prune, hitung jendela
  * 24 jam / 7 hari, tanda block dari pesan batas video, perkiraan
- * buka lagi (dilabeli perkiraan), ambang peringatan pilihan
- * pengguna (bawaan kosong — tidak ada default dari angka
- * komunitas), dan pelacak klip terlihat untuk deteksi klip baru.
+ * buka lagi (dilabeli perkiraan), dan pelacak klip terlihat
+ * untuk deteksi klip baru.
  *
  * Persistensi: [Store] menyimpan ledger ini di dalam entri akun
- * (events/block/threshold7d), jadi menghapus akun menghapus
+ * (events/block), jadi menghapus akun menghapus
  * ledgernya dan menidurkan akun tidak menyentuhnya.
  */
 
-/** Sumber satu catatan klip. */
+/** Sumber satu catatan klip. MANUAL hanya catatan lama dari
+ * versi sebelumnya yang masih tersimpan; tidak ada lagi cara
+ * membuat catatan manual baru. */
 enum class VideoEventSource { AUTO, MANUAL }
 
 /**
@@ -51,12 +52,13 @@ data class VideoBlock(
 )
 
 /**
- * Penekanan tanda block ulang sesudah reset manual, PERSISTEN
- * di Store: pesan lama yang sama (jendela + jumlah kemunculan
- * <= [count] di path yang sama) tidak boleh menandai lagi
- * sesudah aplikasi restart; kemunculan baru (jumlah naik)
- * tetap menandai. [pathKey] hash path halaman saat reset,
- * kosong = path tidak diketahui (berlaku di mana pun).
+ * Penekanan tanda block ulang sesudah block kedaluwarsa
+ * otomatis, PERSISTEN di Store: pesan lama yang sama
+ * (jendela + jumlah kemunculan <= [count] di path yang sama)
+ * tidak boleh menandai lagi sesudah aplikasi restart;
+ * kemunculan baru (jumlah naik) tetap menandai. [pathKey]
+ * hash path halaman, kosong = path tidak diketahui
+ * (berlaku di mana pun).
  */
 data class VideoBlockSuppression(
     val windowHours: Int,
@@ -65,8 +67,7 @@ data class VideoBlockSuppression(
 )
 
 /**
- * Ledger satu akun. [threshold7d] ambang peringatan 7 hari
- * pilihan pengguna; null = tidak ada ambang (bawaan).
+ * Ledger satu akun.
  */
 /**
  * Standar terukur pribadi: klip/detik diketahui tercatat di
@@ -84,7 +85,6 @@ data class ObservedCeiling(
 data class VideoLedger(
     val events: List<VideoEvent> = emptyList(),
     val block: VideoBlock? = null,
-    val threshold7d: Int? = null,
     val blockSuppression: VideoBlockSuppression? = null,
     val observedCeilings: List<ObservedCeiling> = emptyList(),
     /**
@@ -111,9 +111,6 @@ const val VIDEO_MAX_SECONDS = 3600.0
 /** Toleransi jam miring: catatan sedikit di masa depan diterima. */
 const val VIDEO_CLOCK_SKEW_MS = 5L * 60L * 1000L
 
-/** Ambang 7 hari terbesar yang masuk akal untuk diisi pengguna. */
-const val VIDEO_THRESHOLD_MAX = 10_000
-
 /** Jendela block yang dikenal dari pesan batas video. */
 val VIDEO_BLOCK_WINDOWS = setOf(1, 24, 168)
 
@@ -126,10 +123,6 @@ fun sanitizeVideoSeconds(raw: Double?): Double? =
         it.isFinite() && it > 0.0 && it <= VIDEO_MAX_SECONDS
     }
 
-/** Ambang sah atau null: bilangan bulat 1..[VIDEO_THRESHOLD_MAX]. */
-fun sanitizeVideoThreshold(raw: Int?): Int? =
-    raw?.takeIf { it in 1..VIDEO_THRESHOLD_MAX }
-
 /**
  * Bersihkan ledger dari penyimpanan / sinyal halaman:
  * - catatan masa depan jauh (jam miring / data rusak) dibuang,
@@ -139,7 +132,6 @@ fun sanitizeVideoThreshold(raw: Int?): Int? =
  * - urut waktu naik, dibatasi [VIDEO_LEDGER_MAX_EVENTS] terbaru;
  * - block hanya jendela dikenal + since masuk akal (tidak jauh
  *   di masa depan, tidak lebih tua dari retensi);
- * - ambang hanya bila sah.
  * Data rusak tidak pernah melempar dan tidak mengarang angka.
  */
 fun sanitizeVideoLedger(
@@ -215,7 +207,6 @@ fun sanitizeVideoLedger(
     return VideoLedger(
         events = events,
         block = block,
-        threshold7d = sanitizeVideoThreshold(ledger.threshold7d),
         blockSuppression = suppression ?: expiredSuppression,
         observedCeilings = ceilings,
         weeklyResetAtMs = weeklyReset
@@ -289,23 +280,10 @@ fun videoLastRecordedMs(ledger: VideoLedger): Long? =
  */
 
 /**
- * Peringatan ambang: catatan 7 hari MENCAPAI ambang pilihan
- * pengguna (>=, sama dengan desktop). Tanpa ambang tidak
- * pernah memperingatkan.
- */
-fun videoThresholdExceeded(
-    ledger: VideoLedger,
-    nowMs: Long
-): Boolean {
-    val threshold = ledger.threshold7d ?: return false
-    return videoCount7d(ledger, nowMs) >= threshold
-}
-
-/**
  * Catat satu klip baru yang terlihat otomatis. Hanya klip
  * yang tercatat saat halaman dekat bawah ([clearsBlock],
  * ditentukan pelacak) yang membuktikan block sudah lewat dan
- * membersihkan tanda block + penekanan reset manual; klip
+ * membersihkan tanda block + penekanan block kedaluwarsa; klip
  * yang muncul selagi pengguna scroll ke atas (riwayat)
  * tidak pernah membersihkan block. Durasi disanitasi;
  * hasil di-prune/dibatasi.
@@ -363,33 +341,6 @@ fun updateVideoClipDuration(
     )
 }
 
-/**
- * Koreksi manual +1 (klip di luar Deck). Tidak membersihkan
- * block: hanya klip otomatis yang membuktikan block lewat.
- */
-fun addManualVideoClip(
-    ledger: VideoLedger,
-    nowMs: Long,
-    seconds: Double? = null
-): VideoLedger = sanitizeVideoLedger(
-    ledger.copy(
-        events = ledger.events + VideoEvent(
-            tsMs = nowMs,
-            seconds = sanitizeVideoSeconds(seconds),
-            source = VideoEventSource.MANUAL
-        )
-    ),
-    nowMs
-)
-
-/** Reset standar plafon teramati oleh pengguna. */
-fun clearObservedCeilings(
-    ledger: VideoLedger,
-    nowMs: Long
-): VideoLedger = sanitizeVideoLedger(
-    ledger.copy(observedCeilings = emptyList()), nowMs
-)
-
 /** Simpan reset token mingguan dari Usage; di luar rentang
  *  masuk akal ditolak sanitasi, tidak dikarang. */
 fun setWeeklyResetAt(
@@ -407,38 +358,6 @@ fun setWeeklyResetAt(
     }
     return sanitizeVideoLedger(
         ledger.copy(weeklyResetAtMs = atMs), nowMs
-    )
-}
-
-/**
- * Koreksi manual -1: buang catatan terbaru (apa pun sumbernya,
- * supaya koreksi palsu maupun deteksi otomatis keliru sama-sama
- * bisa dibatalkan). Kosong = tidak berubah, tidak negatif.
- * Mengembalikan ledger baru; pemanggil membandingkan jumlah
- * untuk tahu apakah ada yang terbuang.
- */
-fun removeLatestVideoClip(
-    ledger: VideoLedger,
-    nowMs: Long
-): VideoLedger {
-    val clean = sanitizeVideoLedger(ledger, nowMs)
-    if (clean.events.isEmpty()) return clean
-    return clean.copy(events = clean.events.dropLast(1))
-}
-
-/** Atur/hapus ambang 7 hari; nilai tidak sah = tidak berubah. */
-fun setVideoThreshold(
-    ledger: VideoLedger,
-    threshold: Int?,
-    nowMs: Long
-): VideoLedger {
-    if (threshold != null &&
-        sanitizeVideoThreshold(threshold) == null
-    ) {
-        return sanitizeVideoLedger(ledger, nowMs)
-    }
-    return sanitizeVideoLedger(
-        ledger.copy(threshold7d = threshold), nowMs
     )
 }
 
@@ -468,8 +387,8 @@ fun applyVideoBlock(
         // yang lebih panjang.
         return clean
     }
-    // Kemunculan baru yang menandai melewati penekanan reset
-    // manual: penekanannya selesai. Plafon teramati persisten
+    // Kemunculan baru yang menandai melewati penekanan:
+    // penekanannya selesai. Plafon teramati persisten
     // dilipat dari klip tercatat di jendela ini saat block
     // pertama terlihat (maksimum disimpan).
     val windowMs = windowHours.toLong() * 60L * 60L * 1000L
@@ -509,48 +428,6 @@ fun applyVideoBlock(
             blockSuppression = null,
             observedCeilings = ceilings
         ),
-        nowMs
-    )
-}
-
-/**
- * Reset block manual oleh pengguna. Penekanan tanda ulang
- * disimpan PERSISTEN di ledger ([VideoBlockSuppression]):
- * pesan lama yang sama tidak menandai lagi walau aplikasi
- * restart, kemunculan baru (jumlah naik) tetap menandai.
- * [seenWindow]/[seenCount]/[seenPath] = pesan terakhir yang
- * terlihat probe; bila probe belum melihat apa pun (akun
- * tidur / baru restart), jendela block yang di-reset dengan
- * jumlah minimal 1 yang ditekan.
- */
-fun clearVideoBlock(
-    ledger: VideoLedger,
-    nowMs: Long,
-    seenWindow: Int = 0,
-    seenCount: Int = 0,
-    seenPath: String = ""
-): VideoLedger {
-    val clean = sanitizeVideoLedger(ledger, nowMs)
-    val window = when {
-        seenWindow in VIDEO_BLOCK_WINDOWS -> seenWindow
-        clean.block != null -> clean.block.windowHours
-        else -> 0
-    }
-    val suppression = if (window == 0) {
-        clean.blockSuppression
-    } else {
-        VideoBlockSuppression(
-            windowHours = window,
-            count = if (seenWindow == window) {
-                seenCount.coerceIn(0, 999)
-            } else {
-                1
-            },
-            pathKey = if (seenWindow == window) seenPath else ""
-        )
-    }
-    return sanitizeVideoLedger(
-        clean.copy(block = null, blockSuppression = suppression),
         nowMs
     )
 }
@@ -671,7 +548,7 @@ data class VideoScanResult(
      * Jendela block (jam) yang layak ditandai dari scan ini,
      * atau null. Hanya kemunculan pesan yang BERTAMBAH sesudah
      * baseline yang menandai; frasa riwayat pada scan pertama
-     * / pindah chat / sesudah reset manual tidak pernah.
+     * / pindah chat / sesudah kedaluwarsa tidak pernah.
      */
     val blockWindowHours: Int?,
     /**
@@ -712,7 +589,7 @@ const val VIDEO_SEEN_MAX = 1000
 
 /**
  * Pelacak klip terlihat per akun (di memori saja, kecuali
- * penekanan reset manual yang persisten di ledger).
+ * penekanan block kedaluwarsa yang persisten di ledger).
  *
  * Aturan anti-riwayat: scan pertama, dan scan pertama sesudah
  * pindah halaman/chat (path berubah), hanya menanam baseline —
@@ -737,7 +614,7 @@ const val VIDEO_SEEN_MAX = 1000
  *
  * Pesan block: hanya jumlah kemunculan per jendela yang
  * NAIK di atas high-water mark path yang sama yang menandai
- * (kemunculan baru; hilang-lalu-kembali bukan baru). Penekanan reset manual persisten dari ledger
+ * (kemunculan baru; hilang-lalu-kembali bukan baru). Penekanan block kedaluwarsa persisten dari ledger
  * ([restoreSuppression]) ikut menahan: jumlah <= yang ditekan
  * tidak menandai walau aplikasi restart; jumlah naik
  * menandai lagi.
@@ -760,48 +637,20 @@ class VideoSeenTracker {
     // dengan jumlah total sama tetap terdeteksi.
     private var prevBlockCounts: Map<Int, Int> = emptyMap()
 
-    // Penekanan reset manual persisten (dari ledger/Store).
+    // Penekanan persisten (dari ledger/Store).
     private var suppression: VideoBlockSuppression? = null
 
-    /** Pesan block terakhir terlihat (untuk reset manual). */
-    var lastBlockWindow: Int = 0
-        private set
-    var lastBlockCount: Int = 0
-        private set
-    var lastBlockPath: String = ""
-        private set
-
     /**
-     * Sinkronkan penekanan reset manual persisten dari ledger
+     * Sinkronkan penekanan block kedaluwarsa persisten dari ledger
      * akun ini sebelum scan (bertahan melewati restart).
      */
     fun restoreSuppression(value: VideoBlockSuppression?) {
         suppression = value
     }
 
-    /**
-     * Penekanan untuk disimpan persisten saat pengguna
-     * me-reset block sekarang; null bila probe belum pernah
-     * melihat pesan block di sesi ini.
-     */
-    fun currentBlockSuppression(): VideoBlockSuppression? =
-        if (lastBlockWindow in VIDEO_BLOCK_WINDOWS) {
-            VideoBlockSuppression(
-                lastBlockWindow, lastBlockCount, lastBlockPath
-            )
-        } else {
+ else {
             null
         }
-
-    /**
-     * Pengguna me-reset block manual: pesan yang sama tidak
-     * boleh menandai ulang. Pemanggil wajib menyimpan
-     * [currentBlockSuppression] ke ledger supaya penekanan
-     * ini bertahan melewati restart.
-     */
-    fun suppressCurrentBlock() {
-        currentBlockSuppression()?.let { suppression = it }
-    }
 
     private fun isSuppressed(
         path: String,
@@ -860,13 +709,6 @@ class VideoSeenTracker {
         val counts = (blockCounts ?: mapOf(window to blockCount))
             .filterKeys { it in VIDEO_BLOCK_WINDOWS }
             .mapValues { it.value.coerceIn(0, 999) }
-        val count = counts[window] ?: blockCount.coerceIn(0, 99)
-        // Jendela terpanjang yang terlihat = yang ditekan
-        // saat reset manual.
-        lastBlockWindow = counts.filterValues { it > 0 }
-            .keys.maxOrNull() ?: window
-        lastBlockCount = counts[lastBlockWindow] ?: count
-        lastBlockPath = pathKey
 
         // Durasi baru terbaca untuk key yang durasinya belum
         // diketahui (termasuk baseline sesudah restart):

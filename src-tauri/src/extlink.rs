@@ -235,9 +235,13 @@ fn is_private_or_loopback_host(host: &str) -> bool {
                             || v6.is_unicast_link_local()
                             || v6.is_multicast()
                             || v6_is_documentation(v6)
-                            || v6.to_ipv4_mapped().is_some_and(|v4| {
-                                v4.is_loopback() || v4.is_unspecified() || v4_is_non_global(v4)
-                            })
+                            || v6_is_special_non_global(v6)
+                            // The whole IPv4-mapped
+                            // ::ffff:0:0/96 form, even embedding
+                            // a public IPv4: no public website
+                            // is written that way, and stacks
+                            // disagree on connecting to it.
+                            || v6.to_ipv4_mapped().is_some()
                             // NAT64 (well-known 64:ff9b::/96 and
                             // local-use 64:ff9b:1::/48) embeds an
                             // IPv4 target: a non-global embedded
@@ -276,6 +280,17 @@ fn v4_is_non_global(v4: std::net::Ipv4Addr) -> bool {
 fn v6_is_documentation(v6: std::net::Ipv6Addr) -> bool {
     let segments = v6.segments();
     segments[0] == 0x2001 && segments[1] == 0x0db8
+}
+
+/// Special IPv6 ranges that are never a public website:
+/// site-local fec0::/10 (deprecated), benchmarking
+/// 2001:2::/48, ORCHIDv2 2001:20::/28. Android
+/// isNonGlobalIpBytes parity.
+fn v6_is_special_non_global(v6: std::net::Ipv6Addr) -> bool {
+    let segments = v6.segments();
+    (segments[0] & 0xffc0) == 0xfec0
+        || (segments[0] == 0x2001 && segments[1] == 0x0002)
+        || (segments[0] == 0x2001 && (0x0020..=0x002f).contains(&segments[1]))
 }
 
 /// The IPv4 address embedded in a NAT64 address (last 32 bits),
@@ -574,6 +589,14 @@ mod tests {
             "http://[64:ff9b::c0a8:101]/",  // 192.168.1.1
             "http://[64:ff9b::6440:101]/",  // 100.64.1.1
             "http://[64:ff9b:1::a00:1]/",   // local-use NAT64, 10.0.0.1
+            // Site-local, benchmarking, ORCHIDv2, and the
+            // mapped form embedding even a public IPv4.
+            "http://[fec0::1]/",
+            "http://[feff::1]/",
+            "http://[2001:2::1]/",
+            "http://[2001:20::1]/",
+            "http://[2001:2f::1]/",
+            "http://[::ffff:8.8.8.8]/",
         ] {
             assert_eq!(external_target(&url(raw)), None, "{raw}");
         }

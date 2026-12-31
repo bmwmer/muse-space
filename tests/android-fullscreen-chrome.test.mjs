@@ -45,7 +45,7 @@ assert.match(main, /showChatOverflowMenu\(\)/,
   "secondary header actions live in overflow");
 for (const label of [
   "Maju ke halaman berikutnya", "Ke beranda Muse",
-  "Unduhan & folder", "Yang baru di v0.5.5",
+  "Unduhan & folder", "Yang baru di v0.5.6",
 ]) {
   assert.ok(main.includes(label), `overflow keeps: ${label}`);
 }

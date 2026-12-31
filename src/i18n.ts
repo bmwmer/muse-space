@@ -1225,8 +1225,8 @@ const STRINGS: Record<string, { en: string; id: string }> = {
   videoLedgerTitle: { en: "Video clips — {name}", id: "Klip video — {name}" },
   videoLedgerButton: { en: "Video clips", id: "Klip video" },
   videoRecordedNote: {
-    en: "Recorded in Deck, not remaining quota. Muse does not publish a video quota, so Deck counts clips it saw appear here (plus your manual corrections) and never invents a remaining number. Auto-record only catches a new clip appearing while this account is awake in Deck and the chat is near the bottom — history, scrolled-up reading, sleeping accounts, and clips made elsewhere can be missed, and an uploaded or previewed video can be counted too. A failed or draft generation may still drain Muse's hidden video budget without leaving a clip Deck can see, so it may be missing here — correct with +1/−1.",
-    id: "Tercatat di Deck, bukan sisa kuota. Muse tidak mempublikasikan kuota video, jadi Deck menghitung klip yang terlihat muncul di sini (plus koreksi manualmu) dan tidak pernah mengarang angka sisa. Catatan otomatis hanya menangkap klip baru yang muncul saat akun ini bangun di Deck dan chat dekat bagian bawah — riwayat, membaca sambil scroll ke atas, akun tidur, dan klip dari tempat lain bisa terlewat, dan video unggahan atau pratinjau bisa ikut tercatat. Generasi yang gagal atau masih draft bisa tetap menguras anggaran video tersembunyi Muse tanpa meninggalkan klip yang bisa dilihat Deck, jadi mungkin tidak tercatat di sini — koreksi dengan +1/−1.",
+    en: "Recorded in Deck, not remaining quota. Muse does not publish a video quota, so Deck counts clips it saw appear here automatically and never invents a remaining number. Auto-record only catches a new clip appearing while this account is awake in Deck and the chat is near the bottom — history, scrolled-up reading, sleeping accounts, and clips made elsewhere can be missed, and an uploaded or previewed video can be counted too. A failed or draft generation may still drain Muse's hidden video budget without leaving a clip Deck can see, so it may be missing here. Tracking is automatic only, on desktop and Android — there is no manual editing.",
+    id: "Tercatat di Deck, bukan sisa kuota. Muse tidak mempublikasikan kuota video, jadi Deck menghitung klip yang terlihat muncul di sini secara otomatis dan tidak pernah mengarang angka sisa. Catatan otomatis hanya menangkap klip baru yang muncul saat akun ini bangun di Deck dan chat dekat bagian bawah — riwayat, membaca sambil scroll ke atas, akun tidur, dan klip dari tempat lain bisa terlewat, dan video unggahan atau pratinjau bisa ikut tercatat. Generasi yang gagal atau masih draft bisa tetap menguras anggaran video tersembunyi Muse tanpa meninggalkan klip yang bisa dilihat Deck, jadi mungkin tidak tercatat di sini. Pencatatannya hanya otomatis, di desktop dan Android — tidak ada edit manual.",
   },
   videoCounts: {
     en: "1h: {n1} · 24h: {n24} · 7d: {n7} clips recorded",
@@ -1251,25 +1251,13 @@ const STRINGS: Record<string, { en: string; id: string }> = {
     en: " ({secs}s known; now unknown)",
     id: " ({secs} dtk diketahui; sekarang tidak diketahui)",
   },
-  videoResetCeilings: {
-    en: "Reset observed ceilings",
-    id: "Reset plafon teramati",
-  },
   videoWeeklyReset: {
     en: "Weekly token reset (from Usage): {date}. This belongs to the weekly token limit, separate from video — it does not promise video will reopen then.",
     id: "Reset token mingguan (dari Usage): {date}. Ini milik batas token mingguan, terpisah dari video — bukan janji video terbuka lagi saat itu.",
   },
   videoBlockBothEstimates: {
-    en: "Two reopen estimates, neither guaranteed: rolling recorded clips ~{rolling}; weekly token reset {reset}. The marker stays until the rolling estimate passes or you reset it by hand — the token reset alone never clears it early.",
-    id: "Dua perkiraan buka lagi, dua-duanya tidak pasti: klip tercatat rolling ~{rolling}; reset token mingguan {reset}. Tanda tetap sampai perkiraan rolling lewat atau kamu reset manual — reset token saja tidak pernah membersihkannya lebih awal.",
-  },
-  videoManualSecondsLabel: {
-    en: "Seconds for the +1 clip (optional; usual clips are about 4–30s)",
-    id: "Detik untuk klip +1 (opsional; klip lazim sekitar 4–30 dtk)",
-  },
-  videoManualSecondsBad: {
-    en: "Seconds must be a whole number from 1 to 3600, or empty.",
-    id: "Detik harus bilangan bulat 1 sampai 3600, atau kosong.",
+    en: "Two reopen estimates, neither guaranteed: rolling recorded clips ~{rolling}; weekly token reset {reset}. The marker stays until the rolling estimate passes — the token reset alone never clears it early.",
+    id: "Dua perkiraan buka lagi, dua-duanya tidak pasti: klip tercatat rolling ~{rolling}; reset token mingguan {reset}. Tanda tetap sampai perkiraan rolling lewat — reset token saja tidak pernah membersihkannya lebih awal.",
   },
   videoSecondsKnown: { en: "{secs}s recorded", id: "{secs} dtk tercatat" },
   videoRowCounts: { en: "🎬 Video 24h {n24} · 7d {n7}", id: "🎬 Video 24j {n24} · 7hari {n7}" },
@@ -1283,19 +1271,6 @@ const STRINGS: Record<string, { en: string; id: string }> = {
     id: "Video ke-block — jam buka lagi tidak diketahui (tidak ada klip tercatat untuk perkiraan)",
   },
   videoBlockedUnknownRow: { en: "blocked", id: "ke-block" },
-  videoAddClip: { en: "+1 clip (made outside Deck)", id: "+1 klip (dibuat di luar Deck)" },
-  videoRemoveClip: { en: "−1 (remove newest)", id: "−1 (hapus terbaru)" },
-  videoThresholdLabel: {
-    en: "Warn me at this many clips in 7 days (your own number; empty = off)",
-    id: "Peringatkan di jumlah klip 7 hari ini (angkamu sendiri; kosong = mati)",
-  },
-  videoThresholdSave: { en: "Save threshold", id: "Simpan ambang" },
-  videoThresholdClear: { en: "Clear", id: "Hapus" },
-  videoThresholdBad: {
-    en: "Threshold must be a whole number from 1 to 10000, or empty.",
-    id: "Ambang harus bilangan bulat 1 sampai 10000, atau kosong.",
-  },
-  videoResetBlock: { en: "Reset block marker", id: "Reset tanda block" },
   videoNextFree: {
     en: "Oldest recorded clip ages out: 1h window {t1} · 24h window {t24} · 7d window {t7} (when the recorded count drops — not a quota reset promise).",
     id: "Klip tercatat tertua keluar jendela: 1 jam {t1} · 24 jam {t24} · 7 hari {t7} (saat hitungan tercatat turun — bukan janji reset kuota).",
@@ -1310,25 +1285,18 @@ const STRINGS: Record<string, { en: string; id: string }> = {
     en: "Video blocked — reopen estimate unknown, marker clears by {time} at the latest.",
     id: "Video ke-block — perkiraan buka lagi tidak diketahui, tanda bersih paling lambat {time}.",
   },
-  videoMarkBlock: {
-    en: "Hit the limit outside Deck? Mark blocked:",
-    id: "Kena batas di luar Deck? Tandai ke-block:",
-  },
-  videoMark1h: { en: "1 hour", id: "1 jam" },
-  videoMark24h: { en: "24 hours", id: "24 jam" },
-  videoMark7d: { en: "7 days", id: "7 hari" },
   videoRecent: { en: "Recent recorded clips", id: "Klip tercatat terakhir" },
   videoEmpty: {
-    en: "No clips recorded yet. A new clip appearing while this account is awake in Deck and the chat is near the bottom is counted automatically; history and clips made elsewhere are not — use +1 for those.",
-    id: "Belum ada klip tercatat. Klip baru yang muncul saat akun ini bangun di Deck dan chat dekat bagian bawah terhitung otomatis; riwayat dan klip dari tempat lain tidak — pakai +1 untuk itu.",
+    en: "No clips recorded yet. A new clip appearing while this account is awake in Deck and the chat is near the bottom is counted automatically; history and clips made elsewhere are not counted.",
+    id: "Belum ada klip tercatat. Klip baru yang muncul saat akun ini bangun di Deck dan chat dekat bagian bawah terhitung otomatis; riwayat dan klip dari tempat lain tidak terhitung.",
   },
   videoSourceAuto: { en: "seen in Deck", id: "terlihat di Deck" },
   videoSourceManual: { en: "manual", id: "manual" },
   videoClose: { en: "Close", id: "Tutup" },
   whatsNewVideoTitle: { en: "Video clips, counted honestly", id: "Klip video, dihitung jujur" },
   whatsNewVideoBody: {
-    en: "Muse does not publish a video quota, so Deck never shows a made-up remaining number. Instead every account always shows its Video line with clips recorded in Deck (24h / 7d, including zero); tap it for 1h/24h/7d counts with known seconds, your persistent observed ceiling from past blocks, the weekly token reset read from Usage (labelled separately — not a video reopen promise), manual +1 with optional seconds, and a warning threshold you set yourself. Sort by “Video: least used” to pick the freshest account. Desktop and Android both have it.",
-    id: "Muse tidak mempublikasikan kuota video, jadi Deck tidak pernah menampilkan angka sisa karangan. Sebagai gantinya tiap akun selalu menampilkan baris Video berisi klip tercatat di Deck (24 jam / 7 hari, termasuk nol); ketuk untuk hitungan 1 jam/24 jam/7 hari plus detik diketahui, plafon teramati persisten dari block sebelumnya, reset token mingguan dari Usage (dilabeli terpisah — bukan janji video terbuka lagi), +1 manual dengan detik opsional, dan ambang peringatan yang kamu atur sendiri. Urutkan dengan “Video: paling sedikit” untuk memilih akun paling segar. Ada di desktop dan Android.",
+    en: "Muse does not publish a video quota, so Deck never shows a made-up remaining number. Instead every account always shows its Video line with clips recorded in Deck (24h / 7d, including zero); tap it for 1h/24h/7d counts with known seconds, your persistent observed ceiling from past blocks, and the weekly token reset read from Usage (labelled separately — not a video reopen promise). Recording is automatic only on desktop and Android, with no manual editing. Sort by “Video: least used” to pick the freshest account. Desktop and Android both have it.",
+    id: "Muse tidak mempublikasikan kuota video, jadi Deck tidak pernah menampilkan angka sisa karangan. Sebagai gantinya tiap akun selalu menampilkan baris Video berisi klip tercatat di Deck (24 jam / 7 hari, termasuk nol); ketuk untuk hitungan 1 jam/24 jam/7 hari plus detik diketahui, plafon teramati persisten dari block sebelumnya, dan reset token mingguan dari Usage (dilabeli terpisah — bukan janji video terbuka lagi). Pencatatan hanya otomatis di desktop dan Android, tanpa edit manual. Urutkan dengan “Video: paling sedikit” untuk memilih akun paling segar. Ada di desktop dan Android.",
   },
   quotaNote: {
     en: "Remaining quota isn't readable by other apps and Muse publishes no video quota — Deck shows session status, weekly tokens from Usage, and clips recorded in Deck instead of inventing a remaining number.",
@@ -1711,8 +1679,8 @@ const STRINGS: Record<string, { en: string; id: string }> = {
   whatsNewSkip: { en: "Skip", id: "Lewati" },
   whatsNewTitle: { en: "What's new", id: "Yang baru" },
   whatsNewBody: {
-    en: "New in v0.5.6: every account has a 🎬 Video 24h / 7d ledger line (clips seen made in Muse Deck — not an official remaining quota), sleep-all in one click, and a Downloads page. Earlier: on Android, downloads save in one tap (long-press or Download — straight to Gallery/Downloads with Open/Share in the banner), chat is clean and full-screen with a slim header and an auto-hiding bottom bar, and the app is lighter on low-end phones. Desktop keeps its save dialog. This short tour also covers session files, weekly tokens, Projects, and Rooms — skip any time, it will not show again.",
-    id: "Baru di v0.5.6: tiap akun punya baris catatan 🎬 Video 24j / 7hari (klip yang terlihat dibuat di Muse Deck — bukan sisa kuota resmi), tidurkan semua akun sekali klik, dan halaman Unduhan. Sebelumnya: di Android, unduhan tersimpan satu ketuk (tekan lama atau Download — langsung ke Galeri/Unduhan dengan Buka/Bagikan di banner), chat bersih layar penuh dengan header ramping dan bar bawah yang sembunyi sendiri, dan aplikasi lebih ringan di HP kelas bawah. Desktop tetap memakai dialog simpan. Panduan singkat ini juga membahas file sesi, token mingguan, Project, dan Room — lewati kapan saja, tidak akan tampil lagi.",
+    en: "New in v0.5.6: every account has a 🎬 Video 24h / 7d ledger line (clips seen made in Muse Deck, automatic only with no manual editing — not an official remaining quota), sleep-all in one click, a Downloads page, and route/privacy fixes (update traffic re-checks the route, isolation dates/Intl stay honest). Earlier: on Android, downloads save in one tap (long-press or Download — straight to Gallery/Downloads with Open/Share in the banner), chat is clean and full-screen with a slim header and an auto-hiding bottom bar, and the app is lighter on low-end phones. Desktop keeps its save dialog. This short tour also covers session files, weekly tokens, Projects, and Rooms — skip any time, it will not show again.",
+    id: "Baru di v0.5.6: tiap akun punya baris catatan 🎬 Video 24j / 7hari (klip yang terlihat dibuat di Muse Deck, hanya otomatis tanpa edit manual — bukan sisa kuota resmi), tidurkan semua akun sekali klik, halaman Unduhan, dan perbaikan rute/privasi (trafik update mengecek ulang rute, tanggal/Intl isolasi tetap jujur). Sebelumnya: di Android, unduhan tersimpan satu ketuk (tekan lama atau Download — langsung ke Galeri/Unduhan dengan Buka/Bagikan di banner), chat bersih layar penuh dengan header ramping dan bar bawah yang sembunyi sendiri, dan aplikasi lebih ringan di HP kelas bawah. Desktop tetap memakai dialog simpan. Panduan singkat ini juga membahas file sesi, token mingguan, Project, dan Room — lewati kapan saja, tidak akan tampil lagi.",
   },
   whatsNewApproveAllTitle: {
     en: "Auto-approve ALL, on by default (DWYOR)",
@@ -1757,14 +1725,30 @@ const STRINGS: Record<string, { en: string; id: string }> = {
     en: "That is it — same app, fewer surprises. The full list is in the changelog on GitHub.",
     id: "Itu saja — aplikasi yang sama, lebih sedikit kejutan. Daftar lengkapnya ada di changelog di GitHub.",
   },
-  // Announcement board (v0.5.5) — shown on every launch, closing
+  // Announcement board (v0.5.6) — shown on every launch, closing
   // only hides it for the session (see announcement.ts). The
   // Android twin copy lives in AnnouncementBoard.kt; keep in sync.
-  announcementOpen: { en: "What's new in v0.5.5", id: "Yang baru di v0.5.5" },
-  announcementTitle: { en: "Welcome to Muse Deck v0.5.5", id: "Selamat datang di Muse Deck v0.5.5" },
+  announcementOpen: { en: "What's new in v0.5.6", id: "Yang baru di v0.5.6" },
+  announcementTitle: { en: "Welcome to Muse Deck v0.5.6", id: "Selamat datang di Muse Deck v0.5.6" },
   announcementIntro: {
-    en: "Android downloads now save in one tap, Android chat is clean and full-screen, and the app is lighter on low-end phones. Everything from v0.5.4 is still below — downloads for any file, Space pages, voice calls, keep-alive, encrypted session files, and auto-approve ALL by default (DWYOR).",
-    id: "Unduhan Android sekarang tersimpan satu ketuk, chat Android bersih layar penuh, dan aplikasi lebih ringan di HP kelas bawah. Semua dari v0.5.4 tetap ada di bawah ini — unduhan file apa pun, halaman Space, panggilan suara, keep-alive, file sesi terenkripsi, dan auto-approve ALL secara bawaan (DWYOR).",
+    en: "New: an automatic-only video ledger per account (desktop + Android), a desktop Downloads page, sleep-all, and a round of route/privacy fixes. Everything from v0.5.5 and v0.5.4 is still below — one-tap Android downloads, clean full-screen chat, downloads for any file, Space pages, voice calls, keep-alive, encrypted session files, and auto-approve ALL by default (DWYOR).",
+    id: "Baru: catatan video hanya-otomatis per akun (desktop + Android), halaman Unduhan di desktop, tidurkan semua, dan serangkaian perbaikan rute/privasi. Semua dari v0.5.5 dan v0.5.4 tetap ada di bawah ini — unduhan Android satu ketuk, chat layar penuh bersih, unduhan file apa pun, halaman Space, panggilan suara, keep-alive, file sesi terenkripsi, dan auto-approve ALL secara bawaan (DWYOR).",
+  },
+  announcementSectionV056: { en: "New & fixed in v0.5.6", id: "Baru & diperbaiki di v0.5.6" },
+  announcementVideoLedgerTitle: { en: "Video ledger: automatic only", id: "Catatan video: hanya otomatis" },
+  announcementVideoLedgerBody: {
+    en: "Every account now shows a 🎬 Video 24h / 7d line — clips Deck saw made here, with known seconds, a blocked marker with an estimated reopen time when Muse reports the video limit, your observed ceiling from past blocks, and a least-used sort. Muse publishes no video quota, so Deck never invents a remaining number. Tracking is automatic only on desktop and Android: there is no manual editing (+1/-1, seconds, block reset, or threshold), and the dialog is read-only. Clips made elsewhere, while an account sleeps, or in history can be missed, and a failed/draft generation may drain the hidden budget unrecorded.",
+    id: "Tiap akun sekarang menampilkan baris 🎬 Video 24j / 7hari — klip yang terlihat dibuat di sini, plus detik diketahui, tanda ke-block dengan perkiraan kapan bisa lagi saat Muse melaporkan batas video, plafon teramati dari block sebelumnya, dan urutan paling sedikit dipakai. Muse tidak menerbitkan kuota video, jadi Deck tidak pernah mengarang angka sisa. Pencatatannya hanya otomatis di desktop dan Android: tidak ada edit manual (+1/-1, detik, reset block, atau ambang), dan dialognya hanya tampilan. Klip dari tempat lain, saat akun tidur, atau di riwayat bisa terlewat, dan generasi gagal/draft bisa menguras anggaran tersembunyi tanpa tercatat.",
+  },
+  announcementDownloadsPageTitle: { en: "Desktop Downloads page + sleep all", id: "Halaman Unduhan desktop + tidurkan semua" },
+  announcementDownloadsPageBody: {
+    en: "Desktop gets a Downloads page: the files directly inside your download folder with name, size, time, and image thumbnails — open a file or the folder, delete one or all behind a confirmation that says the delete is permanent. Only that one folder is reachable, and opening a program/page-like file (installers, scripts, macro documents, disk images, extensionless files, and friends) asks first. Android keeps its one-tap flow. Sleep all accounts in one click/press too, to free RAM.",
+    id: "Desktop dapat halaman Unduhan: file langsung di dalam folder unduhanmu dengan nama, ukuran, waktu, dan thumbnail gambar — buka file atau foldernya, hapus satu atau semua di balik konfirmasi yang bilang hapusnya permanen. Hanya folder itu yang bisa dijangkau, dan membuka file program/halaman (installer, script, dokumen makro, disk image, file tanpa ekstensi, dan sejenisnya) bertanya dulu. Android tetap satu ketuk. Tidurkan semua akun sekali klik/ketuk juga bisa, untuk melepas RAM.",
+  },
+  announcementSweepFixesTitle: { en: "Route & privacy fixes", id: "Perbaikan rute & privasi" },
+  announcementSweepFixesBody: {
+    en: "Update checks/downloads re-check the route (and lock, on desktop) at every connection, redirect, and chunk, and abort — discarding partial downloads — if the route blocks mid-transfer. Privacy isolation parses naive date strings in the presented timezone and keeps Intl locale handling honest. Long approval cards keep distinct fingerprints, Android downloads connect only to verified public https addresses (private/LAN targets refused), a suspect-route freeze only clears on proof, and account rows wrap in full at narrow width / large font.",
+    id: "Cek/unduh update mengecek ulang rute (dan kunci, di desktop) di setiap koneksi, redirect, dan chunk, lalu berhenti — membuang unduhan parsial — bila rute terblokir di tengah jalan. Isolasi privasi membaca tanggal tanpa zona di zona waktu yang ditampilkan dan menjaga locale Intl tetap jujur. Kartu persetujuan panjang sidik jarinya tetap beda, unduhan Android hanya menyambung ke alamat https publik terverifikasi (target privat/LAN ditolak), freeze rute suspect hanya lepas dengan bukti, dan baris akun membungkus penuh di layar sempit / font besar.",
   },
   announcementSectionV055: { en: "New & fixed in v0.5.5", id: "Baru & diperbaiki di v0.5.5" },
   announcementOneTapTitle: { en: "Android downloads: one tap, saved", id: "Unduhan Android: satu ketuk, tersimpan" },
@@ -1931,8 +1915,8 @@ const STRINGS: Record<string, { en: string; id: string }> = {
   announcementJoinGroup: { en: "Join WhatsApp group ↗", id: "Gabung grup WhatsApp ↗" },
   announcementClose: { en: "Close", id: "Tutup" },
   announcementEveryLaunchNote: {
-    en: "This board shows every time you open Muse Deck v0.5.5. Closing it only hides it for now — reopen it any time with the megaphone button in the left rail.",
-    id: "Papan ini tampil tiap kamu membuka Muse Deck v0.5.5. Menutupnya hanya menyembunyikan untuk sekarang — buka lagi kapan saja lewat tombol megafon di rail kiri.",
+    en: "This board shows every time you open Muse Deck v0.5.6. Closing it only hides it for now — reopen it any time with the megaphone button in the left rail.",
+    id: "Papan ini tampil tiap kamu membuka Muse Deck v0.5.6. Menutupnya hanya menyembunyikan untuk sekarang — buka lagi kapan saja lewat tombol megafon di rail kiri.",
   },
   tourOfferToast: {
     en: "New here? Take the tour in App, backup & lock — or set your app language there.",

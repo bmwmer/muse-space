@@ -1513,6 +1513,4 @@ html[data-theme="dark"] .room-msg-name { color: hsl(var(--agent-hue, 210) 75% 72
   color: var(--warning);
   background: rgba(255, 149, 0, 0.16);
 }
-.video-ledger-actions { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0; align-items: center; }
-.video-ledger-actions input { width: 90px; }
 .video-blocked-note { color: var(--warning); font-weight: 600; }

@@ -904,3 +904,156 @@ touched and critical surfaces. Verify note:
   320dp+font2.0 collapse, L1 thumbnail pixel cap, L2 banner
   name truncation; route verifier MEDIUMs (ICMP-gated connect,
   Worker isolation, reconnect reload-all, IPv6 baseline).
+
+## 2026-12-31 manual-video removal + sweep round 3 (v0.5.6, local only)
+
+- Manual video editing removed on BOTH platforms (owner
+  order): no +1/-1, manual seconds, mark/reset block,
+  ceiling reset, or user threshold in UI/copy/helpers/
+  commands (desktop) or dialog/store (Android); dialog
+  read-only, historical manual events keep their label
+  until they age out, legacy threshold ignored + dropped
+  on next save. Why it existed: manual correction was the
+  original hedge for missed auto-record; owner judged the
+  honest automatic-only ledger cleaner than editable
+  numbers. Docs/copy that said "desktop automatic-only"
+  (implying Android still manual) reconciled to both
+  platforms in AGENTS/CHANGELOG/README/verify/announcement/
+  what's-new EN+ID.
+- H1 isolation naive dates: `new Date('Jan 15, 2026 12:00')`
+  and common naive formats parsed in the REAL zone beside
+  spoofed getters, revealing the real offset. Fix: naive
+  formats parse in the presented zone both platforms;
+  strict ISO date-only stays UTC, invalid stays NaN.
+  Why missed: isolation tests covered getters/Intl shape,
+  never the Date constructor's string-parse lane.
+- M-D Intl wrappers: instances failed `instanceof`, and
+  resolvedOptions could override an explicit page locale
+  (empty list counted as explicit). Fix: re-prototype
+  instances, explicit non-empty locale is the page's
+  choice, empty list = no explicit locale. Why missed:
+  wrapper tests checked output values, not identity/shape
+  or the explicit-locale contract.
+- H2 update route (both platforms): desktop sampled
+  "direct, no proxy" once, pinning a long update download
+  to the real IP across a mid-download VPN switch/lock;
+  Android update check/download did not re-check the
+  route per connection/hop/chunk. Fix: desktop always via
+  forwarder + route/lock re-check before every stage and
+  before write/launch (lock/unlock cycle still stops the
+  launch); Android per-hop/chunk re-check, abort
+  fail-closed unless direct bypass explicitly confirmed.
+  Why missed: update tests proved checksum/URL trust, not
+  route state changing DURING the transfer.
+- H3 Android in-app download private targets: downloads
+  could connect to private/LAN/loopback hosts, incl.
+  redirect hops, embedded-IPv4 spellings (mapped/NAT64/
+  6to4/Teredo), numeric resolver spellings, and DNS
+  rebinding. Fix: refuse before connecting, re-check
+  hops, any non-global resolved address blocks. Why
+  missed: download hardening focused on the save bridge
+  and file naming, not the connect target.
+- M-A auto-approve fingerprint: long cards hashed only
+  the capped/head-tail summary, so cards differing past
+  the cap or only in the middle shared one fingerprint
+  and the second stalled behind clicked state. Fix:
+  fingerprint binds full text + length, summary stays
+  capped. Why missed: earlier long-card fix (M1 round 2)
+  kept full LENGTH only; same-length tail/middle changes
+  were never vectored.
+- M-B Downloads risky-open set: confirm list missed macro
+  documents, disk images, many script/installer kinds,
+  and the predicate passed extensionless, trailing
+  dot/space (`setup.exe.`), and colon (NTFS stream) names.
+  Fix: wide grouped set + predicate rules; plain data
+  still opens directly. Why missed: list grew by named
+  examples (dmg/pkg/msix/deb/command/py) instead of by
+  open-behaviour class + Windows name-normalisation.
+- M-C Android suspect freeze: a failed monitor probe
+  (no IP) could clear the freeze, and keep-alive adoption
+  did not copy suspect state. Fix: clears only on proof
+  (tunnel up + public non-direct IP); adoption copies it.
+  Why missed: freeze tests covered entering suspect, not
+  the exit proof or the adoption handoff.
+- M11 Android account row: name/status truncated at
+  320dp + font 2.0. Fix: full wrap, controls yield.
+  Why missed: header got the narrow/large-font treatment
+  (v0.5.5 I6), the account row never did. (Was listed
+  still-open in round 2; closed here.)
+- Regression: tests/isolation-naive-date-intl.test.mjs
+  (executes both shipped scripts),
+  tests/update-route-lock.test.mjs,
+  tests/android-qa-h2h3mc-m11.test.mjs,
+  MainActivityGuardsTest, finder/downloads/video-ledger
+  additions. Status: fixed in tree, v0.5.6 bumped
+  (Android code 28), LOCAL COMMIT ONLY — not pushed,
+  tagged, or released. Physical-device + canary gates
+  NOT waived for v0.5.6 and NOT proven: real Android
+  phone (low-end/A50 class) video row/dialog, update
+  mid-download route switch, download refusal, row wrap
+  at font 2.0, TalkBack; real desktop install/upgrade,
+  Downloads page, isolation in a live account page.
+
+## 2026-12-31 verifier follow-up on d6755c5 (v0.5.6, local only)
+
+- HIGH Android periodic update check: `UpdateWorker` gated
+  once, then `fetchLatestAndroidRelease` auto-followed
+  redirects and read the body with no route recheck — a
+  tunnel dropping mid-check finished over the real IP,
+  exactly what round-3 H2 claimed fixed. Root cause: H2
+  hardened the in-app check by writing a SECOND fetch
+  (`fetchUpdateReleasesRouteChecked`) and left the worker
+  on the old one; the wiring test only sliced
+  MainActivity. Fix: one shared fetch in `UpdateCheck.kt`
+  (manual https-only hops, route gate per hop/chunk,
+  `ROUTE_BLOCKED` abort kind), worker passes its VPN gate
+  in and rechecks before recording/notifying; duplicate
+  in-app fetch deleted. Why missed: charter said "update
+  check" and tested the surface the fix touched, not every
+  caller of the old path. Encoding: wiring test now
+  asserts both callers share the fetch and no
+  `openConnection` remains on download/update paths.
+- HIGH Android private-download DNS TOCTOU: H3 resolved,
+  verified public, then `URL.openConnection()` resolved
+  AGAIN internally — a TTL-0 name could answer public for
+  the check and LAN for the connect. Fix: pinned client
+  (`PinnedHttp.kt`) — resolve once, refuse any non-global
+  answer, socket to an address from that verified set,
+  TLS SNI/hostname verification against the original name,
+  https only (manifest cleartext ban must not be bypassed
+  by a raw socket; initial http downloads now refuse with
+  a clear message instead of a platform cleartext error).
+  Used by in-app downloads, update check, update download.
+  Honest limits recorded in AGENTS.md: system-resolver DNS
+  query on the then-live route, per-chunk gate cannot
+  retract in-flight bytes (partials discarded). Why
+  missed: H3 test proved the check ran, not that the
+  connect used the checked addresses. Encoding:
+  PinnedHttpTest (request/response/framing/refusals) +
+  wiring test (pin + no openConnection); live socket
+  connect is CI/device proof — the dev VM blocks loopback
+  TCP, so no socket-level unit test is committed.
+- MEDIUM non-global ranges incomplete: `isNonGlobalIpBytes`
+  missed site-local fec0::/10, benchmarking 2001:2::/48,
+  ORCHIDv2 2001:20::/28, and let the mapped
+  ::ffff:0:0/96 form through when it embedded a public
+  IPv4 (canonicalisation folded it before the check).
+  Fix: all four ranges refused whole in
+  `isNonGlobalIpBytes`, IPv6 literals judged unfolded
+  (`ipv6LiteralBytes`), ExternalLinks delegates to the
+  same verdict, desktop extlink.rs parity. Why missed:
+  range list grew by examples, not from the IANA special
+  registry. Encoding: boundary vectors in
+  MainActivityGuardsTest / ExternalLinksTest / extlink.rs.
+- LOW Downloads risky-open set missed browser/editor
+  extension packages (vsix/crx/xpi install code). Fix:
+  added to the set; downloads-manager vectors.
+- Regression: tests/android-qa-h2h3mc-m11.test.mjs
+  (rewritten wiring), PinnedHttpTest,
+  MainActivityGuardsTest, ExternalLinksTest, extlink.rs,
+  tests/downloads-manager.test.mjs. Status: fixed in
+  tree, LOCAL COMMIT ONLY — not pushed, tagged, or
+  released. Physical-device + canary gates NOT waived:
+  real-phone update check/download over a dropping
+  tunnel, pinned download from a real CDN, worker
+  notification after a route abort.

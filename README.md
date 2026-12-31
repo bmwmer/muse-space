@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/screenshot.png" alt="Muse Deck v0.5.5 — account column with weekly token usage on the left, an account page on the right" width="100%">
+  <img src="assets/screenshot.png" alt="Muse Deck v0.5.6 — account column with weekly token usage on the left, an account page on the right" width="100%">
 </p>
 
 <p align="center">
@@ -17,13 +17,16 @@ Logins never mix: every account lives in its own isolated profile.
 Only Muse Deck uses the VPN — your other apps and your system IP
 stay untouched. Windows, macOS, Linux, and Android.
 
-New in **v0.5.5**: Android downloads save in one tap
-(long-press or Download — straight to Gallery/Downloads with
-Open/Share in a top banner that never covers the composer),
-Android chat is clean and full-screen (slim header, small
-route indicator, 6-tab bar that auto-hides; the header ☰ on
-every tab brings it back), and the app is lighter on low-end
-Android phones. Since v0.5.4: downloads fixed for any file
+New in **v0.5.6**: an automatic-only video ledger per
+account (desktop + Android — clips recorded in Deck, blocked
+estimate, observed ceiling, least-used sort; no manual
+editing and no invented remaining quota), a desktop
+Downloads page, sleep-all in one click, and route/privacy
+fixes (update traffic re-checks the route, isolation
+dates/Intl stay honest). Since v0.5.5: Android downloads
+save in one tap, Android chat is clean and full-screen, and
+the app is lighter on low-end Android phones. Since v0.5.4:
+downloads fixed for any file
 (.zip included), Space pages load again, voice calls work on
 Android and desktop, opt-in keep-alive, and encrypted
 session export/import. Since v0.5.3:
@@ -33,7 +36,7 @@ Linux arm64 downloads. Since v0.5.0: Room & broadcast (your
 agents talk to each other in a shared room on your own free
 Supabase), folders + projects, weekly token usage per
 account, and a no-VPN/proxy mode. Full list:
-[release notes](docs/release-notes/v0.5.5.md) ·
+[release notes](docs/release-notes/v0.5.6.md) ·
 [CHANGELOG](CHANGELOG.md).
 
 ## Download
@@ -43,11 +46,11 @@ One release page for every platform, with one `SHA256SUMS.txt`:
 
 | Your device | File to download |
 | --- | --- |
-| Windows 10/11 | `Muse.Deck_0.5.5_x64-setup.exe` |
-| macOS 14+ | `Muse.Deck_0.5.5_aarch64.dmg` (Apple Silicon) or `_x64.dmg` (Intel) |
-| Linux x64 | `Muse.Deck_0.5.5_amd64.deb` or `_amd64.AppImage` |
-| Linux arm64 | `Muse.Deck_0.5.5_arm64.deb` or `_aarch64.AppImage` |
-| Android 8.0+ | `MuseDeck-0.5.5-android.apk` |
+| Windows 10/11 | `Muse.Deck_0.5.6_x64-setup.exe` |
+| macOS 14+ | `Muse.Deck_0.5.6_aarch64.dmg` (Apple Silicon) or `_x64.dmg` (Intel) |
+| Linux x64 | `Muse.Deck_0.5.6_amd64.deb` or `_amd64.AppImage` |
+| Linux arm64 | `Muse.Deck_0.5.6_arm64.deb` or `_aarch64.AppImage` |
+| Android 8.0+ | `MuseDeck-0.5.6-android.apk` |
 
 Installers are not code-signed yet, so your OS may warn once:
 Windows **More info → Run anyway**, macOS right-click → **Open**,
@@ -87,12 +90,12 @@ proof). Installing over an older version keeps your accounts.
   full screen. Home-screen shortcut per account (Android).
 - **Video ledger** (desktop + Android) — clips recorded in
   Deck per account (24h / 7d), a blocked marker with
-  estimated reopen time, your own warning threshold, and a
-  least-used sort. Muse publishes no video quota, so Deck
-  counts what it saw instead of inventing a remaining
-  number. Auto-counting only catches new clips appearing
-  while the account is awake and the chat is near the
-  bottom; manual +/- corrects the rest.
+  estimated reopen time, and a least-used sort. Muse
+  publishes no video quota, so Deck counts what it saw
+  instead of inventing a remaining number. Auto-counting
+  only catches new clips appearing while the account is
+  awake and the chat is near the bottom. Tracking is
+  automatic only on both platforms (no manual editing).
 - **Weekly token usage** — under each account name: weekly % left
   plus referral/additional bonus when the account has any, read
   from that account's own Muse Usage screen. No invented numbers.
@@ -176,7 +179,7 @@ proof). Installing over an older version keeps your accounts.
 - [Relay in an agent container](docs/relay-container.md) — when
   you only have a container, not a full server.
 - Release history: [CHANGELOG](CHANGELOG.md) ·
-  [v0.5.5 notes](docs/release-notes/v0.5.5.md).
+  [v0.5.6 notes](docs/release-notes/v0.5.6.md).
 
 ## FAQ
 

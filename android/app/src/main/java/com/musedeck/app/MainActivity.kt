@@ -96,6 +96,215 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 /**
+ * Non-global IP bytes: private, loopback, link-local,
+ * site-local fec0::/10, CGNAT, documentation, benchmarking
+ * (198.18.0.0/15 and 2001:2::/48), ORCHIDv2 2001:20::/28,
+ * multicast/reserved, ULA, the whole IPv4-mapped
+ * ::ffff:0:0/96 form, and embedded-IPv4 forms (NAT64 / 6to4 /
+ * Teredo) whose embedded address is non-global. Parity with
+ * the external-link host check, plus the embedded forms a
+ * redirect target could otherwise hide behind. Malformed
+ * lengths fail closed.
+ */
+internal fun isNonGlobalIpBytes(bytes: ByteArray): Boolean {
+    fun v4NonGlobal(b: ByteArray, off: Int): Boolean {
+        val a = b[off].toInt() and 0xff
+        val c = b[off + 1].toInt() and 0xff
+        return a == 0 || a == 10 || a == 127 ||
+            (a == 172 && c in 16..31) || (a == 192 && c == 168) ||
+            (a == 169 && c == 254) || (a == 100 && c in 64..127) ||
+            (a == 198 && c in 18..19) ||
+            (a == 192 && c == 0) || (a == 198 && c == 51) ||
+            (a == 203 && c == 0) || a >= 224
+    }
+    if (bytes.size == 4) return v4NonGlobal(bytes, 0)
+    if (bytes.size != 16) return true
+    // The whole IPv4-mapped ::ffff:0:0/96 form is non-global
+    // here, even embedding a public IPv4: no public host
+    // legitimately resolves to (or is written as) a mapped
+    // address, and stacks disagree on connecting to one.
+    if (bytes.copyOfRange(0, 10).all { it == 0.toByte() } &&
+        bytes[10] == 0xff.toByte() && bytes[11] == 0xff.toByte()
+    ) {
+        return true
+    }
+    val seg = IntArray(8) {
+        ((bytes[it * 2].toInt() and 0xff) shl 8) or
+            (bytes[it * 2 + 1].toInt() and 0xff)
+    }
+    if (seg.all { it == 0 }) return true // ::
+    if (seg.copyOfRange(0, 7).all { it == 0 } && seg[7] == 1) {
+        return true // ::1
+    }
+    if (seg[0] in 0xfe80..0xfebf) return true // link-local /10
+    if (seg[0] and 0xffc0 == 0xfec0) return true // site-local /10
+    if (seg[0] and 0xfe00 == 0xfc00) return true // ULA
+    if (seg[0] and 0xff00 == 0xff00) return true // multicast
+    if (seg[0] == 0x2001 && seg[1] == 0x0db8) return true // doc
+    if (seg[0] == 0x2001 && seg[1] == 0x0002) {
+        return true // 2001:2::/48 benchmarking
+    }
+    if (seg[0] == 0x2001 && seg[1] in 0x0020..0x002f) {
+        return true // 2001:20::/28 ORCHIDv2
+    }
+    if (seg[0] == 0x0100 && seg[1] == 0 && seg[2] == 0 &&
+        seg[3] == 0
+    ) return true // 100::/64 discard-only
+    val nat64 = (seg.copyOfRange(0, 6)
+        .contentEquals(intArrayOf(0x64, 0xff9b, 0, 0, 0, 0))) ||
+        (seg[0] == 0x64 && seg[1] == 0xff9b && seg[2] == 1)
+    if (nat64) return v4NonGlobal(bytes, 12)
+    if (seg[0] == 0x2002) return v4NonGlobal(bytes, 2) // 6to4
+    if (seg[0] == 0x2001 && seg[1] == 0) {
+        return v4NonGlobal(bytes, 4) // Teredo server IPv4
+    }
+    return false
+}
+
+/**
+ * The 16 bytes of a valid IPv6 literal, parsed structurally.
+ * InetAddress/canonicalIp fold ::ffff:a.b.c.d to 4-byte IPv4,
+ * which would hide the mapped form from [isNonGlobalIpBytes];
+ * a literal target must be judged in the form it was written.
+ * Null when [host] is not a valid IPv6 literal.
+ */
+internal fun ipv6LiteralBytes(host: String): ByteArray? {
+    if (!host.contains(':') || !IpProbe.isValidIpLiteral(host)) {
+        return null
+    }
+    fun groups(part: String): List<Int>? {
+        if (part.isEmpty()) return emptyList()
+        val out = mutableListOf<Int>()
+        for (piece in part.split(':')) {
+            if (piece.contains('.')) {
+                val v4 = piece.split('.')
+                    .map { it.toIntOrNull() ?: return null }
+                if (v4.size != 4 || v4.any { it !in 0..255 }) {
+                    return null
+                }
+                out.add((v4[0] shl 8) or v4[1])
+                out.add((v4[2] shl 8) or v4[3])
+            } else {
+                out.add(piece.toIntOrNull(16) ?: return null)
+            }
+        }
+        return out
+    }
+    val halves = host.split("::")
+    if (halves.size > 2) return null
+    val left = groups(halves[0]) ?: return null
+    val right = if (halves.size == 2) {
+        groups(halves[1]) ?: return null
+    } else {
+        emptyList()
+    }
+    if (halves.size == 1 && left.size != 8) return null
+    if (left.size + right.size > 8) return null
+    val seg = left + List(8 - left.size - right.size) { 0 } + right
+    if (seg.size != 8 || seg.any { it !in 0..0xffff }) return null
+    val bytes = ByteArray(16)
+    for (i in 0 until 8) {
+        bytes[i * 2] = (seg[i] shr 8).toByte()
+        bytes[i * 2 + 1] = seg[i].toByte()
+    }
+    return bytes
+}
+
+/**
+ * Host an in-app download must never connect to: local names,
+ * single-label LAN names, non-global IP literals, and numeric
+ * spellings (integer / hex / octal / short forms) that a
+ * resolver might still interpret as an address even though
+ * they are not canonical dotted quads.
+ */
+internal fun isBlockedDownloadHost(rawHost: String?): Boolean {
+    val host = rawHost?.trim()?.lowercase()?.trimEnd('.')
+        ?.trim('[', ']')
+    if (host.isNullOrEmpty()) return true
+    if (host == "localhost" || host.endsWith(".localhost") ||
+        host.endsWith(".local") || host.endsWith(".internal") ||
+        host.endsWith(".home.arpa")
+    ) return true
+    // IPv6 literals are judged unfolded (mapped form stays
+    // visible); other literals via canonical bytes.
+    ipv6LiteralBytes(host)?.let { return isNonGlobalIpBytes(it) }
+    IpProbe.canonicalIp(host)?.let { return isNonGlobalIpBytes(it) }
+    // Not a canonical IP literal. A numeric-looking host is a
+    // resolver-interpreted address in disguise; a single label
+    // is a LAN name. Neither is a public download host.
+    if (host.split('.').all { part ->
+            part.matches(Regex("^[0-9]+$")) ||
+                part.matches(Regex("^0[xX][0-9a-fA-F]+$"))
+        }
+    ) return true
+    if (!host.contains('.') && !host.contains(':')) return true
+    return false
+}
+
+/** Download URL refused before any connection is opened. */
+internal fun isBlockedDownloadUrl(rawUrl: String): Boolean {
+    val uri = try {
+        java.net.URI(rawUrl)
+    } catch (e: Exception) {
+        return true
+    }
+    val scheme = uri.scheme?.lowercase()
+    if (scheme != "http" && scheme != "https") return true
+    if (uri.userInfo != null) return true
+    return isBlockedDownloadHost(uri.host)
+}
+
+/**
+ * Resolved addresses for a download host: empty (resolution
+ * produced nothing) or any non-global address blocks the
+ * connection. The pinned client (PinnedHttp.kt) connects to
+ * an address from this same verified set, so no second
+ * resolution can rebind the name to the LAN afterwards.
+ */
+internal fun downloadAddressesBlocked(
+    addresses: List<ByteArray>
+): Boolean =
+    addresses.isEmpty() || addresses.any { isNonGlobalIpBytes(it) }
+
+/**
+ * A monitor probe clears the suspect freeze ONLY on proof:
+ * tunnel up and a public IP that is not the direct IP. A
+ * failed probe (no IP) is no proof — the freeze stays until
+ * a later probe proves healthy or confirms the drop.
+ */
+internal fun monitorProbeClearsSuspect(
+    up: Boolean,
+    ip: String?,
+    directIp: String?
+): Boolean =
+    up && ip != null && !IpProbe.sameIp(ip, directIp)
+
+/**
+ * Update traffic (check + download) aborts fail-closed when
+ * the route blocks mid-flight, unless the user explicitly
+ * confirmed a direct bypass for this check.
+ */
+internal fun updateRouteAbort(
+    routeBlocked: Boolean,
+    bypassConfirmed: Boolean
+): Boolean = routeBlocked && !bypassConfirmed
+
+/**
+ * Account row at narrow width / large font: the avatar,
+ * route-country chip, and On/Off label yield so the
+ * name/status column keeps readable width (320dp at font
+ * 2.0 collapsed it to a few characters). The switch and
+ * menu touch targets never yield.
+ */
+internal fun accountRowYieldControls(
+    widthDp: Int,
+    fontScale: Float
+): Boolean =
+    widthDp <= 320 ||
+        (widthDp <= 380 && fontScale >= 1.3f) ||
+        (widthDp <= 480 && fontScale >= 1.8f)
+
+/**
  * Muse Deck Android: banyak akun Muse (WebView profil terisolasi) + VPN
  * WireGuard tanam satu klik, GLOBAL untuk seluruh aplikasi.
  *
@@ -609,7 +818,7 @@ class MainActivity : AppCompatActivity() {
     private var agentProbeCursor: Int = 0
     private var tourMode: TourMode = TourMode.FIRST_RUN
     private var pendingWhatsNew: Boolean = false
-    // Papan pengumuman v0.5.5: paksa tampil tiap aplikasi dibuka,
+    // Papan pengumuman v0.5.6: paksa tampil tiap aplikasi dibuka,
     // tanpa penanda "sudah dilihat" — tutup hanya untuk sesi ini,
     // tombol ✨ di header Chat membukanya lagi (AnnouncementBoard.kt).
     private var announcementDialog: AlertDialog? = null
@@ -1637,7 +1846,7 @@ class MainActivity : AppCompatActivity() {
             pendingRoomDmPeer = null
             openRoomFromNotification(slug, dmPeer)
         }
-        // Papan pengumuman v0.5.5 dipaksa tampil tiap launch.
+        // Papan pengumuman v0.5.6 dipaksa tampil tiap launch.
         // Tour pertama (pengguna baru) jalan dulu supaya papan
         // dibaca dalam bahasa pilihan dan tidak menumpuk tour;
         // tour "Yang baru" sekali-tampil menunggu di belakang
@@ -2229,6 +2438,14 @@ class MainActivity : AppCompatActivity() {
         intentionalStopAtMs = owner.intentionalStopAtMs
         vpnWasFailed = owner.vpnWasFailed
         monitorGeneration = owner.monitorGeneration
+        // Suspect freeze ikut diwarisi: instance baru lahir
+        // tidak terblokir, dan tanpa salinan ini adopsi akan
+        // resumeTimers + membuka gerbang trafik di belakang
+        // rute yang sedang dicurigai putus. Direct eksplisit
+        // tidak pernah membawa freeze (tidak ada monitor yang
+        // bisa melepasnya di sana).
+        monitorSuspect = owner.monitorSuspect &&
+            vpnState.status != VpnStatus.DIRECT
         // Probe owner yang masih terbang hasilnya dibuang
         // (generation owner dinaikkan saat retire); flag-nya
         // tidak boleh ikut terbawa atau monitor instance ini
@@ -2270,6 +2487,11 @@ class MainActivity : AppCompatActivity() {
             // retained yang timer-nya sedang jalan tidak boleh
             // sempat jalan di celah adopsi.
             liveWebViews.values.firstOrNull()?.pauseTimers()
+        } else if (monitorSuspect) {
+            // Rute dipertahankan tapi sedang suspect: timer
+            // tetap beku sampai monitor instance ini membuktikan
+            // sehat (atau mengonfirmasi putus).
+            liveWebViews.values.firstOrNull()?.pauseTimers()
         }
         for ((accountId, web) in liveWebViews) {
             val account = accounts.firstOrNull { it.id == accountId }
@@ -2298,7 +2520,7 @@ class MainActivity : AppCompatActivity() {
             configureWebView(web, accountId)
             pushAutoApproveConfig(account)
         }
-        if (vpnState.blocked) stopAllLoading()
+        if (routeTrafficBlocked()) stopAllLoading()
         owner.retireAfterAdoption(keepTunnelCallback = true)
         AppLog.log("keepalive_session_adopted route=$action")
         return action
@@ -3213,7 +3435,6 @@ class MainActivity : AppCompatActivity() {
         syncNoVpnToggle()
     }
 
-
     /**
      * Banner pelacakan side chat baru: teks + satu tombol aksi
      * (Batalkan pelacakan / Urungkan / Tempel link…) + tutup.
@@ -3737,8 +3958,8 @@ class MainActivity : AppCompatActivity() {
                     "Downloads & folder — your downloaded files"
                 ),
                 "✨ " + s(
-                    "Yang baru di v0.5.5 — buka papan pengumuman",
-                    "What's new in v0.5.5 — open the announcement board"
+                    "Yang baru di v0.5.6 — buka papan pengumuman",
+                    "What's new in v0.5.6 — open the announcement board"
                 )
             ),
             negativeLabel = s("Batal", "Cancel")
@@ -4486,7 +4707,6 @@ class MainActivity : AppCompatActivity() {
             addView(content)
         }
     }
-
 
     /**
      * Room & broadcast: halaman FULL-SCREEN (overlay ScrollView di
@@ -12447,7 +12667,6 @@ class MainActivity : AppCompatActivity() {
             if (!started) endBusy()
         }
 
-
         /**
          * Owner-only commander appointment via
          * roomchat_set_commander (p_member_name; null clears).
@@ -14614,7 +14833,6 @@ class MainActivity : AppCompatActivity() {
         refreshActivityFooter()
     }
 
-
     /**
      * Layar Project full-screen (tab sendiri, keluar dari
      * daftar Akun): judul+jumlah, penjelasan, cari project/
@@ -15801,12 +16019,30 @@ class MainActivity : AppCompatActivity() {
                 if (selected) Typeface.BOLD else Typeface.NORMAL
             )
             holder.name.setTextColor(ink)
-            // Nama boleh 2 baris: di HP sempit/font besar nama
-            // panjang tidak terpotong jadi tidak terbaca.
+            // Nama wrap utuh, tanpa cap baris/ellipsize: di
+            // 320dp font 2.0 kolom nama menyempit dan cap 2
+            // baris memotong nama jadi tidak terbaca (M11).
+            // Baris tumbuh, teks tidak hilang — sama seperti
+            // baris video di bawahnya.
             holder.name.isSingleLine = false
-            holder.name.maxLines = 2
-            holder.name.ellipsize =
-                android.text.TextUtils.TruncateAt.END
+            holder.name.maxLines = Int.MAX_VALUE
+            holder.name.ellipsize = null
+            // Sempit/font besar: avatar, chip negara, dan label
+            // On/Off mengalah (info duplikat: nama, indikator
+            // rute, posisi switch) supaya kolom nama/status
+            // dapat lebarnya. Switch + menu tetap, target
+            // sentuh tidak mengecil. Bind ulang tiap recycle
+            // mengembalikan semuanya di layar lebar.
+            val yieldControls = accountRowYieldControls(
+                resources.configuration.screenWidthDp,
+                resources.configuration.fontScale
+            )
+            holder.avatar.visibility =
+                if (yieldControls) View.GONE else View.VISIBLE
+            holder.country.visibility =
+                if (yieldControls) View.GONE else View.VISIBLE
+            holder.onOff.visibility =
+                if (yieldControls) View.GONE else View.VISIBLE
             val agentLabel = agentStatusLabel(item.agentStatus)
             holder.status.text = buildString {
                 if (agentLabel != null) {
@@ -15830,12 +16066,11 @@ class MainActivity : AppCompatActivity() {
                     )
                 )
             }
-            // Status agent ("Menunggu persetujuanmu") tidak boleh
-            // ter-ellipsize hilang: bungkus sampai 3 baris.
+            // Status agent ("Menunggu persetujuanmu") wrap utuh
+            // tanpa cap/ellipsize (M11, sama seperti nama).
             holder.status.isSingleLine = false
-            holder.status.maxLines = 3
-            holder.status.ellipsize =
-                android.text.TextUtils.TruncateAt.END
+            holder.status.maxLines = Int.MAX_VALUE
+            holder.status.ellipsize = null
             // Catatan video: selalu tampil, nol termasuk.
             // Ketuk membuka dialog ledger akun ini (anak
             // clickable tidak menelan ketuk baris).
@@ -15848,7 +16083,7 @@ class MainActivity : AppCompatActivity() {
             holder.video.visibility = View.VISIBLE
             holder.video.isSingleLine = false
             holder.video.maxLines = Int.MAX_VALUE
-            // Blocked/threshold text is long; at font scale 2.0
+            // Blocked text is long; at font scale 2.0
             // it needs many lines. Wrap fully, never ellipsize
             // the reopen time away.
             holder.video.ellipsize = null
@@ -15858,10 +16093,6 @@ class MainActivity : AppCompatActivity() {
                         account.videoLedger,
                         System.currentTimeMillis()
                     ) -> danger
-                    account != null && videoThresholdExceeded(
-                        account.videoLedger,
-                        System.currentTimeMillis()
-                    ) -> warning
                     else -> ink
                 }
             )
@@ -16298,7 +16529,6 @@ class MainActivity : AppCompatActivity() {
             }
         }
     }
-
 
     /**
      * Side chat baru per project: pilih akun (+ judul opsional),
@@ -18273,7 +18503,7 @@ class MainActivity : AppCompatActivity() {
         val tracker = videoTrackers.getOrPut(account.id) {
             VideoSeenTracker()
         }
-        // Penekanan reset manual persisten dari Store ikut
+        // Penekanan block kedaluwarsa persisten dari Store ikut
         // menahan tanda ulang sesudah restart.
         tracker.restoreSuppression(
             account.videoLedger.blockSuppression
@@ -18414,24 +18644,13 @@ class MainActivity : AppCompatActivity() {
                 )
             )
         }
-        if (videoThresholdExceeded(ledger, now)) {
-            parts.add(
-                s(
-                    "⚠ capai ambang 7 hari kamu " +
-                        "(${ledger.threshold7d})",
-                    "⚠ reached your 7d threshold " +
-                        "(${ledger.threshold7d})"
-                )
-            )
-        }
         return parts.joinToString(" · ")
     }
 
     /**
-     * Dialog catatan video satu akun: hitungan tercatat di
-     * Deck (bukan sisa kuota), koreksi manual +/-, ambang
-     * peringatan pilihan pengguna, reset block, daftar
-     * terakhir. Semua perubahan langsung tersimpan.
+     * Dialog catatan video satu akun: hitungan tercatat
+     * otomatis di Deck (bukan sisa kuota) + daftar terakhir.
+     * Hanya tampilan; tidak ada opsi edit manual.
      */
     // UI strings are bilingual in-code via s(); no resource strings.
     @SuppressLint("SetTextI18n")
@@ -18455,35 +18674,6 @@ class MainActivity : AppCompatActivity() {
             isSingleLine = false
             ellipsize = null
             setPadding(0, dp(10), 0, 0)
-        }
-        val thresholdInput = EditText(this).apply {
-            hint = s(
-                "Ambang peringatan 7 hari (mis. 10)",
-                "7-day warning threshold (e.g. 10)"
-            )
-            contentDescription = hint
-            inputType = android.text.InputType.TYPE_CLASS_NUMBER
-            isSingleLine = true
-            minHeight = dp(52)
-            textSize = 16f
-            layoutParams = LinearLayout.LayoutParams(
-                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f
-            )
-        }
-        lateinit var minusButton: Button
-        lateinit var resetBlockButton: Button
-        lateinit var resetCeilingsButton: Button
-        lateinit var markBlockRow: LinearLayout
-        val manualSecondsInput = EditText(this).apply {
-            hint = s(
-                "Detik klip +1 (opsional, lazim 4–30)",
-                "+1 clip seconds (optional, usual 4–30)"
-            )
-            contentDescription = hint
-            inputType = android.text.InputType.TYPE_CLASS_NUMBER
-            isSingleLine = true
-            minHeight = dp(52)
-            textSize = 16f
         }
         fun nextFreePart(ledger: VideoLedger, now: Long): String {
             val t1 = videoNextFreeMs(
@@ -18627,17 +18817,17 @@ class MainActivity : AppCompatActivity() {
                         "~$rollingText; reset token " +
                         "mingguan ${videoResetDateTime(at)}. " +
                         "Tanda tetap sampai perkiraan " +
-                        "rolling lewat atau kamu reset " +
-                        "manual — reset token saja tidak " +
-                        "pernah membersihkannya lebih awal.",
+                        "rolling lewat — reset token saja " +
+                        "tidak pernah membersihkannya " +
+                        "lebih awal.",
                     "Two reopen estimates, neither " +
                         "guaranteed: rolling recorded " +
                         "clips ~$rollingText; weekly " +
                         "token reset ${videoResetDateTime(at)}. " +
                         "The marker stays until the " +
-                        "rolling estimate passes or you " +
-                        "reset it by hand — the token " +
-                        "reset alone never clears it early."
+                        "rolling estimate passes — the " +
+                        "token reset alone never clears " +
+                        "it early."
                 )
             }
             return out
@@ -18701,36 +18891,13 @@ class MainActivity : AppCompatActivity() {
                         "${videoDateTime(block.sinceMs)}. "
                 ) + estimatePart
             } ?: ""
-            val thresholdPart = ledger.threshold7d?.let {
-                "\n" + s(
-                    "Ambang peringatanmu: $it klip / 7 hari" +
-                        if (videoThresholdExceeded(ledger, now)) {
-                            " — sudah tercapai ⚠"
-                        } else {
-                            "."
-                        },
-                    "Your warning threshold: $it clips / " +
-                        "7 days" +
-                        if (videoThresholdExceeded(ledger, now)) {
-                            " — already reached ⚠"
-                        } else {
-                            "."
-                        }
-                )
-            } ?: "\n" + s(
-                "Belum ada ambang peringatan (bawaan kosong; " +
-                    "Deck tidak memasang angka tebakan).",
-                "No warning threshold set (empty by " +
-                    "default; Deck does not install a " +
-                    "guessed number)."
-            )
             summary.text = s(
                 "1 jam: ${videoCount1h(ledger, now)} · " +
                     "24 jam: ${videoCount24h(ledger, now)} · " +
                     "7 hari: ${videoCount7d(ledger, now)} " +
                     "klip tercatat di Deck$secondsPart.\n" +
-                    "Ini catatan klip yang terlihat di Deck " +
-                    "plus koreksi manualmu, BUKAN sisa " +
+                    "Ini catatan klip yang terlihat " +
+                    "otomatis di Deck, BUKAN sisa " +
                     "kuota: Meta tidak mempublikasikan " +
                     "batas video, jadi Deck tidak " +
                     "mengarang angka sisa. Video unggahan/" +
@@ -18739,13 +18906,13 @@ class MainActivity : AppCompatActivity() {
                     "menguras anggaran video tersembunyi " +
                     "Muse tanpa meninggalkan klip yang bisa " +
                     "dilihat Deck, jadi mungkin tidak " +
-                    "tercatat di sini; koreksi dengan +1/−1.",
+                    "tercatat di sini.",
                 "1h: ${videoCount1h(ledger, now)} · " +
                     "24h: ${videoCount24h(ledger, now)} · " +
                     "7d: ${videoCount7d(ledger, now)} " +
                     "clips recorded in Deck$secondsPart.\n" +
-                    "This is a record of clips seen in " +
-                    "Deck plus your manual corrections, " +
+                    "This is a record of clips seen " +
+                    "automatically in Deck, " +
                     "NOT remaining quota: Meta does not " +
                     "publish a video limit, so Deck does " +
                     "not invent a remaining number. An " +
@@ -18754,25 +18921,23 @@ class MainActivity : AppCompatActivity() {
                     "generation may still drain Muse's " +
                     "hidden video budget without leaving " +
                     "a clip Deck can see, so it may be " +
-                    "missing here; correct with +1/−1."
+                    "missing here."
             ) + nextFreePart(ledger, now) + blockPart +
                 observedPart(ledger) +
                 ceilingsPart(ledger, now) +
-                weeklyResetPart(ledger) + thresholdPart
+                weeklyResetPart(ledger)
             recent.text = if (ledger.events.isEmpty()) {
                 s(
                     "Belum ada klip tercatat untuk akun " +
                         "ini. Klip baru yang muncul di " +
                         "halaman akun ini tercatat otomatis " +
                         "(klip lama di riwayat tidak " +
-                        "dihitung); pakai +1 untuk klip di " +
-                        "luar Deck.",
+                        "dihitung).",
                     "No clips recorded for this account " +
                         "yet. New clips appearing on this " +
                         "account's page are recorded " +
                         "automatically (old clips in " +
-                        "history are not counted); use +1 " +
-                        "for clips made outside Deck."
+                        "history are not counted)."
                 )
             } else {
                 s("Terakhir tercatat:", "Recently recorded:") +
@@ -18796,243 +18961,12 @@ class MainActivity : AppCompatActivity() {
                                 " · $source$secs"
                         }
             }
-            minusButton.isEnabled = ledger.events.isNotEmpty()
-            minusButton.alpha =
-                if (minusButton.isEnabled) 1f else 0.4f
-            resetBlockButton.visibility =
-                if (ledger.block == null) {
-                    View.GONE
-                } else {
-                    View.VISIBLE
-                }
-            markBlockRow.visibility =
-                if (ledger.block == null) {
-                    View.VISIBLE
-                } else {
-                    View.GONE
-                }
-            resetCeilingsButton.visibility =
-                if (ledger.observedCeilings.isEmpty()) {
-                    View.GONE
-                } else {
-                    View.VISIBLE
-                }
-        }
-        fun applyLedger(next: VideoLedger) {
-            account.videoLedger = next
-            saveAccounts()
-            refresh()
-            if (currentTab == DeckTab.ACCOUNTS) refreshHub()
-        }
-        val plusButton = smallButton(
-            s("+1 klip manual", "+1 manual clip")
-        ) {
-            val raw = manualSecondsInput.text.toString().trim()
-            val seconds = if (raw.isEmpty()) {
-                null
-            } else {
-                raw.toIntOrNull()?.takeIf { it in 1..3600 }
-            }
-            if (raw.isNotEmpty() && seconds == null) {
-                manualSecondsInput.error = s(
-                    "Detik harus bilangan bulat 1–3600, " +
-                        "atau kosong.",
-                    "Seconds must be a whole number " +
-                        "from 1 to 3600, or empty."
-                )
-            } else {
-                manualSecondsInput.error = null
-                applyLedger(
-                    addManualVideoClip(
-                        account.videoLedger,
-                        System.currentTimeMillis(),
-                        seconds?.toDouble()
-                    )
-                )
-            }
-        }.apply {
-            layoutParams = LinearLayout.LayoutParams(
-                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f
-            ).apply { marginEnd = dp(8) }
-        }
-        minusButton = smallButton(
-            s("−1 catatan terakhir", "−1 latest record")
-        ) {
-            val now = System.currentTimeMillis()
-            val before = sanitizeVideoLedger(
-                account.videoLedger, now
-            )
-            if (before.events.isEmpty()) {
-                toast(
-                    s(
-                        "Belum ada catatan untuk dikurangi.",
-                        "No recorded clip to remove yet."
-                    )
-                )
-            } else {
-                applyLedger(
-                    removeLatestVideoClip(before, now)
-                )
-            }
-        }.apply {
-            layoutParams = LinearLayout.LayoutParams(
-                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f
-            )
-        }
-        val setThresholdButton = smallButton(
-            s("Atur ambang", "Set threshold")
-        ) {
-            val raw = thresholdInput.text.toString().trim()
-            val value = raw.toIntOrNull()
-            if (value == null ||
-                sanitizeVideoThreshold(value) == null
-            ) {
-                thresholdInput.error = s(
-                    "Isi angka 1–$VIDEO_THRESHOLD_MAX.",
-                    "Enter a number from 1 to " +
-                        "$VIDEO_THRESHOLD_MAX."
-                )
-            } else {
-                thresholdInput.error = null
-                applyLedger(
-                    setVideoThreshold(
-                        account.videoLedger, value,
-                        System.currentTimeMillis()
-                    )
-                )
-                toast(
-                    s(
-                        "Ambang peringatan diatur: $value " +
-                            "klip / 7 hari.",
-                        "Warning threshold set: $value " +
-                            "clips / 7 days."
-                    )
-                )
-            }
-        }
-        val clearThresholdButton = smallButton(
-            s("Hapus ambang", "Clear threshold")
-        ) {
-            thresholdInput.setText("")
-            thresholdInput.error = null
-            applyLedger(
-                setVideoThreshold(
-                    account.videoLedger, null,
-                    System.currentTimeMillis()
-                )
-            )
-        }
-        resetBlockButton = smallButton(
-            s("Reset tanda ke-block", "Reset blocked badge")
-        ) {
-            // Pesan block yang sama di halaman tidak boleh
-            // menandai ulang — penekanannya disimpan PERSISTEN
-            // di ledger (Store), bertahan melewati restart;
-            // kemunculan baru (jumlah naik) tetap menandai.
-            val tracker = videoTrackers[account.id]
-            tracker?.suppressCurrentBlock()
-            val suppression = tracker?.currentBlockSuppression()
-            applyLedger(
-                clearVideoBlock(
-                    account.videoLedger,
-                    System.currentTimeMillis(),
-                    seenWindow = suppression?.windowHours ?: 0,
-                    seenCount = suppression?.count ?: 0,
-                    seenPath = suppression?.pathKey ?: ""
-                )
-            )
-        }.apply {
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = dp(8) }
-        }
-        resetCeilingsButton = smallButton(
-            s(
-                "Reset plafon teramati",
-                "Reset observed ceilings"
-            )
-        ) {
-            applyLedger(
-                clearObservedCeilings(
-                    account.videoLedger,
-                    System.currentTimeMillis()
-                )
-            )
-        }.apply {
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = dp(8) }
-        }
-        // Tandai ke-block manual (kena batas di luar Deck /
-        // probe melewatkan pesannya): tanda yang sama dengan
-        // yang dipasang probe, jendela pilihan pengguna.
-        fun markButton(labelText: String, hours: Int): Button =
-            smallButton(labelText) {
-                applyLedger(
-                    applyVideoBlock(
-                        account.videoLedger.copy(
-                            blockSuppression = null
-                        ),
-                        hours,
-                        System.currentTimeMillis()
-                    )
-                )
-            }.apply {
-                layoutParams = LinearLayout.LayoutParams(
-                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f
-                ).apply { marginEnd = dp(8) }
-            }
-        markBlockRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            setPadding(0, dp(8), 0, 0)
-            addView(markButton(
-                s("Tandai 1 jam", "Mark 1 hour"), 1
-            ))
-            addView(markButton(
-                s("Tandai 24 jam", "Mark 24 hours"), 24
-            ))
-            addView(markButton(
-                s("Tandai 7 hari", "Mark 7 days"), 168
-            ))
         }
         val container = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(20), dp(8), dp(20), dp(4))
             addView(summary)
-            addView(manualSecondsInput.apply {
-                layoutParams = LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                    ViewGroup.LayoutParams.WRAP_CONTENT
-                ).apply { topMargin = dp(10) }
-            })
-            addView(LinearLayout(this@MainActivity).apply {
-                orientation = LinearLayout.HORIZONTAL
-                setPadding(0, dp(8), 0, 0)
-                addView(plusButton)
-                addView(minusButton)
-            })
-            addView(LinearLayout(this@MainActivity).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-                setPadding(0, dp(8), 0, 0)
-                addView(thresholdInput)
-                addView(setThresholdButton)
-            })
-            addView(clearThresholdButton.apply {
-                layoutParams = LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                    ViewGroup.LayoutParams.WRAP_CONTENT
-                ).apply { topMargin = dp(8) }
-            })
-            addView(resetBlockButton)
-            addView(resetCeilingsButton)
-            addView(markBlockRow)
             addView(recent)
-        }
-        account.videoLedger.threshold7d?.let {
-            thresholdInput.setText(it.toString())
         }
         refresh()
         AlertDialog.Builder(this)
@@ -19520,7 +19454,6 @@ class MainActivity : AppCompatActivity() {
             }
         }
     }
-
 
     /**
      * Tekan lama foto/video/file di halaman Muse -> langsung
@@ -20988,7 +20921,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     /**
-     * Papan pengumuman v0.5.5: dipaksa tampil tiap aplikasi
+     * Papan pengumuman v0.5.6: dipaksa tampil tiap aplikasi
      * dibuka, tanpa penanda "sudah dilihat" tersimpan. Menutup
      * (tombol Tutup / Back / ketuk luar) hanya menyembunyikan
      * untuk sesi ini; launch berikutnya tampil lagi, dan tombol
@@ -21011,8 +20944,8 @@ class MainActivity : AppCompatActivity() {
         container.addView(
             label(
                 s(
-                    "Unduhan Android sekarang tersimpan satu ketuk, chat Android bersih layar penuh, dan aplikasi lebih ringan di HP kelas bawah. Semua dari v0.5.4 tetap ada di bawah ini — unduhan file apa pun, halaman Space, panggilan suara, keep-alive, file sesi terenkripsi, dan auto-approve ALL secara bawaan (DWYOR).",
-                    "Android downloads now save in one tap, Android chat is clean and full-screen, and the app is lighter on low-end phones. Everything from v0.5.4 is still below — downloads for any file, Space pages, voice calls, keep-alive, encrypted session files, and auto-approve ALL by default (DWYOR)."
+                    "Baru: catatan video hanya-otomatis per akun (desktop + Android), halaman Unduhan di desktop, tidurkan semua, dan serangkaian perbaikan rute/privasi. Semua dari v0.5.5 dan v0.5.4 tetap ada di bawah ini — unduhan Android satu ketuk, chat layar penuh bersih, unduhan file apa pun, halaman Space, panggilan suara, keep-alive, file sesi terenkripsi, dan auto-approve ALL secara bawaan (DWYOR).",
+                    "New: an automatic-only video ledger per account (desktop + Android), a desktop Downloads page, sleep-all, and a round of route/privacy fixes. Everything from v0.5.5 and v0.5.4 is still below — one-tap Android downloads, clean full-screen chat, downloads for any file, Space pages, voice calls, keep-alive, encrypted session files, and auto-approve ALL by default (DWYOR)."
                 ),
                 15f, color = inkSecondary
             )
@@ -21052,11 +20985,11 @@ class MainActivity : AppCompatActivity() {
             label(
                 s(
                     "Papan ini tampil tiap kamu membuka Muse Deck " +
-                        "v0.5.5. Menutupnya hanya menyembunyikan " +
+                        "v0.5.6. Menutupnya hanya menyembunyikan " +
                         "untuk sekarang — buka lagi kapan saja " +
                         "lewat menu ⋮ di atas tab Chat.",
                     "This board shows every time you open Muse " +
-                        "Deck v0.5.5. Closing it only hides it " +
+                        "Deck v0.5.6. Closing it only hides it " +
                         "for now — reopen it any time with the " +
                         "⋮ menu above the Chat tab."
                 ),
@@ -21066,8 +20999,8 @@ class MainActivity : AppCompatActivity() {
         val dialog = AlertDialog.Builder(this)
             .setTitle(
                 s(
-                    "Selamat datang di Muse Deck v0.5.5",
-                    "Welcome to Muse Deck v0.5.5"
+                    "Selamat datang di Muse Deck v0.5.6",
+                    "Welcome to Muse Deck v0.5.6"
                 )
             )
             .setView(ScrollView(this).apply { addView(container) })
@@ -21143,22 +21076,27 @@ class MainActivity : AppCompatActivity() {
                     "akun — klip yang terlihat dibuat di Muse " +
                     "Deck, bukan sisa kuota resmi (Muse tidak " +
                     "menerbitkan angka sisa). Ketuk barisnya " +
-                    "untuk rincian, koreksi manual +/-, batas " +
-                    "peringatanmu sendiri, dan tanda bila akun " +
+                    "untuk rincian dan tanda bila akun " +
                     "terkena batas video beserta perkiraan " +
-                    "kapan bisa lagi. Baru juga: tombol " +
-                    "tidurkan semua akun sekali ketuk.",
+                    "kapan bisa lagi. Pencatatannya hanya " +
+                    "otomatis — tidak ada edit manual. " +
+                    "Baru juga: tombol tidurkan semua " +
+                    "akun sekali ketuk, dan perbaikan " +
+                    "rute/privasi (trafik update " +
+                    "mengecek ulang rute).",
                 "New in v0.5.6: every account has a " +
                     "\uD83C\uDFAC Video 24h / 7d line in the " +
                     "account list — clips seen made in Muse " +
                     "Deck, not an official remaining quota " +
                     "(Muse publishes no remaining number). " +
-                    "Tap the line for details, manual +/- " +
-                    "correction, your own warning threshold, " +
-                    "and a marker when the account hits the " +
+                    "Tap the line for details and a " +
+                    "marker when the account hits the " +
                     "video limit with an estimated time it " +
-                    "can generate again. Also new: sleep all " +
-                    "accounts in one tap."
+                    "can generate again. Tracking is " +
+                    "automatic only — no manual editing. " +
+                    "Also new: sleep all accounts in one " +
+                    "tap, and route/privacy fixes (update " +
+                    "traffic re-checks the route)."
             )
         ),
         TourStep(
@@ -21284,10 +21222,9 @@ class MainActivity : AppCompatActivity() {
                     "Ketuk barisnya atau menu " +
                     "akun → Catatan video untuk hitungan " +
                     "1 jam/24 jam/7 hari + detik, plafon " +
-                    "teramati persisten, reset token " +
+                    "teramati persisten, dan reset token " +
                     "mingguan dari Usage (terpisah dari " +
-                    "video), koreksi manual berdetik " +
-                    "opsional, dan ambang pilihanmu.",
+                    "video). Pencatatan sepenuhnya otomatis.",
                 "This Accounts screen: title + count, sticky " +
                     "search and filter chips, PIN group then " +
                     "A–Z letters, colored avatars, route country " +
@@ -21311,9 +21248,8 @@ class MainActivity : AppCompatActivity() {
                     "1h/24h/7d counts + seconds, your " +
                     "persistent observed ceiling, the " +
                     "weekly token reset from Usage " +
-                    "(separate from video), manual " +
-                    "corrections with optional seconds, " +
-                    "and your own warning threshold."
+                    "(separate from video). Recording " +
+                    "is fully automatic."
             )
         ),
         TourStep(
@@ -21586,10 +21522,9 @@ class MainActivity : AppCompatActivity() {
                     "filter nempel di atas, grup PIN lalu A–Z, " +
                     "baris ultra-compact tetap ringan walau akun " +
                     "puluhan. Baris akun juga bisa menampilkan " +
-                    "catatan video (🎬 klip tercatat di Deck " +
-                    "24 jam/7 hari, bukan sisa kuota); ketuk " +
-                    "untuk koreksi manual dan ambang " +
-                    "peringatan pilihanmu.",
+                    "catatan video (🎬 klip tercatat otomatis " +
+                    "di Deck 24 jam/7 hari, bukan sisa " +
+                    "kuota); ketuk untuk rinciannya.",
                 "This is your account list, full-screen. Each " +
                     "account signs in separately and they never " +
                     "mix; the status under the name is honest: " +
@@ -21600,10 +21535,10 @@ class MainActivity : AppCompatActivity() {
                     "at the top, PIN group then A–Z, and the " +
                     "ultra-compact rows stay light even with " +
                     "dozens of accounts. A row can also show a " +
-                    "video ledger (🎬 clips recorded in " +
-                    "Deck over 24h/7d, not remaining " +
-                    "quota); tap it for manual corrections " +
-                    "and your own warning threshold."
+                    "video ledger (🎬 clips recorded " +
+                    "automatically in Deck over 24h/7d, " +
+                    "not remaining quota); tap it for " +
+                    "the details."
             )
         ),
         TourStep(
@@ -25355,7 +25290,6 @@ class MainActivity : AppCompatActivity() {
         dialog.show()
     }
 
-
     /** Simpan email akun; false bila invalid (dialog tetap terbuka). */
     private fun saveEmail(
         account: Account,
@@ -26576,10 +26510,26 @@ class MainActivity : AppCompatActivity() {
                             } else {
                                 null
                             }
-                            if (up && !IpProbe.sameIp(ip, lastDirectIp)) {
+                            // Only proof releases the freeze: a
+                            // confirming probe that fails (no IP)
+                            // used to clear suspect here, resuming
+                            // timers/traffic on an unproven route.
+                            // It stays frozen; the next monitor
+                            // cycle either proves healthy below,
+                            // confirms the drop, or keeps holding.
+                            if (monitorGeneration == generation &&
+                                vpnState.status ==
+                                    VpnStatus.CONNECTED &&
+                                monitorProbeClearsSuspect(
+                                    up, ip, lastDirectIp
+                                )
+                            ) {
                                 monitorSuspect = false
                                 runOnUiThread {
-                                    if (!vpnState.blocked) {
+                                    if (monitorGeneration ==
+                                            generation &&
+                                        !routeTrafficBlocked()
+                                    ) {
                                         (webViews.values.firstOrNull()
                                             ?: popupWebView)
                                             ?.resumeTimers()
@@ -26634,6 +26584,20 @@ class MainActivity : AppCompatActivity() {
                                     renderState()
                                 }
                                 ip != null -> {
+                                    // A proven-healthy probe also
+                                    // releases a freeze an earlier
+                                    // failed confirming probe left
+                                    // holding (or one inherited at
+                                    // adoption); renderState then
+                                    // resumes timers. A null IP
+                                    // never reaches here, so the
+                                    // freeze survives probe failure.
+                                    if (monitorProbeClearsSuspect(
+                                            up, ip, lastDirectIp
+                                        )
+                                    ) {
+                                        monitorSuspect = false
+                                    }
                                     dispatch(VpnEvent.IpRefresh(ip))
                                     renderState()
                                 }
@@ -28342,6 +28306,12 @@ class MainActivity : AppCompatActivity() {
             val head = ByteArray(8192)
             var headLen = 0
             while (headLen < head.size) {
+                // Head = network chunk too: abort fail-closed.
+                if (abortIfBlocked && routeTrafficBlocked()) {
+                    throw IllegalStateException(
+                        "VPN not proven connected (fail-closed)"
+                    )
+                }
                 val read = input.read(head, headLen, head.size - headLen)
                 if (read < 0) break
                 headLen += read
@@ -28620,7 +28590,15 @@ class MainActivity : AppCompatActivity() {
      * tunnel (fail-closed included) instead of escaping through
      * DownloadManager. Redirects are followed manually (max 5) and
      * the session cookie only goes to the original host or muse.ai,
-     * never to a redirect CDN.
+     * never to a redirect CDN. The initial URL and every redirect
+     * target must be a public https host, and the socket is pinned
+     * to an address from the verified-public resolution set
+     * (PinnedHttp.kt): private/LAN/loopback targets — literal,
+     * local name, or a name rebinding between check and connect —
+     * are refused, so a page download link cannot probe the LAN.
+     * Cleartext http is refused outright: the manifest already
+     * forbids it (usesCleartextTraffic=false), and the pinned
+     * socket must not become a way around that policy.
      */
     private fun downloadHttpToFolder(
         accountId: String,
@@ -28640,25 +28618,76 @@ class MainActivity : AppCompatActivity() {
                     )
                 )
             }
-            val connection = (java.net.URL(currentUrl).openConnection()
-                as java.net.HttpURLConnection).apply {
-                connectTimeout = 15_000
-                readTimeout = 120_000
-                instanceFollowRedirects = false
-                setRequestProperty("User-Agent", userAgent ?: "")
-                val host = java.net.URL(currentUrl).host
-                val originalHost = java.net.URL(url).host
-                if (host == originalHost || isAutofillHost(host)) {
-                    val cookies = cookieHeader(accountId, currentUrl)
-                    if (cookies != null) {
-                        setRequestProperty("Cookie", cookies)
-                    }
+            if (!currentUrl.startsWith("https://", ignoreCase = true)) {
+                throw IllegalStateException(
+                    s(
+                        "Download ditolak: hanya alamat https " +
+                            "yang diunduh dari dalam aplikasi",
+                        "Download refused: only https " +
+                            "addresses are downloaded in-app"
+                    )
+                )
+            }
+            if (isBlockedDownloadUrl(currentUrl)) {
+                throw IllegalStateException(
+                    s(
+                        "Download ditolak: alamat lokal/private " +
+                            "tidak diunduh dari dalam aplikasi",
+                        "Download refused: local/private " +
+                            "addresses are not downloaded in-app"
+                    )
+                )
+            }
+            val headers = mutableMapOf(
+                "User-Agent" to (userAgent ?: "")
+            )
+            val host = java.net.URL(currentUrl).host
+            val originalHost = java.net.URL(url).host
+            if (host == originalHost || isAutofillHost(host)) {
+                val cookies = cookieHeader(accountId, currentUrl)
+                if (cookies != null) {
+                    headers["Cookie"] = cookies
                 }
             }
+            // Per connection (initial + each redirect hop):
+            // resolve, refuse any non-global answer, and pin
+            // the socket to that same verified address set.
+            // The route gate runs before resolution and before
+            // connecting, so a drop during DNS still aborts
+            // before any byte leaves on the real IP.
+            val connection = try {
+                openPinnedPublicHttp(
+                    currentUrl,
+                    headers = headers,
+                    connectTimeoutMs = 15_000,
+                    readTimeoutMs = 120_000,
+                    routeGate = {
+                        if (routeTrafficBlocked()) {
+                            throw IllegalStateException(
+                                s(
+                                    "VPN belum terbukti " +
+                                        "tersambung (fail-closed)",
+                                    "VPN not proven connected " +
+                                        "(fail-closed)"
+                                )
+                            )
+                        }
+                    }
+                )
+            } catch (e: BlockedPublicHostException) {
+                throw IllegalStateException(
+                    s(
+                        "Download ditolak: alamat file tidak " +
+                            "bisa dipastikan publik",
+                        "Download refused: the file address " +
+                            "could not be confirmed public"
+                    )
+                )
+            }
             try {
-                val code = connection.responseCode
+                val code = connection.statusCode
                 if (code in 300..399) {
-                    val location = connection.getHeaderField("Location")
+                    val location = connection.header("Location")
                     if (location.isNullOrEmpty() || redirects >= 5) {
                         throw IllegalStateException("HTTP $code")
                     }
@@ -28683,6 +28712,16 @@ class MainActivity : AppCompatActivity() {
                             )
                         )
                     }
+                    if (isBlockedDownloadUrl(nextUrl)) {
+                        throw IllegalStateException(
+                            s(
+                                "Redirect download ke alamat " +
+                                    "lokal/private ditolak",
+                                "Download redirect to a " +
+                                    "local/private address refused"
+                            )
+                        )
+                    }
                     currentUrl = nextUrl
                     redirects++
                     continue
@@ -28691,7 +28730,7 @@ class MainActivity : AppCompatActivity() {
                     throw IllegalStateException("HTTP $code")
                 }
                 val headerName = contentDispositionFileName(
-                    connection.getHeaderField("Content-Disposition")
+                    connection.header("Content-Disposition")
                 )
                 val headerMime = connection.contentType ?: mime
                 return saveDownloadStream(
@@ -28699,7 +28738,7 @@ class MainActivity : AppCompatActivity() {
                     // the meaningful name the page chose.
                     preferredDownloadName(suggested, headerName),
                     headerMime,
-                    totalBytes = connection.contentLengthLong,
+                    totalBytes = connection.contentLength,
                     abortIfBlocked = true
                 ) { connection.inputStream }
             } finally {
@@ -29187,7 +29226,36 @@ class MainActivity : AppCompatActivity() {
         }
         io.execute {
             try {
-                val latest = fetchLatestAndroidRelease(BuildConfig.VERSION_NAME)
+                // This work may sit queued behind a download
+                // while the route drops: recheck when it
+                // actually starts, per connection and per chunk
+                // inside the fetch, and once more before the
+                // result is recorded/shown. A blocked route
+                // aborts fail-closed (check stays due) unless
+                // the user explicitly confirmed a direct bypass.
+                if (updateRouteAbort(
+                        routeTrafficBlocked(), bypassConfirmed
+                    )
+                ) {
+                    throw IllegalStateException("route-blocked")
+                }
+                // The one shared fetch (UpdateCheck.kt): the
+                // periodic worker runs the same code with its
+                // own gate, so per-hop/chunk discipline cannot
+                // diverge between the two again.
+                val latest = fetchLatestAndroidRelease(
+                    BuildConfig.VERSION_NAME
+                ) {
+                    updateRouteAbort(
+                        routeTrafficBlocked(), bypassConfirmed
+                    )
+                }
+                if (updateRouteAbort(
+                        routeTrafficBlocked(), bypassConfirmed
+                    )
+                ) {
+                    throw IllegalStateException("route-blocked")
+                }
                 store.lastUpdateCheckMs = System.currentTimeMillis()
                 if (latest != null) {
                     store.lastKnownUpdateVersion = latest.version
@@ -29235,7 +29303,56 @@ class MainActivity : AppCompatActivity() {
                         else -> Unit
                     }
                 }
+            } catch (e: IllegalStateException) {
+                if (e.message != "route-blocked") throw e
+                // Route dropped before/during the check: held
+                // fail-closed, lastUpdateCheckMs untouched so
+                // the check stays due. Auto stays silent.
+                AppLog.log("update_check_held route_blocked")
+                runOnUiThread {
+                    checking?.dismiss()
+                    if (manual && !checkingDismissed) {
+                        errorDialog(
+                            s("Pembaruan", "Updates"),
+                            s(
+                                "Cek pembaruan ditahan: VPN belum " +
+                                    "terbukti tersambung " +
+                                    "(fail-closed). Coba lagi " +
+                                    "sesudah VPN hijau.",
+                                "Update check held: the VPN is " +
+                                    "not proven connected yet " +
+                                    "(fail-closed). Try again " +
+                                    "once the VPN is green."
+                            )
+                        )
+                    }
+                }
             } catch (e: UpdateFetchException) {
+                if (e.kind == UpdateFetchError.ROUTE_BLOCKED) {
+                    // Same held outcome as the pre/post route
+                    // checks above: fail-closed, check stays
+                    // due, auto stays silent.
+                    AppLog.log("update_check_held route_blocked")
+                    runOnUiThread {
+                        checking?.dismiss()
+                        if (manual && !checkingDismissed) {
+                            errorDialog(
+                                s("Pembaruan", "Updates"),
+                                s(
+                                    "Cek pembaruan ditahan: VPN belum " +
+                                        "terbukti tersambung " +
+                                        "(fail-closed). Coba lagi " +
+                                        "sesudah VPN hijau.",
+                                    "Update check held: the VPN is " +
+                                        "not proven connected yet " +
+                                        "(fail-closed). Try again " +
+                                        "once the VPN is green."
+                                )
+                            )
+                        }
+                    }
+                    return@execute
+                }
                 AppLog.log("update_check_failed ${e.kind.name.lowercase()}")
                 if (e.kind != UpdateFetchError.NETWORK) {
                     // Jangan cek otomatis berulang-ulang saat daftar
@@ -29261,6 +29378,14 @@ class MainActivity : AppCompatActivity() {
                                         "Coba lagi nanti.",
                                     "The update check failed because of " +
                                         "the network. Try again later."
+                                )
+                                UpdateFetchError.ROUTE_BLOCKED -> s(
+                                    "Cek pembaruan ditahan: VPN belum " +
+                                        "terbukti tersambung " +
+                                        "(fail-closed).",
+                                    "Update check held: the VPN is " +
+                                        "not proven connected yet " +
+                                        "(fail-closed)."
                                 )
                                 UpdateFetchError.BAD_RESPONSE -> s(
                                     "Jawaban daftar rilis tidak terbaca.",
@@ -29317,7 +29442,6 @@ class MainActivity : AppCompatActivity() {
             }
         }
     }
-
 
     /**
      * Unduh APK rilis, cocokkan SHA-256 dengan SHA256SUMS.txt resmi,
@@ -29389,42 +29513,120 @@ class MainActivity : AppCompatActivity() {
             .show()
         io.execute {
             try {
-                fun open(url: String): java.net.HttpURLConnection {
-                    val connection =
-                        (java.net.URL(url).openConnection()
-                            as java.net.HttpURLConnection).apply {
-                            connectTimeout = 15_000
-                            readTimeout = 120_000
-                            setRequestProperty(
-                                "User-Agent",
-                                "MuseDeck/${BuildConfig.VERSION_NAME} (Android)"
+                // Per connection: redirects are followed
+                // manually so every hop rechecks the route
+                // (fail-closed abort) and refuses https
+                // downgrades / private-LAN-loopback targets.
+                // Auto-follow let a queued download finish
+                // direct after a tunnel drop, and a redirect
+                // could leave the trusted release host unseen.
+                fun open(url: String): PinnedHttpResponse {
+                    var currentUrl = url
+                    var redirects = 0
+                    while (true) {
+                        if (routeTrafficBlocked()) {
+                            throw IllegalStateException(
+                                "route-blocked"
                             )
                         }
-                    if (connection.responseCode !in 200..299) {
-                        val code = connection.responseCode
-                        connection.disconnect()
-                        throw IllegalStateException("HTTP $code")
+                        if (!currentUrl.startsWith("https://", ignoreCase = true) ||
+                            isBlockedDownloadUrl(currentUrl)
+                        ) {
+                            throw IllegalStateException(
+                                "blocked-host"
+                            )
+                        }
+                        // Pinned connect: resolve, refuse any
+                        // non-global answer, and open the
+                        // socket to that same verified address
+                        // set — no second resolution to rebind.
+                        val connection = try {
+                            openPinnedPublicHttp(
+                                currentUrl,
+                                headers = mapOf(
+                                    "User-Agent" to "MuseDeck/" +
+                                        "${BuildConfig.VERSION_NAME} " +
+                                        "(Android)"
+                                ),
+                                connectTimeoutMs = 15_000,
+                                readTimeoutMs = 120_000,
+                                routeGate = {
+                                    if (routeTrafficBlocked()) {
+                                        throw IllegalStateException(
+                                            "route-blocked"
+                                        )
+                                    }
+                                }
+                            )
+                        } catch (e: BlockedPublicHostException) {
+                            throw IllegalStateException(
+                                "blocked-host"
+                            )
+                        }
+                        val code = connection.statusCode
+                        if (code in 300..399) {
+                            val location =
+                                connection.header("Location")
+                            connection.disconnect()
+                            if (location.isNullOrEmpty() ||
+                                redirects >= 5
+                            ) {
+                                throw IllegalStateException(
+                                    "HTTP $code"
+                                )
+                            }
+                            val nextUrl = java.net.URL(
+                                java.net.URL(currentUrl), location
+                            ).toString()
+                            if (!nextUrl.startsWith("https://", ignoreCase = true) ||
+                                isBlockedDownloadUrl(nextUrl)
+                            ) {
+                                throw IllegalStateException(
+                                    "blocked-host"
+                                )
+                            }
+                            currentUrl = nextUrl
+                            redirects++
+                            continue
+                        }
+                        if (code !in 200..299) {
+                            connection.disconnect()
+                            throw IllegalStateException(
+                                "HTTP $code"
+                            )
+                        }
+                        return connection
                     }
-                    return connection
                 }
                 // SHA256SUMS kecil; APK di-stream ke file sambil
-                // di-hash, tidak dimuat utuh ke memori.
+                // di-hash, tidak dimuat utuh ke memori. Route
+                // dicek per chunk di kedua loop.
                 val sumsConnection = open(latest.sumsUrl)
                 val sums = try {
                     sumsConnection.inputStream.use { input ->
-                        val buffer = ByteArray(1024 * 1024 + 1)
-                        var count = 0
-                        while (count < buffer.size) {
-                            val read = input.read(
-                                buffer, count, buffer.size - count
-                            )
+                        val out = java.io.ByteArrayOutputStream()
+                        val buffer = ByteArray(64 * 1024)
+                        while (true) {
+                            if (cancelled.get()) {
+                                throw IllegalStateException(
+                                    "cancelled"
+                                )
+                            }
+                            if (routeTrafficBlocked()) {
+                                throw IllegalStateException(
+                                    "route-blocked"
+                                )
+                            }
+                            val read = input.read(buffer)
                             if (read < 0) break
-                            count += read
+                            out.write(buffer, 0, read)
+                            if (out.size() > 1024 * 1024) {
+                                throw IllegalStateException(
+                                    "sums-too-large"
+                                )
+                            }
                         }
-                        if (count > 1024 * 1024) {
-                            throw IllegalStateException("sums-too-large")
-                        }
-                        String(buffer, 0, count, Charsets.UTF_8)
+                        out.toString("UTF-8")
                     }
                 } finally {
                     sumsConnection.disconnect()
@@ -29450,6 +29652,11 @@ class MainActivity : AppCompatActivity() {
                                         "cancelled"
                                     )
                                 }
+                                if (routeTrafficBlocked()) {
+                                    throw IllegalStateException(
+                                        "route-blocked"
+                                    )
+                                }
                                 val read = input.read(buffer)
                                 if (read < 0) break
                                 total += read
@@ -29465,6 +29672,13 @@ class MainActivity : AppCompatActivity() {
                     }
                 } finally {
                     apkConnection.disconnect()
+                }
+                // Final gate: bytes that arrived while the
+                // route dropped at EOF are discarded, never
+                // handed to the installer.
+                if (routeTrafficBlocked()) {
+                    file.delete()
+                    throw IllegalStateException("route-blocked")
                 }
                 val actual = digest.digest()
                     .joinToString("") { "%02x".format(it) }
@@ -29501,7 +29715,9 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
             } catch (e: Exception) {
-                if (e.message == "cancelled") {
+                if (e.message == "cancelled" ||
+                    e.message == "route-blocked"
+                ) {
                     try {
                         java.io.File(
                             java.io.File(cacheDir, "updates"),
@@ -29513,10 +29729,23 @@ class MainActivity : AppCompatActivity() {
                     runOnUiThread {
                         progress.dismiss()
                         toast(
-                            s(
-                                "Unduh pembaruan dibatalkan.",
-                                "Update download cancelled."
-                            )
+                            if (e.message == "route-blocked") {
+                                s(
+                                    "Unduhan ditahan: VPN belum " +
+                                        "terbukti tersambung " +
+                                        "(fail-closed). File " +
+                                        "parsial dibuang.",
+                                    "Download held: the VPN is " +
+                                        "not proven connected yet " +
+                                        "(fail-closed). Partial " +
+                                        "file discarded."
+                                )
+                            } else {
+                                s(
+                                    "Unduh pembaruan dibatalkan.",
+                                    "Update download cancelled."
+                                )
+                            }
                         )
                     }
                     return@execute

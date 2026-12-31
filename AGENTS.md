@@ -72,10 +72,16 @@ updating must never be forced through onboarding.
   video limit is separate and unpublished), so never invent
   one. The video ledger (`src-tauri/src/video_ledger.rs` +
   `src/video-ledger.ts` desktop, `VideoLedger.kt` Android —
-  both present, same rules + shared parser vectors
-  `VIDEO_BLOCK_VECTORS`) is the honest ceiling: clips
-  recorded in Deck per account. Probe baselines BOTH clips
-  and block phrases on first scan / chat switch (pathname
+  both present, same auto-record rules + shared parser
+  vectors `VIDEO_BLOCK_VECTORS`) is the honest ceiling:
+  clips recorded in Deck per account. **Automatic-only on both platforms**
+  (owner order 2026-12-31): no manual
+  editing at all — no +1/-1, manual seconds, manual
+  mark/reset block, ceiling reset, or user threshold, in
+  UI, copy, TS helpers, or Tauri commands; the dialog is
+  read-only. Historical manual events keep their source
+  label until they age out; a stored legacy threshold is
+  ignored on load and dropped on the next save. Probe baselines BOTH clips and block phrases on first scan / chat switch (pathname
   key) / reload, re-seeding while the first scans are empty
   (skeleton before async history); only a new src (newest
   100 desktop / 30 Android, unseen queued first, flood >5
@@ -89,35 +95,33 @@ updating must never be forced through onboarding.
   hidden template / dialog-in-body / negated mentions never
   count, one parser spec on all three parsers) reports.
   Block estimate anchors at the sighting (clips at/before
-  `since` only; manual corrections never extend; no anchor
+  `since` only; later clips never extend; no anchor
   = unknown estimate, marker expires by since+window,
   expired block auto-clears/hides, shorter window never
-  shortens an active longer block). Manual reset/auto
-  clip/expiry persist suppression (window+count+chat path)
-  so history never re-marks. A full quoted block sentence
-  in chat can still mark (indistinguishable from Muse's
-  own notice) — manual reset is the correction, copy must
-  not claim quotes never mark. Video signals carry a
+  shortens an active longer block). Auto clip/expiry
+  persist suppression (window+count+chat path) so history
+  never re-marks. A
+  full quoted block sentence in chat can still mark
+  (indistinguishable from Muse's own notice) — it clears
+  by expiry or a new auto clip (no manual reset),
+  copy must not claim quotes never mark. Video signals carry a
   per-webview nonce from the init-script closure + native
   rate limit (20 clips/h, 6 blocks/h) + locked rejection —
   page JS must not forge ledger entries. Dialog shows
   1h/24h/7d counts + known seconds per window (row stays
   compact 24h/7d); persistent observed ceilings per window
   (max clips/seconds at first block sighting + when,
-  personal measured standard, manual reset, sanitized on
+  personal measured standard, sanitized on
   load/backup); weekly TOKEN reset date parsed EN/ID from
   the probed Usage screen (shared `WEEKLY_RESET_VECTORS`,
   ambiguous/past/far rejected, nonce-gated desktop),
   labelled separate from video — a 168h block shows both
   rolling and token-reset estimates, neither guaranteed,
   and the marker never clears early on the token reset
-  (rolling expiry / manual reset only). Manual +1 takes
-  optional seconds 1..3600 (validated EN/ID), -1 removes
-  newest; copy states failed/draft generations may drain
-  the hidden budget unrecorded (no detection parser
-  without proven DOM vectors). User-set 7d threshold (no
-  default, warns at >=), duration cap 3600s, "Video: least
-  used" sort (persisted; blocked last, then count7,
+  (rolling expiry only). Copy states
+  failed/draft generations may drain the hidden budget
+  unrecorded (no detection parser without proven DOM
+  vectors). Duration cap 3600s, "Video: least used" sort (persisted; blocked last, then count7,
   count24, count1, least-recently-recorded). The
   row line is ALWAYS visible per account including zero
   recorded clips (hiding the empty state made the feature
@@ -166,6 +170,17 @@ updating must never be forced through onboarding.
   both); language/geolocation lock on Navigator.prototype,
   permission status keeps the full shape, WebTransport is
   blocked, LANG-only still patches Intl/toLocale locale.
+  Naive date strings (no zone designator, common formats)
+  parse in the PRESENTED zone on both platforms — native
+  parsing would reveal the real offset beside the spoofed
+  getters; strict ISO date-only stays UTC by spec, invalid
+  naive strings stay NaN. Intl wrappers keep the native
+  shape: instances pass `instanceof`, an explicit page
+  locale (non-empty) is the page's choice and is never
+  overridden in resolvedOptions, an empty locale list
+  counts as no explicit locale
+  (tests/isolation-naive-date-intl.test.mjs executes both
+  shipped scripts).
 - Auto-approve (`src-tauri/src/autoapprove.rs`, Android
   `AutoApprove.kt`, docs/auto-approve.md): **on by default per
   account, approve ALL (owner decision, DWYOR)** — every
@@ -194,7 +209,11 @@ updating must never be forced through onboarding.
   button labels. Always-allow synonyms (allow/approve always,
   izinkan selalu, allow for all chats) rank 3 before plain
   Allow. Fingerprint masks only clock times (every number,
-  short or long, is meaning) and includes button count; Gone
+  short or long, is meaning), binds the FULL card text plus
+  its length (never only the capped/head-tail summary — a
+  long card differing past the cap or only in the middle
+  must not share the clicked state) and includes button
+  count; Gone
   and forget (sleep/opt-out) clear native+page clicked state
   so an identical repeat re-reports. Signal transport cap is
   65536 both platforms, sized for a full 4000-char summary.
@@ -417,7 +436,14 @@ updating must never be forced through onboarding.
   exactly the names on screen at confirm time (truncated
   listings say only the shown newest files go); failures are
   reported by name. Opening a program/page-like file confirms
-  first. A locked app refuses every command and the shell
+  first — the risky set is wide (executables/installers,
+  scripts, launchers/shortcuts, macro documents, disk
+  images, page-like, certificate imports, browser/editor
+  extension packages vsix/crx/xpi) and the predicate
+  also confirms extensionless/dotfile names, trailing
+  dot/space spellings Windows strips (`setup.exe.`), and any
+  name with a colon (NTFS alternate stream); plain data
+  (pdf/docx/zip/images/media) opens directly. A locked app refuses every command and the shell
   clears the list, so file names never sit behind the lock
   screen. Android keeps its one-tap flow, untouched.
 - Android downloads are one tap (tests/
@@ -441,7 +467,54 @@ updating must never be forced through onboarding.
   native evaluateJavascript callback bound to that
   account's WebView, validated natively; same-file repeats
   inside 4s dedupe with an announcement, never a silent
-  drop, never a menu.
+  drop, never a menu. In-app downloads (and Android update
+  traffic) connect ONLY through the pinned client
+  (`PinnedHttp.kt`): https only (the manifest forbids
+  cleartext; a raw socket must not bypass that), resolve
+  once, refuse if ANY answer is non-global, then open the
+  socket to an address from that same verified set — never
+  `URL.openConnection()`, whose internal second resolution
+  is a DNS-rebinding TOCTOU into the LAN. TLS authenticates
+  the original hostname (SNI + HTTPS endpoint
+  identification); only the destination IP is pinned.
+  Refused before connecting: local/single-label names,
+  non-global IP literals incl. site-local fec0::/10,
+  benchmarking 2001:2::/48, ORCHIDv2 2001:20::/28, the
+  whole IPv4-mapped ::ffff:0:0/96 form, embedded-IPv4
+  forms (NAT64/6to4/Teredo), numeric spellings a resolver
+  might reinterpret; redirect hops re-checked the same
+  way. Honest limits: the DNS query itself uses the system
+  resolver on the route live at that instant (route gate
+  runs before resolving), and a per-chunk gate cannot
+  retract bytes already in flight on an established
+  socket — partial results are discarded on abort, copy
+  must not claim more.
+- Update traffic never trusts a stale route decision:
+  desktop check/download always go through the forwarder
+  (Direct included — never sampled "direct, no proxy" once),
+  re-check route/lock before every network stage and again
+  before writing/launching the verified installer (a lock,
+  even a lock/unlock cycle, stops the launch); Android has
+  ONE update-check fetch (`UpdateCheck.kt`) shared by the
+  in-app check and the periodic `UpdateWorker` — a second
+  fetch path is how the worker kept a one-time gate and
+  auto-redirects while the in-app check was hardened.
+  Check + download re-check the route per
+  connection/redirect hop/chunk and abort fail-closed when
+  it blocks mid-flight (worker records/notifies nothing on
+  abort), unless the user explicitly confirmed a direct
+  bypass for that check
+  (tests/update-route-lock.test.mjs,
+  tests/android-qa-h2h3mc-m11.test.mjs).
+- Android monitor-suspect freeze clears ONLY on proof
+  (tunnel up + public IP that is not the direct IP): a
+  failed probe is no proof and keeps the freeze, and
+  keep-alive adoption copies the suspect state with the
+  rest of the route state.
+- Android account row never truncates name/status at
+  narrow width / large font: text wraps in full and the
+  controls yield (tests/android-qa-h2h3mc-m11.test.mjs,
+  MainActivityGuardsTest).
 - Android home-screen shortcut per account (account menu):
   pinned shortcut carries only the account id; opening it goes
   through switchAccount (fail-closed route + sleeping handling

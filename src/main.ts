@@ -8,7 +8,6 @@ import {
 import { shouldShowWhatsNew, WHATS_NEW_VERSION } from "./whatsnew";
 import {
   accountRowHeightPx, compareVideoSummaries,
-  parseManualSecondsInput, parseThresholdInput,
   type VideoSummary,
 } from "./video-ledger";
 import { placeTourCardRect, spotlightRect, tourRect, visibleIntersection } from "./tour-placement";
@@ -1164,19 +1163,70 @@ function formatDownloadTime(modifiedMs: number): string {
 }
 
 /** Kinds that can run code or open a page when opened: one
- *  explicit confirmation first, never a bare click. */
+ *  explicit confirmation first, never a bare click. Grouped:
+ *  executables/installers, scripts, launchers/shortcuts,
+ *  macro-carrying documents, disk images, page-like files,
+ *  and certificate imports. Plain data (pdf, docx, zip,
+ *  images, media) opens directly. */
 const RISKY_DOWNLOAD_EXTS = new Set([
-  "exe", "msi", "bat", "cmd", "com", "scr", "ps1", "vbs", "js", "jse",
-  "wsf", "wsh", "sh", "bash", "zsh", "desktop", "appimage", "jar",
-  "lnk", "url", "reg", "hta", "html", "htm", "svg", "xhtml",
-  "dmg", "pkg", "msix", "appx", "deb", "rpm", "command", "py",
-  "rb", "pl", "msc", "cpl", "chm", "pif", "vbe", "mht", "ins",
-  "sct", "wsc",
+  // Executables, installers, packages, loadable code.
+  "exe", "msi", "msp", "mst", "cab", "com", "scr", "pif", "cpl",
+  "msc", "dll", "sys", "drv", "ocx", "ax", "vxd", "dylib", "so",
+  "app", "appx", "appxbundle", "msix", "msixbundle", "appinstaller",
+  "application", "appref-ms", "gadget", "xbap", "xaml", "air",
+  "jnlp", "jar", "war", "ear", "class", "dex", "wasm", "swf",
+  "pkg", "mpkg", "xip", "deb", "rpm", "apk", "aab", "xapk", "ipa",
+  "appimage", "flatpak", "flatpakref", "snap", "run", "bin",
+  "elf", "out", "ko", "efi",
+  // Browser / editor extension packages install code.
+  "vsix", "crx", "xpi",
+  // Scripts and script hosts.
+  "bat", "cmd", "ps1", "ps2", "psm1", "psd1", "psc1", "psc2",
+  "vbs", "vbe", "vb", "js", "jse", "mjs", "cjs", "wsf", "wsh",
+  "sct", "wsc", "hta", "htc", "sh", "bash", "zsh", "fish", "ksh",
+  "csh", "tcsh", "dash", "ash", "nu", "elv", "xonsh", "command",
+  "terminal", "py", "pyw", "rb", "pl", "pm", "php", "php3",
+  "php4", "php5", "phar", "lua", "tcl", "awk", "groovy", "scala",
+  "r", "jl", "ipynb", "applescript", "scpt", "workflow", "action",
+  // Launchers, shortcuts, and shell-integration files.
+  "lnk", "url", "webloc", "desktop", "scf", "shb", "shs", "xnk",
+  "library-ms", "search-ms", "settingcontent-ms", "reg", "inf",
+  "ins", "isp", "theme", "themepack", "deskthemepack", "diagcab",
+  "diagcfg", "diagpack", "chm", "hlp", "ade", "adp", "bas",
+  "cda", "dscconfig", "fxp", "htr", "idc", "mde", "nsh", "pst",
+  "tmp",
+  // Macro-carrying documents (macro-enabled OOXML, legacy
+  // binary Office, LibreOffice, Access, RTF/HWP carriers).
+  "doc", "dot", "docm", "dotm", "docb", "xls", "xlt", "xlsm",
+  "xltm", "xlsb", "xlam", "xla", "xll", "wll", "ppt", "pot",
+  "pps", "ppa", "pptm", "potm", "ppam", "ppsm", "sldm", "vsd",
+  "vsdm", "vssm", "vstm", "mdb", "accdb", "accde", "accdt",
+  "odt", "ods", "odp", "odg", "odb", "rtf", "hwp",
+  // Disk / VM images (mounting one is an install step).
+  "iso", "img", "dmg", "sparseimage", "cdr", "toast", "nrg",
+  "mdf", "ccd", "cue", "daa", "uif", "vhd", "vhdx", "vmdk",
+  "vdi", "qcow", "qcow2", "hdd", "ova", "ovf", "wim", "esd",
+  "swm", "vfd",
+  // Page-like: opens in a browser/mail client and can script
+  // or phish from a local file.
+  "html", "htm", "xhtml", "xht", "shtml", "mht", "mhtml", "svg",
+  "xml", "xsl", "xslt", "htt", "asp", "aspx", "jsp", "eml", "msg",
+  // Certificate / key imports.
+  "cer", "crt", "der", "p7b", "pfx", "p12",
 ]);
 function isRiskyDownload(name: string): boolean {
-  const dot = name.lastIndexOf(".");
-  if (dot < 0) return false;
-  return RISKY_DOWNLOAD_EXTS.has(name.slice(dot + 1).toLowerCase());
+  // A colon is an NTFS alternate-stream separator
+  // ("notes.txt:payload"), never a plain downloaded name.
+  if (name.includes(":")) return true;
+  // Windows strips trailing dots/spaces, so "setup.exe." and
+  // "setup.exe " still open as the executable.
+  const trimmed = name.replace(/[. ]+$/, "");
+  const dot = trimmed.lastIndexOf(".");
+  // No extension (or only a leading dot, ".hidden"): on
+  // Linux/macOS this is exactly how binaries and shebang
+  // scripts arrive, and the OS decides by content, not name.
+  if (dot <= 0) return true;
+  return RISKY_DOWNLOAD_EXTS.has(trimmed.slice(dot + 1).toLowerCase());
 }
 
 function downloadThumbKey(folder: string, entry: DownloadFileEntry): string {
@@ -3252,7 +3302,7 @@ function videoRowLine(account: Account): { text: string; full: string; warn: boo
     lastRecordedAt: null, observedCeilings: [],
     weeklyResetAt: null, blockLatestUntil: null,
     blockClipsAtBlock: null, blockSecondsAtBlock: null,
-    thresholdHit: false, threshold7d: null, recent: [],
+    recent: [],
   };
   const counts = videoCountsText(sum);
   const rowCounts = t("videoRowCounts", { n24: sum.count24, n7: sum.count7 });
@@ -3269,7 +3319,7 @@ function videoRowLine(account: Account): { text: string; full: string; warn: boo
   return {
     text: rowCounts,
     full: `${counts} · ${t("videoRecordedNote")}`,
-    warn: sum.thresholdHit,
+    warn: false,
     blocked: false,
   };
 }
@@ -3329,11 +3379,7 @@ function videoLedgerBodyHtml(account: Account): string {
       date: videoDateTime(ceiling.at),
       now: nowCount,
     }))}</p>`;
-  }).join("") + (ceilings.length
-    ? `<div class="video-ledger-actions">
-        <button type="button" class="btn btn-secondary" data-video="reset-ceilings">${escapeHtml(t("videoResetCeilings"))}</button>
-      </div>`
-    : "");
+  }).join("");
   const weeklyReset = sum?.weeklyResetAt != null
     ? `<p class="note">${escapeHtml(t("videoWeeklyReset", {
         date: videoResetDateTime(sum.weeklyResetAt),
@@ -3348,14 +3394,6 @@ function videoLedgerBodyHtml(account: Account): string {
             }))}</p>`
         : "")
     : "";
-  const markBlock = sum?.blocked
-    ? ""
-    : `<p class="note">${escapeHtml(t("videoMarkBlock"))}</p>
-    <div class="video-ledger-actions">
-      <button type="button" class="btn btn-secondary" data-video="mark-1">${escapeHtml(t("videoMark1h"))}</button>
-      <button type="button" class="btn btn-secondary" data-video="mark-24">${escapeHtml(t("videoMark24h"))}</button>
-      <button type="button" class="btn btn-secondary" data-video="mark-168">${escapeHtml(t("videoMark7d"))}</button>
-    </div>`;
   const recent = sum?.recent ?? [];
   const recentHtml = recent.length
     ? `<div class="video-recent">${recent.map((event) => {
@@ -3373,116 +3411,9 @@ function videoLedgerBodyHtml(account: Account): string {
     ${blocked}
     ${weeklyReset}
     ${ceilingHtml}
-    ${markBlock}
     <p class="note">${escapeHtml(t("videoRecordedNote"))}</p>
-    <label class="field-label" for="video-manual-seconds">${escapeHtml(t("videoManualSecondsLabel"))}</label>
-    <div class="video-ledger-actions">
-      <input id="video-manual-seconds" type="text" inputmode="numeric" autocomplete="off" placeholder="—">
-      <button type="button" class="btn btn-secondary" data-video="add">${escapeHtml(t("videoAddClip"))}</button>
-      <button type="button" class="btn btn-secondary" data-video="remove" ${recent.length ? "" : "disabled"}>${escapeHtml(t("videoRemoveClip"))}</button>
-      ${sum?.blocked ? `<button type="button" class="btn btn-secondary" data-video="reset-block">${escapeHtml(t("videoResetBlock"))}</button>` : ""}
-    </div>
-    <label class="field-label" for="video-threshold">${escapeHtml(t("videoThresholdLabel"))}</label>
-    <div class="video-ledger-actions">
-      <input id="video-threshold" type="text" inputmode="numeric" autocomplete="off"
-        value="${sum?.threshold7d ?? ""}" placeholder="—">
-      <button type="button" class="btn btn-secondary" data-video="threshold-save">${escapeHtml(t("videoThresholdSave"))}</button>
-      <button type="button" class="btn btn-secondary" data-video="threshold-clear">${escapeHtml(t("videoThresholdClear"))}</button>
-    </div>
-    <p class="modal-error hidden" id="video-manual-seconds-error">${escapeHtml(t("videoManualSecondsBad"))}</p>
-    <p class="modal-error hidden" id="video-threshold-error">${escapeHtml(t("videoThresholdBad"))}</p>
     <h4>${escapeHtml(t("videoRecent"))}</h4>
     ${recentHtml}`;
-}
-
-function wireVideoLedger(accountId: string) {
-  const body = $("modal-body");
-  // Re-rendering the modal body must not steal focus or eat a
-  // half-typed threshold: remember both, restore after.
-  const refresh = (result: Snapshot, keepInput: boolean) => {
-    const active = document.activeElement as HTMLElement | null;
-    const focusKey = active?.dataset?.video ??
-      (active?.id === "video-threshold" ? "threshold-input" : null);
-    const typed = body.querySelector<HTMLInputElement>("#video-threshold")?.value;
-    const typedSeconds = body.querySelector<HTMLInputElement>(
-      "#video-manual-seconds")?.value;
-    render(result);
-    const fresh = result.accounts.find((a) => a.id === accountId);
-    if (!fresh) return;
-    body.innerHTML = videoLedgerBodyHtml(fresh);
-    wireVideoLedger(accountId);
-    if (keepInput && typed !== undefined) {
-      const input = body.querySelector<HTMLInputElement>("#video-threshold");
-      if (input) input.value = typed;
-    }
-    if (keepInput && typedSeconds !== undefined) {
-      const input = body.querySelector<HTMLInputElement>(
-        "#video-manual-seconds");
-      if (input) input.value = typedSeconds;
-    }
-    if (focusKey === "threshold-input") {
-      body.querySelector<HTMLInputElement>("#video-threshold")?.focus();
-    } else if (focusKey) {
-      body.querySelector<HTMLElement>(`[data-video="${focusKey}"]`)?.focus();
-    }
-    fitModal();
-  };
-  const run = async (
-    command: string,
-    args: Record<string, unknown>,
-    keepInput = true,
-  ) => {
-    try {
-      refresh(await invoke<Snapshot>(command, { accountId, ...args }), keepInput);
-    } catch (error) {
-      fail(error);
-    }
-  };
-  const saveThreshold = () => {
-    const input = body.querySelector<HTMLInputElement>("#video-threshold");
-    const parsed = parseThresholdInput(input?.value ?? "");
-    if (parsed === undefined) {
-      body.querySelector("#video-threshold-error")?.classList.remove("hidden");
-      input?.focus();
-      return;
-    }
-    void run("video_ledger_set_threshold", { threshold: parsed }, false);
-  };
-  body.querySelector('[data-video="add"]')?.addEventListener("click", () => {
-    const input = body.querySelector<HTMLInputElement>(
-      "#video-manual-seconds");
-    const parsed = parseManualSecondsInput(input?.value ?? "");
-    if (parsed === undefined) {
-      body.querySelector("#video-manual-seconds-error")
-        ?.classList.remove("hidden");
-      input?.focus();
-      return;
-    }
-    void run("video_ledger_adjust", { delta: 1, seconds: parsed });
-  });
-  body.querySelector('[data-video="remove"]')?.addEventListener("click", () =>
-    void run("video_ledger_adjust", { delta: -1, seconds: null }));
-  body.querySelector('[data-video="reset-ceilings"]')
-    ?.addEventListener("click", () =>
-      void run("video_ledger_reset_ceilings", {}));
-  body.querySelector('[data-video="reset-block"]')?.addEventListener("click", () =>
-    void run("video_ledger_reset_block", {}));
-  for (const hours of [1, 24, 168]) {
-    body.querySelector(`[data-video="mark-${hours}"]`)
-      ?.addEventListener("click", () =>
-        void run("video_ledger_mark_block", { windowHours: hours }));
-  }
-  body.querySelector('[data-video="threshold-clear"]')?.addEventListener("click", () =>
-    void run("video_ledger_set_threshold", { threshold: null }, false));
-  body.querySelector('[data-video="threshold-save"]')?.addEventListener(
-    "click", saveThreshold);
-  body.querySelector<HTMLInputElement>("#video-threshold")
-    ?.addEventListener("keydown", (event) => {
-      if (event.key === "Enter") {
-        event.preventDefault();
-        saveThreshold();
-      }
-    });
 }
 
 function showVideoLedger(account: Account) {
@@ -3493,7 +3424,6 @@ function showVideoLedger(account: Account) {
     cancelLabel: null,
     onOk: () => {},
   });
-  wireVideoLedger(account.id);
 }
 
 function buildAccountRow(account: Account, index: number, inFolder = false): HTMLLIElement {

@@ -56,8 +56,7 @@ class VideoLedgerTest {
                 event(now - hour, -5.0),
                 event(now - hour, 12.5)
             ),
-            block = VideoBlock(999, now), // jendela tak dikenal
-            threshold7d = -3
+            block = VideoBlock(999, now) // jendela tak dikenal
         )
         val clean = sanitizeVideoLedger(ledger, now)
         assertEquals(6, clean.events.size)
@@ -66,7 +65,6 @@ class VideoLedgerTest {
             clean.events.map { it.seconds }
         )
         assertNull(clean.block)
-        assertNull(clean.threshold7d)
     }
 
     @Test
@@ -97,14 +95,8 @@ class VideoLedgerTest {
     }
 
     @Test
-    fun `klip otomatis membersihkan block manual tidak`() {
+    fun `klip otomatis dekat bawah membersihkan block`() {
         val blocked = applyVideoBlock(VideoLedger(), 24, now)
-        val manual = addManualVideoClip(blocked, now + hour)
-        assertEquals(24, manual.block!!.windowHours)
-        assertEquals(1, manual.events.size)
-        assertEquals(
-            VideoEventSource.MANUAL, manual.events[0].source
-        )
         // Klip otomatis tanpa bukti dekat bawah (riwayat
         // selagi scroll ke atas) TIDAK membersihkan block.
         val history = recordAutoVideoClip(
@@ -121,58 +113,6 @@ class VideoLedgerTest {
             VideoLedger(), now, 1e12
         )
         assertNull(huge.events[0].seconds)
-    }
-
-    @Test
-    fun `minus kosong tidak negatif dan membuang terbaru`() {
-        val empty = removeLatestVideoClip(VideoLedger(), now)
-        assertTrue(empty.events.isEmpty())
-        val ledger = VideoLedger(
-            listOf(
-                event(now - 2 * hour),
-                event(
-                    now - hour, null,
-                    VideoEventSource.MANUAL
-                )
-            )
-        )
-        val after = removeLatestVideoClip(ledger, now)
-        assertEquals(1, after.events.size)
-        assertEquals(now - 2 * hour, after.events[0].tsMs)
-    }
-
-    @Test
-    fun `ambang bawaan kosong dan hanya memperingatkan bila terlewati`() {
-        val ledger = VideoLedger(
-            events = (0 until 5).map { event(now - it * hour) }
-        )
-        assertFalse(videoThresholdExceeded(ledger, now))
-        val withThreshold = setVideoThreshold(ledger, 5, now)
-        // Tepat di ambang sudah tercapai (>=, sama desktop).
-        assertTrue(videoThresholdExceeded(withThreshold, now))
-        val over = addManualVideoClip(withThreshold, now)
-        assertTrue(videoThresholdExceeded(over, now))
-        // Nilai tidak sah tidak mengubah apa pun.
-        assertEquals(
-            5,
-            setVideoThreshold(withThreshold, 0, now)
-                .threshold7d
-        )
-        assertEquals(
-            5,
-            setVideoThreshold(withThreshold, -1, now)
-                .threshold7d
-        )
-        assertEquals(
-            5,
-            setVideoThreshold(
-                withThreshold, VIDEO_THRESHOLD_MAX + 1, now
-            ).threshold7d
-        )
-        assertNull(
-            setVideoThreshold(withThreshold, null, now)
-                .threshold7d
-        )
     }
 
     @Test
@@ -232,9 +172,6 @@ class VideoLedgerTest {
         assertEquals(0, videoCount24h(VideoLedger(), now))
         assertEquals(0, videoCount7d(VideoLedger(), now))
         assertFalse(videoBlockActive(VideoLedger(), now))
-        assertFalse(
-            videoThresholdExceeded(VideoLedger(), now)
-        )
     }
 
     private fun clip(key: String, seconds: Double? = 8.0) =
@@ -449,23 +386,26 @@ class VideoLedgerTest {
     }
 
     @Test
-    fun `reset manual persisten bertahan restart`() {
-        // Pengguna me-reset block: penekanan tersimpan di
-        // ledger (Store), bukan hanya memori pelacak.
-        val blocked = applyVideoBlock(VideoLedger(), 24, now)
-        val reset = clearVideoBlock(
-            blocked, now + hour,
-            seenWindow = 24, seenCount = 2, seenPath = "abc123"
+    fun `penekanan kedaluwarsa persisten bertahan restart`() {
+        // Block kedaluwarsa otomatis meninggalkan penekanan
+        // persisten di ledger (Store), bukan hanya memori
+        // pelacak: frasa riwayat yang sama tidak menandai
+        // ulang sesudah restart, kemunculan baru menandai.
+        val expired = sanitizeVideoLedger(
+            VideoLedger(block = VideoBlock(24, now)),
+            now + 25 * hour
         )
-        assertNull(reset.block)
+        assertNull(expired.block)
         assertEquals(
-            VideoBlockSuppression(24, 2, "abc123"),
-            reset.blockSuppression
+            VideoBlockSuppression(24, 99, ""),
+            expired.blockSuppression
         )
-        // Restart: pelacak baru + penekanan dari ledger.
-        // Frasa lama yang sama tidak menandai lagi...
+        val suppressed = VideoLedger(
+            blockSuppression =
+                VideoBlockSuppression(24, 2, "abc123")
+        )
         val tracker = VideoSeenTracker()
-        tracker.restoreSuppression(reset.blockSuppression)
+        tracker.restoreSuppression(suppressed.blockSuppression)
         assertNull(
             tracker.onScan("abc123", emptyList(), 24, 2)
                 .blockWindowHours
@@ -474,23 +414,16 @@ class VideoLedgerTest {
             tracker.onScan("abc123", emptyList(), 24, 2)
                 .blockWindowHours
         )
-        // ...kemunculan baru (jumlah naik) menandai lagi, dan
-        // penekanannya selesai.
         assertEquals(
             24,
             tracker.onScan("abc123", emptyList(), 24, 3)
                 .blockWindowHours
         )
-        val remarked = applyVideoBlock(reset, 24, now + 2 * hour)
+        val remarked = applyVideoBlock(
+            suppressed, 24, now + 2 * hour
+        )
         assertEquals(24, remarked.block!!.windowHours)
         assertNull(remarked.blockSuppression)
-        // Reset tanpa probe (akun tidur): jendela block yang
-        // di-reset tetap ditekan minimal satu kemunculan.
-        val blindReset = clearVideoBlock(blocked, now + hour)
-        assertEquals(
-            VideoBlockSuppression(24, 1, ""),
-            blindReset.blockSuppression
-        )
     }
 
     @Test
@@ -701,7 +634,7 @@ class VideoLedgerTest {
         assertEquals(HubSort.NAME_ASC, parseHubSort(""))
     }
     @Test
-    fun `akurasi plafon persisten reset token dan detik manual`() {
+    fun `akurasi plafon persisten reset token dan detik otomatis`() {
         val now = 1_800_000_000_000L
         var ledger = VideoLedger()
         ledger = recordAutoVideoClip(
@@ -721,11 +654,6 @@ class VideoLedgerTest {
         )
         assertEquals(1, later.observedCeilings.size)
         assertEquals(null, later.block)
-        assertEquals(
-            0,
-            clearObservedCeilings(later, now)
-                .observedCeilings.size
-        )
         // Reset token lampau tidak membersihkan block 7 hari.
         var blocked = VideoLedger(
             events = listOf(
@@ -746,20 +674,19 @@ class VideoLedgerTest {
             setWeeklyResetAt(blocked, now + 9 * 86400_000L, now)
                 .weeklyResetAtMs
         )
-        // Manual +1 berdetik + hitungan burst.
-        // Kronologis seperti pemakaian nyata: sanitasi
-        // membuang catatan masa depan relatif waktu catat.
-        var manual = addManualVideoClip(
+        // Klip otomatis berdetik + hitungan burst. Durasi
+        // raksasa jadi tidak diketahui, bukan angka karangan.
+        var auto = recordAutoVideoClip(
             VideoLedger(), now - 2 * 3600_000L, 9999.0
         )
-        manual = addManualVideoClip(
-            manual, now - 1800_000L, 12.0
+        auto = recordAutoVideoClip(
+            auto, now - 1800_000L, 12.0
         )
-        assertEquals(1, videoCount1h(manual, now))
-        assertEquals(12.0, videoKnownSeconds1h(manual, now)!!, 0.001)
-        assertEquals(2, videoCount24h(manual, now))
-        assertEquals(12.0, videoKnownSeconds24h(manual, now)!!, 0.001)
-        assertEquals(now - 1800_000L, videoLastRecordedMs(manual))
+        assertEquals(1, videoCount1h(auto, now))
+        assertEquals(12.0, videoKnownSeconds1h(auto, now)!!, 0.001)
+        assertEquals(2, videoCount24h(auto, now))
+        assertEquals(12.0, videoKnownSeconds24h(auto, now)!!, 0.001)
+        assertEquals(now - 1800_000L, videoLastRecordedMs(auto))
     }
 
     @Test

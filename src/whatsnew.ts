@@ -11,9 +11,11 @@
 // without the app: tests/whatsnew.test.mjs.
 
 /** Release whose features the current What's-new tour describes.
- *  v0.5.6 (unreleased): video ledger on desktop + Android
- *  (clips recorded in Deck, blocked estimate, own threshold,
- *  least-used sort), on top of the v0.5.5 tour:
+ *  v0.5.6: video ledger on desktop + Android (clips
+ *  recorded in Deck, blocked estimate, least-used sort;
+ *  automatic-only on both platforms), desktop Downloads
+ *  page, sleep-all, and the sweep fixes, on top of the
+ *  v0.5.5 tour:
  *  Android one-tap downloads, clean full-screen
  *  Android chrome, and low-end perf (announced here too so
  *  desktop updaters hear it), on top of the v0.5.4 tour:

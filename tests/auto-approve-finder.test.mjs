@@ -695,4 +695,52 @@ ok("money/destructive action labels EN+ID found on marked cards");
   ok("scan: toggle off clears clicked/throttle, repeat re-reports");
 }
 
+// 24. Long-card fingerprint binds the FULL text + length,
+// not the capped summary: marked cards differing only past
+// the 4000-char summary cap (same length, tail-only change;
+// and length-only change), and unmarked cards differing only
+// in the middle the head/tail summary drops, must not share
+// one fingerprint (the second would stall behind the first
+// card's clicked state).
+{
+  const filler = (n) => "lorem ipsum dolor sit amet ".repeat(Math.ceil(n / 27)).slice(0, n);
+  const markedFp = (text) => {
+    const body = new El("body");
+    body.add(card(text, [btn("Allow"), btn("Deny")], marked));
+    const found = runFinder(body);
+    assert.equal(found.length, 1);
+    assert.ok(found[0].text.length <= 4000, "summary stays capped");
+    return found[0].fingerprint.split("-")[0];
+  };
+  const head = `Allow Muse to send this long report? ${filler(4100)}`;
+  assert.notEqual(
+    markedFp(`${head} recipient alpha`),
+    markedFp(`${head} recipient omega`),
+    "marked tail past the 4000 cap is fingerprint meaning",
+  );
+  assert.notEqual(
+    markedFp(head),
+    markedFp(`${head} plus one more recipient`),
+    "marked full length is fingerprint meaning",
+  );
+  assert.equal(markedFp(head), markedFp(head), "identical long card, same fingerprint");
+
+  const unmarkedFp = (middle) => {
+    const body = new El("body");
+    body.add(card(
+      `Allow Muse to open example.com? ${filler(700)} ${middle} ${filler(700)}`,
+      [btn("Allow"), btn("Deny")],
+    ));
+    const found = runFinder(body);
+    assert.equal(found.length, 1);
+    return found[0].fingerprint.split("-")[0];
+  };
+  assert.notEqual(
+    unmarkedFp("recipient alpha"),
+    unmarkedFp("recipient omega"),
+    "unmarked middle past the head/tail summary is fingerprint meaning",
+  );
+  ok("long-card fingerprint binds full text + length, summary stays capped");
+}
+
 console.log(`\nALL ${passed} CHECKS PASSED`);

@@ -67,12 +67,15 @@ explicitly waived by Dre, waiver recorded here.
       reload neither count nor mark; a new clip near the
       bottom records once with duration, scrolled-up history
       does not; a NEW block message marks blocked ~until
-      estimate (or unknown), expired marker clears/hides,
-      reset sticks against the same history message; manual
-      +1 with optional seconds / -1, threshold warn at >=,
-      least-used sort persists (blocked last, 7d/24h/1h/LRU);
-      dialog 1h/24h/7d counts + known seconds, persistent
-      observed ceiling + progress + manual reset, weekly
+      estimate (or unknown), expired marker clears/hides and
+      suppression sticks against the same history message;
+      dialog is read-only/automatic-only on BOTH platforms
+      (no +1/-1, manual seconds, mark/reset block, ceiling
+      reset, or threshold anywhere); least-used sort persists
+      (blocked last,
+      7d/24h/1h/LRU); dialog 1h/24h/7d counts + known
+      seconds, persistent observed ceiling + progress,
+      weekly
       token reset from Usage labelled separate (168h block
       shows both estimates, marker never clears early on
       token reset), failed/draft copy honest;
@@ -113,3 +116,17 @@ explicitly waived by Dre, waiver recorded here.
   exists; first user reports are the canary, previous
   release (v0.5.4) is the rollback. Next release: gates
   apply again unless Dre waives again on the record.
+- Current status (2026-12-31, v0.5.6): local commit only,
+  NOT pushed/tagged/released. The v0.5.5 waiver does not
+  carry over: physical-device + canary gates apply again
+  and are UNPROVEN for v0.5.6 — real Android phone
+  (low-end/Galaxy A50 class) video line/dialog
+  (automatic-only, always visible incl. zero), update
+  download across a mid-download route switch/lock,
+  private-target download refusal, suspect freeze,
+  account-row wrap at 320dp/font 2.0, TalkBack; real
+  desktop (Windows/macOS/Linux) install/upgrade,
+  Downloads page, isolation naive-date/Intl behaviour in
+  a live account page, long-card auto-approve. Node
+  suite + typecheck/build + cargo fmt/clippy/test are
+  the proof that exists; do not claim physical proof.

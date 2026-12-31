@@ -1,11 +1,14 @@
 //! Update check against the public GitHub repo's latest release.
 //!
-//! Runs through the account route forwarder whenever a
-//! non-direct route is selected (Blocked refuses, fail-closed),
-//! so GitHub never sees the real IP while a VPN/proxy route is
-//! desired; only an explicit Direct route checks direct.
-//! Never downloads or installs anything; the UI only offers a link
-//! to the release page. Failures (offline, rate limit) are silent
+//! Always runs through the account route forwarder — including
+//! an explicit Direct route, which the forwarder dials direct.
+//! Sampling "direct, no proxy" once at the start used to pin a
+//! long download to the real IP even after the user switched
+//! to a VPN (or locked the app) mid-download; through the
+//! forwarder, a route/lock change aborts the live connection
+//! (Blocked refuses, fail-closed) and the install guard stops
+//! the next stage, so GitHub never sees the real IP behind a
+//! desired VPN. Failures (offline, rate limit) are silent
 //! unless the user asked manually.
 
 use serde::Serialize;
@@ -265,10 +268,20 @@ fn safe_asset_name(name: &str) -> Option<String> {
     }
 }
 
+/// `still_allowed` is re-checked before every network stage
+/// (release list, checksums, package) and again before the
+/// verified package is written: a route change or an app lock
+/// landing between stages must stop the download instead of
+/// letting the next stage leave on the new route (e.g. Direct,
+/// exposing the real IP the user just routed away from) or
+/// staging an installer behind the lock screen. The caller
+/// re-checks once more immediately before launching it.
 pub fn download_verified_update(
     current_version: &str,
     proxy_url: Option<&str>,
+    still_allowed: &dyn Fn() -> Result<(), String>,
 ) -> Result<std::path::PathBuf, String> {
+    still_allowed()?;
     let body = fetch_text(LATEST_API, proxy_url)?;
     let value: serde_json::Value =
         serde_json::from_str(&body).map_err(|_| "Release list unreadable.".to_string())?;
@@ -302,9 +315,11 @@ pub fn download_verified_update(
                 .to_string(),
         );
     }
+    still_allowed()?;
     let sums = fetch_text(&sums_asset.url, proxy_url)?;
     let expected = expected_checksum(&sums, &asset.name)
         .ok_or_else(|| format!("{} is not listed in SHA256SUMS.txt.", asset.name))?;
+    still_allowed()?;
     let bytes = fetch_bytes(&asset.url, proxy_url)?;
     let actual = sha256_hex(&bytes);
     if actual != expected {
@@ -313,6 +328,7 @@ pub fn download_verified_update(
             asset.name
         ));
     }
+    still_allowed()?;
     let file_name = safe_asset_name(&asset.name)
         .ok_or_else(|| "The update package name is not valid.".to_string())?;
     // Unique private staging dir: the old predictable
@@ -625,6 +641,19 @@ mod tests {
         assert_eq!(std::fs::read_to_string(app.join("version")).unwrap(), "new");
         assert!(!dest.join("Muse Deck.app.old").exists());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn download_stops_when_guard_refuses() {
+        // Route changed / app locked before the first stage:
+        // the guard's error wins and no network fetch happens
+        // (an unreachable proxy would otherwise error first
+        // with a download message, not the guard's).
+        let err = download_verified_update("0.1.5", Some("socks5://127.0.0.1:1"), &|| {
+            Err("route changed".to_string())
+        })
+        .unwrap_err();
+        assert_eq!(err, "route changed");
     }
 
     #[test]

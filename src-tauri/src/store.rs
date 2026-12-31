@@ -252,8 +252,8 @@ pub struct State {
     #[serde(default)]
     pub projects: Vec<Project>,
     /// Video ledger per account id: clips recorded in Deck
-    /// (auto + manual corrections), block marker, optional
-    /// user threshold. Never a remaining-quota number — none
+    /// automatically (no manual editing on either platform), block
+    /// marker. Never a remaining-quota number — none
     /// exists to read. Absent in older state files/backups.
     #[serde(
         default,

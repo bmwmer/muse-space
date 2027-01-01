@@ -50,9 +50,16 @@ assert.match(
 );
 ok("onboarding: language picker only, no tour stage");
 
-// 3. Auto-approve stays upstream-original (owner decision).
+// 3. Auto-approve fork hardening restored: Always allow preferred +
+// hourly safety cap (AutoApproveCap).
 assert.doesNotMatch(approve, /maybeOpenReviewBar/);
-ok("AutoApprove stays upstream default");
+assert.match(approve, /function rankKey\(r\)/);
+assert.equal(
+  exists("../android/app/src/main/java/com/musedeck/app/AutoApproveCap.kt"),
+  true,
+);
+assert.match(main, /autoApproveCapAllowed/);
+ok("AutoApprove fork: Always-allow rank preference + hourly cap");
 
 // 4. Update channel + copy point at the fork repo.
 assert.match(update, /bmwmer\/muse-space\/releases/);
@@ -78,23 +85,36 @@ assert.equal(
   exists("../android/app/src/main/java/com/musedeck/app/MuseDeckApp.kt"),
   true,
 );
-assert.doesNotMatch(manifest, /RouteVpnService/);
-assert.doesNotMatch(manifest, /extractNativeLibs/);
-ok("dark-only Application kept; dropped fork tunnel service gone");
+assert.match(manifest, /RouteVpnService/);
+assert.match(manifest, /extractNativeLibs="true"/);
+ok("dark-only Application + fork VPN service + native-lib extraction present");
 
-// 8. Fork-only modules removed by the upstream merge stay removed.
-for (const gone of [
+// 8. Fork VPN (WireGuard/VLESS/OpenVPN) + Space central chat modules
+// must stay present (an upstream merge dropped them once).
+for (const present of [
   "OvpnTunnel.kt", "VlessLink.kt", "RouteVpnService.kt", "VpnConfigDetect.kt",
   "SpaceClient.kt", "SpaceController.kt", "SpaceStore.kt", "SpaceDispatch.kt",
   "PullRefreshGate.kt",
 ]) {
   assert.equal(
-    exists(`../android/app/src/main/java/com/musedeck/app/${gone}`),
-    false,
-    `${gone} should be gone`,
+    exists(`../android/app/src/main/java/com/musedeck/app/${present}`),
+    true,
+    `${present} missing`,
   );
 }
-ok("fork-only tunnel/Space modules removed");
+assert.equal(
+  exists("../android/app/src/main/java/hev/htproxy/TProxyService.java"),
+  true,
+);
+assert.equal(exists("../scripts/fetch-android-vpn-deps.sh"), true);
+assert.match(gradle, /SPACE_MASK_HEX/);
+assert.match(gradle, /fetchAndroidVpnDeps/);
+assert.match(gradle, /icsopenvpn-0\.7\.55-myst\.aar/);
+assert.match(main, /SpacePageHost/);
+assert.match(main, /private fun pasteVlessDialog\(\)/);
+assert.match(main, /tunnelManager\.startVless/);
+assert.match(main, /tunnelManager\.startOvpn/);
+ok("fork VPN routes (WG/VLESS/OVPN), Space chat, build config restored");
 
 // 9. Fork workflows are manual-only and carry no deleted VPN-dep fetch.
 assert.doesNotMatch(androidWorkflow, /^\s+push:/m);

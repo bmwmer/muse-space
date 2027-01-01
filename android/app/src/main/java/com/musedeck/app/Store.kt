@@ -73,7 +73,8 @@ data class VpnProfile(
     val id: String,
     var name: String,
     var endpoint: String,
-    var configHash: String = ""
+    var configHash: String = "",
+    var kind: String = "wg"
 )
 
 /** Config persis sama sudah terimpor sebagai profil lain. */
@@ -504,12 +505,16 @@ class Store(context: Context) {
                 val o = arr.optJSONObject(i) ?: continue
                 val id = o.optString("id", "")
                 if (id.isBlank() || result.any { it.id == id }) continue
+                val kind = o.optString("kind", "wg").takeIf {
+                    it == "wg" || it == "vless" || it == "ovpn"
+                } ?: "wg"
                 result.add(
                     VpnProfile(
                         id,
                         sanitizeName(o.optString("name"), "Profil VPN"),
                         o.optString("endpoint", ""),
-                        o.optString("configHash", "")
+                        o.optString("configHash", ""),
+                        kind
                     )
                 )
             }
@@ -533,6 +538,7 @@ class Store(context: Context) {
                     .put("name", p.name)
                     .put("endpoint", p.endpoint)
                     .put("configHash", p.configHash)
+                    .put("kind", p.kind)
             )
         }
         prefs.edit().putString(KEY_PROFILES, arr.toString()).commit()
@@ -542,7 +548,13 @@ class Store(context: Context) {
      * Simpan profil baru dari teks .conf yang SUDAH lolos parser.
      * Teks dienkripsi sebelum menyentuh disk.
      */
-    fun addProfile(name: String, confText: String, endpointSummary: String): VpnProfile {
+    fun addProfile(
+        name: String,
+        confText: String,
+        endpointSummary: String,
+        kind: String = "wg"
+    ): VpnProfile {
+        val safeKind = if (kind == "wg" || kind == "vless" || kind == "ovpn") kind else "wg"
         val hash = configHash(confText)
         val profiles = loadProfiles()
         // Duplicate detection (desktop parity): the exact same
@@ -580,6 +592,7 @@ class Store(context: Context) {
                 Crypto.encrypt(keystoreKey(), confText)
             )
             existing.endpoint = endpointSummary
+            existing.kind = safeKind
             saveProfiles(profiles)
             return existing
         }
@@ -588,13 +601,40 @@ class Store(context: Context) {
             id = UUID.randomUUID().toString(),
             name = sanitizeName(name, "Profil VPN"),
             endpoint = endpointSummary,
-            configHash = hash
+            configHash = hash,
+            kind = safeKind
         )
         val blob = Crypto.encrypt(keystoreKey(), confText)
         writeSecretFile(profileFile(profile.id), blob)
         profiles.add(profile)
         saveProfiles(profiles)
         return profile
+    }
+
+    /**
+     * Ganti isi config profil yang sudah ada (nama & id tetap). Teks baru
+     * sudah harus lolos parser/validator pemanggil dan dienkripsi sebelum
+     * menyentuh disk. Metadata jenis/endpoint/hash ikut diperbarui.
+     */
+    fun replaceProfileContent(
+        id: String,
+        confText: String,
+        endpointSummary: String,
+        kind: String
+    ) {
+        val profiles = loadProfiles()
+        val index = profiles.indexOfFirst { it.id == id }
+        if (index < 0) throw WgConfException("Profil tidak ditemukan.")
+        val safeKind = if (kind == "wg" || kind == "vless" || kind == "ovpn") kind else "wg"
+        val blob = Crypto.encrypt(keystoreKey(), confText)
+        writeSecretFile(profileFile(id), blob)
+        val old = profiles[index]
+        profiles[index] = old.copy(
+            endpoint = endpointSummary,
+            kind = safeKind,
+            configHash = configHash(confText)
+        )
+        saveProfiles(profiles)
     }
 
     fun renameProfile(id: String, newName: String) {
@@ -875,6 +915,20 @@ class Store(context: Context) {
     var hubSortRaw: String?
         get() = prefs.getString(KEY_HUB_SORT, null)
         set(value) = prefs.edit().putString(KEY_HUB_SORT, value).apply()
+
+    /** Filter chip hub terpilih, awet restart. */
+    var hubFilterRaw: String?
+        get() = prefs.getString(KEY_HUB_FILTER, null)
+        set(value) = prefs.edit().putString(KEY_HUB_FILTER, value).apply()
+
+    /**
+     * Waktu (epoch ms) terakhir status semua akun disegarkan dari tab
+     * Akun. 0 = belum pernah. Awet restart supaya baris "Terakhir
+     * disegarkan" tidak bohong setelah aplikasi dibuka ulang.
+     */
+    var lastRefreshMs: Long
+        get() = prefs.getLong(KEY_LAST_REFRESH, 0L)
+        set(value) = prefs.edit().putLong(KEY_LAST_REFRESH, value).apply()
 
     /**
      * Log aktivitas hub (maks [ACTIVITY_LOG_CAP]): nama akun +
@@ -1237,6 +1291,8 @@ class Store(context: Context) {
         private const val KEY_ROOM_NOTIFY_MODE = "roomNotifyMode"
         private const val KEY_ROOM_NOTIFY_TONE = "roomNotifyTone"
         private const val KEY_HUB_SORT = "hubSort"
+        private const val KEY_HUB_FILTER = "hubFilter"
+        private const val KEY_LAST_REFRESH = "lastRefreshMs"
         private const val KEY_ACTIVITY_LOG = "activityLog"
         private const val KEY_RECENT_DOWNLOADS = "recentDownloads"
         private const val KEY_AUTO_APPROVE_LOG = "autoApproveLog"

@@ -92,6 +92,13 @@ import java.util.Date
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.Executors
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlin.coroutines.resume
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -416,7 +423,7 @@ internal fun usageRowLine(
  * shouldInterceptRequest menolak semua muatan, dan muse.ai tidak dimuat
  * sebelum IP terbukti berganti lewat tunnel.
  */
-class MainActivity : AppCompatActivity() {
+class MainActivity : AppCompatActivity(), SpacePageHost {
 
     private lateinit var store: Store
     private lateinit var tunnelManager: TunnelManager
@@ -1081,9 +1088,16 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
+    /** Profil yang isinya sedang diganti lewat pemilih file (null = impor baru). */
+    private var pendingReplaceProfileId: String? = null
+
     private val importLauncher =
         registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-            if (uri != null) importConf(uri)
+            if (uri != null) {
+                importConf(uri)
+            } else {
+                pendingReplaceProfileId = null
+            }
         }
 
     // Ekspor file sesi satu akun (SAF CreateDocument): isi file
@@ -1746,8 +1760,8 @@ class MainActivity : AppCompatActivity() {
             keepAliveScanRunnable, KEEPALIVE_SCAN_MS
         )
 
-        tunnelManager.onTunnelStateChanged = { state ->
-            if (state == com.wireguard.android.backend.Tunnel.State.DOWN &&
+        tunnelManager.onTunnelStateChanged = { up ->
+            if (!up &&
                 System.currentTimeMillis() - intentionalStopAtMs > 3_000L &&
                 (vpnState.status == VpnStatus.CONNECTED ||
                     vpnState.status == VpnStatus.CONNECTING)
@@ -4477,8 +4491,14 @@ class MainActivity : AppCompatActivity() {
         content.addView(noVpnCard)
         syncNoVpnToggle()
         content.addView(menuRow(
-            s("Impor file .conf", "Import .conf file")
+            s(
+                "Impor profil VPN (.conf / VLESS)",
+                "Import VPN profile (.conf / VLESS)"
+            )
         ) { importLauncher.launch(arrayOf("*/*")) })
+        content.addView(menuRow(
+            s("Tempel link vless://", "Paste vless:// link")
+        ) { pasteVlessDialog() })
         manageProfilesButton = menuRow("") { manageProfilesDialog() }
         content.addView(manageProfilesButton)
         content.addView(
@@ -4732,6 +4752,7 @@ class MainActivity : AppCompatActivity() {
             setPadding(dp(12), dp(6), dp(12), dp(20))
         }
         content.addView(pageTitleRow(s("Setelan", "Settings")))
+        content.addView(menuRow(s("Grup (Space)", "Group (Space)")) { spaceDialog() })
         // Keep-alive card: the one background switch, with its
         // cost and exits stated where the user flips it.
         val keepAliveCard = LinearLayout(this).apply {
@@ -24740,8 +24761,8 @@ class MainActivity : AppCompatActivity() {
 
     private fun manageProfilesDialog() {
         if (profiles.isEmpty()) {
-            toast(s("Belum ada profil. Import file .conf dulu.",
-                "No profile yet. Import a .conf file first."))
+            toast(s("Belum ada profil. Impor profil VPN dulu (.conf / VLESS / .ovpn).",
+                "No profile yet. Import a VPN profile first (.conf / VLESS / .ovpn)."))
             return
         }
         // Profil terpilih di atas + bertanda ✓, sisanya urut nama:
@@ -24761,17 +24782,19 @@ class MainActivity : AppCompatActivity() {
             ),
             choices = ordered.map { profile ->
                 val mark = if (profile.id == store.selectedProfileId) "✓ " else ""
-                "$mark${profile.name}  (${profile.endpoint})"
+                val kindLabel = VpnConfigDetect.kindLabel(profile.kind)
+                "$mark${profile.name}  ($kindLabel · ${profile.endpoint})"
             },
             negativeLabel = s("Tutup", "Close")
         ) { which ->
             val profile = ordered[which]
             choiceDialog(
                 title = profile.name,
-                message = profile.endpoint,
+                message = "${VpnConfigDetect.kindLabel(profile.kind)} · ${profile.endpoint}",
                 choices = listOf(
                     s("Pakai profil ini", "Use this profile"),
                     s("Ganti nama", "Rename"),
+                    s("Ganti isi dari file…", "Replace content from file…"),
                     s("Hapus profil", "Delete profile")
                 ),
                 negativeLabel = s("Batal", "Cancel")
@@ -24794,7 +24817,11 @@ class MainActivity : AppCompatActivity() {
                             updateManageProfilesLabel()
                             refreshIsolation(reload = true)
                                             }
-                        2 -> confirmDeleteProfile(profile)
+                        2 -> {
+                            pendingReplaceProfileId = profile.id
+                            importLauncher.launch(arrayOf("*/*"))
+                        }
+                        3 -> confirmDeleteProfile(profile)
                     }
             }
         }
@@ -24835,6 +24862,86 @@ class MainActivity : AppCompatActivity() {
             .show()
     }
 
+    /** Tempel link vless:// langsung tanpa file. */
+    private fun pasteVlessDialog() {
+        if (isFinishing || isDestroyed) return
+        val input = EditText(this).apply {
+            hint = "vless://…"
+            isSingleLine = false
+            maxLines = 4
+            textSize = 14f
+            minHeight = dp(96)
+            contentDescription = hint
+            setTextColor(ink)
+            setHintTextColor(inkSecondary)
+            background = roundedBg(fillControl, 10)
+            setPadding(dp(12), dp(8), dp(12), dp(8))
+        }
+        val pad = dp(20)
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(pad, dp(8), pad, 0)
+            addView(input)
+        }
+        AlertDialog.Builder(this)
+            .setTitle(s("Tempel link VLESS", "Paste VLESS link"))
+            .setView(ScrollView(this).apply { addView(container) })
+            .setPositiveButton(s("Impor", "Import")) { _, _ ->
+                val raw = input.text.toString().trim()
+                if (raw.isEmpty()) {
+                    toast(s("Link VLESS masih kosong.", "The VLESS link is empty."))
+                    return@setPositiveButton
+                }
+                io.execute {
+                    try {
+                        val link = VlessLinkParser.parse(raw)
+                        val name = sanitizeName(
+                            link.name.ifBlank { link.summary() },
+                            link.summary()
+                        )
+                        val profile = store.addProfile(
+                            name, raw, link.summary(), "vless"
+                        )
+                        runOnUiThread {
+                            profiles = store.loadProfiles()
+                            val wasBlockedNoProfile =
+                                vpnState.vpnDesired &&
+                                    vpnState.status == VpnStatus.FAILED &&
+                                    profiles.none {
+                                        it.id == store.selectedProfileId
+                                    }
+                            if (!vpnState.vpnDesired || wasBlockedNoProfile) {
+                                store.selectedProfileId = profile.id
+                                store.lastVpnProfileId = profile.id
+                            }
+                            updateManageProfilesLabel()
+                            refreshIsolation(reload = true)
+                            toast(
+                                s(
+                                    "Profil \"${profile.name}\" tersimpan " +
+                                        "terenkripsi. Nyalakan tombol VPN untuk memakai.",
+                                    "Profile \"${profile.name}\" saved " +
+                                        "encrypted. Turn on the VPN switch to use it."
+                                )
+                            )
+                            if (wasBlockedNoProfile) requestConnect(profile)
+                        }
+                    } catch (e: Exception) {
+                        runOnUiThread {
+                            toast(
+                                s(
+                                    "Link VLESS ditolak: ${e.message}",
+                                    "VLESS link rejected: ${e.message}"
+                                )
+                            )
+                        }
+                    }
+                }
+            }
+            .setNegativeButton(s("Batal", "Cancel"), null)
+            .show()
+    }
+
     private fun importConf(uri: Uri) {
         io.execute {
             try {
@@ -24856,22 +24963,88 @@ class MainActivity : AppCompatActivity() {
                     }
                     String(bytes, Charsets.UTF_8)
                 } ?: throw WgConfException("File tidak bisa dibuka.")
-                val parsed = WgConfParser.parse(text)
+                val trimmed = text.trim()
+                val kind: String
+                val summary: String
+                val fallbackName: String
+                when {
+                    trimmed.startsWith("vless://", ignoreCase = true) -> {
+                        val link = VlessLinkParser.parse(trimmed)
+                        kind = "vless"
+                        summary = link.summary()
+                        fallbackName = link.name.ifBlank { summary }
+                    }
+                    VpnConfigDetect.looksLikeOpenVpn(trimmed) -> {
+                        OvpnTunnel.validate(trimmed)
+                        kind = "ovpn"
+                        summary = OvpnTunnel.remoteSummary(trimmed)
+                        fallbackName = summary
+                    }
+                    else -> {
+                        val parsed = WgConfParser.parse(text)
+                        kind = "wg"
+                        summary = parsed.summary()
+                        fallbackName = "WireGuard ${parsed.peer.endpoint.host}"
+                    }
+                }
                 val suggested = sanitizeName(
                     queryDisplayName(uri)?.let {
-                        if (it.lowercase().endsWith(".conf")) {
+                        val lower = it.lowercase()
+                        if (lower.endsWith(".conf") || lower.endsWith(".ovpn")) {
                             it.dropLast(5)
                         } else {
                             it
                         }
                     },
-                    "Windscribe ${parsed.peer.endpoint.host}"
+                    fallbackName
                 )
+                val replaceId = pendingReplaceProfileId
+                pendingReplaceProfileId = null
+                if (replaceId != null) {
+                    runOnUiThread {
+                        val existing = profiles.firstOrNull { it.id == replaceId }
+                        if (existing == null) {
+                            toast(s("Profil yang mau diganti tidak ditemukan.", "The profile to replace was not found."))
+                            return@runOnUiThread
+                        }
+                        io.execute {
+                            try {
+                                store.replaceProfileContent(replaceId, text, summary, kind)
+                                runOnUiThread {
+                                    profiles = store.loadProfiles()
+                                    updateManageProfilesLabel()
+                                    toast(
+                                        s(
+                                            "Isi profil \"${existing.name}\" diganti " +
+                                                "(${VpnConfigDetect.kindLabel(kind)} · $summary).",
+                                            "Content of profile \"${existing.name}\" replaced " +
+                                                "(${VpnConfigDetect.kindLabel(kind)} · $summary)."
+                                        )
+                                    )
+                                    if (store.selectedProfileId == replaceId &&
+                                        vpnState.vpnDesired
+                                    ) {
+                                        profiles.firstOrNull { it.id == replaceId }
+                                            ?.let { requestConnect(it) }
+                                    }
+                                }
+                            } catch (e: Exception) {
+                                runOnUiThread {
+                                    errorDialog(
+                                        s("Gagal mengganti isi profil", "Failed to replace profile content"),
+                                        localizeErrorMessage(e.message, uiLang)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    return@execute
+                }
                 runOnUiThread {
                     nameInputDialog(s("Nama profil VPN", "VPN profile name"), suggested, s("Simpan", "Save")) { name ->
                         io.execute {
                             try {
-                                val profile = store.addProfile(name, text, parsed.summary())
+                                val profile = store.addProfile(name, text, summary, kind)
                                 runOnUiThread {
                                     profiles = store.loadProfiles()
                                     val wasBlockedNoProfile =
@@ -24975,6 +25148,8 @@ class MainActivity : AppCompatActivity() {
             }
         }
     }
+
+    private fun queryDisplayName(uri: Uri): String? = try {
 
     private fun queryDisplayName(uri: Uri): String? = try {
         contentResolver.query(uri, null, null, null, null)?.use { cursor ->
@@ -25364,8 +25539,20 @@ class MainActivity : AppCompatActivity() {
         vpnIo.execute {
             try {
                 val confText = store.readConfText(profile.id)
-                val parsed = WgConfParser.parse(confText)
-                val runtimeConf = WgConfParser.buildRuntimeConf(parsed, packageName)
+                val runtimeConf: String? = when (profile.kind) {
+                    "vless" -> {
+                        // Validasi awal: link rusak gagal cepat dengan pesan jelas.
+                        VlessLinkParser.parse(confText)
+                        null
+                    }
+                    "ovpn" -> {
+                        OvpnTunnel.validate(confText)
+                        null
+                    }
+                    else -> WgConfParser.buildRuntimeConf(
+                        WgConfParser.parse(confText), packageName
+                    )
+                }
 
                 // Baseline IP asli wajib ada untuk bukti berganti.
                 // Tunnel lama dimatikan dulu (keadaan CONNECTING
@@ -25401,7 +25588,11 @@ class MainActivity : AppCompatActivity() {
                 )
                 directIpv6BaselineKnown = true
                 if (!isCurrent(vpnState, generation)) return@execute
-                tunnelManager.start(runtimeConf)
+                when (profile.kind) {
+                    "vless" -> tunnelManager.startVless(confText)
+                    "ovpn" -> tunnelManager.startOvpn(confText)
+                    else -> tunnelManager.start(runtimeConf!!)
+                }
 
                 // Probe IP lewat tunnel sampai terbukti berganti.
                 val deadline = System.currentTimeMillis() + CONNECT_TIMEOUT_MS
@@ -28206,6 +28397,516 @@ class MainActivity : AppCompatActivity() {
             }
         }
     }
+
+    private val spaceClient by lazy { CloudflareSpaceClient(this) }
+    private val spaceController by lazy { SpaceController(spaceClient) }
+    private val spaceDispatcher by lazy { SpaceDispatcher(this) }
+    private val spaceScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+    private var spaceDialogRef: AlertDialog? = null
+    private var spaceList: LinearLayout? = null
+    private var spaceInput: EditText? = null
+    private var spaceStatusView: TextView? = null
+    private var spaceTargets: MutableSet<String> = mutableSetOf()
+    @Volatile
+    private var spacePolling = false
+
+    /**
+     * Pastikan halaman akun siap: buka akunnya bila belum terbuka atau
+     * sedang tidur (switchAccount membuat/menampilkan WebView-nya),
+     * lalu tunggu WebView muncul. Maks ~8 detik.
+     */
+    override suspend fun prepare(accountId: String): Boolean =
+        suspendCancellableCoroutine { cont ->
+            mainHandler.post {
+                val account = accounts.firstOrNull { it.id == accountId }
+                if (account == null) {
+                    if (cont.isActive) cont.resume(false)
+                    return@post
+                }
+                if (account.sleeping || webViews[accountId] == null) {
+                    switchAccount(accountId)
+                }
+                waitForSpaceWebView(accountId, 0) { web ->
+                    if (cont.isActive) cont.resume(web != null)
+                }
+            }
+        }
+
+    private fun waitForSpaceWebView(
+        accountId: String,
+        tries: Int,
+        done: (WebView?) -> Unit
+    ) {
+        val web = webViews[accountId]
+        if (web != null || tries >= 16) {
+            done(web)
+            return
+        }
+        mainHandler.postDelayed(
+            { waitForSpaceWebView(accountId, tries + 1, done) },
+            500
+        )
+    }
+
+    /** Jalankan JS tetap milik app di halaman Muse akun (bukan eval kode lokal). */
+    override suspend fun eval(accountId: String, script: String): String? =
+        suspendCancellableCoroutine { cont ->
+            mainHandler.post {
+                val web = webViews[accountId]
+                if (web == null) {
+                    if (cont.isActive) cont.resume(null)
+                } else {
+                    try {
+                        web.evaluateJavascript(script) { raw ->
+                            if (cont.isActive) cont.resume(raw)
+                        }
+                    } catch (e: Exception) {
+                        if (cont.isActive) cont.resume(null)
+                    }
+                }
+            }
+        }
+
+    private fun spaceMention(name: String): String =
+        name.lowercase().replace(Regex("[^a-z0-9]+"), "-")
+            .trim('-').ifEmpty { "muse" }
+
+    private fun spaceDialog() {
+        if (spaceDialogRef?.isShowing == true) return
+        val initialConfig = spaceClient.loadConfig()
+        spaceController.updateConfig(initialConfig)
+        if (!initialConfig.isConfigured) {
+            // Belum dikonfigurasi: tampilkan Setup saja, jangan menumpuk
+            // dialog Grup kosong di belakangnya.
+            spaceSetupDialog()
+            return
+        }
+        val body = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(12), dp(8), dp(12), dp(8))
+        }
+        body.addView(
+            label(
+                s(
+                    "Space: chat grup via Cloudflare Worker (khusus HP ini). " +
+                        "Tab 📣 Room = ruang Supabase lintas perangkat/agent.",
+                    "Space: group chat via Cloudflare Worker (this phone only). " +
+                        "The 📣 Room tab = Supabase rooms across devices/agents."
+                ),
+                12f, color = inkSecondary
+            ).apply {
+                isSingleLine = false
+                setPadding(dp(4), 0, dp(4), dp(6))
+            }
+        )
+        spaceStatusView = label("", 14f, color = inkSecondary).apply {
+            isSingleLine = false
+        }.also { body.addView(it) }
+        val scroll = ScrollView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f
+            )
+        }
+        spaceList = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        scroll.addView(spaceList)
+        body.addView(scroll)
+        spaceInput = EditText(this).apply {
+            hint = s("Ketik pesan…", "Message…")
+            minHeight = dp(48)
+            setSingleLine(false)
+        }
+        body.addView(spaceInput)
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        row.addView(smallButton(s("Kirim", "Send")) { sendSpaceMessage() }.apply {
+            layoutParams = LinearLayout.LayoutParams(0, dp(48), 1f)
+        })
+        // Akun/Undang/Atur pindah ke overflow ⋯: satu baris aksi,
+        // tombol primer jelas, hemat lebar di layar sempit.
+        row.addView(smallButton("⋯") { spaceOverflowMenu() }.apply {
+            layoutParams = LinearLayout.LayoutParams(dp(48), dp(48))
+                .apply { marginStart = dp(6) }
+            contentDescription = s(
+                "Menu lain: akun, undang, atur",
+                "More: accounts, invite, setup"
+            )
+        })
+        body.addView(row)
+        spaceDialogRef = AlertDialog.Builder(this)
+            .setTitle(s("Grup (Muse Space)", "Group (Muse Space)"))
+            .setView(body)
+            .setOnDismissListener {
+                spacePolling = false
+                spaceController.onChange = null
+            }
+            .show()
+        // Dialog memakai ±82% tinggi layar supaya ScrollView (weight 1)
+        // punya ruang nyata di HP pendek maupun tinggi.
+        spaceDialogRef?.window?.setLayout(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            (resources.displayMetrics.heightPixels * 0.82f).toInt()
+        )
+        spaceController.onChange = { mainHandler.post { renderSpace() } }
+        if (spaceTargets.isEmpty()) {
+            spaceTargets = accounts.map { it.id }.toMutableSet()
+        }
+        renderSpace()
+        startSpacePolling()
+    }
+
+    private fun startSpacePolling() {
+        if (spacePolling) return
+        spacePolling = true
+        spaceScope.launch {
+            while (spacePolling) {
+                spaceController.poll()
+                delay(4_000L)
+            }
+        }
+    }
+
+    private fun renderSpace() {
+        val connected = spaceController.isConnected
+        spaceStatusView?.apply {
+            text = when {
+                spaceController.status != null -> spaceController.status
+                connected ->
+                    "● " + s("Terhubung", "Connected") + " · " +
+                        spaceController.config.normalizedRoom
+                else -> "○ " + s("Belum terhubung", "Not connected")
+            }
+            setTextColor(
+                when {
+                    spaceController.status != null -> warning
+                    connected -> success
+                    else -> inkSecondary
+                }
+            )
+        }
+        val list = spaceList ?: return
+        list.removeAllViews()
+        if (spaceController.messages.isEmpty()) {
+            list.addView(
+                label(
+                    s(
+                        "Belum ada pesan. Kirim pesan pertama.",
+                        "No messages yet. Send the first one."
+                    ),
+                    13f, color = inkSecondary
+                ).apply { setPadding(dp(4), dp(8), dp(4), dp(8)) }
+            )
+            return
+        }
+        for (msg in spaceController.messages.takeLast(60)) {
+            val isUser = msg.role == "user"
+            val bubble = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(dp(10), dp(8), dp(10), dp(8))
+                background = roundedBg(if (isUser) fillControl else card, 12)
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply {
+                    topMargin = dp(6)
+                    if (isUser) marginEnd = dp(24) else marginStart = dp(24)
+                }
+            }
+            bubble.addView(
+                label(
+                    msg.sender, 11f, bold = true,
+                    color = if (isUser) inkSecondary else accent
+                )
+            )
+            bubble.addView(
+                label(msg.text, 14f).apply { isSingleLine = false }
+            )
+            list.addView(bubble)
+        }
+    }
+
+    private fun sendSpaceMessage() {
+        val input = spaceInput ?: return
+        val text = input.text.toString().trim()
+        if (text.isEmpty()) return
+        input.setText("")
+        spaceScope.launch {
+            spaceController.send(text)
+            val config = spaceController.config
+            if (!config.isConfigured) return@launch
+            val targets = spaceTargets.ifEmpty { accounts.map { it.id }.toSet() }
+            for (accountId in targets) {
+                val account = accounts.firstOrNull { it.id == accountId } ?: continue
+                val member = SpaceMember(account.id, account.name, spaceMention(account.name))
+                val outcome = spaceDispatcher.dispatch(
+                    member,
+                    buildSpacePrompt(config, text)
+                ) { progress ->
+                    mainHandler.post { spaceStatusView?.text = progress }
+                }
+                when (outcome) {
+                    is SpaceDispatcher.Outcome.Reply ->
+                        spaceClient.postMessage(
+                            config, account.name, outcome.text, emptyList(), "agent"
+                        )
+                    is SpaceDispatcher.Outcome.Failure ->
+                        mainHandler.post { spaceStatusView?.text = outcome.message }
+                }
+            }
+        }
+    }
+
+    private fun buildSpacePrompt(config: SpaceConfig, text: String): String =
+        buildString {
+            appendLine("Kamu anggota grup Muse Space room #${config.normalizedRoom}.")
+            appendLine("Pesan pengguna terbaru: \"$text\"")
+            appendLine("Balas singkat dan jelas sebagai bagian dari grup. Jangan mengubah pengaturan akun.")
+        }
+
+    private fun pickSpaceAccounts() {
+        val items = accounts.map { it.name }.toTypedArray()
+        val checked = accounts.map { it.id in spaceTargets }.toBooleanArray()
+        AlertDialog.Builder(this)
+            .setTitle(s("Akun untuk dispatch", "Accounts to dispatch"))
+            .setMultiChoiceItems(items, checked) { _, which, isChecked ->
+                val id = accounts[which].id
+                if (isChecked) spaceTargets.add(id) else spaceTargets.remove(id)
+            }
+            .setPositiveButton(s("Selesai", "Done"), null)
+            .show()
+    }
+
+    private fun showSpaceInvite() {
+        val config = spaceController.config
+        if (!config.isConfigured) {
+            spaceSetupDialog()
+            return
+        }
+        val account = accounts.firstOrNull { webViews[it.id] != null }
+            ?: accounts.firstOrNull()
+        val name = account?.name ?: "Muse"
+        val prompt = spaceClient.buildAgentInstructionPrompt(
+            config, SpaceAgent(name, spaceMention(name))
+        )
+        AlertDialog.Builder(this)
+            .setTitle(s("Undang akun Muse", "Invite a Muse account"))
+            .setMessage(prompt)
+            .setPositiveButton(s("Tutup", "Close"), null)
+            .show()
+    }
+
+    /** Menu overflow dialog Grup: dispatch akun, undang, atur Space. */
+    private fun spaceOverflowMenu() {
+        val items = arrayOf(
+            s("Akun untuk dispatch", "Accounts to dispatch"),
+            s("Undang akun Muse", "Invite a Muse account"),
+            s("Atur Space", "Space settings")
+        )
+        AlertDialog.Builder(this)
+            .setTitle(s("Menu Grup", "Group menu"))
+            .setItems(items) { _, which ->
+                when (which) {
+                    0 -> pickSpaceAccounts()
+                    1 -> showSpaceInvite()
+                    else -> spaceSetupDialog()
+                }
+            }
+            .show()
+    }
+
+    /**
+     * Form pengaturan Space: tiap field punya label permanen (hint saja
+     * hilang saat diketik), dan config baru disimpan SETELAH testHealth
+     * sukses. Error uji tampil di dalam dialog yang sama — tidak lagi
+     * ditulis ke layar yang sudah tertutup.
+     */
+    private fun spaceSetupDialog() {
+        val config = spaceController.config
+        val body = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(18), dp(8), dp(18), dp(4))
+        }
+        fun fieldLabel(text: String) = label(
+            text, 12f, bold = true, color = inkSecondary
+        ).apply { setPadding(0, dp(10), 0, dp(2)) }
+        fun field(hintText: String, value: String, secret: Boolean = false) =
+            EditText(this).apply {
+                hint = hintText
+                setText(value)
+                minHeight = dp(44)
+                background = roundedBg(fillControl, 10)
+                setPadding(dp(10), dp(6), dp(10), dp(6))
+                if (secret) {
+                    inputType = android.text.InputType.TYPE_CLASS_TEXT or
+                        android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD
+                }
+            }
+        body.addView(fieldLabel(s("URL worker (wajib)", "Worker URL (required)")))
+        val url = field(s("https://…", "https://…"), config.normalizedBaseUrl)
+        body.addView(url)
+        body.addView(fieldLabel(s("Nama room (wajib)", "Room name (required)")))
+        val room = field(s("contoh: rumah", "e.g. home"), config.normalizedRoom)
+        body.addView(room)
+        body.addView(fieldLabel(s("Token room (rahasia)", "Room token (secret)")))
+        val token = field(s("Token…", "Token…"), config.token, secret = true)
+        body.addView(token)
+        body.addView(fieldLabel(s("Nama pengirim", "Sender name")))
+        val sender = field(
+            s("Nama pengirim (kosong = Anda)", "Sender name (empty = You)"),
+            config.displayName
+        )
+        body.addView(sender)
+        val status = label(
+            s(
+                "Pengaturan diuji dan disimpan setelah koneksi berhasil.",
+                "Settings are tested and saved only once the connection succeeds."
+            ),
+            12f, color = inkSecondary
+        ).apply { setPadding(0, dp(8), 0, 0) }
+        body.addView(status)
+        val scroll = ScrollView(this).apply { addView(body) }
+        val dialog = AlertDialog.Builder(this)
+            .setTitle(s("Pengaturan Space", "Space settings"))
+            .setView(scroll)
+            .setPositiveButton(s("Simpan & uji", "Save & test"), null)
+            .setNegativeButton(s("Batal", "Cancel"), null)
+            .create()
+        dialog.setOnShowListener {
+            val save = dialog.getButton(AlertDialog.BUTTON_POSITIVE)
+            save.setOnClickListener {
+                val candidate = SpaceConfig(
+                    baseUrl = url.text.toString().trim(),
+                    roomName = room.text.toString().trim(),
+                    token = token.text.toString().trim(),
+                    displayName = sender.text.toString().trim()
+                        .ifEmpty { s("Anda", "You") }
+                )
+                if (candidate.normalizedBaseUrl.isEmpty() ||
+                    candidate.normalizedRoom.isEmpty()
+                ) {
+                    status.setTextColor(danger)
+                    status.text = s(
+                        "URL worker dan nama room wajib diisi.",
+                        "Worker URL and room name are required."
+                    )
+                    return@setOnClickListener
+                }
+                save.isEnabled = false
+                status.setTextColor(inkSecondary)
+                status.text = s("Menguji koneksi ke Space…", "Testing the Space connection…")
+                spaceScope.launch {
+                    val result = spaceClient.testHealth(candidate)
+                    mainHandler.post {
+                        if (!dialog.isShowing) return@post
+                        result.onSuccess {
+                            val saved = spaceClient.saveConfig(candidate)
+                            spaceController.updateConfig(saved)
+                            // refresh() itu suspend: jalankan di scope, bukan di
+                            // dalam mainHandler.post (bukan koroutin).
+                            spaceScope.launch { spaceController.refresh() }
+                            startSpacePolling()
+                            dialog.dismiss()
+                            // Setup ditutup dulu, baru layar Grup dibuka.
+                            spaceDialog()
+                        }.onFailure { err ->
+                            save.isEnabled = true
+                            status.setTextColor(danger)
+                            val detail = err.localizedMessage
+                                ?: s("koneksi ditolak", "connection refused")
+                            status.text = s("Gagal: $detail", "Failed: $detail")
+                        }
+                    }
+                }
+            }
+        }
+        dialog.show()
+    }
+
+    // ---------------- Pembaruan + diagnostik ----------------
+
+    private fun updatesDialog() {
+        val known = store.lastKnownUpdateVersion
+        val skipped = store.skippedUpdateVersion
+        val choices = mutableListOf(
+            s("Periksa sekarang", "Check now"),
+            s("Cek otomatis saat aplikasi dibuka", "Check automatically on open") +
+                if (store.updateAutoCheck) " ✓" else "",
+            s(
+                "Notifikasi berkala (±sehari sekali)",
+                "Periodic notifications (about once a day)"
+            ) + if (store.updateNotifyEnabled) " ✓" else ""
+        )
+        var skipIndex = -1
+        var stopSkipIndex = -1
+        if (known != null && known != skipped &&
+            compareVersions(known, BuildConfig.VERSION_NAME) > 0
+        ) {
+            choices.add(s("Lewati versi $known", "Skip version $known"))
+            skipIndex = choices.size - 1
+        }
+        if (skipped != null) {
+            choices.add(
+                s(
+                    "Berhenti melewati versi $skipped",
+                    "Stop skipping version $skipped"
+                )
+            )
+            stopSkipIndex = choices.size - 1
+        }
+        choiceDialog(
+            title = s("Pembaruan", "Updates"),
+            message = s(
+                "Versi saat ini: ${BuildConfig.VERSION_NAME}. " +
+                    "Cek pembaruan membaca daftar rilis proyek; unduh & " +
+                    "pasang hanya berjalan bila kamu menekan tombolnya " +
+                    "dan checksum cocok. " +
+                    "Rilis dibaca dari repo publik bmwmer/muse-space " +
+                    "(fork Android ini, terpisah dari rilis upstream " +
+                    "moccalatte/muse-deck) — aplikasi tidak menanam " +
+                    "token siapa pun.",
+                "Current version: ${BuildConfig.VERSION_NAME}. " +
+                    "Update checks read the project's release list; " +
+                    "download & install only runs when you tap it and " +
+                    "the checksum matches. " +
+                    "Releases are read from the public bmwmer/muse-space " +
+                    "repo (this Android fork, separate from upstream " +
+                    "moccalatte/muse-deck releases) — the app embeds " +
+                    "nobody's token."
+            ),
+            choices = choices,
+            negativeLabel = s("Tutup", "Close")
+        ) { which ->
+            when (which) {
+                0 -> checkForUpdates(manual = true)
+                1 -> {
+                    store.updateAutoCheck = !store.updateAutoCheck
+                    updatesDialog()
+                }
+                2 -> toggleUpdateNotifications()
+                else -> {
+                    when (which) {
+                        skipIndex -> {
+                            store.skippedUpdateVersion = known
+                            toast(
+                                s(
+                                    "Versi $known dilewati. Versi yang lebih " +
+                                        "baru tetap diberitahukan.",
+                                    "Version $known skipped. Newer versions " +
+                                        "will still be announced."
+                                )
+                            )
+                        }
+                        stopSkipIndex -> store.skippedUpdateVersion = null
+                    }
+                    updatesDialog()
+                }
+            }
+        }
+    }
+
 
     private fun toggleUpdateNotifications() {
         if (store.updateNotifyEnabled) {

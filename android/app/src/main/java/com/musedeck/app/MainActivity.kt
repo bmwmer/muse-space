@@ -290,6 +290,46 @@ internal fun updateRouteAbort(
 ): Boolean = routeBlocked && !bypassConfirmed
 
 /**
+ * Unique staging name for one update-download attempt. Two
+ * attempts (cancel + redownload, or a recreated activity while
+ * the old instance's download still runs on its own executor)
+ * must never share a path: the first attempt's error cleanup
+ * deleting by the shared APK name deleted the second
+ * attempt's file. [token] is a per-attempt UUID.
+ */
+internal fun updateStagingFileName(
+    apkName: String,
+    token: String
+): String {
+    val safe = safeDownloadFileName(apkName)
+    val base = safe.removeSuffix(".apk").ifBlank { "update" }
+    return "$base.$token.part"
+}
+
+/** Verified APK name for one attempt; unique like the staging
+ *  name so no attempt can overwrite another's verified file. */
+internal fun updateFinalFileName(
+    apkName: String,
+    token: String
+): String {
+    val safe = safeDownloadFileName(apkName)
+    val base = safe.removeSuffix(".apk").ifBlank { "update" }
+    return "$base-$token.apk"
+}
+
+/**
+ * Next active account after the active one is deleted: prefer
+ * an awake account (desktop parity) so deleting one account
+ * never lands on — or wakes — a sleeping one while an awake
+ * account exists. Null only when no accounts remain.
+ */
+internal fun nextActiveAccountId(
+    accounts: List<Account>
+): String? =
+    accounts.firstOrNull { !it.sleeping }?.id
+        ?: accounts.firstOrNull()?.id
+
+/**
  * Account row at narrow width / large font: the avatar,
  * route-country chip, and On/Off label yield so the
  * name/status column keeps readable width (320dp at font
@@ -1665,6 +1705,45 @@ class MainActivity : AppCompatActivity() {
     private fun systemLanguage(): String? =
         resources.configuration.locales.get(0)?.language
 
+    /**
+     * Stored JSON that failed to parse was preserved raw by
+     * Store (desktop corrupt-backup parity) and that list
+     * started empty. Say so plainly once at startup instead of
+     * silently presenting an empty account/profile list.
+     */
+    private fun warnCorruptStoredData() {
+        val keys = store.corruptDataKeys()
+        if (keys.isEmpty()) return
+        val labels = keys.map { key ->
+            when (key) {
+                "accounts" -> s("daftar akun", "account list")
+                "profiles" -> s("daftar profil VPN", "VPN profile list")
+                "accountFolders" -> s("folder akun", "account folders")
+                "projects" -> s("project", "projects")
+                else -> key
+            }
+        }
+        AlertDialog.Builder(this)
+            .setTitle(s("Data tersimpan rusak", "Stored data was corrupt"))
+            .setMessage(
+                s(
+                    "Data berikut tidak bisa dibaca dan dimulai " +
+                        "kosong: " + labels.joinToString(", ") +
+                        ". Salinan mentah aslinya disimpan di " +
+                        "perangkat ini untuk pemulihan dan tidak " +
+                        "ditimpa data baru.",
+                    "This stored data could not be read and " +
+                        "started empty: " +
+                        labels.joinToString(", ") +
+                        ". The original raw copy is preserved " +
+                        "on this device for recovery and is not " +
+                        "overwritten by new data."
+                )
+            )
+            .setPositiveButton(s("Mengerti", "Got it"), null)
+            .show()
+    }
+
     /** UI utama + startup VPN fail-closed. Sekali saja per proses. */
     private fun startMainUi() {
         if (mainUiStarted) return
@@ -1694,6 +1773,7 @@ class MainActivity : AppCompatActivity() {
         }
         buildUi()
         renderAccounts()
+        warnCorruptStoredData()
         if (store.keepAliveEnabled && !KeepAliveService.running) {
             startKeepAliveConfirmed(fromToggle = false)
         } else if (store.keepAliveEnabled) {
@@ -25977,8 +26057,10 @@ class MainActivity : AppCompatActivity() {
         }
         saveAccounts()
         if (accounts.none { it.id == activeAccountId }) {
-            // Yang dihapus akun aktif: pindah ke akun pertama.
-            activeAccountId = accounts.first().id
+            // Yang dihapus akun aktif: pindah ke akun bangun
+            // pertama (paritas desktop); akun tidur tidak
+            // dibangunkan hanya karena terpilih.
+            activeAccountId = nextActiveAccountId(accounts)
             store.activeAccountId = activeAccountId
             renderAccounts()
             showAccount(activeAccountId!!, loadHome = !vpnState.blocked)
@@ -29819,6 +29901,20 @@ class MainActivity : AppCompatActivity() {
             }
             return
         }
+        // One update download at a time, across activity
+        // instances too (companion guard): cancel dismisses the
+        // dialog while the old attempt may still be blocked in
+        // a read, and a second attempt must not queue up behind
+        // it or share its file.
+        if (!updateDownloadInProgress.compareAndSet(false, true)) {
+            toast(
+                s(
+                    "Unduhan pembaruan sudah berjalan.",
+                    "An update download is already in progress."
+                )
+            )
+            return
+        }
         // Bisa dibatalkan: jaringan macet tidak boleh mengunci
         // pengguna di modal tanpa jalan keluar. Bendera dicek di
         // loop unduhan; file parsial dibuang.
@@ -29837,6 +29933,10 @@ class MainActivity : AppCompatActivity() {
             }
             .show()
         io.execute {
+            // This attempt's unique staging file; every error
+            // path deletes exactly this file, never a shared
+            // name another attempt may be writing.
+            var stagingFile: java.io.File? = null
             try {
                 // Per connection: redirects are followed
                 // manually so every hop rechecks the route
@@ -29959,10 +30059,14 @@ class MainActivity : AppCompatActivity() {
                 val expected = expectedChecksum(sums, latest.apkName)
                     ?: throw IllegalStateException("checksum-missing")
                 val dir = java.io.File(cacheDir, "updates").apply { mkdirs() }
-                // Nama aset tidak boleh keluar dari folder updates.
+                // Nama aset tidak boleh keluar dari folder updates,
+                // dan nama staging unik per percobaan.
+                val attemptToken = UUID.randomUUID().toString()
                 val file = java.io.File(
-                    dir, safeDownloadFileName(latest.apkName)
+                    dir,
+                    updateStagingFileName(latest.apkName, attemptToken)
                 )
+                stagingFile = file
                 val digest = java.security.MessageDigest
                     .getInstance("SHA-256")
                 val apkConnection = open(latest.apkUrl)
@@ -30002,17 +30106,25 @@ class MainActivity : AppCompatActivity() {
                 // route dropped at EOF are discarded, never
                 // handed to the installer.
                 if (routeTrafficBlocked()) {
-                    file.delete()
                     throw IllegalStateException("route-blocked")
                 }
                 val actual = digest.digest()
                     .joinToString("") { "%02x".format(it) }
                 if (actual != expected) {
-                    file.delete()
                     throw IllegalStateException("checksum-mismatch")
                 }
+                // Verified: promote staging to this attempt's
+                // unique final name before handing to installer.
+                val finalFile = java.io.File(
+                    dir,
+                    updateFinalFileName(latest.apkName, attemptToken)
+                )
+                if (!file.renameTo(finalFile)) {
+                    throw IllegalStateException("rename-failed")
+                }
+                stagingFile = null
                 val uri = androidx.core.content.FileProvider.getUriForFile(
-                    this, "$packageName.fileprovider", file
+                    this, "$packageName.fileprovider", finalFile
                 )
                 runOnUiThread {
                     progress.dismiss()
@@ -30040,17 +30152,17 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
             } catch (e: Exception) {
+                // Partial cleanup on every error (cancel, route,
+                // checksum, network, rename): only this
+                // attempt's staging file, by its unique name.
+                try {
+                    stagingFile?.delete()
+                } catch (ignored: Exception) {
+                    // File parsial di cache; sistem bisa membersihkan.
+                }
                 if (e.message == "cancelled" ||
                     e.message == "route-blocked"
                 ) {
-                    try {
-                        java.io.File(
-                            java.io.File(cacheDir, "updates"),
-                            safeDownloadFileName(latest.apkName)
-                        ).delete()
-                    } catch (ignored: Exception) {
-                        // File parsial di cache; sistem bisa membersihkan.
-                    }
                     runOnUiThread {
                         progress.dismiss()
                         toast(
@@ -30097,6 +30209,8 @@ class MainActivity : AppCompatActivity() {
                         }
                     )
                 }
+            } finally {
+                updateDownloadInProgress.set(false)
             }
         }
     }
@@ -30359,6 +30473,14 @@ class MainActivity : AppCompatActivity() {
     }
 
     companion object {
+        /**
+         * One update download per process, not per activity
+         * instance: a recreated activity must not start a
+         * second attempt while the previous instance's
+         * download is still running on its executor.
+         */
+        private val updateDownloadInProgress =
+            java.util.concurrent.atomic.AtomicBoolean(false)
         // Sesi keep-alive yang dititipkan activity mati (swipe-
         // away) untuk diadopsi instance berikutnya. Hanya hidup
         // selagi proses hidup; force-stop membuangnya.

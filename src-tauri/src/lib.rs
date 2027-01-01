@@ -1695,6 +1695,13 @@ fn emit_state_now(app: &AppHandle) {
 }
 
 fn toast(app: &AppHandle, text: &str) {
+    // A download toast carries the full file path; nothing with
+    // a file/account name surfaces behind the lock screen. The
+    // shell suppresses toasts while locked too (defence in
+    // depth: either side alone must hold).
+    if *app.state::<AppState>().locked.lock().unwrap() {
+        return;
+    }
     let _ = app.emit("toast", text.to_string());
 }
 
@@ -1743,6 +1750,12 @@ fn notify(app: &AppHandle, title: &str, body: &str) {
 }
 
 fn notify_room(app: &AppHandle, title: &str, body: &str, room_key: Option<&str>) {
+    // System notifications leave the app: a download file name
+    // or room message body must never land in the OS shade
+    // while the app is locked.
+    if *app.state::<AppState>().locked.lock().unwrap() {
+        return;
+    }
     use tauri_plugin_notification::NotificationExt;
     let (enabled, sound) = {
         let state = app.state::<AppState>();
@@ -3990,6 +4003,19 @@ fn request_route_decided_if(
 
 // ---------------------------------------------------------------- commands
 
+/// Locked gate for mutation/destructive/file/network commands.
+/// The shell inerting overlays is UX; this is the authority: a
+/// modal left open when the lock engaged (or any other caller)
+/// must not delete, clear, rename, add, open files, or change
+/// settings behind the lock screen. Only unlock/reset/cancel/
+/// layout/snapshot commands run while locked.
+fn ensure_unlocked(app: &AppHandle) -> Result<(), String> {
+    if *app.state::<AppState>().locked.lock().unwrap() {
+        return Err("Muse Deck is locked.".to_string());
+    }
+    Ok(())
+}
+
 #[tauri::command]
 fn get_snapshot(app: AppHandle) -> Snapshot {
     snapshot(&app)
@@ -4126,6 +4152,7 @@ async fn set_no_vpn_mode(app: AppHandle, enabled: bool) -> Result<NoVpnModeResul
 
 #[tauri::command]
 async fn check_ip(app: AppHandle) -> Result<Snapshot, String> {
+    ensure_unlocked(&app)?;
     let (phase, proxy, generation) = {
         let state = app.state::<AppState>();
         let phase = state.machine.lock().unwrap().phase;
@@ -4167,6 +4194,7 @@ async fn check_ip(app: AppHandle) -> Result<Snapshot, String> {
 
 #[tauri::command]
 async fn add_account(app: AppHandle, name: String) -> Result<Snapshot, String> {
+    ensure_unlocked(&app)?;
     let account = {
         let state = app.state::<AppState>();
         let mut store = state.store.lock().unwrap();
@@ -4312,6 +4340,7 @@ async fn set_account_sleeping(
     account_id: String,
     sleeping: bool,
 ) -> Result<Snapshot, String> {
+    ensure_unlocked(&app)?;
     let (account, next_active) = {
         let state = app.state::<AppState>();
         let mut store = state.store.lock().unwrap();
@@ -4390,6 +4419,7 @@ fn clear_page_caches(app: &AppHandle) {
 /// every login session stay exactly as they were.
 #[tauri::command]
 async fn clean_up(app: AppHandle) -> Result<CleanupReport, String> {
+    ensure_unlocked(&app)?;
     let before = memory::process_tree_rss_bytes();
     let slept_ids: Vec<String> = {
         let state = app.state::<AppState>();
@@ -4465,6 +4495,7 @@ async fn rename_account(
     account_id: String,
     name: String,
 ) -> Result<Snapshot, String> {
+    ensure_unlocked(&app)?;
     let state = app.state::<AppState>();
     let mut store = state.store.lock().unwrap();
     let Some(account) = store.state.accounts.iter_mut().find(|a| a.id == account_id) else {
@@ -4479,6 +4510,7 @@ async fn rename_account(
 
 #[tauri::command]
 async fn delete_account(app: AppHandle, account_id: String) -> Result<Snapshot, String> {
+    ensure_unlocked(&app)?;
     let (removed, next_active, persisted) = {
         let state = app.state::<AppState>();
         let mut store = state.store.lock().unwrap();
@@ -4609,6 +4641,7 @@ fn organize_save(app: &AppHandle) -> Result<Snapshot, String> {
 
 #[tauri::command]
 async fn create_folder(app: AppHandle, name: String) -> Result<Snapshot, String> {
+    ensure_unlocked(&app)?;
     let name = organize::clean_name(&name)?;
     {
         let state = app.state::<AppState>();
@@ -4632,6 +4665,7 @@ async fn rename_folder(
     folder_id: String,
     name: String,
 ) -> Result<Snapshot, String> {
+    ensure_unlocked(&app)?;
     let name = organize::clean_name(&name)?;
     {
         let state = app.state::<AppState>();
@@ -4649,6 +4683,7 @@ async fn rename_folder(
 /// the ungrouped list. The shell confirms first and offers Undo.
 #[tauri::command]
 async fn delete_folder(app: AppHandle, folder_id: String) -> Result<Snapshot, String> {
+    ensure_unlocked(&app)?;
     {
         let state = app.state::<AppState>();
         let mut store = state.store.lock().unwrap();
@@ -4672,6 +4707,7 @@ async fn set_folder_collapsed(
     folder_id: String,
     collapsed: bool,
 ) -> Result<Snapshot, String> {
+    ensure_unlocked(&app)?;
     {
         let state = app.state::<AppState>();
         let mut store = state.store.lock().unwrap();
@@ -4690,6 +4726,7 @@ async fn move_folder(
     folder_id: String,
     to_index: usize,
 ) -> Result<Snapshot, String> {
+    ensure_unlocked(&app)?;
     {
         let state = app.state::<AppState>();
         let mut store = state.store.lock().unwrap();
@@ -4708,6 +4745,7 @@ async fn move_account_to_folder(
     account_id: String,
     folder_id: Option<String>,
 ) -> Result<Snapshot, String> {
+    ensure_unlocked(&app)?;
     {
         let state = app.state::<AppState>();
         let mut store = state.store.lock().unwrap();
@@ -4727,6 +4765,7 @@ async fn move_account_to_folder(
 
 #[tauri::command]
 async fn create_project(app: AppHandle, name: String) -> Result<Snapshot, String> {
+    ensure_unlocked(&app)?;
     let name = organize::clean_name(&name)?;
     {
         let state = app.state::<AppState>();
@@ -4752,6 +4791,7 @@ async fn rename_project(
     project_id: String,
     name: String,
 ) -> Result<Snapshot, String> {
+    ensure_unlocked(&app)?;
     let name = organize::clean_name(&name)?;
     {
         let state = app.state::<AppState>();
@@ -4767,6 +4807,7 @@ async fn rename_project(
 
 #[tauri::command]
 async fn delete_project(app: AppHandle, project_id: String) -> Result<Snapshot, String> {
+    ensure_unlocked(&app)?;
     {
         let state = app.state::<AppState>();
         let mut store = state.store.lock().unwrap();
@@ -4785,6 +4826,7 @@ async fn set_project_collapsed(
     project_id: String,
     collapsed: bool,
 ) -> Result<Snapshot, String> {
+    ensure_unlocked(&app)?;
     {
         let state = app.state::<AppState>();
         let mut store = state.store.lock().unwrap();
@@ -4803,6 +4845,7 @@ async fn move_project(
     project_id: String,
     to_index: usize,
 ) -> Result<Snapshot, String> {
+    ensure_unlocked(&app)?;
     {
         let state = app.state::<AppState>();
         let mut store = state.store.lock().unwrap();
@@ -4830,6 +4873,7 @@ async fn add_saved_chat(
     url: String,
     account_id: String,
 ) -> Result<Snapshot, String> {
+    ensure_unlocked(&app)?;
     let title = organize::clean_title(&title)?;
     let url = organize::validate_muse_url(&url)?;
     {
@@ -4865,6 +4909,7 @@ async fn save_current_chat(
     project_id: String,
     title: String,
 ) -> Result<Snapshot, String> {
+    ensure_unlocked(&app)?;
     let title = organize::clean_title(&title)?;
     {
         let state = app.state::<AppState>();
@@ -4921,6 +4966,7 @@ async fn update_saved_chat(
     url: String,
     account_id: String,
 ) -> Result<Snapshot, String> {
+    ensure_unlocked(&app)?;
     let title = organize::clean_title(&title)?;
     let url = organize::validate_muse_url(&url)?;
     {
@@ -4947,6 +4993,7 @@ async fn delete_saved_chat(
     project_id: String,
     chat_id: String,
 ) -> Result<Snapshot, String> {
+    ensure_unlocked(&app)?;
     {
         let state = app.state::<AppState>();
         let mut store = state.store.lock().unwrap();
@@ -4986,6 +5033,7 @@ async fn add_chat_tag(
     chat_id: String,
     tag: String,
 ) -> Result<Snapshot, String> {
+    ensure_unlocked(&app)?;
     let tag = organize::clean_tag(&tag)?;
     {
         let state = app.state::<AppState>();
@@ -5014,6 +5062,7 @@ async fn remove_chat_tag(
     chat_id: String,
     tag: String,
 ) -> Result<Snapshot, String> {
+    ensure_unlocked(&app)?;
     let key = organize::tag_key(&organize::clean_tag(&tag)?);
     {
         let state = app.state::<AppState>();
@@ -5039,6 +5088,7 @@ async fn set_chat_status(
     chat_id: String,
     status: String,
 ) -> Result<Snapshot, String> {
+    ensure_unlocked(&app)?;
     if !organize::valid_chat_status(&status) {
         return Err("That status is not one of running, done, or stuck.".to_string());
     }
@@ -5058,6 +5108,7 @@ async fn add_decision_note(
     project_id: String,
     text: String,
 ) -> Result<Snapshot, String> {
+    ensure_unlocked(&app)?;
     let text = organize::clean_decision(&text)?;
     {
         let state = app.state::<AppState>();
@@ -5089,6 +5140,7 @@ async fn update_decision_note(
     note_id: String,
     text: String,
 ) -> Result<Snapshot, String> {
+    ensure_unlocked(&app)?;
     let text = organize::clean_decision(&text)?;
     {
         let state = app.state::<AppState>();
@@ -5113,6 +5165,7 @@ async fn delete_decision_note(
     project_id: String,
     note_id: String,
 ) -> Result<Snapshot, String> {
+    ensure_unlocked(&app)?;
     {
         let state = app.state::<AppState>();
         let mut store = state.store.lock().unwrap();
@@ -5138,6 +5191,7 @@ async fn move_saved_chat(
     to_project_id: String,
     to_index: usize,
 ) -> Result<Snapshot, String> {
+    ensure_unlocked(&app)?;
     {
         let state = app.state::<AppState>();
         let mut store = state.store.lock().unwrap();
@@ -5615,6 +5669,7 @@ async fn restore_organize(
     projects: Vec<organize::Project>,
     account_folders: Vec<(String, Option<String>)>,
 ) -> Result<Snapshot, String> {
+    ensure_unlocked(&app)?;
     organize::validate_strict(&folders, &projects)?;
     {
         let state = app.state::<AppState>();
@@ -5826,6 +5881,7 @@ async fn import_profile(
     path: String,
     profile_id: Option<String>,
 ) -> Result<Snapshot, String> {
+    ensure_unlocked(&app)?;
     let text = read_text_capped(&path, MAX_CONF_BYTES)
         .map_err(|e| format!("Could not read that file: {e}"))?
         .ok_or_else(|| {
@@ -5845,6 +5901,7 @@ async fn import_profile_text(
     text: String,
     profile_id: Option<String>,
 ) -> Result<Snapshot, String> {
+    ensure_unlocked(&app)?;
     if text.trim().is_empty() {
         return Err("Paste the whole .conf contents first.".to_string());
     }
@@ -5853,6 +5910,7 @@ async fn import_profile_text(
 
 #[tauri::command]
 async fn select_profile(app: AppHandle, profile_id: String) -> Result<Snapshot, String> {
+    ensure_unlocked(&app)?;
     let (route_is_vpn, isolation_changed, persisted) = {
         let state = app.state::<AppState>();
         let mut store = state.store.lock().unwrap();
@@ -5896,6 +5954,7 @@ async fn rename_profile(
     profile_id: String,
     name: String,
 ) -> Result<Snapshot, String> {
+    ensure_unlocked(&app)?;
     let state = app.state::<AppState>();
     let mut store = state.store.lock().unwrap();
     let before = current_effective(&store);
@@ -5915,6 +5974,7 @@ async fn rename_profile(
 
 #[tauri::command]
 async fn delete_profile(app: AppHandle, profile_id: String) -> Result<Snapshot, String> {
+    ensure_unlocked(&app)?;
     let (reapply_vpn, isolation_changed, persisted) = {
         let state = app.state::<AppState>();
         let mut store = state.store.lock().unwrap();
@@ -6115,6 +6175,7 @@ async fn apply_manual_proxy(
 /// non-secret metadata is kept in state and shown in the UI.
 #[tauri::command]
 async fn import_alt_link(app: AppHandle, name: String, link: String) -> Result<Snapshot, String> {
+    ensure_unlocked(&app)?;
     let lang = {
         let state = app.state::<AppState>();
         let store = state.store.lock().unwrap();
@@ -6196,6 +6257,7 @@ struct SshProfileInput {
 
 #[tauri::command]
 async fn save_ssh_profile(app: AppHandle, input: SshProfileInput) -> Result<Snapshot, String> {
+    ensure_unlocked(&app)?;
     let SshProfileInput {
         name,
         host,
@@ -6356,6 +6418,7 @@ async fn reset_ssh_host_key(app: AppHandle, profile_id: String) -> Result<Snapsh
 /// Rust by save_ssh_profile and never reach the frontend).
 #[tauri::command]
 async fn pick_ssh_key_file(app: AppHandle) -> Result<Option<String>, String> {
+    ensure_unlocked(&app)?;
     let (tx, rx) = std::sync::mpsc::channel::<Option<String>>();
     let mut builder = app
         .dialog()
@@ -6387,6 +6450,7 @@ async fn set_account_email(
     email: Option<String>,
     autofill: bool,
 ) -> Result<Snapshot, String> {
+    ensure_unlocked(&app)?;
     {
         let state = app.state::<AppState>();
         let mut store = state.store.lock().unwrap();
@@ -6423,6 +6487,7 @@ async fn set_account_email(
 /// must say exactly that.
 #[tauri::command]
 async fn clear_account_data(app: AppHandle, account_id: String) -> Result<Snapshot, String> {
+    ensure_unlocked(&app)?;
     let account = {
         let state = app.state::<AppState>();
         let store = state.store.lock().unwrap();
@@ -6474,6 +6539,7 @@ async fn clear_account_data(app: AppHandle, account_id: String) -> Result<Snapsh
 /// release is offered again; a manual check always shows its result.
 #[tauri::command]
 async fn skip_update_version(app: AppHandle, version: String) -> Result<Snapshot, String> {
+    ensure_unlocked(&app)?;
     {
         let state = app.state::<AppState>();
         let mut store = state.store.lock().unwrap();
@@ -6751,6 +6817,7 @@ async fn apply_stored_cookie(app: AppHandle, account_id: String) -> Result<Snaps
 /// that account's webview.
 #[tauri::command]
 async fn remove_stored_cookie(app: AppHandle, account_id: String) -> Result<Snapshot, String> {
+    ensure_unlocked(&app)?;
     ensure_account_awake(&app, &account_id)?;
     let cookies: Vec<cookie::StoredCookie> = {
         let state = app.state::<AppState>();
@@ -7364,6 +7431,7 @@ async fn apply_session_import(
 
 #[tauri::command]
 async fn pick_download_dir(app: AppHandle) -> Result<Option<String>, String> {
+    ensure_unlocked(&app)?;
     let (tx, rx) = std::sync::mpsc::channel::<Option<String>>();
     let mut builder = app.dialog().file().set_title("Choose the download folder");
     if let Some(window) = app.get_window("main") {
@@ -7445,6 +7513,7 @@ async fn write_room_saved_file(
 
 #[tauri::command]
 async fn set_download_dir(app: AppHandle, path: Option<String>) -> Result<Snapshot, String> {
+    ensure_unlocked(&app)?;
     // Validate now, not at download time: an unusable folder used
     // to be accepted, shown in settings, then silently bypassed.
     if let Some(path) = path.as_deref().filter(|p| !p.trim().is_empty()) {
@@ -7506,6 +7575,7 @@ fn download_fallback_flag(folder: &std::path::Path, custom: Option<&str>) -> boo
 
 #[tauri::command]
 async fn list_download_files(app: AppHandle) -> Result<download_files::DownloadListing, String> {
+    ensure_unlocked(&app)?;
     let (custom, system) = download_manager_folders(&app)?;
     let (folder, unavailable) = download_files::resolve_folder(custom.as_deref(), system)?;
     download_files::list_folder(&folder, unavailable)
@@ -7513,6 +7583,7 @@ async fn list_download_files(app: AppHandle) -> Result<download_files::DownloadL
 
 #[tauri::command]
 async fn open_download_file(app: AppHandle, folder: String, name: String) -> Result<(), String> {
+    ensure_unlocked(&app)?;
     use tauri_plugin_opener::OpenerExt;
     let (custom, system) = download_manager_folders(&app)?;
     let folder = download_files::checked_folder(&folder, custom.as_deref(), system)?;
@@ -7524,6 +7595,7 @@ async fn open_download_file(app: AppHandle, folder: String, name: String) -> Res
 
 #[tauri::command]
 async fn open_download_folder(app: AppHandle, folder: String) -> Result<(), String> {
+    ensure_unlocked(&app)?;
     use tauri_plugin_opener::OpenerExt;
     let (custom, system) = download_manager_folders(&app)?;
     let folder = download_files::checked_folder(&folder, custom.as_deref(), system)?;
@@ -7546,6 +7618,7 @@ async fn delete_download_files(
     folder: String,
     names: Vec<String>,
 ) -> Result<download_files::DeleteOutcome, String> {
+    ensure_unlocked(&app)?;
     let (custom, system) = download_manager_folders(&app)?;
     let folder = download_files::checked_folder(&folder, custom.as_deref(), system)?;
     let unavailable = download_fallback_flag(&folder, custom.as_deref());
@@ -7558,6 +7631,7 @@ async fn download_file_thumbnail(
     folder: String,
     name: String,
 ) -> Result<Option<String>, String> {
+    ensure_unlocked(&app)?;
     let (custom, system) = download_manager_folders(&app)?;
     let folder = download_files::checked_folder(&folder, custom.as_deref(), system)?;
     download_files::thumbnail_data_url(&folder, &name)
@@ -7569,6 +7643,7 @@ async fn set_notification_settings(
     enabled: bool,
     sound: bool,
 ) -> Result<Snapshot, String> {
+    ensure_unlocked(&app)?;
     {
         let state = app.state::<AppState>();
         let mut store = state.store.lock().unwrap();
@@ -7591,6 +7666,7 @@ async fn send_notification(
     body: String,
     room_key: Option<String>,
 ) -> Result<(), String> {
+    ensure_unlocked(&app)?;
     let title: String = title.chars().take(80).collect();
     let body: String = body.chars().take(200).collect();
     let room_key: Option<String> = room_key.map(|key| key.chars().take(300).collect());
@@ -7600,6 +7676,7 @@ async fn send_notification(
 
 #[tauri::command]
 async fn set_theme(app: AppHandle, theme: String) -> Result<Snapshot, String> {
+    ensure_unlocked(&app)?;
     let state = app.state::<AppState>();
     let mut store = state.store.lock().unwrap();
     store.state.theme = match theme.as_str() {
@@ -7654,6 +7731,7 @@ fn clamp_bounds(x: f64, y: f64, width: f64, height: f64, inner_w: f64, inner_h: 
 
 #[tauri::command]
 async fn set_ui_language(app: AppHandle, language: String) -> Result<Snapshot, String> {
+    ensure_unlocked(&app)?;
     let state = app.state::<AppState>();
     let mut store = state.store.lock().unwrap();
     let lang = match language.as_str() {
@@ -7672,6 +7750,7 @@ async fn set_ui_language(app: AppHandle, language: String) -> Result<Snapshot, S
 
 #[tauri::command]
 async fn set_sidebar_open(app: AppHandle, open: bool) -> Result<Snapshot, String> {
+    ensure_unlocked(&app)?;
     let state = app.state::<AppState>();
     let mut store = state.store.lock().unwrap();
     store.state.sidebar_open = open;
@@ -7689,6 +7768,7 @@ async fn set_account_pinned(
     account_id: String,
     pinned: bool,
 ) -> Result<Snapshot, String> {
+    ensure_unlocked(&app)?;
     let state = app.state::<AppState>();
     let mut store = state.store.lock().unwrap();
     store.state.set_account_pinned(&account_id, pinned)?;
@@ -7841,6 +7921,7 @@ async fn clear_auto_approve_log(app: AppHandle, account_id: String) -> Result<Sn
 
 #[tauri::command]
 async fn complete_onboarding(app: AppHandle, tour_done: bool) -> Result<Snapshot, String> {
+    ensure_unlocked(&app)?;
     let state = app.state::<AppState>();
     let mut store = state.store.lock().unwrap();
     store.state.onboarded = Some(true);
@@ -7857,6 +7938,7 @@ async fn complete_onboarding(app: AppHandle, tour_done: bool) -> Result<Snapshot
 /// rather than stored.
 #[tauri::command]
 async fn mark_whats_new_seen(app: AppHandle, version: String) -> Result<Snapshot, String> {
+    ensure_unlocked(&app)?;
     let valid = !version.is_empty()
         && version.len() <= 16
         && version
@@ -8289,6 +8371,7 @@ async fn auto_invite_to_accounts(
     app: AppHandle,
     targets: Vec<autoinvite::AutoInviteTarget>,
 ) -> Result<Vec<autoinvite::AutoInviteResult>, String> {
+    ensure_unlocked(&app)?;
     if targets.is_empty() {
         return Err("No account selected for auto-invite.".to_string());
     }
@@ -8342,6 +8425,7 @@ async fn auto_invite_to_accounts(
 
 #[tauri::command]
 async fn find_in_page(app: AppHandle, query: String) -> Result<(), String> {
+    ensure_unlocked(&app)?;
     let active = {
         let state = app.state::<AppState>();
         let store = state.store.lock().unwrap();
@@ -8358,6 +8442,7 @@ async fn find_in_page(app: AppHandle, query: String) -> Result<(), String> {
 
 #[tauri::command]
 async fn ping_profile(app: AppHandle, profile_id: String) -> Result<u128, String> {
+    ensure_unlocked(&app)?;
     let profile = {
         let state = app.state::<AppState>();
         let store = state.store.lock().unwrap();
@@ -8377,6 +8462,7 @@ async fn set_isolation(
     app: AppHandle,
     settings: isolation::IsolationSettings,
 ) -> Result<Snapshot, String> {
+    ensure_unlocked(&app)?;
     {
         let state = app.state::<AppState>();
         let mut store = state.store.lock().unwrap();
@@ -8475,9 +8561,11 @@ async fn revoke_media_permission(
     host: String,
     kind: String,
 ) -> Result<Snapshot, String> {
-    // Revoking is the safe direction, so it stays available
-    // while locked; normalize the host so the once-grant key
-    // matches however the caller spelled it.
+    // Locked gate like every other mutation: revoking also
+    // reloads the account webview, which must not happen
+    // behind the lock screen. Normalize the host so the
+    // once-grant key matches however the caller spelled it.
+    ensure_unlocked(&app)?;
     let host = media::sanitize_host(&host).unwrap_or(host);
     {
         let state = app.state::<AppState>();
@@ -8505,6 +8593,7 @@ async fn revoke_media_permission(
 
 #[tauri::command]
 async fn set_zoom(app: AppHandle, zoom: f64) -> Result<Snapshot, String> {
+    ensure_unlocked(&app)?;
     // NaN survives clamp() and serializes as null, poisoning state.
     let zoom = if zoom.is_finite() {
         zoom.clamp(0.5, 1.5)
@@ -8627,6 +8716,7 @@ async fn set_app_settings(
     hotkey: String,
     auto_lock_minutes: u32,
 ) -> Result<Snapshot, String> {
+    ensure_unlocked(&app)?;
     let hotkey = match hotkey.as_str() {
         "ctrl+alt+v" | "ctrl+shift+v" | "alt+v" | "off" => hotkey,
         _ => return Err("Unknown hotkey choice.".to_string()),
@@ -8983,6 +9073,9 @@ async fn install_update(app: AppHandle) -> Result<(), String> {
 
 #[tauri::command]
 async fn check_update(app: AppHandle, manual: bool) -> Result<Option<update::UpdateInfo>, String> {
+    if manual {
+        ensure_unlocked(&app)?;
+    }
     let (enabled, skipped) = {
         let state = app.state::<AppState>();
         let store = state.store.lock().unwrap();
@@ -9379,6 +9472,7 @@ async fn import_backup(app: AppHandle, password: String) -> Result<Snapshot, Str
 
 #[tauri::command]
 async fn pick_conf_file(app: AppHandle) -> Result<Option<String>, String> {
+    ensure_unlocked(&app)?;
     // Non-blocking picker with an explicit parent window so the dialog
     // reliably comes to the front on Windows instead of opening behind
     // the account webview.
@@ -9403,7 +9497,8 @@ async fn pick_conf_file(app: AppHandle) -> Result<Option<String>, String> {
 }
 
 #[tauri::command]
-async fn open_external(url: String) -> Result<(), String> {
+async fn open_external(app: AppHandle, url: String) -> Result<(), String> {
+    ensure_unlocked(&app)?;
     let parsed = Url::parse(&url).map_err(|e| e.to_string())?;
     if parsed.scheme() != "https" {
         return Err("Only https links can be opened.".to_string());

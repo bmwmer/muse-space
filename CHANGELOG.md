@@ -28,15 +28,25 @@ All notable changes to Muse Deck. Release downloads and checksums are on
   direct), weekly token + video ledger, downloads saved on
   the host, screenshot viewer for login/OTP. Slim removes
   roomchat/projects/broadcast/prompt library; Full keeps
-  them. Docker + compose (1c2g defaults, max 4 awake) and
-  an LXC/systemd installer. Build from source; not in
-  releases yet. See `docs/server-hosting.md`.
+  them (list/edit/delete in the dashboard). Docker + compose
+  (1c2g defaults, max 4 awake, health checks) and an
+  LXC/systemd installer that also installs checksum-pinned
+  wireproxy. Login cookie is HttpOnly, failed logins are
+  rate-limited, removing an account erases its login profile,
+  and a corrupt state file is backed up, never overwritten.
+  Build from source; not in releases yet, and a physical
+  LXC/VPS install is still unproven. See
+  `docs/server-hosting.md`.
 - **Windows ARM64 + Linux .rpm join the release matrix.**
   From the next release, one page also carries a native
   Windows ARM64 installer (NSIS + MSI) and `.rpm` packages
   for Linux x64 and arm64 (Fedora/RHEL family), alongside
   the existing Windows x64, macOS, Linux deb/AppImage and
-  Android assets. No iOS build.
+  Android assets. No iOS build. The Linux in-app updater now
+  matches the install format (AppImage/deb/rpm): a .deb or
+  .rpm install updates through apt/dnf instead of being handed
+  an AppImage, and a cancelled/failed package install keeps
+  the current version running instead of exiting.
 
 - **Android weekly token + bonus on the account row.**
   The Android row now shows weekly % left plus the

@@ -9,6 +9,18 @@ How this project is proven, per qa_fix_loop. Bug ledger:
   "$f" || echo FAIL $f; done` (CI runs the same loop).
 - Desktop: `npm run typecheck && npm run build`; Rust via
   CI (`cargo test` in `.github/workflows/ci.yml`).
+- Headless server (Slim/Full): `tests/server-headless.test.mjs`
+  + `tests/server-domain-c.test.mjs` (spawned real server:
+  auth cookie/rate-limit, corrupt-state backup, delete erases
+  profile, downloads symlink/quota shape, Full CRUD vs Slim
+  404, launch/sleep race, wireproxy stop-wait, video tracker).
+  CI `server` job builds both Docker images, boots Slim
+  (healthz + auth gate + Slim 404 smoke), checks Slim carries
+  no roomchat sources, and dry-runs the LXC installer from a
+  foreign cwd. Physical LXC/VPS install, live-account wake /
+  login / auto-approve on a real host, and Docker on arm64
+  remain UNPROVEN until run on real hardware — CI build/boot
+  is a precondition, not proof.
 - Android: CI `android.yml` (unit tests + lint +
   assembleRelease APK). No local Android SDK assumption.
 - Emulator UI proof: `android-emulator.yml`
@@ -42,6 +54,10 @@ explicitly waived by Dre, waiver recorded here.
 - [ ] Keep-alive opt-in off by default; on = survives
       swipe-away; Stop works.
 - [ ] Voice call through tunnel; Space pages load.
+- [ ] Headless server on a real host: LXC install from a
+  foreign cwd, WireGuard route proves, wake + login via
+  screenshot viewer, auto-approve clicks, sleep-all during
+  launch, delete erases profile, Full CRUD, Slim 404s.
 - [ ] Leak: extlink signal forge without click refused;
       leak test verdict measured (IP canonical/family, tz,
       language, geo, UDP) never false-safe/false-LEAK;

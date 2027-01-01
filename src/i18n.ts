@@ -335,6 +335,8 @@ const STRINGS: Record<string, { en: string; id: string }> = {
   roomImportShowing: { en: "Showing the first {shown} of {total} in the preview.", id: "Preview menampilkan {shown} pertama dari {total}." },
   roomImportCapped: { en: "This file is very large, so only the first {stored} messages were loaded.", id: "File ini sangat besar, jadi hanya {stored} pesan pertama yang dimuat." },
   roomImportReadFail: { en: "That file could not be read. Nothing was imported.", id: "File itu tidak bisa dibaca. Tidak ada yang diimpor." },
+  roomImportBusy: { en: "An import is already running — wait for it to finish before picking another file.", id: "Impor sedang berjalan — tunggu sampai selesai sebelum memilih file lain." },
+  roomImportReading: { en: "Reading the import file…", id: "Membaca file impor…" },
   roomInviteDownloadTxt: { en: "⬇ Download invite (.txt)", id: "⬇ Unduh undangan (.txt)" },
   roomInviteDownloadEnv: { en: "⬇ Download invite (.env)", id: "⬇ Unduh undangan (.env)" },
   roomInviteDownloaded: { en: "✓ Invite file {file} for {name} downloaded to your Downloads folder. Send the file privately — it contains a secret token, so never paste it into a chat.", id: "✓ File undangan {file} untuk {name} terunduh ke folder Downloads kamu. Kirim file-nya secara pribadi — isinya token rahasia, jangan pernah ditempel ke chat." },

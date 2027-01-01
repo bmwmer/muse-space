@@ -4,6 +4,7 @@ import { PROVIDERS, providerById, providerName } from "./providers";
 import { applyStaticI18n, plainBackendText, plainErrorText, setUiLanguage, t, uiLanguage, type UiLanguage } from "./i18n";
 import {
   chimeChoiceFromStorage, copyTextToClipboard, initRoomchat, playChime,
+  setAppLocked as setRoomAppLocked,
 } from "./roomchat";
 import { shouldShowWhatsNew, WHATS_NEW_VERSION } from "./whatsnew";
 import {
@@ -275,6 +276,10 @@ let connectingSince: number | null = null;
 let connectingTimer: number | undefined;
 let manualType = "socks5";
 let toastTimer: number | undefined;
+/** Mirror of snapshot.locked for code that runs between renders
+ *  (toast, modal, tour/announcement key handlers). Set first in
+ *  render(), before any overlay handling. */
+let appLocked = false;
 /** No-VPN toggle: one action at a time, and a rapid double-click
  *  (or a label click that also fires the button) counts once.
  *  The switch itself is never flipped optimistically — its state
@@ -722,6 +727,9 @@ function plainWarnings(snap: Snapshot): string[] {
 }
 
 function toast(text: string) {
+  // Behind the lock screen a toast can carry a download file
+  // name or account name; the lock screen must show none of it.
+  if (appLocked) return;
   const el = $("toast");
   // Never stack the same message the route panel already shows.
   // Compare gated-to-gated: the panel shows plainBackendText(
@@ -745,6 +753,7 @@ function toast(text: string) {
  *  only clickable part; it stays inside the account column so
  *  the native account webview never covers it. */
 function toastUndo(text: string, onUndo: () => Promise<void>) {
+  if (appLocked) return;
   const el = $("toast");
   $("toast-text").textContent = text;
   const button = $<HTMLButtonElement>("toast-undo");
@@ -788,6 +797,26 @@ function syncOverlayInert() {
   app.inert = overlayOpen;
   if (overlayOpen) app.setAttribute("inert", "");
   else app.removeAttribute("inert");
+  // Overlays live OUTSIDE #app, so the inert above never covered
+  // them: a modal open when the lock engaged stayed keyboard-
+  // activatable behind the lock screen (Tab trap cycled inside
+  // it, Enter confirmed a delete). While locked every shell
+  // overlay is inert; the lock screen itself is the only live
+  // surface. Room overlays are portaled to <body> by roomchat.ts
+  // and may not exist yet, hence getElementById.
+  for (const id of [
+    "modal-backdrop", "announcement", "tour", "language-picker",
+    "find-bar", "toast", "account-sheet", "decision-inbox",
+    "room-modal-backdrop", "room-create-modal-backdrop",
+    "room-media-popup", "room-new-msg",
+  ]) {
+    const el = document.getElementById(id) as
+      (HTMLElement & { inert?: boolean }) | null;
+    if (!el) continue;
+    el.inert = appLocked;
+    if (appLocked) el.setAttribute("inert", "");
+    else el.removeAttribute("inert");
+  }
 }
 
 function overlayBlockingShortcuts(): boolean {
@@ -846,6 +875,9 @@ interface ModalOptions {
   wide?: boolean;
   /** Return false to keep the modal open (e.g. file picker cancelled). */
   onOk?: (value: string) => void | boolean | Promise<void | boolean>;
+  /** Runs when the lock force-closes the modal (neither OK nor
+   *  Cancel ran). The media prompt re-queues itself here. */
+  onForceClose?: () => void;
 }
 
 let modalOpen = false;
@@ -1617,9 +1649,23 @@ function wireDownloads() {
 // that bug made "change app lock password" impossible.
 let modalGeneration = 0;
 let modalBusy = false;
+let modalForceClose: (() => void) | null = null;
+
+/** Lock engaged with a modal open: close it without running OK
+ *  or Cancel. Bumping the generation invalidates an in-flight
+ *  onOk handler, so its completion cannot resurrect UI (or a
+ *  follow-up modal) behind the lock screen; the backend locked
+ *  gates refuse the destructive command itself. */
+function forceCloseModal() {
+  modalForceClose?.();
+}
 let pendingMediaRequests: MediaPermissionRequest[] = [];
 
 function showModal(options: ModalOptions) {
+  // No dialog may open behind the lock screen (an async handler
+  // finishing after lock used to stack one there). The lock
+  // reset flow uses native confirm, never this modal.
+  if (appLocked) return;
   closeAccountSheet();
   const generation = ++modalGeneration;
   modalBusy = false;
@@ -1699,6 +1745,7 @@ function showModal(options: ModalOptions) {
   const close = () => {
     if (!modalOpen || generation !== modalGeneration) return;
     modalOpen = false;
+    if (modalForceClose === forceClose) modalForceClose = null;
     backdrop.classList.add("hidden");
     window.removeEventListener("resize", fitModal);
     ok.onclick = null;
@@ -1713,8 +1760,26 @@ function showModal(options: ModalOptions) {
     // was queued, not dropped.
     flushPendingMedia();
   };
+  const forceClose = () => {
+    if (!modalOpen || generation !== modalGeneration) return;
+    modalGeneration++;
+    modalOpen = false;
+    modalBusy = false;
+    if (modalForceClose === forceClose) modalForceClose = null;
+    backdrop.classList.add("hidden");
+    window.removeEventListener("resize", fitModal);
+    ok.onclick = null;
+    cancel.onclick = null;
+    extra.onclick = null;
+    backdrop.onclick = null;
+    document.onkeydown = null;
+    input.onkeydown = null;
+    syncOverlayInert();
+    options.onForceClose?.();
+  };
+  modalForceClose = forceClose;
   cancel.onclick = async () => {
-    if (modalBusy) return;
+    if (modalBusy || appLocked) return;
     modalBusy = true;
     try {
       await options.onCancel?.();
@@ -1725,7 +1790,7 @@ function showModal(options: ModalOptions) {
     close();
   };
   extra.onclick = async () => {
-    if (extra.disabled || modalBusy) return;
+    if (extra.disabled || modalBusy || appLocked) return;
     modalBusy = true;
     extra.disabled = true;
     try {
@@ -1751,6 +1816,7 @@ function showModal(options: ModalOptions) {
     if (event.target === backdrop) dismiss();
   };
   document.onkeydown = (event) => {
+    if (appLocked) return;
     if (event.key === "Escape") dismiss();
     // Enter in a dialog field submits, like the modal's own input
     // always did — password fields in bodyHtml (session export/
@@ -1798,7 +1864,7 @@ function showModal(options: ModalOptions) {
     }
   };
   ok.onclick = async () => {
-    if (ok.disabled || modalBusy) return;
+    if (ok.disabled || modalBusy || appLocked) return;
     const value = input.value;
     const wasDisabled = ok.disabled;
     modalBusy = true;
@@ -1970,6 +2036,11 @@ function renderStatusStrip(snap: Snapshot) {
 
 function render(snap: Snapshot, force = false) {
   snapshot = snap;
+  appLocked = snap.locked;
+  // Share with roomchat overlays (portaled to <body>): locking
+  // closes them and refuses new asks instead of focus-stealing
+  // behind the lock screen.
+  setRoomAppLocked(snap.locked);
   // App UI language: the stored choice wins; until the user picks,
   // follow the system language (Indonesian system -> Bahasa
   // Indonesia, anything else -> English). Separate from the
@@ -2341,8 +2412,13 @@ function render(snap: Snapshot, force = false) {
   // it stayed focusable behind the lock screen (Enter could open a
   // rename/delete modal while locked).
   if (snap.locked) {
+    forceCloseModal();
     closeAccountSheet();
     closeInbox();
+    // A toast/find bar left up can carry a file name or search
+    // text; neither sits behind the lock screen.
+    $("toast").classList.add("hidden");
+    $("find-bar").classList.add("hidden");
     // File names are the user's business: the lock screen must
     // not leave a readable download list behind it.
     clearDownloadsForLock();
@@ -2868,6 +2944,10 @@ async function runBulkSleeping(
   targets: Account[],
   sleeping: boolean,
   kind: "shown" | "idle" | "all",
+  // Busy accounts the user explicitly approved stopping
+  // (sleep-all confirm). Only these may be slept while busy;
+  // anything that turned busy after the confirm is skipped.
+  approvedBusyIds: ReadonlySet<string> = new Set(),
 ) {
   if (bulkBusy || targets.length === 0) return;
   bulkBusy = true;
@@ -2888,7 +2968,9 @@ async function runBulkSleeping(
         : undefined;
       if (
         fresh && !fresh.sleeping &&
-        (kindNow === "working" ||
+        !approvedBusyIds.has(account.id) &&
+        (fresh.waitingExpired === true ||
+          kindNow === "working" ||
           kindNow === "waiting-approval" ||
           kindNow === "stuck")
       ) {
@@ -3007,7 +3089,7 @@ async function sleepAllAccounts() {
           void sleepAllAccounts();
           return;
         }
-        void runBulkSleeping(fresh, true, "all");
+        void runBulkSleeping(fresh, true, "all", approvedBusyIds);
       },
     });
     return;
@@ -5848,7 +5930,7 @@ function wireAccountHub() {
   $("inbox-close").addEventListener("click", closeInbox);
   $("sheet-close").addEventListener("click", closeAccountSheet);
   document.addEventListener("keydown", (event) => {
-    if (event.key !== "Escape" || modalOpen) return;
+    if (event.key !== "Escape" || modalOpen || appLocked) return;
     if (sheetAccountId !== null) closeAccountSheet();
     else if (inboxOpen) closeInbox();
   });
@@ -6787,7 +6869,11 @@ function wireEvents() {
     if (!sure) return;
     const really = window.confirm(t("resetConfirm2"));
     if (!really) return;
-    void invoke("reset_app_data").catch(fail);
+    void invoke("reset_app_data").catch((error) => {
+      const el = $("lock-error");
+      el.textContent = plainErrorText(error);
+      el.classList.remove("hidden");
+    });
   });
 
   // Idle activity for auto-lock (throttled).
@@ -6947,6 +7033,17 @@ function promptMediaPermission(request: MediaPermissionRequest) {
     onExtra: () => decide("once"),
     // Cancel means Block here, not "ask later".
     onCancel: () => decide("block"),
+    // Lock force-close is neither: re-queue so the prompt
+    // returns after unlock instead of silently deciding.
+    onForceClose: () => {
+      const duplicate = pendingMediaRequests.some(
+        (queued) =>
+          queued.accountId === request.accountId &&
+          queued.host === request.host &&
+          queued.kind === request.kind,
+      );
+      if (!duplicate) pendingMediaRequests.unshift(request);
+    },
   });
 }
 
@@ -7472,6 +7569,7 @@ async function endTour() {
 }
 
 function tourKeys(event: KeyboardEvent) {
+  if (appLocked) return;
   if (tourIndex < 0) return;
   if (event.key === "Escape") void endTour();
   if (event.key === "ArrowRight") $("tour-next").click();
@@ -7590,6 +7688,7 @@ function fitAnnouncement() {
 }
 
 function announcementKeys(event: KeyboardEvent) {
+  if (appLocked) return;
   if (!announcementOpen) return;
   if (event.key === "Escape") {
     event.preventDefault();

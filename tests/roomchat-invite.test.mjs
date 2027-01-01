@@ -68,7 +68,7 @@ ok("full RPC contract wired with p_room/p_name/p_token auth");
 // Duplicate member name: honest error, no auto-rename retry loop.
 assert.match(room, /roomNameTaken/);
 assert.ok(!/attempt \+ 2|NameTakenRenamed/.test(room), "auto-rename remains");
-assert.match(room, /clearInvite\(\);\s*\n\s*busy\("room-invite-member"/);
+assert.match(room, /clearInvite\(\);[\s\S]{0,200}?busy\("room-invite-member", true/);
 ok("duplicate name errors honestly, stale invite cleared first");
 
 // Destructive actions confirm in the modal before the RPC fires.

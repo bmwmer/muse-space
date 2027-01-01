@@ -17,7 +17,7 @@ continuously, 24/7, without your PC/phone being on.
 | Weekly token + bonus, video ledger (24h/7d) | ✅ | ✅ |
 | Downloads saved on the host | ✅ | ✅ |
 | Screenshot viewer + click/type (login, OTP) | ✅ | ✅ |
-| Projects, prompt library, broadcast, roomchat | ❌ removed | ✅ kept |
+| Projects, prompt library, broadcast draft, roomchat link (list / edit / delete in the dashboard) | ❌ removed | ✅ kept |
 
 Slim is the lightweight one: those Full areas are removed from
 the API (404) and the Slim image does not even contain the
@@ -53,8 +53,12 @@ EDITION=slim MUSE_DECK_ADMIN_TOKEN="$(openssl rand -hex 24)" \
   sh deploy/install-lxc.sh
 ```
 
-Installs Node + Chromium, a `musedeck` system user, and a
-systemd unit capped at 2 GB / 1 CPU. `MUSE_DECK_AUTO_WAKE=1`
+Installs Node (≥18) + Chromium + checksum-pinned wireproxy
+(so the WireGuard route works on LXC too), a `musedeck`
+system user, and a systemd unit capped at 2 GB / 1 CPU.
+The script resolves paths from its own location, so it can
+be run from any directory; `MUSE_DECK_LXC_DRY_RUN=1` prints
+the plan and changes nothing. `MUSE_DECK_AUTO_WAKE=1`
 re-wakes accounts after a reboot — only behind a re-proven
 route.
 
@@ -85,6 +89,29 @@ screenshot (email + OTP works). The session persists in
 `/data/profiles/<account>` — back that volume up like a
 password; anyone with it is logged in as you.
 
+## Dashboard safety
+
+- Login sets an **HttpOnly** cookie (page scripts cannot read
+  it), `SameSite=Strict`, and `Secure` whenever the request
+  arrives over TLS (directly or via `X-Forwarded-Proto: https`
+  from your reverse proxy; force with
+  `MUSE_DECK_COOKIE_SECURE=1`). Failed logins are rate-limited
+  per client IP; behind a trusted reverse proxy set
+  `MUSE_DECK_TRUST_PROXY=1` so the limiter keys on
+  `X-Forwarded-For` instead of the proxy's address (never set
+  it when clients can reach the server directly — the header
+  would be spoofable).
+- Removing an account **erases its login profile from disk**
+  (the dashboard says so before you confirm); it is not kept.
+- Downloads are capped (default 512 MB total, 256 MB per file;
+  `MUSE_DECK_DOWNLOADS_MAX_MB` / `MUSE_DECK_DOWNLOAD_MAX_FILE_MB`)
+  and served streamed; symlinks are refused.
+- A corrupt `state.json` is backed up as
+  `state.json.corrupt-<timestamp>` and never overwritten.
+- `GET /healthz` answers `{ok, edition}` without auth for
+  container/systemd health checks; everything else needs the
+  admin token.
+
 ## Limits, honestly
 
 - No official remaining video quota exists to read; the
@@ -93,7 +120,11 @@ password; anyone with it is logged in as you.
   blocked on purpose).
 - One route for the whole host (global, like desktop), not
   per-account proxies.
-- Not released yet: build the image from this repo.
+- Not released yet: build the image from this repo. CI builds
+  both images and boots Slim for a health/auth smoke, and the
+  LXC installer passes a dry-run gate — but a physical
+  LXC/VPS install and a live-account wake on a real host are
+  still **unproven**; treat first deployment as a canary.
 
 ---
 

@@ -136,21 +136,87 @@ pub struct ReleaseAsset {
     pub url: String,
 }
 
-/// Pick the asset for this OS/arch from a release asset list.
-/// Linux prefers the AppImage (self-replacing); the .deb is the
-/// fallback. Returns None when no asset fits (honest error upstream).
-pub fn pick_asset<'a>(
+/// How this Linux copy was installed, so the updater fetches the
+/// same format. A .deb/.rpm user handed an AppImage (the old
+/// always-AppImage preference) got a file the opener could not
+/// install in place — and the app exited anyway.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinuxFormat {
+    AppImage,
+    Deb,
+    Rpm,
+    Unknown,
+}
+
+/// Pure format verdict from probe results (unit-tested); the
+/// probing itself lives in `detect_linux_format`.
+pub fn linux_format_from(
+    appimage_env: bool,
+    deb_installed: bool,
+    rpm_installed: bool,
+) -> LinuxFormat {
+    if appimage_env {
+        LinuxFormat::AppImage
+    } else if deb_installed {
+        LinuxFormat::Deb
+    } else if rpm_installed {
+        LinuxFormat::Rpm
+    } else {
+        LinuxFormat::Unknown
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn detect_linux_format() -> LinuxFormat {
+    let appimage = std::env::var_os("APPIMAGE").is_some();
+    let probe = |cmd: &str, args: &[&str]| {
+        std::process::Command::new(cmd)
+            .args(args)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    };
+    // Tauri bundle package name for "Muse Deck" is muse-deck.
+    // dpkg-query -W also succeeds for a removed package whose
+    // config remains, so check the status text itself.
+    let deb = !appimage
+        && std::process::Command::new("dpkg-query")
+            .args(["-W", "-f=${Status}", "muse-deck"])
+            .output()
+            .map(|o| {
+                o.status.success()
+                    && String::from_utf8_lossy(&o.stdout).contains("install ok installed")
+            })
+            .unwrap_or(false);
+    let rpm = !appimage && !deb && probe("rpm", &["-q", "muse-deck"]);
+    linux_format_from(appimage, deb, rpm)
+}
+
+/// Pick the asset for this OS/arch (and, on Linux, install format)
+/// from a release asset list. A known format only ever gets its
+/// own package; Unknown prefers the self-replacing AppImage.
+/// Returns None when no asset fits (honest error upstream).
+pub fn pick_asset_for<'a>(
     assets: &'a [ReleaseAsset],
     os: &str,
     arch: &str,
+    linux_format: LinuxFormat,
 ) -> Option<&'a ReleaseAsset> {
-    let want: &[&str] = match (os, arch) {
-        ("windows", "aarch64") => &["arm64-setup.exe"],
-        ("windows", _) => &["x64-setup.exe"],
-        ("macos", "aarch64") => &["aarch64.dmg"],
-        ("macos", _) => &["x64.dmg"],
-        ("linux", "x86_64") => &["amd64.AppImage", "amd64.deb", "x86_64.rpm"],
-        ("linux", "aarch64") => &[
+    let want: &[&str] = match (os, arch, linux_format) {
+        ("windows", "aarch64", _) => &["arm64-setup.exe"],
+        ("windows", _, _) => &["x64-setup.exe"],
+        ("macos", "aarch64", _) => &["aarch64.dmg"],
+        ("macos", _, _) => &["x64.dmg"],
+        ("linux", "x86_64", LinuxFormat::AppImage) => &["amd64.AppImage"],
+        ("linux", "x86_64", LinuxFormat::Deb) => &["amd64.deb"],
+        ("linux", "x86_64", LinuxFormat::Rpm) => &["x86_64.rpm"],
+        ("linux", "x86_64", LinuxFormat::Unknown) => &["amd64.AppImage", "amd64.deb", "x86_64.rpm"],
+        ("linux", "aarch64", LinuxFormat::AppImage) => &["aarch64.AppImage", "arm64.AppImage"],
+        ("linux", "aarch64", LinuxFormat::Deb) => &["arm64.deb"],
+        ("linux", "aarch64", LinuxFormat::Rpm) => &["aarch64.rpm"],
+        ("linux", "aarch64", LinuxFormat::Unknown) => &[
             "aarch64.AppImage",
             "arm64.AppImage",
             "arm64.deb",
@@ -164,6 +230,57 @@ pub fn pick_asset<'a>(
         }
     }
     None
+}
+
+/// The package-manager command that installs `package` in place,
+/// per format. Pure so the argv shape is unit-tested: .deb goes
+/// through apt (resolves dependencies, unlike bare dpkg -i which
+/// left half-configured installs), .rpm through dnf when present
+/// and bare rpm -U on minimal systems without it. The choice is
+/// made BEFORE the pkexec prompt: retrying with rpm after a
+/// failed dnf run re-prompted for a password right after the
+/// user had just cancelled the first prompt.
+#[cfg(any(target_os = "linux", test))]
+fn linux_install_argv(
+    format: LinuxFormat,
+    package: &std::path::Path,
+    dnf_available: bool,
+) -> Option<Vec<String>> {
+    let pkg = package.display().to_string();
+    match format {
+        LinuxFormat::Deb => Some(vec![
+            "pkexec".into(),
+            "apt-get".into(),
+            "install".into(),
+            "-y".into(),
+            pkg,
+        ]),
+        LinuxFormat::Rpm if dnf_available => Some(vec![
+            "pkexec".into(),
+            "dnf".into(),
+            "install".into(),
+            "-y".into(),
+            pkg,
+        ]),
+        LinuxFormat::Rpm => Some(vec!["pkexec".into(), "rpm".into(), "-U".into(), pkg]),
+        _ => None,
+    }
+}
+
+/// Is `name` an executable on PATH? (dnf presence decides the
+/// rpm installer before any password prompt.)
+#[cfg(target_os = "linux")]
+fn on_path(name: &str) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::env::var_os("PATH")
+        .map(|paths| {
+            std::env::split_paths(&paths).any(|dir| {
+                std::fs::metadata(dir.join(name))
+                    .map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+                    .unwrap_or(false)
+            })
+        })
+        .unwrap_or(false)
 }
 
 /// Expected SHA-256 for `name` from a SHA256SUMS.txt body.
@@ -308,9 +425,18 @@ pub fn download_verified_update(
                 .collect()
         })
         .unwrap_or_default();
-    let asset = pick_asset(&assets, std::env::consts::OS, std::env::consts::ARCH)
-        .ok_or_else(|| "No update package for this platform in the latest release.".to_string())?
-        .clone();
+    #[cfg(target_os = "linux")]
+    let linux_format = detect_linux_format();
+    #[cfg(not(target_os = "linux"))]
+    let linux_format = LinuxFormat::Unknown;
+    let asset = pick_asset_for(
+        &assets,
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        linux_format,
+    )
+    .ok_or_else(|| "No update package for this platform in the latest release.".to_string())?
+    .clone();
     let sums_asset = assets
         .iter()
         .find(|a| a.name == "SHA256SUMS.txt")
@@ -471,21 +597,41 @@ pub fn launch_installer(package: &std::path::Path) -> Result<(), String> {
                 relaunch_delayed(&target)?;
             } else {
                 // Not running as an AppImage: hand the package to
-                // the system opener and let the user finish.
+                // the system opener and let the user finish — but
+                // report Err so the caller does NOT exit: nothing
+                // was installed yet, and exiting left no app.
                 tauri_plugin_opener::open_path(package, None::<&str>).map_err(|e| e.to_string())?;
+                return Err(
+                    "The update package was opened for manual install; Muse Deck stays open until you finish installing it."
+                        .to_string(),
+                );
             }
-        } else {
-            // .deb: system package install (password prompt), then
-            // relaunch. Failure leaves the current app untouched.
-            let status = std::process::Command::new("pkexec")
-                .args(["dpkg", "-i"])
-                .arg(package)
+        } else if name.ends_with(".deb") || name.ends_with(".rpm") {
+            let format = if name.ends_with(".deb") {
+                LinuxFormat::Deb
+            } else {
+                LinuxFormat::Rpm
+            };
+            let argv = linux_install_argv(format, package, on_path("dnf"))
+                .ok_or_else(|| "No installer for this package format.".to_string())?;
+            // One attempt, one password prompt: a cancelled or
+            // failed install is reported, never retried through a
+            // second prompt the user did not ask for.
+            let status = std::process::Command::new(&argv[0])
+                .args(&argv[1..])
                 .status()
                 .map_err(|e| format!("Could not start the installer: {e}"))?;
             if !status.success() {
-                return Err("Package install was cancelled or failed.".to_string());
+                // Cancelled/failed: Err, so the caller keeps the
+                // current app running instead of exiting.
+                return Err(
+                    "Package install was cancelled or failed; the current version keeps running."
+                        .to_string(),
+                );
             }
             relaunch_delayed(&exe)?;
+        } else {
+            return Err(format!("Unknown update package format: {name}"));
         }
     }
     #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
@@ -701,12 +847,96 @@ mod tests {
                 url: "u7".into(),
             },
         ];
-        assert_eq!(pick_asset(&assets, "windows", "x86_64").unwrap().url, "u1");
-        assert_eq!(pick_asset(&assets, "windows", "aarch64").unwrap().url, "u7");
-        assert_eq!(pick_asset(&assets, "macos", "aarch64").unwrap().url, "u2");
-        assert_eq!(pick_asset(&assets, "macos", "x86_64").unwrap().url, "u3");
-        assert_eq!(pick_asset(&assets, "linux", "x86_64").unwrap().url, "u4");
-        assert!(pick_asset(&assets, "linux", "aarch64").is_none());
+        assert_eq!(
+            pick_asset_for(&assets, "windows", "x86_64", LinuxFormat::Unknown)
+                .unwrap()
+                .url,
+            "u1"
+        );
+        assert_eq!(
+            pick_asset_for(&assets, "windows", "aarch64", LinuxFormat::Unknown)
+                .unwrap()
+                .url,
+            "u7"
+        );
+        assert_eq!(
+            pick_asset_for(&assets, "macos", "aarch64", LinuxFormat::Unknown)
+                .unwrap()
+                .url,
+            "u2"
+        );
+        assert_eq!(
+            pick_asset_for(&assets, "macos", "x86_64", LinuxFormat::Unknown)
+                .unwrap()
+                .url,
+            "u3"
+        );
+        assert_eq!(
+            pick_asset_for(&assets, "linux", "x86_64", LinuxFormat::Unknown)
+                .unwrap()
+                .url,
+            "u4"
+        );
+        assert!(pick_asset_for(&assets, "linux", "aarch64", LinuxFormat::Unknown).is_none());
+        // Format-aware: a deb/rpm install never gets the AppImage,
+        // and a missing same-format asset is an honest None.
+        let mut with_rpm = assets.clone();
+        with_rpm.push(ReleaseAsset {
+            name: "Muse.Deck-0.3.6-1.x86_64.rpm".into(),
+            url: "u8".into(),
+        });
+        assert_eq!(
+            pick_asset_for(&with_rpm, "linux", "x86_64", LinuxFormat::Deb)
+                .unwrap()
+                .url,
+            "u5"
+        );
+        assert_eq!(
+            pick_asset_for(&with_rpm, "linux", "x86_64", LinuxFormat::Rpm)
+                .unwrap()
+                .url,
+            "u8"
+        );
+        assert_eq!(
+            pick_asset_for(&with_rpm, "linux", "x86_64", LinuxFormat::AppImage)
+                .unwrap()
+                .url,
+            "u4"
+        );
+        assert!(pick_asset_for(&assets, "linux", "x86_64", LinuxFormat::Rpm).is_none());
+        assert_eq!(linux_format_from(true, true, true), LinuxFormat::AppImage);
+        assert_eq!(linux_format_from(false, true, true), LinuxFormat::Deb);
+        assert_eq!(linux_format_from(false, false, true), LinuxFormat::Rpm);
+        assert_eq!(linux_format_from(false, false, false), LinuxFormat::Unknown);
+        let deb_argv = linux_install_argv(
+            LinuxFormat::Deb,
+            std::path::Path::new("/tmp/muse-deck.deb"),
+            true,
+        )
+        .unwrap();
+        assert_eq!(deb_argv[..4], ["pkexec", "apt-get", "install", "-y"]);
+        let rpm_argv = linux_install_argv(
+            LinuxFormat::Rpm,
+            std::path::Path::new("/tmp/muse-deck.rpm"),
+            true,
+        )
+        .unwrap();
+        assert_eq!(rpm_argv[..4], ["pkexec", "dnf", "install", "-y"]);
+        // No dnf: rpm -U is chosen up front, so cancelling the
+        // one prompt never triggers a second one.
+        let rpm_no_dnf = linux_install_argv(
+            LinuxFormat::Rpm,
+            std::path::Path::new("/tmp/muse-deck.rpm"),
+            false,
+        )
+        .unwrap();
+        assert_eq!(rpm_no_dnf[..3], ["pkexec", "rpm", "-U"]);
+        assert!(linux_install_argv(
+            LinuxFormat::AppImage,
+            std::path::Path::new("/tmp/x.AppImage"),
+            true
+        )
+        .is_none());
         let hash = sha256_hex(b"hello");
         assert_eq!(
             hash,

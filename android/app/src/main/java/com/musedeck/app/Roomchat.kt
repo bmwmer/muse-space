@@ -1827,7 +1827,11 @@ fun buildRoomExportMarkdown(
         if (body.isNotEmpty()) {
             for (line in body.split("\n")) {
                 lines.add(
-                    if (Regex("^<!--\\s*/?muse-deck").containsMatchIn(line)) {
+                    // Indented delimiters count on import (up
+                    // to 3 spaces), so escape those too or the
+                    // body line ends the message early.
+                    if (Regex("^\\s*<!--\\s*/?muse-deck")
+                        .containsMatchIn(line)) {
                         "<!-- muse-deck-esc -->$line"
                     } else line
                 )
@@ -2192,11 +2196,15 @@ fun importMessageBody(
     indonesian: Boolean
 ): String {
     val head = StringBuilder()
+    // Sender/time are one-line: a newline in an import file's
+    // from field must not forge extra header lines on re-post.
     head.append(if (indonesian) "[Impor] " else "[Imported] ")
-        .append(message.from)
+        .append(oneLine(message.from))
     if (message.createdAt.isNotBlank()) {
         head.append(" · ")
-            .append(message.createdAt.take(16).replace('T', ' '))
+            .append(
+                oneLine(message.createdAt.take(16).replace('T', ' '))
+            )
     }
     val out = StringBuilder(head)
     if (message.replyTo > 0) {
@@ -2212,12 +2220,12 @@ fun importMessageBody(
         out.append("\n").append(message.body.trim())
     }
     if (message.mediaName.isNotEmpty()) {
-        out.append("\n📎 ").append(message.mediaName)
+        out.append("\n📎 ").append(oneLine(message.mediaName))
         if (message.mediaSize > 0) {
             out.append(" (")
                 .append(
                     listOf(
-                        message.mediaMime,
+                        oneLine(message.mediaMime),
                         formatMediaBytes(message.mediaSize)
                     ).filter { it.isNotEmpty() }
                         .joinToString(", ")
@@ -2281,10 +2289,10 @@ fun roomImportPreview(
         val what = when {
             excerpt.isNotEmpty() -> excerpt
             message.mediaName.isNotEmpty() ->
-                "📎 " + message.mediaName
+                "📎 " + oneLine(message.mediaName)
             else -> if (indonesian) "(kosong)" else "(empty)"
         }
-        lines.add("• ${message.from}: $what")
+        lines.add("• ${oneLine(message.from)}: $what")
     }
     val rest = messages.size - minOf(maxShown, messages.size)
     if (rest > 0) {

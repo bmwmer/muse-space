@@ -1129,3 +1129,33 @@ touched and critical surfaces. Verify note:
   real-phone update check/download over a dropping
   tunnel, pinned download from a real CDN, worker
   notification after a route abort.
+
+## 2027-01-01 adversarial exhaustive all-device (post-v0.5.6, no release)
+
+- Discovery 3 charters (core/route/download, roomchat, server/release/UI),
+  baseline 94 node files green yet confirmed: desktop modal keyboard-
+  activatable behind lock + 65 mutation commands ungated; Android corrupt
+  accounts/profiles overwritten without backup; sleep-all confirmed-busy
+  never slept; Android update cancel/redownload race; CLI fresh check
+  replayed history on transient room_info failure; sentence-final mentions
+  missed + dotted false-wake; DM prototype-name NaN; export/import
+  delimiter roundtrip loss; CLI extra positional destructive args; CLI RPC
+  no timeout; desktop bulk attach unbounded; room store quota persist throw
+  after server success; import attribution newline spoof; LXC installer
+  always failed + no wireproxy; dashboard stored XSS via account name;
+  server sleep/launch race broke fail-closed; corrupt server state brick/
+  overwrite; delete copy lied about profile; Linux updater format-blind
+  (rpm user got AppImage/dpkg); server video false clips; route/monitor/
+  wireproxy races; downloads unbounded/symlink; release gate missed
+  whats-new/announcement/server version spots.
+- Why missed: contract/string tests green while behaviour broken; twins
+  (server/Android/CLI) not re-swept when desktop fixed; lock treated as
+  visual overlay; new surfaces (Slim/Full, rpm, WinARM64) shipped matrix
+  before behaviour gates.
+- Fix: all above fixed root-cause with regression tests
+  tests/qa-domain-a-lock-corrupt-update.test.mjs,
+  tests/roomchat-domain-b-fix.test.mjs, tests/server-domain-c.test.mjs,
+  DomainAFixesTest.kt; CI server job (LXC dry-run, docker build, boot
+  smoke); verify-version extended. Status: fixed in tree, NOT released.
+  Physical A50/desktop/macOS/WinARM/Fedora/Docker/LXC/live-login gates
+  NOT proven.

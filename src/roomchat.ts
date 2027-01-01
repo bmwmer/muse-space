@@ -13,6 +13,29 @@
 import { invoke } from "@tauri-apps/api/core";
 import { getUiLanguage, plainErrorText, t } from "./i18n";
 
+// Shared app-lock state: main.ts owns the lock screen and pushes
+// every change here from render(). Room overlays are portaled to
+// <body> (outside #app), so main's inert sweep alone could not
+// stop a modal/media/create dialog from opening — and stealing
+// focus — while locked, e.g. an async handler resolving after
+// the lock engaged. Ask/open paths refuse while locked, and
+// locking closes whatever room overlay is up (settling its
+// promise as cancelled) without restoring focus behind the lock.
+let appLocked = false;
+const appLockListeners = new Set<(locked: boolean) => void>();
+export function isAppLocked(): boolean { return appLocked; }
+export function setAppLocked(locked: boolean): void {
+  if (appLocked === locked) return;
+  appLocked = locked;
+  for (const fn of [...appLockListeners]) fn(locked);
+}
+export function onAppLockChange(
+  fn: (locked: boolean) => void,
+): () => void {
+  appLockListeners.add(fn);
+  return () => { appLockListeners.delete(fn); };
+}
+
 export interface RoomEntry {
   room: string; token: string; name: string; title: string;
   mode: string; role: string; closed: boolean;
@@ -55,6 +78,42 @@ export function memberCan(
 ): boolean {
   return !m || m[key] !== false;
 }
+/** A failed send keeps its client id only briefly: retrying the
+ *  unchanged draft inside the window dedupes a post whose
+ *  response was lost, but the same text sent intentionally much
+ *  later (or after editing/deleting the draft) must mint a fresh
+ *  id or the server silently dedupes a real new message. */
+export const PENDING_SEND_TTL_MS = 10 * 60_000;
+export interface PendingSend { key: string; body: string; clientId: string; at: number }
+export function resolvePendingSend(
+  pending: PendingSend | null, key: string, body: string,
+  now: number, mint: () => string,
+): { pending: PendingSend; clientId: string; reused: boolean } {
+  if (pending && pending.key === key &&
+      now - pending.at < PENDING_SEND_TTL_MS) {
+    return { pending, clientId: pending.clientId, reused: true };
+  }
+  const fresh = { key, body, clientId: mint(), at: now };
+  return { pending: fresh, clientId: fresh.clientId, reused: false };
+}
+
+/** Serialise async work per key: runs for the same key execute
+ *  in submission order (a slow earlier RPC can no longer land
+ *  after a later one and win), different keys stay parallel. */
+export class KeyedQueue {
+  private chains = new Map<string, Promise<void>>();
+  run<T>(key: string, fn: () => Promise<T>): Promise<T> {
+    const prev = this.chains.get(key) ?? Promise.resolve();
+    const result = prev.then(fn, fn);
+    const tail = result.then(() => {}, () => {});
+    this.chains.set(key, tail);
+    void tail.then(() => {
+      if (this.chains.get(key) === tail) this.chains.delete(key);
+    });
+    return result;
+  }
+}
+
 export const WORK_ROLE_MAX = 40;
 /** Trimmed work role, or null when over the cap / not text. */
 export function normalizeWorkRole(raw: unknown): string | null {
@@ -356,16 +415,44 @@ export function normalizeMedia(raw: unknown): RoomMedia | null {
  *  extension kept. The card still shows the original name. */
 export function safeDownloadName(name: string): string {
   let base = (name || "").split(/[\\/]/).pop() ?? "";
-  base = base.replace(/[<>:"|?*\u0000-\u001f]/g, "_")
+  base = base.replace(/[<>:"|?*\u0000-\u001f\u007f]/g, "_")
     .replace(/[. ]+$/, "").trim();
   if (!base) return "download";
   const dot = base.lastIndexOf(".");
   const stem = dot > 0 ? base.slice(0, dot) : base;
-  const ext = dot > 0 ? base.slice(dot) : "";
+  const rawExt = dot > 0 ? base.slice(dot) : "";
   const safeStem = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i.test(stem)
     ? `_${stem}` : stem;
-  const room = Math.max(1, 120 - ext.length);
-  return (safeStem.slice(0, room).replace(/[. ]+$/, "") || "download") + ext;
+  // One path component: at most 255 UTF-8 bytes (ext4/APFS byte
+  // limit; also inside Windows' 255-char limit). Truncation cuts
+  // on grapheme boundaries only — a raw slice split surrogate
+  // pairs / ZWJ emoji / combining marks into mojibake, and a
+  // giant "extension" blew straight past the cap.
+  const graphemes = (v: string): string[] => {
+    const Seg = (Intl as { Segmenter?: typeof Intl.Segmenter })
+      .Segmenter;
+    if (Seg) {
+      return [...new Seg(undefined,
+        { granularity: "grapheme" }).segment(v)]
+        .map((x) => x.segment);
+    }
+    return [...v];
+  };
+  const byteLen = (v: string) => new TextEncoder().encode(v).length;
+  const fit = (v: string, maxBytes: number): string => {
+    let out = "";
+    for (const g of graphemes(v)) {
+      if (byteLen(out + g) > maxBytes) break;
+      out += g;
+    }
+    return out;
+  };
+  // A real extension is short; a longer tail is part of the name
+  // and gets truncated with it instead of crowding out the stem.
+  const ext = byteLen(rawExt) <= 32 ? rawExt : fit(rawExt, 32);
+  const fitted = fit(safeStem, 255 - byteLen(ext))
+    .replace(/[. ]+$/, "");
+  return (fitted || "download") + ext;
 }
 
 interface RoomMessage {
@@ -446,6 +533,36 @@ export function parseSideHidden(raw: unknown): boolean {
   // Default hidden: chat gets the room; explicit "0" shows.
   return raw !== "0";
 }
+/** Own-property record access. Member names are record keys in
+ *  the DM unread/seen maps and the invite-link map, and a member
+ *  can legitimately be named "constructor" / "toString" /
+ *  "hasOwnProperty": a plain map[name] read then returns the
+ *  inherited function, and (fn || 0) + 1 / Math.max(fn, id) is
+ *  NaN — the DM badge/watermark silently became NaN. Reads must
+ *  be own-only; writes must survive "__proto__" too. */
+const hasOwnKey = (o: object, k: string): boolean =>
+  Object.prototype.hasOwnProperty.call(o, k);
+function ownValue<T>(
+  map: Record<string, T> | null | undefined, key: string,
+): T | undefined {
+  return map && hasOwnKey(map, key) ? map[key] : undefined;
+}
+function ownNum(
+  map: Record<string, number> | null | undefined, key: string,
+): number {
+  const n = Number(ownValue(map, key));
+  return Number.isFinite(n) && n > 0 ? n : 0;
+}
+function setOwn<T>(map: Record<string, T>, key: string, value: T): void {
+  if (key === "__proto__") {
+    Object.defineProperty(map, key, {
+      value, writable: true, enumerable: true, configurable: true,
+    });
+  } else {
+    map[key] = value;
+  }
+}
+
 /** Per-room open DM peer, keyed by entryKey. Damaged/foreign
  *  values drop instead of opening a DM with a garbage name. */
 export function normalizeDmChannelStore(
@@ -456,7 +573,7 @@ export function normalizeDmChannelStore(
   for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
     if (Object.keys(out).length >= 200) break;
     if (k && k.length <= 300 && typeof v === "string" &&
-        v.trim() && v.length <= 64) out[k] = v;
+        v.trim() && v.length <= 64) setOwn(out, k, v);
   }
   return out;
 }
@@ -501,10 +618,11 @@ export function applyMemberRenameToDmState(
   const isSelf = oldName === selfName;
   const oldKey = `${room}\n${selfName}`;
   const newKey = `${room}\n${isSelf ? newName : selfName}`;
-  const peer = state.dmStore[oldKey];
+  const peer = ownValue(state.dmStore, oldKey);
   if (peer !== undefined) {
     delete state.dmStore[oldKey];
-    state.dmStore[newKey] = !isSelf && peer === oldName ? newName : peer;
+    setOwn(state.dmStore, newKey,
+      !isSelf && peer === oldName ? newName : peer);
   }
   const prefix = `${oldKey}\n`;
   for (const [k, v] of [...state.drafts]) {
@@ -755,7 +873,11 @@ export function chatExportMarkdown(
     lines.push("");
     if (m.body) {
       for (const line of m.body.split("\n")) {
-        lines.push(/^<!--\s*\/?muse-deck/.test(line)
+        // The importer tolerates up to 3 leading spaces before a
+        // delimiter, so an INDENTED delimiter/esc line in the
+        // body must be escaped too — unescaped it ended the
+        // message early (or lost its esc marker) on re-import.
+        lines.push(/^\s*<!--\s*\/?muse-deck/.test(line)
           ? `<!-- muse-deck-esc -->${line}` : line);
       }
     }
@@ -1141,6 +1263,32 @@ export function inviteFileContents(
 // Media transfer mirrors roomchat/supabase/schema.sql: 512 KiB
 // chunks through token-validated RPCs, no public storage bucket.
 export const MEDIA_CHUNK = 512 * 1024;
+/** Server media ceiling (25 MB/file): a download plan past it is
+ *  a broken/hostile answer, never a fetch loop to obey. */
+export const MAX_MEDIA_BYTES = 25 * 1024 * 1024;
+export const MAX_MEDIA_CHUNKS =
+  Math.ceil(MAX_MEDIA_BYTES / MEDIA_CHUNK);
+/** Validate a media download plan from declared + server sizes.
+ *  Null = refuse before fetching (over-cap or self-contradictory
+ *  chunk count). Unknown size keeps the one-chunk probe. */
+export function mediaFetchPlan(
+  declaredSize: number, serverChunks: unknown, serverSize: unknown,
+): { chunks: number; expected: number } | null {
+  const sc = Number(serverChunks);
+  const ss = Number(serverSize);
+  let expected = Number.isFinite(declaredSize) && declaredSize > 0
+    ? Math.floor(declaredSize) : 0;
+  if (Number.isFinite(ss) && ss > 0) expected = Math.floor(ss);
+  if (expected > MAX_MEDIA_BYTES) return null;
+  let chunks = expected > 0 ? Math.ceil(expected / MEDIA_CHUNK) : 1;
+  if (Number.isFinite(sc) && sc > 0) {
+    if (!Number.isInteger(sc) || sc > MAX_MEDIA_CHUNKS) return null;
+    if (expected > 0 && sc !== chunks) return null;
+    chunks = sc;
+  }
+  if (chunks > MAX_MEDIA_CHUNKS) return null;
+  return { chunks, expected };
+}
 const MEDIA_TYPES: Record<string, { kind: string; mime: string; maxMb: number }> = {
   png: { kind: "image", mime: "image/png", maxMb: 8 },
   jpg: { kind: "image", mime: "image/jpeg", maxMb: 8 },
@@ -1175,19 +1323,40 @@ export function validateMediaFile(
 
 export interface AttachmentCandidate { name: string; type: string; size: number }
 
+/** Bulk caps, same as Android: at most 10 attachments and 75 MB
+ *  total per send (the queue lives in memory until sent). */
+export const MAX_ATTACHMENTS_PER_SEND = 10;
+export const MAX_ATTACHMENT_TOTAL_BYTES = 75 * 1024 * 1024;
+
 /** Judge a whole pick/paste at once: valid files queue together,
  *  invalid ones are named with their reason — one bad file must
- *  never silently drop the rest of a bulk attach. */
+ *  never silently drop the rest of a bulk attach. The 10-file /
+ *  75 MB caps count what is ALREADY queued (existing), and every
+ *  file past a cap is rejected by name, never silently dropped
+ *  or allowed to push the queue past the Android-parity limit. */
 export function planAttachmentBatch(
   files: AttachmentCandidate[],
+  existing: { count: number; totalBytes: number } =
+    { count: 0, totalBytes: 0 },
 ): { accepted: Array<AttachmentCandidate & { kind: string; mime: string; index: number }>;
      rejected: Array<{ name: string; error: string }> } {
   const accepted: Array<AttachmentCandidate & { kind: string; mime: string; index: number }> = [];
   const rejected: Array<{ name: string; error: string }> = [];
+  let count = Math.max(0, Math.floor(existing.count) || 0);
+  let totalBytes = Math.max(0, existing.totalBytes || 0);
   files.forEach((f, index) => {
     const verdict = validateMediaFile(f.name, f.type, f.size);
-    if ("error" in verdict) rejected.push({ name: f.name || "?", error: verdict.error });
-    else accepted.push({ ...f, kind: verdict.kind, mime: verdict.mime, index });
+    if ("error" in verdict) {
+      rejected.push({ name: f.name || "?", error: verdict.error });
+    } else if (count >= MAX_ATTACHMENTS_PER_SEND) {
+      rejected.push({ name: f.name || "?", error: "roomAttachTooMany" });
+    } else if (totalBytes + f.size > MAX_ATTACHMENT_TOTAL_BYTES) {
+      rejected.push({ name: f.name || "?", error: "roomAttachTotalTooBig" });
+    } else {
+      accepted.push({ ...f, kind: verdict.kind, mime: verdict.mime, index });
+      count += 1;
+      totalBytes += f.size;
+    }
   });
   return { accepted, rejected };
 }
@@ -1233,14 +1402,18 @@ export function importedMessageBody(
        replyTo?: number | null; mediaMime?: string; mediaSize?: number },
   lang: "en" | "id" = "en",
 ): string {
-  const head = `[${lang === "id" ? "Impor" : "Imported"} · ${m.from}` +
-    `${m.created_at ? ` · ${m.created_at}` : ""}]`;
+  // Sender/time/media fields are one-line by construction: a
+  // newline smuggled in an import file's from/media name would
+  // otherwise forge extra header lines (a fake "[Imported ·
+  // Owner]" line, a mention) inside the re-posted body.
+  const head = `[${lang === "id" ? "Impor" : "Imported"} · ${oneLine(m.from)}` +
+    `${m.created_at ? ` · ${oneLine(m.created_at)}` : ""}]`;
   const quote = m.replyTo
     ? `↩ ${lang === "id" ? "balasan untuk pesan" : "reply to message"} #${m.replyTo}`
     : "";
   const media = m.mediaName
-    ? `📎 ${m.mediaName}${m.mediaSize
-        ? ` (${[m.mediaMime, formatBytes(m.mediaSize)]
+    ? `📎 ${oneLine(m.mediaName)}${m.mediaSize
+        ? ` (${[oneLine(m.mediaMime || ""), formatBytes(m.mediaSize)]
             .filter(Boolean).join(", ")})` : ""}` : "";
   return [head, quote, m.body, media].filter(Boolean).join("\n");
 }
@@ -1289,34 +1462,62 @@ export function migrateRoomStore(raw: unknown): RoomStore {
   if (!raw || typeof raw !== "object") return empty;
   const r = raw as Record<string, unknown>;
   const str = (v: unknown) => (typeof v === "string" ? v : "");
+  // Caps mirror the invite parser / schema: a damaged or hostile
+  // stored value must not load an unbounded store (quota DoS on
+  // every persist, giant links map) or a credential-shaped field
+  // past the size any real one can have. Over-cap credentials are
+  // dropped, never truncated into a silently-wrong secret.
+  const capped = (v: unknown, max: number) => {
+    const x = str(v);
+    return x.length <= max && !/[\u0000-\u001f\u007f]/.test(x) ? x : "";
+  };
   const store: RoomStore = {
-    url: str(r.url), anon: str(r.anon), rooms: [],
-    active: str(r.active), lastName: str(r.lastName),
+    url: capped(r.url, 2048), anon: capped(r.anon, 4096), rooms: [],
+    active: capped(r.active, 200),
+    lastName: NAME_RE.test(str(r.lastName)) ? str(r.lastName) : "",
+  };
+  const seenKeys = new Set<string>();
+  const pushRoom = (e: Record<string, unknown>, fallbackName: string) => {
+    if (store.rooms.length >= 200) return;
+    const room = capped(e.room, 128);
+    const token = capped(e.token, 512);
+    const name = NAME_RE.test(str(e.name)) ? str(e.name) : fallbackName;
+    if (!room || !token || !name || /\s/.test(room)) return;
+    const key = `${room}\n${name}`;
+    if (seenKeys.has(key)) return; // duplicate entry: first wins
+    seenKeys.add(key);
+    const links: Record<string, string> = {};
+    if (e.links && typeof e.links === "object" &&
+        !Array.isArray(e.links)) {
+      for (const [k, v] of Object.entries(
+        e.links as Record<string, unknown>)) {
+        if (Object.keys(links).length >= 200) break;
+        if (NAME_RE.test(k) && typeof v === "string" && v &&
+            v.length <= 8192 && !/[\s\u0000-\u001f\u007f]/.test(v)) {
+          setOwn(links, k, v);
+        }
+      }
+    }
+    const mode = str(e.mode);
+    const role = str(e.role);
+    store.rooms.push({
+      room, token, name,
+      title: str(e.title).slice(0, 200),
+      mode: ["parallel", "chain", "single"].includes(mode)
+        ? mode : "parallel",
+      role: ["owner", "agent", "observer"].includes(role) ? role : "",
+      closed: e.closed === true, links,
+    });
   };
   if (Array.isArray(r.rooms)) {
     for (const item of r.rooms) {
       if (!item || typeof item !== "object") continue;
-      const e = item as Record<string, unknown>;
-      if (!str(e.room) || !str(e.token) || !str(e.name)) continue;
-      const links: Record<string, string> = {};
-      if (e.links && typeof e.links === "object") {
-        for (const [k, v] of Object.entries(e.links as Record<string, unknown>)) {
-          if (typeof v === "string" && v) links[k] = v;
-        }
-      }
-      store.rooms.push({
-        room: str(e.room), token: str(e.token), name: str(e.name),
-        title: str(e.title), mode: str(e.mode) || "parallel",
-        role: str(e.role), closed: e.closed === true, links,
-      });
+      pushRoom(item as Record<string, unknown>, "");
     }
   } else if (str(r.room) && str(r.token)) {
     // Old single-room config: keep the room, it becomes the list.
-    store.rooms.push({
-      room: str(r.room), token: str(r.token),
-      name: str(r.name) || "Owner", title: "",
-      mode: str(r.mode) || "parallel", role: "", closed: false, links: {},
-    });
+    pushRoom({ ...r, title: "", role: "", closed: false, links: {} },
+      "Owner");
   }
   if (!store.rooms.some((e) => entryKey(e) === store.active)) {
     store.active = store.rooms.length ? entryKey(store.rooms[0]) : "";
@@ -1601,7 +1802,7 @@ export function normalizeRoomNotifyPrefs(raw: unknown): RoomNotifyPrefs {
   if (r.perRoom && typeof r.perRoom === "object") {
     for (const [key, value] of Object.entries(r.perRoom as Record<string, unknown>)) {
       if (Object.keys(prefs.perRoom).length >= MAX_ROOMS) break;
-      if (saneKey(key) && isMode(value)) prefs.perRoom[key] = value;
+      if (saneKey(key) && isMode(value)) setOwn(prefs.perRoom, key, value);
     }
   }
   return prefs;
@@ -1635,7 +1836,7 @@ export function normalizeRoomNotifyStore(raw: unknown): RoomNotifyStore {
           const n = Number(rawCount);
           if (!saneKey(peer) || !Number.isFinite(n) || n <= 0) continue;
           const count = Math.min(remaining, Math.floor(n));
-          dmUnreadByPeer[peer] = count;
+          setOwn(dmUnreadByPeer, peer, count);
           remaining -= count;
         }
       }
@@ -1645,20 +1846,20 @@ export function normalizeRoomNotifyStore(raw: unknown): RoomNotifyStore {
           s.seenDmUpToByPeer as Record<string, unknown>)) {
           const n = Number(rawUpTo);
           if (saneKey(peer) && Number.isFinite(n) && n > 0) {
-            seenDmUpToByPeer[peer] = Math.floor(n);
+            setOwn(seenDmUpToByPeer, peer, Math.floor(n));
           }
         }
       }
       if (Number.isFinite(cursor) && cursor > 0) {
         for (const peer of Object.keys(seenDmUpToByPeer)) {
-          seenDmUpToByPeer[peer] = Math.min(
-            seenDmUpToByPeer[peer], Math.floor(cursor));
+          setOwn(seenDmUpToByPeer, peer, Math.min(
+            ownNum(seenDmUpToByPeer, peer), Math.floor(cursor)));
         }
       }
       const seenRoom = Number(s.seenRoomUpTo);
       const dmTotal = Object.values(dmUnreadByPeer)
         .reduce((a, b) => a + b, 0);
-      store.rooms[key] = {
+      setOwn(store.rooms, key, {
         cursor: Number.isFinite(cursor) && cursor > 0 ? Math.floor(cursor) : 0,
         baselined: s.baselined === true,
         unread,
@@ -1674,7 +1875,7 @@ export function normalizeRoomNotifyStore(raw: unknown): RoomNotifyStore {
           : 0,
         dmUnreadByPeer,
         seenDmUpToByPeer,
-      };
+      });
     }
   }
   return store;
@@ -1685,7 +1886,7 @@ export function effectiveRoomNotifyMode(
   prefs: RoomNotifyPrefs, roomKey: string,
 ): RoomNotifyMode {
   const rank = (m: RoomNotifyMode) => MODES.indexOf(m);
-  const perRoom = prefs.perRoom[roomKey];
+  const perRoom = ownValue(prefs.perRoom, roomKey);
   if (!perRoom) return prefs.globalMode;
   return rank(perRoom) > rank(prefs.globalMode) ? perRoom : prefs.globalMode;
 }
@@ -1695,12 +1896,14 @@ export function migrateRoomNotifyKey(
   store: RoomNotifyStore, oldKey: string, newKey: string,
 ): void {
   if (oldKey === newKey) return;
-  if (store.rooms[oldKey]) {
-    store.rooms[newKey] = store.rooms[oldKey];
+  const roomState = ownValue(store.rooms, oldKey);
+  if (roomState) {
+    setOwn(store.rooms, newKey, roomState);
     delete store.rooms[oldKey];
   }
-  if (store.prefs.perRoom[oldKey]) {
-    store.prefs.perRoom[newKey] = store.prefs.perRoom[oldKey];
+  const perRoom = ownValue(store.prefs.perRoom, oldKey);
+  if (perRoom) {
+    setOwn(store.prefs.perRoom, newKey, perRoom);
     delete store.prefs.perRoom[oldKey];
   }
 }
@@ -1715,18 +1918,18 @@ export function seedRoomNotifyBaseline(
   store: RoomNotifyStore, key: string, cursor: unknown,
 ): boolean {
   if (!saneKey(key)) return false;
-  const existing = store.rooms[key];
+  const existing = ownValue(store.rooms, key);
   if (existing?.baselined) return false;
   const n = Number(cursor);
   if (!Number.isFinite(n) || n < 0) return false;
-  store.rooms[key] = {
+  setOwn(store.rooms, key, {
     cursor: Math.floor(n),
     baselined: true,
     unread: 0,
     seenRoomUpTo: Math.floor(n),
     dmUnreadByPeer: {},
     seenDmUpToByPeer: {},
-  };
+  });
   return true;
 }
 
@@ -1801,12 +2004,13 @@ export function captureUnreadMarker(
   if (channel.kind === "dm") {
     // Legacy aggregate-only state: attribute it to this peer
     // rather than losing the divider entirely.
-    const count = state.dmUnreadByPeer?.[channel.peer] ??
+    const ownCount = ownValue(state.dmUnreadByPeer, channel.peer);
+    const count = ownCount ??
       (Object.keys(state.dmUnreadByPeer || {}).length
         ? 0 : Math.min(state.dmUnread || 0, state.unread || 0));
-    if (count <= 0) return null;
+    if (!(count > 0)) return null;
     return {
-      seenUpTo: state.seenDmUpToByPeer?.[channel.peer] ?? 0,
+      seenUpTo: ownNum(state.seenDmUpToByPeer, channel.peer),
       count,
     };
   }
@@ -1824,17 +2028,17 @@ export function remapRenamedPeerInNotifyState(
   state: RoomNotifyState, oldName: string, newName: string,
 ): void {
   if (!oldName || !newName || oldName === newName) return;
-  const count = state.dmUnreadByPeer?.[oldName];
+  const count = ownValue(state.dmUnreadByPeer, oldName);
   if (count !== undefined && state.dmUnreadByPeer) {
     delete state.dmUnreadByPeer[oldName];
-    state.dmUnreadByPeer[newName] =
-      (state.dmUnreadByPeer[newName] || 0) + count;
+    setOwn(state.dmUnreadByPeer, newName,
+      ownNum(state.dmUnreadByPeer, newName) + count);
   }
-  const seen = state.seenDmUpToByPeer?.[oldName];
+  const seen = ownValue(state.seenDmUpToByPeer, oldName);
   if (seen !== undefined && state.seenDmUpToByPeer) {
     delete state.seenDmUpToByPeer[oldName];
-    state.seenDmUpToByPeer[newName] = Math.max(
-      state.seenDmUpToByPeer[newName] || 0, seen);
+    setOwn(state.seenDmUpToByPeer, newName, Math.max(
+      ownNum(state.seenDmUpToByPeer, newName), seen));
   }
 }
 
@@ -1853,8 +2057,18 @@ export function mentionsMe(body: unknown, myName: string): boolean {
     for (const target of targets) {
       if (!rest.startsWith(target)) continue;
       const after = rest[target.length];
-      // "@Dre." ends a sentence; "@Dre-2"/"@Drex" is another member.
-      if (after === undefined || !nameChar.test(after)) return true;
+      // "@Beta." ends a sentence and wakes Beta; "@Beta.x" /
+      // "@Beta-2" / "@Betax" is a different, dotted/hyphenated
+      // member and must not false-wake Beta. A dot run only
+      // continues the name when a name char follows it
+      // ("@Beta... " is an ellipsis, still Beta).
+      if (after === undefined) return true;
+      if (nameChar.test(after)) continue;
+      if (after === "." &&
+          /^[.]+[A-Za-z0-9_-]/.test(rest.slice(target.length))) {
+        continue;
+      }
+      return true;
     }
   }
   return false;
@@ -2277,14 +2491,14 @@ export function ingestRoomMessages(
     const advanceSeen = () => {
       if (dmTo === ctx.myName && from) {
         state.seenDmUpToByPeer = state.seenDmUpToByPeer || {};
-        state.seenDmUpToByPeer[from] = Math.max(
-          state.seenDmUpToByPeer[from] || 0, m.id);
+        setOwn(state.seenDmUpToByPeer, from, Math.max(
+          ownNum(state.seenDmUpToByPeer, from), m.id));
       } else if (!dmTo) {
         state.seenRoomUpTo = Math.max(state.seenRoomUpTo || 0, m.id);
       } else if (from === ctx.myName) {
         state.seenDmUpToByPeer = state.seenDmUpToByPeer || {};
-        state.seenDmUpToByPeer[dmTo] = Math.max(
-          state.seenDmUpToByPeer[dmTo] || 0, m.id);
+        setOwn(state.seenDmUpToByPeer, dmTo, Math.max(
+          ownNum(state.seenDmUpToByPeer, dmTo), m.id));
       }
     };
     if (from === ctx.myName) { advanceSeen(); continue; }
@@ -2317,9 +2531,9 @@ export function ingestRoomMessages(
         const others = Object.entries(state.dmUnreadByPeer)
           .filter(([peer]) => peer !== from)
           .reduce((a, [, n]) => a + n, 0);
-        state.dmUnreadByPeer[from] = Math.min(
+        setOwn(state.dmUnreadByPeer, from, Math.min(
           MAX_UNREAD - others,
-          (state.dmUnreadByPeer[from] || 0) + 1);
+          ownNum(state.dmUnreadByPeer, from) + 1));
       }
     }
     // The DM dot is recorded before the stale check: a DM found
@@ -2343,8 +2557,8 @@ export function ingestRoomMessages(
     state.dmUnreadByPeer = {};
     state.seenRoomUpTo = Math.max(state.seenRoomUpTo || 0, state.cursor);
     for (const peer of Object.keys(state.seenDmUpToByPeer || {})) {
-      state.seenDmUpToByPeer![peer] = Math.max(
-        state.seenDmUpToByPeer![peer], state.cursor);
+      setOwn(state.seenDmUpToByPeer!, peer, Math.max(
+        ownNum(state.seenDmUpToByPeer, peer), state.cursor));
     }
   }
   return { state, notify, dmUnreadFrom };
@@ -2744,6 +2958,9 @@ export function initRoomchat(
     catch { /* storage full/blocked: channel stays in memory */ }
   };
   const drafts = new Map<string, string>();
+  // Failed-send dedupe state (see resolvePendingSend): cleared
+  // when the draft is edited/deleted or the room is removed.
+  let pendingSend: PendingSend | null = null;
   // Last-known member count per room for the permanent rail:
   // only the open room's members are loaded, so other rooms show
   // the count from when they were last open (or no badge).
@@ -2777,7 +2994,7 @@ export function initRoomchat(
     capture: UnreadMarkerCapture; applied: boolean; landed: boolean;
   } | null = null;
   const channelOf = (entry: RoomEntry | null): RoomChannel => {
-    const peer = entry ? dmStore[entryKey(entry)] : "";
+    const peer = entry ? ownValue(dmStore, entryKey(entry)) ?? "" : "";
     return peer ? { kind: "dm", peer } : { kind: "room" };
   };
   const draftKey = (entry: RoomEntry, ch: RoomChannel) =>
@@ -2801,12 +3018,24 @@ export function initRoomchat(
   // rewrite the whole store to localStorage every cycle even
   // when room_info returned identical title/mode/role/closed.
   let lastPersisted = localStorage.getItem(LS) ?? "";
-  const persist = () => {
+  // Quota/blocked storage must never throw into a flow that just
+  // minted a token: the caller still has to SHOW the one-time
+  // link. Returns whether the store actually landed; on failure
+  // lastPersisted stays stale so the next persist retries.
+  const persist = (): boolean => {
     const json = JSON.stringify(store);
-    if (json === lastPersisted) return;
-    localStorage.setItem(LS, json);
+    if (json === lastPersisted) return true;
+    try {
+      localStorage.setItem(LS, json);
+    } catch {
+      return false;
+    }
     lastPersisted = json;
+    return true;
   };
+  const storageFailNote = (): string => getUiLanguage() === "id"
+    ? "Penyimpanan lokal penuh/diblokir: link di atas TIDAK tersimpan di perangkat ini — salin sekarang."
+    : "Local storage is full/blocked: the link above was NOT saved on this device — copy it now.";
   const active = (): RoomEntry | null =>
     store.rooms.find((e) => entryKey(e) === store.active) ?? null;
   // Bridge config lives up here: member rendering needs it to
@@ -2840,7 +3069,8 @@ export function initRoomchat(
     { on: false, accountIds: [], cursor: 0, memberNames: {} };
   const saveBridge = (entry: RoomEntry, cfg: BridgeCfg) => {
     const all = loadBridge(); all[entryKey(entry)] = cfg;
-    localStorage.setItem(LS_BRIDGE, JSON.stringify(all));
+    try { localStorage.setItem(LS_BRIDGE, JSON.stringify(all)); }
+    catch { /* bridge config stays in memory for this session */ }
   };
   /** Accounts seated in this room right now (bridge on). */
   const seatedAccounts = (entry: RoomEntry) => {
@@ -2998,13 +3228,14 @@ export function initRoomchat(
       // badge, and unseen DMs keep theirs until their DM opens.
       let changed = false;
       if (ch.kind === "dm") {
-        const count = state.dmUnreadByPeer?.[ch.peer] ??
+        const count = ownValue(state.dmUnreadByPeer, ch.peer) ??
           Math.min(state.dmUnread || 0, state.unread);
         if (count > 0) {
           state.unread = Math.max(0, state.unread - count);
           changed = true;
         }
-        if (state.dmUnreadByPeer?.[ch.peer] !== undefined) {
+        if (state.dmUnreadByPeer &&
+            ownValue(state.dmUnreadByPeer, ch.peer) !== undefined) {
           delete state.dmUnreadByPeer[ch.peer];
           changed = true;
         }
@@ -3014,8 +3245,8 @@ export function initRoomchat(
             .reduce((a, b) => a + b, 0)
           : Math.max(0, (state.dmUnread || 0) - count);
         state.seenDmUpToByPeer = state.seenDmUpToByPeer || {};
-        if (state.cursor > (state.seenDmUpToByPeer[ch.peer] || 0)) {
-          state.seenDmUpToByPeer[ch.peer] = state.cursor;
+        if (state.cursor > ownNum(state.seenDmUpToByPeer, ch.peer)) {
+          setOwn(state.seenDmUpToByPeer, ch.peer, state.cursor);
           changed = true;
         }
       } else {
@@ -3229,7 +3460,7 @@ export function initRoomchat(
     if (!entry) return;
     const field = $("room-input") as HTMLTextAreaElement;
     drafts.set(draftKey(entry, channelOf(entry)), field.value);
-    if (peer) dmStore[entryKey(entry)] = peer;
+    if (peer) setOwn(dmStore, entryKey(entry), peer);
     else delete dmStore[entryKey(entry)];
     persistDmStore();
     replyTo = null;
@@ -3292,9 +3523,15 @@ export function initRoomchat(
     .addEventListener("input", (ev) => {
       fitComposer();
       const entry = active();
+      const value = (ev.target as HTMLTextAreaElement).value;
+      // Editing or deleting the draft ends the failed-send
+      // dedupe window: retyping the same text afterwards is a
+      // new message, not a retry.
+      if (pendingSend && value.trim() !== pendingSend.body) {
+        pendingSend = null;
+      }
       if (entry) {
-        drafts.set(draftKey(entry, channelOf(entry)),
-          (ev.target as HTMLTextAreaElement).value);
+        drafts.set(draftKey(entry, channelOf(entry)), value);
       }
     });
 
@@ -3401,7 +3638,8 @@ export function initRoomchat(
     const resolve = modalResolve;
     modalResolve = null;
     modalPerm = false;
-    modalOpener?.focus();
+    // Never restore focus behind the lock screen.
+    if (!isAppLocked()) modalOpener?.focus();
     modalOpener = null;
     resolve?.(value);
   }
@@ -3411,6 +3649,7 @@ export function initRoomchat(
     title: string; body: string; confirmLabel: string;
     danger?: boolean; inputLabel?: string; inputValue?: string; inputMax?: number;
   }): Promise<string | null> {
+    if (isAppLocked()) return Promise.resolve(null); // refuse behind lock
     // A second ask while one is open must settle the first as
     // cancelled; overwriting modalResolve left its handler awaiting
     // forever, which read as a dead button.
@@ -3455,6 +3694,7 @@ export function initRoomchat(
    *  suggestions in a datalist; free text up to 40 chars wins. */
   function askPermissions(member: MemberInfo):
     Promise<PermissionValues | null> {
+    if (isAppLocked()) return Promise.resolve(null);
     if (modalResolve) closeModal(null);
     const backdrop = $("room-modal-backdrop");
     if (backdrop.parentElement !== document.body) {
@@ -3494,6 +3734,7 @@ export function initRoomchat(
       v === null ? null : JSON.parse(v) as PermissionValues);
   }
   function confirmModal() {
+    if (isAppLocked()) { closeModal(null); return; }
     if (modalPerm) {
       const workRole = normalizeWorkRole(
         input("room-perm-work-role").value);
@@ -3522,7 +3763,7 @@ export function initRoomchat(
     if (e.target === $("room-modal-backdrop")) closeModal(null);
   });
   document.addEventListener("keydown", (e) => {
-    if (!modalResolve) return;
+    if (!modalResolve || isAppLocked()) return;
     if (e.key === "Escape") closeModal(null);
     if (e.key === "Enter" && document.activeElement === input("room-modal-input")) {
       e.preventDefault();
@@ -3894,7 +4135,7 @@ export function initRoomchat(
     }
     const ownerControls = role() === "owner";
     box.innerHTML = members.map((m) => {
-      const hasLink = !!entry.links[m.name];
+      const hasLink = !!ownValue(entry.links, m.name);
       const seated = seatedByName.get(m.name);
       const label = m.revoked ? t("roomRevoked")
         : seated ? `${roleLabel(m.role)} · ${memberPresenceLabel(m)}`
@@ -4193,7 +4434,7 @@ export function initRoomchat(
       title: data.title ?? title, mode: data.mode ?? mode,
       role: "owner", closed: false, links: {},
     };
-    entry.links[name] = inviteLink(entry, name, data.token);
+    setOwn(entry.links, name, inviteLink(entry, name, data.token));
     store.rooms.push(entry);
     store.active = entryKey(entry);
     store.lastName = name;
@@ -4202,7 +4443,13 @@ export function initRoomchat(
     if (seedRoomNotifyBaseline(notifyStore, entryKey(entry), 0)) {
       persistNotify();
     }
-    persist();
+    const saved = persist();
+    if (!saved) {
+      // The owner token exists only here: show the link and say
+      // plainly that it did not persist, never claim a saved room.
+      showInvite(name, ownValue(entry.links, name) || "");
+      announce(storageFailNote());
+    }
     input("room-new-title").value = "";
     resetRoomView();
     connState = "ok";
@@ -4246,7 +4493,7 @@ export function initRoomchat(
       store.rooms.push(entry);
     }
     entry.token = token;
-    entry.links[name] = link;
+    setOwn(entry.links, name, link);
     store.active = entryKey(entry);
     store.lastName = name;
     persist();
@@ -4301,7 +4548,8 @@ export function initRoomchat(
     if (!entry) return;
     const allBridge = loadBridge();
     delete allBridge[entryKey(entry)];
-    localStorage.setItem(LS_BRIDGE, JSON.stringify(allBridge));
+    try { localStorage.setItem(LS_BRIDGE, JSON.stringify(allBridge)); }
+    catch { /* stale bridge entry is pruned on next load */ }
     const wasActive = store.active === entryKey(entry);
     coalescer.drop(entryKey(entry));
     delete memberCounts[entryKey(entry)];
@@ -4310,6 +4558,9 @@ export function initRoomchat(
     persistDmStore();
     for (const k of [...drafts.keys()]) {
       if (k.startsWith(`${entryKey(entry)}\n`)) drafts.delete(k);
+    }
+    if (pendingSend?.key.startsWith(`${entryKey(entry)}\n`)) {
+      pendingSend = null;
     }
     store.rooms = store.rooms.filter((e) => entryKey(e) !== entryKey(entry));
     pruneRoomNotifyStore(notifyStore, store.rooms.map(entryKey));
@@ -4435,7 +4686,9 @@ export function initRoomchat(
   });
 
   // ---- members ------------------------------------------------------
+  let addMemberBusy = false;
   async function addMember() {
+    if (addMemberBusy) return;
     const entry = active();
     if (!entry) { status(t("roomNeedRoom")); return; }
     const name = input("room-member-name").value.trim();
@@ -4452,8 +4705,12 @@ export function initRoomchat(
     // screen after a failed invite reads as success for the wrong
     // member. Failure must show failure, not old data.
     clearInvite();
+    addMemberBusy = true;
     busy("room-invite-member", true, t("roomMakingLink"));
     status(t("roomMakingLink"));
+    let linkShown = false;
+    let linkSaved = false;
+    let linkCopied = false;
     try {
       const data = await rpc(store, "roomchat_add_member", {
         ...auth(entry), p_member_name: name,
@@ -4461,23 +4718,41 @@ export function initRoomchat(
       }) as { token: string; name?: string };
       if (!data?.token) throw new Error(t("roomBadName"));
       const link = inviteLink(entry, name, data.token);
-      entry.links[name] = link;
-      persist();
+      setOwn(entry.links, name, link);
       membersSig = "";
+      // Show the one-time link first: a quota failure in persist
+      // must not eat the only copy of a just-minted token.
       showInvite(name, link);
-      const copied = await copyText(link);
-      toast(t(copied ? "roomCopied" : "roomCopyFailed"));
+      linkShown = true;
+      linkSaved = persist();
+      linkCopied = await copyText(link);
+      toast(t(linkCopied ? "roomCopied" : "roomCopyFailed"));
       input("room-member-name").value = "";
-      status(t(copied ? "roomLinkFor" : "roomLinkForManual", { name }));
+      status(linkSaved
+        ? t(linkCopied ? "roomLinkFor" : "roomLinkForManual", { name })
+        : storageFailNote());
       renderMembers();
       void poll(true);
     } catch (e) {
-      clearInvite();
+      // A link already shown is the only copy of the token:
+      // a late failure must not clear it off the screen.
+      if (!linkShown) clearInvite();
       const msg = e instanceof Error ? e.message : String(e);
-      status(/already exists/i.test(msg)
+      // Late failure after the link is shown: the member WAS
+      // added — say what actually stands (saved/copied) instead
+      // of blaming storage for every late error.
+      status(linkShown
+        ? (linkSaved
+          ? t(linkCopied ? "roomLinkFor" : "roomLinkForManual", { name })
+          : storageFailNote())
+        : /already exists/i.test(msg)
         ? t("roomNameTaken", { name })
         : t("roomLinkFailed", { name, error: friendly(e) }));
-    } finally { busy("room-invite-member", false, t("roomAddMemberBtn")); renderCurrent(); }
+    } finally {
+      addMemberBusy = false;
+      busy("room-invite-member", false, t("roomAddMemberBtn"));
+      renderCurrent();
+    }
   }
   $("room-invite-member").addEventListener("click", () => { void addMember(); });
   input("room-member-name").addEventListener("keydown", (e) => {
@@ -4490,6 +4765,7 @@ export function initRoomchat(
     announce(t(copied ? "roomCopied" : "roomCopyFailed"));
   });
 
+  const memberActionBusy = new Set<string>();
   $("room-member-list").addEventListener("click", async (ev) => {
     const btn = (ev.target as HTMLElement).closest<HTMLButtonElement>("[data-member-action]");
     const entry = active();
@@ -4502,6 +4778,17 @@ export function initRoomchat(
     if (action !== "copy" && action !== "invite-txt" &&
         action !== "invite-env" && action !== "dm" &&
         schemaGate()) return;
+    // One mutating action per member at a time: a double-clicked
+    // rotate minted two tokens and the link shown/copied first
+    // was already dead; rename-vs-rotate raced the same way.
+    const mutating = ["permissions", "commander", "role",
+      "rotate", "rename", "remove"].includes(action ?? "");
+    const busyKey = `${entryKey(entry)}\n${name}`;
+    if (mutating) {
+      if (memberActionBusy.has(busyKey)) return;
+      memberActionBusy.add(busyKey);
+      btn.disabled = true;
+    }
     try {
       if (action === "dm") {
         // Button is disabled for observer peers; guard anyway so
@@ -4540,7 +4827,7 @@ export function initRoomchat(
         void poll(true);
       } else
       if (action === "invite-txt" || action === "invite-env") {
-        const link = entry.links[name];
+        const link = ownValue(entry.links, name);
         if (!link) { status(t("roomNoLinkStored")); return; }
         downloadInvite(name, link, action === "invite-txt" ? "txt" : "env");
       } else if (action === "commander") {
@@ -4606,7 +4893,7 @@ export function initRoomchat(
           { name, role: roleLabel(target) }));
         void poll(true);
       } else if (action === "copy") {
-        const link = entry.links[name];
+        const link = ownValue(entry.links, name);
         if (!link) { status(t("roomNoLinkStored")); return; }
         showInvite(name, link);
         const copied = await copyText(link);
@@ -4625,14 +4912,18 @@ export function initRoomchat(
         const token = typeof data === "string" ? data : data?.token || data?.new_token || "";
         if (!token) throw new Error(t("roomLinkFailed", { name, error: "no token returned" }));
         const link = inviteLink(entry, name, token);
-        entry.links[name] = link;
+        setOwn(entry.links, name, link);
         if (name === entry.name) entry.token = token;
-        persist();
+        // Old token is already dead server-side: show the new
+        // link before persist can fail on quota.
         showInvite(name, link);
+        const saved = persist();
         const copied = await copyText(link);
         toast(t(copied ? "roomCopied" : "roomCopyFailed"));
-        status(t(copied ? "roomRotateDone" : "roomRotateDoneManual",
-          { name }));
+        status(saved
+          ? t(copied ? "roomRotateDone" : "roomRotateDoneManual",
+            { name })
+          : storageFailNote());
       } else if (action === "rename") {
         const typed = await askModal({
           title: t("roomRenameMemberTitle", { name }),
@@ -4658,8 +4949,9 @@ export function initRoomchat(
         const oldKey = entryKey(entry);
         await rpc(store, "roomchat_rename_member",
           { ...auth(entry), p_member_name: name, p_new_name: newName });
-        if (entry.links[name]) {
-          entry.links[newName] = relinkName(entry.links[name], newName);
+        const oldLink = ownValue(entry.links, name);
+        if (oldLink) {
+          setOwn(entry.links, newName, relinkName(oldLink, newName));
           delete entry.links[name];
         }
         const bcfg = bridgeCfg(entry);
@@ -4696,7 +4988,8 @@ export function initRoomchat(
           delete allBridge[oldKey];
           entry.name = newName;
           allBridge[entryKey(entry)] = { ...bcfg, memberNames: renamed };
-          localStorage.setItem(LS_BRIDGE, JSON.stringify(allBridge));
+          try { localStorage.setItem(LS_BRIDGE, JSON.stringify(allBridge)); }
+    catch { /* stale bridge entry is pruned on next load */ }
           migrateRoomNotifyKey(notifyStore, oldKey, entryKey(entry));
           if (pendingUnread?.key === oldKey) {
             pendingUnread.key = entryKey(entry);
@@ -4761,16 +5054,24 @@ export function initRoomchat(
       } else {
         noteActionError(e);
       }
+    } finally {
+      if (mutating) {
+        memberActionBusy.delete(busyKey);
+        if (btn.isConnected) btn.disabled = false;
+      }
     }
   });
 
   // ---- task board ---------------------------------------------------
+  let addTaskBusy = false;
   async function addTask() {
+    if (addTaskBusy) return;
     const entry = active();
     if (!entry) { status(t("roomNeedRoom")); return; }
     if (!myCan("canTasks")) { announce(t("roomNoTasksNote")); return; }
     const title = input("room-task-input").value.trim();
     if (!title) { status(t("roomTaskTitleRequired")); input("room-task-input").focus(); return; }
+    addTaskBusy = true;
     busy("room-task-add", true, t("roomWorking"));
     try {
       await rpc(store, "roomchat_task_create", {
@@ -4781,25 +5082,46 @@ export function initRoomchat(
       status(t("roomTaskSaved"));
       void poll(true);
     } catch (e) { status(friendly(e)); }
-    finally { busy("room-task-add", false, t("roomTaskAdd")); renderComposer(); }
+    finally {
+      addTaskBusy = false;
+      busy("room-task-add", false, t("roomTaskAdd"));
+      renderComposer();
+    }
   }
   $("room-task-add").addEventListener("click", () => { void addTask(); });
   input("room-task-input").addEventListener("keydown", (e) => {
     if (e.key === "Enter") { e.preventDefault(); void addTask(); }
   });
 
+  // Per-task sequence + queue: rapid status flips must land in
+  // the order chosen. The sequence alone only guarded the
+  // announce; the RPCs themselves raced, so a slow earlier flip
+  // could reach the server after a later one and become the
+  // final status. The queue serialises the RPCs per task.
+  const taskSeq = new Map<number, number>();
+  const taskQueue = new KeyedQueue();
+  const taskActionBusy = new Set<number>();
   $("room-tasks").addEventListener("change", async (ev) => {
     const sel = (ev.target as HTMLElement).closest<HTMLSelectElement>("[data-task-status]");
     const entry = active();
     if (!sel || !entry) return;
+    const taskId = Number(sel.dataset.taskStatus);
+    const seq = (taskSeq.get(taskId) ?? 0) + 1;
+    taskSeq.set(taskId, seq);
+    const chosen = sel.value;
     try {
-      await rpc(store, "roomchat_task_update", {
-        ...auth(entry), p_task_id: Number(sel.dataset.taskStatus),
-        p_status: sel.value, p_assignee_name: null,
-      });
+      await taskQueue.run(`${entryKey(entry)}:${taskId}`, () =>
+        rpc(store, "roomchat_task_update", {
+          ...auth(entry), p_task_id: taskId,
+          p_status: chosen, p_assignee_name: null,
+        }));
+      if (taskSeq.get(taskId) !== seq) return; // superseded flip
+      const local = tasks.find((x) => x.id === taskId);
+      if (local) local.status = chosen;
       status(t("roomTaskSaved"));
       void poll(true);
     } catch (e) {
+      if (taskSeq.get(taskId) !== seq) return;
       status(friendly(e));
       tasksSig = "";
       renderTasks();
@@ -4812,6 +5134,12 @@ export function initRoomchat(
     const editBtn = (ev.target as HTMLElement).closest<HTMLButtonElement>("[data-task-edit]");
     const delBtn = (ev.target as HTMLElement).closest<HTMLButtonElement>("[data-task-delete]");
     if ((editBtn || delBtn) && schemaGate()) return;
+    const guardTaskId = Number(
+      editBtn?.dataset.taskEdit ?? delBtn?.dataset.taskDelete);
+    if ((editBtn || delBtn) && Number.isFinite(guardTaskId)) {
+      if (taskActionBusy.has(guardTaskId)) return;
+      taskActionBusy.add(guardTaskId);
+    }
     try {
       if (editBtn) {
         const task = tasks.find((x) => x.id === Number(editBtn.dataset.taskEdit));
@@ -4825,10 +5153,11 @@ export function initRoomchat(
         const title = typed.trim();
         if (!title) { status(t("roomTaskTitleRequired")); return; }
         if (title === task.title) return;
-        await rpc(store, "roomchat_task_edit", {
-          ...auth(entry), p_task_id: task.id, p_title: title,
-          p_detail: null, p_assignee_name: null, p_clear_assignee: false,
-        });
+        await taskQueue.run(`${entryKey(entry)}:${task.id}`, () =>
+          rpc(store, "roomchat_task_edit", {
+            ...auth(entry), p_task_id: task.id, p_title: title,
+            p_detail: null, p_assignee_name: null, p_clear_assignee: false,
+          }));
         status(t("roomTaskSaved"));
         void poll(true);
       } else if (delBtn) {
@@ -4840,8 +5169,9 @@ export function initRoomchat(
           confirmLabel: t("roomTaskDelete"), danger: true,
         });
         if (yes === null) return;
-        await rpc(store, "roomchat_task_delete",
-          { ...auth(entry), p_task_id: task.id });
+        await taskQueue.run(`${entryKey(entry)}:${task.id}`, () =>
+          rpc(store, "roomchat_task_delete",
+            { ...auth(entry), p_task_id: task.id }));
         tasks = tasks.filter((x) => x.id !== task.id);
         tasksSig = "";
         renderTasks();
@@ -4849,6 +5179,11 @@ export function initRoomchat(
         void poll(true);
       }
     } catch (e) { noteActionError(e); }
+    finally {
+      if ((editBtn || delBtn) && Number.isFinite(guardTaskId)) {
+        taskActionBusy.delete(guardTaskId);
+      }
+    }
   });
 
   // ---- chat stream + polling -----------------------------------------
@@ -4867,6 +5202,47 @@ export function initRoomchat(
   const mediaCache = new Map<string, CachedMedia>();
   const mediaInflight = new Map<string, Promise<CachedMedia>>();
   let mediaGen = 0;
+  // Bounded fetch concurrency + cache: a room full of media
+  // cards must not open dozens of chunk streams at once or keep
+  // every blob+dataUrl alive for the whole session.
+  const MEDIA_FETCH_CONCURRENCY = 3;
+  const MEDIA_CACHE_MAX_ENTRIES = 24;
+  const MEDIA_CACHE_MAX_BYTES = 64 * 1024 * 1024;
+  let mediaFetchActive = 0;
+  const mediaFetchWaiters: Array<() => void> = [];
+  const acquireMediaSlot = async (): Promise<void> => {
+    if (mediaFetchActive < MEDIA_FETCH_CONCURRENCY) {
+      mediaFetchActive += 1;
+      return;
+    }
+    await new Promise<void>((resolve) => {
+      mediaFetchWaiters.push(resolve);
+    });
+    mediaFetchActive += 1;
+  };
+  const releaseMediaSlot = (): void => {
+    mediaFetchActive = Math.max(0, mediaFetchActive - 1);
+    mediaFetchWaiters.shift()?.();
+  };
+  const cachedMediaBytes = (c: CachedMedia): number =>
+    c.blob.size + c.dataUrl.length + c.text.length;
+  const trimMediaCache = (keepId: string): void => {
+    let total = [...mediaCache.values()]
+      .reduce((n, c) => n + cachedMediaBytes(c), 0);
+    for (const [id, cached] of [...mediaCache]) {
+      if (mediaCache.size <= MEDIA_CACHE_MAX_ENTRIES &&
+          total <= MEDIA_CACHE_MAX_BYTES) break;
+      if (id === keepId) continue;
+      // Never revoke a blob URL a live player is using.
+      const inUse = typeof document.querySelectorAll === "function" &&
+        [...document.querySelectorAll("video,audio")]
+          .some((el) => (el as HTMLMediaElement).src === cached.url);
+      if (inUse) continue;
+      URL.revokeObjectURL(cached.url);
+      total -= cachedMediaBytes(cached);
+      mediaCache.delete(id);
+    }
+  };
 
   function clearMediaCache() {
     mediaGen += 1;
@@ -4878,38 +5254,57 @@ export function initRoomchat(
   async function fetchMedia(entry: RoomEntry, media: RoomMedia): Promise<CachedMedia> {
     if (!media.id) throw new Error(t("roomMediaIncomplete"));
     const hit = mediaCache.get(media.id);
-    if (hit) return hit;
+    if (hit) {
+      // LRU refresh: recently viewed media survives trimming.
+      mediaCache.delete(media.id);
+      mediaCache.set(media.id, hit);
+      return hit;
+    }
     const pending = mediaInflight.get(media.id);
     if (pending) return pending;
     const gen = mediaGen;
     const job = (async (): Promise<CachedMedia> => {
+      await acquireMediaSlot();
+      try {
+      if (gen !== mediaGen) throw new Error(t("roomMediaLoading"));
       // Size may be unknown on old messages: the first chunk
       // answer carries chunks+size, so learn it there instead of
-      // fetching zero chunks and calling the file empty.
-      let chunks = media.size > 0 ? Math.ceil(media.size / MEDIA_CHUNK) : 1;
-      let expected = media.size;
+      // fetching zero chunks and calling the file empty. The
+      // plan is capped (25 MB / 50 chunks): server numbers past
+      // the ceiling refuse instead of looping into memory.
+      const declared = mediaFetchPlan(media.size, null, null);
+      if (!declared) throw new Error(t("roomMediaIncomplete"));
+      let chunks = declared.chunks;
+      let expected = declared.expected;
       const parts: Uint8Array[] = [];
       let total = 0;
       for (let seq = 0; seq < chunks; seq++) {
         const chunk = await rpc(store, "roomchat_media_get_chunk", {
           ...auth(entry), p_media_id: media.id, p_seq: seq,
         }) as { data_b64?: unknown; chunks?: unknown; size?: unknown };
-        if (typeof chunk?.data_b64 !== "string") {
+        if (typeof chunk?.data_b64 !== "string" ||
+            chunk.data_b64.length >
+              Math.ceil(MEDIA_CHUNK / 3) * 4 + 8) {
           throw new Error(t("roomMediaIncomplete"));
         }
         if (seq === 0) {
-          const serverChunks = Number(chunk.chunks);
-          const serverSize = Number(chunk.size);
-          if (Number.isFinite(serverChunks) && serverChunks > 0) {
-            chunks = Math.floor(serverChunks);
-          }
-          if (Number.isFinite(serverSize) && serverSize > 0) {
-            expected = Math.floor(serverSize);
-          }
+          const plan = mediaFetchPlan(
+            media.size, chunk.chunks, chunk.size);
+          if (!plan) throw new Error(t("roomMediaIncomplete"));
+          chunks = plan.chunks;
+          expected = plan.expected;
         }
         const bytes = b64ToBytes(chunk.data_b64);
+        if (bytes.length > MEDIA_CHUNK ||
+            (seq < chunks - 1 && bytes.length !== MEDIA_CHUNK)) {
+          throw new Error(t("roomMediaIncomplete"));
+        }
         parts.push(bytes);
         total += bytes.length;
+        if (total > MAX_MEDIA_BYTES ||
+            (expected > 0 && total > expected)) {
+          throw new Error(t("roomMediaIncomplete"));
+        }
       }
       if (expected > 0 && total !== expected) {
         throw new Error(`size ${total}/${expected}`);
@@ -4940,7 +5335,11 @@ export function initRoomchat(
           ? new TextDecoder().decode(all.subarray(0, 65536)) : "",
       };
       mediaCache.set(media.id, cached);
+      trimMediaCache(media.id);
       return cached;
+      } finally {
+        releaseMediaSlot();
+      }
     })();
     mediaInflight.set(media.id, job);
     try {
@@ -5066,7 +5465,7 @@ export function initRoomchat(
     // switch re-renders the stream and removes it).
     const opener = popupOpener;
     popupOpener = null;
-    if (wasOpen && opener?.isConnected) opener.focus();
+    if (wasOpen && opener?.isConnected && !isAppLocked()) opener.focus();
   }
   /** Tab-focusable descendants of the popup, in DOM order.
    *  Walked by hand instead of a selector list so hidden
@@ -5095,6 +5494,7 @@ export function initRoomchat(
     return out;
   }
   function popupKeys(e: KeyboardEvent) {
+    if (isAppLocked()) return;
     if (e.key === "Escape") { e.preventDefault(); closeMediaPopup(); return; }
     if (e.key !== "Tab") return;
     // aria-modal promises the background is unreachable, but Tab
@@ -5121,6 +5521,7 @@ export function initRoomchat(
     }
   }
   function openMediaPopup(entry: RoomEntry, media: RoomMedia) {
+    if (isAppLocked()) return;
     // Capture the opener before closing any previous popup:
     // closeMediaPopup restores focus to *its* opener, which
     // would overwrite the element the user just activated.
@@ -5978,7 +6379,10 @@ export function initRoomchat(
       announce(t("roomNoMediaNote"));
       return;
     }
-    const plan = planAttachmentBatch(files);
+    const plan = planAttachmentBatch(files, {
+      count: attachments.length,
+      totalBytes: attachments.reduce((n, a) => n + a.file.size, 0),
+    });
     for (const ok of plan.accepted) {
       attachments.push({
         file: files[ok.index], kind: ok.kind, mime: ok.mime,
@@ -5986,9 +6390,19 @@ export function initRoomchat(
       });
     }
     if (plan.rejected.length) {
+      const capReason = (code: string): string =>
+        code === "roomAttachTooMany"
+          ? (getUiLanguage() === "id"
+            ? "batas 10 lampiran sekali kirim tercapai; kirim dulu, lalu lampirkan lagi"
+            : "the 10-attachment limit per send was reached; send first, then attach again")
+          : code === "roomAttachTotalTooBig"
+          ? (getUiLanguage() === "id"
+            ? "total lampiran akan lebih dari 75 MB; kirim yang sudah terlampir dulu"
+            : "attachments would total over 75 MB; send the attached ones first")
+          : t(code as never);
       announce(t("roomAttachRejected", {
         list: plan.rejected
-          .map((r) => `${r.name} (${t(r.error as never)})`).join(", "),
+          .map((r) => `${r.name} (${capReason(r.error)})`).join(", "),
       }));
     } else {
       status("");
@@ -6175,17 +6589,29 @@ export function initRoomchat(
     // re-Run at click time, draft untouched, never 404 silently.
     if (ch.kind === "dm" && schemaGate()) return;
     const sentReplyId = replyTo?.id ?? null;
+    // Stable client id for THIS draft: if the post lands but the
+    // response is lost, retrying the unchanged draft dedupes on
+    // the server instead of double-posting. Editing the body (or
+    // switching room/channel/reply) mints a fresh id.
+    const sendKey = [entryKey(entry),
+      ch.kind === "dm" ? `dm:${ch.peer}` : "room",
+      sentReplyId ?? "", body].join("\n");
+    const resolved = resolvePendingSend(
+      pendingSend, sendKey, body, Date.now(), () => rand(12));
+    pendingSend = resolved.pending;
+    const clientId = resolved.clientId;
     busy("room-send", true, t("roomSending"));
     try {
       if (ch.kind === "dm") {
         await rpc(store, "roomchat_dm_post",
-          dmPostArgs(entry, ch.peer, body, sentReplyId, rand(8)));
+          dmPostArgs(entry, ch.peer, body, sentReplyId, clientId));
       } else {
         await rpc(store, "roomchat_post", {
           ...auth(entry), p_body: body,
-          p_reply_to: sentReplyId, p_client_id: rand(8),
+          p_reply_to: sentReplyId, p_client_id: clientId,
         });
       }
+      if (pendingSend?.key === sendKey) pendingSend = null;
       const dk = draftKey(entry, ch);
       if ((drafts.get(dk) ?? "").trim() === body) drafts.delete(dk);
       if (active() === entry &&
@@ -6295,8 +6721,12 @@ export function initRoomchat(
   // after a mid-import failure continue, never double-post.
   let importState: { parsed: ChatImport; session: string;
     done: number; busy: boolean } | null = null;
+  // Pick sequence: a slow first file must not overwrite the
+  // preview of a second file picked after it.
+  let importPickSeq = 0;
   async function importIntoRoom() {
-    if (!importState || importState.busy) return;
+    if (importState?.busy) { announce(t("roomImportBusy")); return; }
+    if (!importState) return;
     const entry = active();
     if (!entry || isClosed() || !myCan("canPost")) {
       announce(t("roomImportBlocked"));
@@ -6439,10 +6869,14 @@ export function initRoomchat(
     const file = importInput.files?.[0];
     importInput.value = "";
     if (!file) return;
+    if (importState?.busy) { announce(t("roomImportBusy")); return; }
+    const pickSeq = ++importPickSeq;
+    status(t("roomImportReading"));
     // A failed pick must not leave the previous file's preview on
     // screen reading as this file's result.
     const fail = (key: "roomImportTooBig" | "roomImportBad" |
       "roomImportEmpty" | "roomImportReadFail") => {
+      if (pickSeq !== importPickSeq) return;
       importPreview.classList.add("hidden");
       importPreview.innerHTML = "";
       announce(t(key));
@@ -6455,6 +6889,7 @@ export function initRoomchat(
       fail("roomImportReadFail");
       return;
     }
+    if (pickSeq !== importPickSeq) return;
     const parsed = parseChatImport(text);
     if (!parsed) { fail("roomImportBad"); return; }
     if (!parsed.total) { fail("roomImportEmpty"); return; }
@@ -6465,6 +6900,7 @@ export function initRoomchat(
     const canonical = JSON.stringify([parsed.room, parsed.messages]);
     const fileHash = (await sha256Hex(
       new TextEncoder().encode(canonical).buffer as ArrayBuffer)).slice(0, 24);
+    if (pickSeq !== importPickSeq || importState?.busy) return;
     showImportPreview(parsed, fileHash);
     announce(t("roomImportOk", {
       count: parsed.total,
@@ -6563,7 +6999,7 @@ export function initRoomchat(
     entry: RoomEntry, account: { id: string; name: string },
   ): Promise<{ name: string; token: string; rotatedExisting?: boolean }> {
     const name = bridgeNameFor(entry, account.name, account.id);
-    const stored = tokenFromLink(entry.links[name]);
+    const stored = tokenFromLink(ownValue(entry.links, name));
     if (stored) {
       try {
         // Presence is read-only: a heartbeat here would wipe the
@@ -6579,7 +7015,7 @@ export function initRoomchat(
       const data = await rpc(store, "roomchat_add_member",
         { ...auth(entry), p_member_name: name, p_role: "agent" }) as { token: string };
       if (!data?.token) throw new Error("no token returned");
-      entry.links[name] = inviteLink(entry, name, data.token); persist();
+      setOwn(entry.links, name, inviteLink(entry, name, data.token)); persist();
       rememberBridgeName(entry, account.id, name); membersSig = "";
       return { name, token: data.token };
     } catch (e) {
@@ -6588,7 +7024,7 @@ export function initRoomchat(
         { ...auth(entry), p_member_name: name }) as { token?: string; new_token?: string };
       const token = data?.token || data?.new_token || "";
       if (!token) throw new Error("no token returned");
-      entry.links[name] = inviteLink(entry, name, token); persist();
+      setOwn(entry.links, name, inviteLink(entry, name, token)); persist();
       rememberBridgeName(entry, account.id, name); membersSig = "";
       return { name, token, rotatedExisting: true };
     }
@@ -6617,7 +7053,7 @@ export function initRoomchat(
     const blocked = !entry || nonOwner || isClosed();
     const sig = JSON.stringify([entry?.room, cfg.accountIds, blocked,
       getUiLanguage(), getAccounts().map((x) => [x.id, x.name, x.sleeping]),
-      entry ? cfg.accountIds.map((id) => entry.links[cfg.memberNames[id] || ""]) : [],
+      entry ? cfg.accountIds.map((id) => ownValue(entry.links, cfg.memberNames[id] || "")) : [],
       entry ? cfg.accountIds.map((id) => autoInviteState.get(autoInviteKey(entry, id))) : []]);
     if (sig === bridgeSig) return;
     bridgeSig = sig;
@@ -6629,7 +7065,7 @@ export function initRoomchat(
       const disabled = duplicate || (blocked && !checked);
       const note = duplicate ? ` (${t("roomBridgeDuplicate")})`
         : acct.sleeping ? ` (${t("roomBridgeSleeping")})` : "";
-      const link = entry?.links[memberName] || "";
+      const link = (entry ? ownValue(entry.links, memberName) : undefined) || "";
       const invite = entry ? autoInviteState.get(autoInviteKey(entry, acct.id)) : undefined;
       const card = checked && link
         ? invite?.state === "sending"
@@ -6667,7 +7103,7 @@ export function initRoomchat(
     const account = getAccounts().find((x) => x.id === accountId);
     if (!account) return;
     const name = bridgeNameFor(entry, account.name, account.id);
-    const link = entry.links[name] || "";
+    const link = ownValue(entry.links, name) || "";
     const key = autoInviteKey(entry, accountId);
     if (!link) {
       autoInviteState.set(key, { state: "failed", reason: t("roomSetupPreparing") });
@@ -6762,7 +7198,7 @@ export function initRoomchat(
     const account = getAccounts().find((x) => x.id === btn.dataset.setupCopy);
     if (!account) return;
     const name = bridgeNameFor(entry, account.name, account.id);
-    const link = entry.links[name] || "";
+    const link = ownValue(entry.links, name) || "";
     if (!link) { announce(t("roomSetupPreparing")); return; }
     void copyText(setupInstruction(name, link, getUiLanguage(), "both"))
       .then((ok) => announce(ok
@@ -6846,9 +7282,9 @@ export function initRoomchat(
       if (!data?.token) throw new Error("no token returned");
       // Re-adding an existing name rotates its token: the old
       // setup/worker stops working, and that must be said.
-      const rotated = Boolean(entry.links[name]);
+      const rotated = Boolean(ownValue(entry.links, name));
       const link = withSetupMode(inviteLink(entry, name, data.token), "both");
-      entry.links[name] = link; persist(); membersSig = "";
+      setOwn(entry.links, name, link); persist(); membersSig = "";
       const lang = getUiLanguage() === "id" ? "id" : "en";
       const text = path === "agent"
         ? setupInstruction(name, link, lang, "both")
@@ -7461,6 +7897,7 @@ export function initRoomchat(
     renderCreateCount();
   }
   function openCreateModal() {
+    if (isAppLocked()) return;
     const backdrop = createModalEl();
     if (!backdrop.classList.contains("hidden")) return;
     createOpener = document.activeElement as HTMLElement | null;
@@ -7502,11 +7939,11 @@ export function initRoomchat(
   function closeCreateModal() {
     document.getElementById("room-create-modal-backdrop")
       ?.classList.add("hidden");
-    createOpener?.focus?.();
+    if (!isAppLocked()) createOpener?.focus?.();
     createOpener = null;
   }
   async function submitCreateModal() {
-    if (createBusy) return;
+    if (createBusy || isAppLocked()) return;
     const title = (document.getElementById(
       "room-create-title-input") as HTMLInputElement).value;
     const name = (document.getElementById(
@@ -7539,7 +7976,7 @@ export function initRoomchat(
             await seatAccount(entry, id);
           } catch { seatFailed++; continue; }
           const memberName = bridgeNameFor(entry, account.name, account.id);
-          const link = entry.links[memberName] || "";
+          const link = ownValue(entry.links, memberName) || "";
           if (!link) { seatFailed++; continue; }
           seated.push({ id,
             setupText: setupInstruction(memberName, link,
@@ -7649,7 +8086,9 @@ export function initRoomchat(
     }));
     $("prompt-list").querySelectorAll("[data-prompt-del]").forEach((b) => b.addEventListener("click", () => {
       list.splice(Number((b as HTMLElement).dataset.promptDel), 1);
-      localStorage.setItem(LS_PROMPTS, JSON.stringify(list)); renderPrompts();
+      try { localStorage.setItem(LS_PROMPTS, JSON.stringify(list)); }
+      catch { /* quota: prompt stays until storage frees up */ }
+      renderPrompts();
     }));
   };
   $("prompt-save").addEventListener("click", () => {
@@ -7658,7 +8097,11 @@ export function initRoomchat(
     let list: string[] = [];
     try { list = JSON.parse(localStorage.getItem(LS_PROMPTS) || "[]"); } catch { list = []; }
     if (!list.includes(text)) list.unshift(text);
-    localStorage.setItem(LS_PROMPTS, JSON.stringify(list.slice(0, 50))); renderPrompts();
+    try {
+      localStorage.setItem(LS_PROMPTS,
+        JSON.stringify(list.slice(0, 50)));
+    } catch { /* quota: prompt not saved, broadcast text kept */ }
+    renderPrompts();
   });
   renderPrompts();
 
@@ -7819,4 +8262,14 @@ export function initRoomchat(
     void poll(true);
   }
   void backgroundPollRooms();
+  // Locking closes every room overlay and settles a pending ask
+  // as cancelled: nothing room-shaped stays visible, focusable,
+  // or confirmable behind the lock screen.
+  onAppLockChange((locked) => {
+    if (!locked) return;
+    if (modalResolve) closeModal(null);
+    closeMediaPopup();
+    closeCreateModal();
+    closeMention();
+  });
 }

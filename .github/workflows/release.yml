@@ -48,16 +48,68 @@ jobs:
                   r'versionName = "([^"]+)"',
                   open("android/app/build.gradle.kts")
                   .read()).group(1),
+              "server/package.json": json.load(
+                  open("server/package.json"))["version"],
+              "server/package-lock.json": json.load(
+                  open("server/package-lock.json"))["version"],
           }
           bad = {k: v for k, v in spots.items() if v != version}
           if bad:
               print(f"tag {tag} != version spots: {bad}")
               sys.exit(1)
+          # Announcement/what's-new versions describe the board/
+          # tour content, not the binary: a patch release with no
+          # new board must not be forced to bump (and re-announce)
+          # them. They may lag the tag, never lead it, and the
+          # desktop/Android copies must agree with each other.
+          lagging = {
+              "whatsnew desktop": re.search(
+                  r'WHATS_NEW_VERSION = "([^"]+)"',
+                  open("src/whatsnew.ts").read()).group(1),
+              "whatsnew android": re.search(
+                  r'WHATS_NEW_VERSION = "([^"]+)"',
+                  open("android/app/src/main/java/com/musedeck/app/"
+                       "UiLanguage.kt").read()).group(1),
+              "announcement desktop": re.search(
+                  r'ANNOUNCEMENT_VERSION = "([^"]+)"',
+                  open("src/announcement.ts").read()).group(1),
+              "announcement android": re.search(
+                  r'ANNOUNCEMENT_VERSION = "([^"]+)"',
+                  open("android/app/src/main/java/com/musedeck/app/"
+                       "AnnouncementBoard.kt").read()).group(1),
+          }
+          def vt(v):
+              return tuple(int(x) for x in v.split("."))
+          for pair in [("whatsnew desktop", "whatsnew android"),
+                       ("announcement desktop",
+                        "announcement android")]:
+              if lagging[pair[0]] != lagging[pair[1]]:
+                  print(f"{pair[0]} {lagging[pair[0]]} != "
+                        f"{pair[1]} {lagging[pair[1]]}")
+                  sys.exit(1)
+          ahead = {k: v for k, v in lagging.items()
+                   if vt(v) > vt(version)}
+          if ahead:
+              print(f"announcement/whatsnew ahead of tag {tag}: "
+                    f"{ahead}")
+              sys.exit(1)
           notes = f"docs/release-notes/{tag}.md"
           if not os.path.isfile(notes):
               print(f"missing release notes: {notes}")
               sys.exit(1)
-          print(f"tag {tag} == all version spots; {notes} present")
+          # README must point at THIS release's notes and the
+          # CHANGELOG must carry its heading: a release page
+          # whose docs still describe the previous version is a
+          # broken release, caught here instead of by users.
+          if notes not in open("README.md").read():
+              print(f"README.md does not link {notes}")
+              sys.exit(1)
+          if not re.search(rf"(?m)^## {re.escape(tag)}\b",
+                           open("CHANGELOG.md").read()):
+              print(f"CHANGELOG.md has no '## {tag}' heading")
+              sys.exit(1)
+          print(f"tag {tag} == all version spots; {notes} present; "
+                "README + CHANGELOG current")
           PY
   build:
     needs: verify-version

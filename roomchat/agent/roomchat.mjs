@@ -509,6 +509,14 @@ function config(flags, { needRoom = true, needIdentity = true, needServer = true
 // go in the apikey header only; legacy anon JWTs also ride as Bearer.
 // opts.timeoutMs / opts.signal bound a call (listen/poll use both so a
 // hung request can neither stall the heartbeat nor delay shutdown).
+// No explicit timeout still gets a default deadline per kind —
+// plain commands (delete/rotate/tasks/...) used to hang forever
+// on a stalled server. timeoutMs: 0 opts out explicitly.
+const rpcDefaultTimeoutMs = (fn) =>
+  fn === 'roomchat_media_chunk' || fn === 'roomchat_media_get_chunk' ||
+  fn === 'roomchat_media_finish' ? 120_000
+  : fn === 'roomchat_media_begin' ? 60_000
+  : 30_000;
 async function rpc(cfg, fn, args, opts = {}) {
   const headers = { 'Content-Type': 'application/json', apikey: cfg.anonKey };
   if (!cfg.anonKey.startsWith('sb_')) {
@@ -516,12 +524,14 @@ async function rpc(cfg, fn, args, opts = {}) {
   }
   let signal = opts.signal;
   let timer = null;
-  if (opts.timeoutMs) {
+  const timeoutMs = opts.timeoutMs === undefined
+    ? rpcDefaultTimeoutMs(fn) : opts.timeoutMs;
+  if (timeoutMs) {
     const controller = new AbortController();
     signal = controller.signal;
     timer = setTimeout(
-      () => controller.abort(new Error(`timed out after ${opts.timeoutMs}ms`)),
-      opts.timeoutMs,
+      () => controller.abort(new Error(`timed out after ${timeoutMs}ms`)),
+      timeoutMs,
     );
     if (opts.signal) {
       if (opts.signal.aborted) controller.abort(opts.signal.reason);
@@ -883,10 +893,15 @@ function mentions(body, name) {
   const esc = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   // Unicode-aware boundaries: @Jose must not match @José, and an
   // email-like a@name never counts (lookbehind covers it).
+  // Sentence-final dot wakes ("@Beta."), a dotted longer name
+  // does not ("@Beta.x" is another member): a dot only continues
+  // the name when a name char follows the dot run.
+  const tail = '(?![\\p{L}\\p{N}_-])(?!\\.+[\\p{L}\\p{N}_-])';
   const direct = new RegExp(
-    `(?<![\\p{L}\\p{N}_.-])@${esc}(?![\\p{L}\\p{N}_.-])`, 'iu')
+    `(?<![\\p{L}\\p{N}_.-])@${esc}${tail}`, 'iu')
     .test(body || '');
-  const all = /(?<![\p{L}\p{N}_.-])@(all|everyone)(?![\p{L}\p{N}_.-])/iu
+  const all = new RegExp(
+    `(?<![\\p{L}\\p{N}_.-])@(all|everyone)${tail}`, 'iu')
     .test(body || '');
   return { direct, all };
 }
@@ -4246,9 +4261,48 @@ async function restorePresenceNote(cfg, flags) {
   return note;
 }
 
+// Fixed-arity commands refuse extra positional arguments BEFORE
+// any config/RPC: `remove Beta Gamma`, `delete extra --yes`,
+// `rotate Beta extra` used to silently act on the first target
+// and ignore the rest — a destructive surprise. Variadic text
+// commands (post/dm/rename/task-add/create-room title) are not
+// in this table.
+const COMMAND_ARITY = {
+  help: [0, 0, 'help'], '--help': [0, 0, '--help'],
+  wait: [0, 0, 'wait [flags]'], join: [0, 0, 'join'],
+  daemon: [1, 1, 'daemon start|stop|status'],
+  invite: [1, 1, 'invite <member-name>'],
+  mode: [1, 1, 'mode <parallel|chain|single>'],
+  commander: [0, 1, 'commander [<member-name> | --clear]'],
+  'share-sidechat': [0, 0, 'share-sidechat --account <name> --url <url> --label <text>'],
+  blocked: [0, 0, 'blocked --state <file> --reason <text>'],
+  'pass-turn': [0, 0, 'pass-turn'],
+  'set-turn': [1, 1, 'set-turn <member-name>'],
+  ack: [0, 0, 'ack --state <file>'],
+  'send-file': [1, 1, 'send-file <path>'],
+  'download-media': [2, 2, 'download-media <media-id> <out-path>'],
+  check: [0, 0, 'check [flags]'], listen: [0, 0, 'listen [flags]'],
+  poll: [0, 0, 'poll [flags]'], tasks: [0, 0, 'tasks'],
+  'task-update': [2, 2, 'task-update <task-id> <status>'],
+  'task-edit': [1, 1, 'task-edit <task-id> [flags]'],
+  'task-delete': [1, 1, 'task-delete <task-id>'],
+  presence: [0, 0, 'presence'], heartbeat: [0, 0, 'heartbeat'],
+  info: [0, 0, 'info'], close: [0, 0, 'close'],
+  reopen: [0, 0, 'reopen'], delete: [0, 0, 'delete --yes'],
+  remove: [1, 1, 'remove <member-name>'],
+  rotate: [0, 1, 'rotate [member-name]'],
+  'rename-member': [2, 2, 'rename-member <member-name> <new-name>'],
+  leave: [0, 0, 'leave'],
+};
+
 async function main(argv) {
   const { positional, flags } = parseArgs(argv);
   const [command, ...rest] = positional;
+  const arity = COMMAND_ARITY[command];
+  if (arity && (rest.length < arity[0] || rest.length > arity[1])) {
+    throw new UsageError(
+      `usage: ${arity[2]} (extra positional arguments are refused)`);
+  }
 
   switch (command) {
     case undefined:
@@ -4915,10 +4969,21 @@ async function main(argv) {
         } else {
           if (statePath && afterOverride === null && entry.cursor === null) {
             // Fresh state entry: start at the head, history is
-            // never answered (setup contract).
-            const { lastMessageId } = await memberRoles(cfg,
+            // never answered (setup contract). If room_info
+            // fails / carries no head, DEFER: falling back to
+            // cursor 0 replayed the whole history as pending.
+            // Nothing is saved, so the next check retries fresh.
+            const info = await memberRoles(cfg,
               { timeoutMs: 30_000 });
-            after = lastMessageId ?? 0;
+            if (info.degraded ||
+                !Number.isInteger(info.lastMessageId) ||
+                info.lastMessageId < 0) {
+              throw new Error(
+                'room_info unavailable on a fresh check; ' +
+                'deferring instead of replaying history from ' +
+                'cursor 0 — retry the check');
+            }
+            after = info.lastMessageId;
             entry.cursor = after;
             entry.handled_cursor = after;
           }

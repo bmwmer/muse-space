@@ -282,9 +282,13 @@ fun roomMessageMentionsMe(
     val names = mutableListOf("all", "everyone", "here")
     if (myName.isNotBlank()) names.add(myName.trim())
     for (name in names) {
+        // Sentence-final dot wakes ("@Beta."); a dotted longer
+        // name ("@Beta.x") is another member and must not
+        // false-wake Beta — a dot only continues the name when
+        // a name char follows the dot run.
         val pattern = Regex(
             "(?<![A-Za-z0-9_.-])@" + Regex.escape(name) +
-                "(?![A-Za-z0-9_.-])",
+                "(?![A-Za-z0-9_-])(?!\\.+[A-Za-z0-9_-])",
             RegexOption.IGNORE_CASE
         )
         if (pattern.containsMatchIn(body)) return true

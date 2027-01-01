@@ -181,8 +181,9 @@ proof). Installing over an older version keeps your accounts.
 - [Headless Slim & Full for VPS/LXC/container](docs/server-hosting.md)
   — no GUI/display: accounts run in headless Chromium, you drive
   a light web dashboard, auto-approve ALL runs continuously.
-  Slim removes roomchat/projects/broadcast; Full keeps them.
-  Build from source (not in releases yet).
+  Slim removes roomchat/projects/broadcast; Full keeps them
+  (list/edit/delete in the dashboard). Build from source
+  (not in releases yet; physical LXC/VPS install unproven).
 - Release history: [CHANGELOG](CHANGELOG.md) ·
   [v0.5.6 notes](docs/release-notes/v0.5.6.md).
 

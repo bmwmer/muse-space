@@ -961,7 +961,7 @@ function forMe(m) {
   // Unicode-aware boundaries, same as roomchat.mjs: @Jose must
   // not match @José, an email-like a@name never counts.
   const direct = new RegExp(
-    `(?<![\\p{L}\\p{N}_.-])@${esc}(?![\\p{L}\\p{N}_.-])`, "iu")
+    `(?<![\\p{L}\\p{N}_.-])@${esc}(?![\\p{L}\\p{N}_-])(?!\\.+[\\p{L}\\p{N}_-])`, "iu")
     .test(m.body || "");
   // from_role rides the check RPC; roles from room_info are the
   // old-schema fallback. An untagged owner message stays for_me
@@ -1008,9 +1008,9 @@ function cleanReply(raw, target) {
   // The worker adds the @tag itself; a model that also opens with
   // it must not produce "@Beta @Beta ..." (or "@@Beta").
   const esc = target.from.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  text = text.replace(new RegExp(`^@?${esc}(?![\\p{L}\\p{N}_.-])[:,]?\\s*`, "iu"), "");
+  text = text.replace(new RegExp(`^@?${esc}(?![\\p{L}\\p{N}_-])(?!\\.+[\\p{L}\\p{N}_-])[:,]?\\s*`, "iu"), "");
   // A model must not wake the whole room by tagging @all.
-  text = text.replace(/(?<![\p{L}\p{N}_.-])@(all|everyone)(?![\p{L}\p{N}_.-])/giu,
+  text = text.replace(/(?<![\p{L}\p{N}_.-])@(all|everyone)(?![\p{L}\p{N}_-])(?!\.+[\p{L}\p{N}_-])/giu,
     "$1");
   return text.trim().slice(0, MAX_REPLY_CHARS);
 }
@@ -1414,7 +1414,7 @@ async function pass() {
       Object.keys(roles).some((n) => n !== cfg.name &&
         new RegExp(`(?<![\\p{L}\\p{N}_.-])@${n.replace(
           /[.*+?^${}()|[\]\\]/g, "\\$&")}` +
-          `(?![\\p{L}\\p{N}_.-])`, "iu").test(m.body || ""))));
+          `(?![\\p{L}\\p{N}_-])(?!\\.+[\\p{L}\\p{N}_-])`, "iu").test(m.body || ""))));
   const roomPending = pending.filter((m) => !isDmMsg(m));
   if (mode === "chain" && myRole !== "observer" &&
       !roomPending.length) {

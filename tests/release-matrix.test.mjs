@@ -49,10 +49,15 @@ ok("sidecars exist for windows arm64");
 
 const upd = read("src-tauri/src/update.rs");
 assert.ok(
-  upd.includes('("windows", "aarch64") => &["arm64-setup.exe"]'),
+  upd.includes('("windows", "aarch64", _) => &["arm64-setup.exe"]'),
   "updater picks arm64 installer on windows arm64, never x64",
 );
 assert.ok(upd.includes('"x86_64.rpm"') && upd.includes('"aarch64.rpm"'));
+assert.ok(
+  upd.includes("LinuxFormat::Deb") && upd.includes("LinuxFormat::Rpm")
+    && upd.includes("detect_linux_format"),
+  "linux updater is install-format aware (deb/rpm/AppImage)",
+);
 ok("updater asset pick is arch-correct");
 
 const conf = JSON.parse(read("src-tauri/tauri.conf.json"));

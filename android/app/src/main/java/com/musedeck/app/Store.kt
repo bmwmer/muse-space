@@ -94,6 +94,36 @@ class Store(context: Context) {
     private val profilesDir = File(appContext.filesDir, "profiles").apply { mkdirs() }
     private val cookiesDir = File(appContext.filesDir, "cookies").apply { mkdirs() }
 
+    // ---------- JSON rusak: simpan mentah sekali ----------
+    // Desktop parity (store.rs backup_corrupt): a corrupt stored
+    // file is backed up and the app starts from defaults with a
+    // warning, instead of the empty fallback being saved over
+    // the only copy. Here the raw string is preserved once
+    // under "<key>_corrupt_backup" (never overwritten: the
+    // first corrupt copy is the recoverable one) and the key
+    // is recorded so the UI can warn. Preservation happens at
+    // load AND again before any save overwrites the key, so no
+    // path can destroy the raw copy first.
+    private val corruptKeys = linkedSetOf<String>()
+
+    /** Keys whose stored JSON was corrupt this process. */
+    fun corruptDataKeys(): List<String> = corruptKeys.toList()
+
+    private fun preserveCorrupt(key: String, raw: String) {
+        corruptKeys.add(key)
+        val backupKey = corruptBackupKey(key)
+        if (!prefs.contains(backupKey)) {
+            prefs.edit().putString(backupKey, raw).commit()
+        }
+    }
+
+    /** Before overwriting [key]: if what is stored now does not
+     *  parse as a JSON array, preserve it first. */
+    private fun guardCorruptBeforeOverwrite(key: String) {
+        val raw = prefs.getString(key, null) ?: return
+        if (isCorruptJsonArray(raw)) preserveCorrupt(key, raw)
+    }
+
     // ---------- akun ----------
     fun loadAccounts(): MutableList<Account> {
         val raw = prefs.getString(KEY_ACCOUNTS, null) ?: return mutableListOf()
@@ -168,13 +198,21 @@ class Store(context: Context) {
                     )
                 )
             }
+            // Entries dropped as unusable (non-object, blank or
+            // duplicate id) are still the user's data: preserve
+            // the raw array before the next save overwrites it.
+            if (result.size != arr.length()) {
+                preserveCorrupt(KEY_ACCOUNTS, raw)
+            }
             result
         } catch (e: Exception) {
+            preserveCorrupt(KEY_ACCOUNTS, raw)
             mutableListOf()
         }
     }
 
     fun saveAccounts(accounts: List<Account>) {
+        guardCorruptBeforeOverwrite(KEY_ACCOUNTS)
         val arr = JSONArray()
         for (a in accounts) {
             val obj = JSONObject()
@@ -475,13 +513,18 @@ class Store(context: Context) {
                     )
                 )
             }
+            if (result.size != arr.length()) {
+                preserveCorrupt(KEY_PROFILES, raw)
+            }
             result
         } catch (e: Exception) {
+            preserveCorrupt(KEY_PROFILES, raw)
             mutableListOf()
         }
     }
 
     private fun saveProfiles(profiles: List<VpnProfile>) {
+        guardCorruptBeforeOverwrite(KEY_PROFILES)
         val arr = JSONArray()
         for (p in profiles) {
             arr.put(
@@ -1014,13 +1057,18 @@ class Store(context: Context) {
                     )
                 )
             }
+            if (result.size != arr.length()) {
+                preserveCorrupt(KEY_FOLDERS, raw)
+            }
             result
         } catch (e: Exception) {
+            preserveCorrupt(KEY_FOLDERS, raw)
             mutableListOf()
         }
     }
 
     fun saveFolders(folders: List<AccountFolder>) {
+        guardCorruptBeforeOverwrite(KEY_FOLDERS)
         val arr = JSONArray()
         for (f in folders) {
             arr.put(
@@ -1039,6 +1087,7 @@ class Store(context: Context) {
         return try {
             val arr = JSONArray(raw)
             val result = mutableListOf<Project>()
+            var droppedEntries = false
             for (i in 0 until arr.length()) {
                 val o = arr.optJSONObject(i) ?: continue
                 val id = o.optString("id", "")
@@ -1047,9 +1096,16 @@ class Store(context: Context) {
                 val chatArr = o.optJSONArray("chats")
                 if (chatArr != null) {
                     for (j in 0 until chatArr.length()) {
-                        val c = chatArr.optJSONObject(j) ?: continue
+                        val c = chatArr.optJSONObject(j)
+                        if (c == null) {
+                            droppedEntries = true
+                            continue
+                        }
                         val chatId = c.optString("id", "")
-                        if (chatId.isBlank()) continue
+                        if (chatId.isBlank()) {
+                            droppedEntries = true
+                            continue
+                        }
                         // Data lama tanpa tags/status tetap
                         // masuk (default kosong); nilai rusak
                         // dibersihkan sanitizeOrganize di UI.
@@ -1078,9 +1134,15 @@ class Store(context: Context) {
                 if (decisionArr != null) {
                     for (j in 0 until decisionArr.length()) {
                         val d = decisionArr.optJSONObject(j)
-                            ?: continue
+                        if (d == null) {
+                            droppedEntries = true
+                            continue
+                        }
                         val noteId = d.optString("id", "")
-                        if (noteId.isBlank()) continue
+                        if (noteId.isBlank()) {
+                            droppedEntries = true
+                            continue
+                        }
                         decisions.add(
                             DecisionNote(
                                 noteId,
@@ -1101,13 +1163,18 @@ class Store(context: Context) {
                     )
                 )
             }
+            if (droppedEntries || result.size != arr.length()) {
+                preserveCorrupt(KEY_PROJECTS, raw)
+            }
             result
         } catch (e: Exception) {
+            preserveCorrupt(KEY_PROJECTS, raw)
             mutableListOf()
         }
     }
 
     fun saveProjects(projects: List<Project>) {
+        guardCorruptBeforeOverwrite(KEY_PROJECTS)
         val arr = JSONArray()
         for (project in projects) {
             val chats = JSONArray()
@@ -1213,4 +1280,21 @@ internal fun storedUsageInt(raw: Any?, max: Int): Int? {
     return value.toInt().takeIf {
         value >= 0.0 && value <= max.toDouble()
     }
+}
+
+/** Backup key holding the first corrupt raw copy of [key]. */
+internal fun corruptBackupKey(key: String): String =
+    key + "_corrupt_backup"
+
+/**
+ * True when [raw] is not a JSON array at all (truncated write,
+ * hand-edited prefs, wrong shape). A parseable array with some
+ * unusable entries is handled by the loaders' dropped-entry
+ * check, not here.
+ */
+internal fun isCorruptJsonArray(raw: String): Boolean = try {
+    JSONArray(raw)
+    false
+} catch (e: Exception) {
+    true
 }

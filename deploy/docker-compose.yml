@@ -12,6 +12,12 @@ services:
       MUSE_DECK_AUTO_WAKE: "1"
     ports: ["127.0.0.1:8787:8787"]  # put a TLS reverse proxy in front for remote use
     volumes: ["muse-deck-slim-data:/data"]
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8787/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
   muse-deck-full:
     build: { context: .., dockerfile: deploy/Dockerfile, args: { EDITION: full } }
     image: muse-deck-full
@@ -24,5 +30,11 @@ services:
       MUSE_DECK_AUTO_WAKE: "1"
     ports: ["127.0.0.1:8788:8787"]
     volumes: ["muse-deck-full-data:/data"]
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8787/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
     profiles: ["full"]
 volumes: { muse-deck-slim-data: {}, muse-deck-full-data: {} }

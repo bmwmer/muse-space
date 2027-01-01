@@ -108,7 +108,9 @@ ok(isolationOf({ timezone: "America/Argentina/Buenos_Aires" }).timezone
   === "America/Argentina/Buenos_Aires", "3-part tz");
 ok(safeDownloadName(".zip") === ".zip", "dotfile ext kept");
 const ui = readFileSync(new URL("../server/public/index.html", import.meta.url), "utf8");
-ok(ui.includes("&#39;") && ui.includes("SameSite=Strict"), "XSS esc + cookie");
+ok(ui.includes("&#39;") && !ui.includes('onclick="') && !ui.includes("document.cookie"),
+  "XSS: esc + delegation, no inline handlers, no JS cookie");
+ok(server.includes("HttpOnly") && server.includes("SameSite=Strict"), "server-set HttpOnly cookie");
 ok(server.includes("state.routeProof = null"), "route gate closes first");
 ok(engine.includes("reserve synchronously"), "wake cap reservation");
 

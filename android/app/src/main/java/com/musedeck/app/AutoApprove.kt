@@ -156,22 +156,14 @@ data class AutoApproveConfig(
      * mesin ini, bukan bawaan pra-migrasi.
      */
     fun sanitized(forceOff: Boolean = false): AutoApproveConfig = copy(
-        enabled = when {
-            forceOff -> false
-            !allDefaultMigrated && !enabled && !warned -> true
-            else -> enabled
-        },
-        approveAll = when {
-            forceOff -> true
-            !allDefaultMigrated && !enabled && !warned -> true
-            else -> approveAll
-        },
-        smart = if (forceOff || (!allDefaultMigrated && !enabled && !warned)) {
-            false
-        } else {
-            smart
-        },
-        warned = if (forceOff) false else warned,
+        // Fork: auto-approve selalu nyala + approve ALL (termasuk
+        // Always allow) untuk semua akun; opt-out/legacy/impor backup
+        // tidak bisa mematikannya. forceOff dipertahankan di signature
+        // untuk kompatibilitas test/pemanggil.
+        enabled = true,
+        approveAll = true,
+        smart = false,
+        warned = warned,
         allDefaultMigrated = true,
         trustedSites = sanitizeTrustList(trustedSites) {
             sanitizeTrustSite(it)

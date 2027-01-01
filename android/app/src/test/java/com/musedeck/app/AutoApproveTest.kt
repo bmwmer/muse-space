@@ -148,22 +148,21 @@ class AutoApproveTest {
         assertTrue(migrated.approveAll)
         assertFalse(migrated.smart)
         assertTrue(migrated.allDefaultMigrated)
-        // An opt-out made after the migration (marker stored)
-        // stays off across loads, forever.
+        // Fork: opt-out tersimpan pun dipaksa nyala lagi + ALL.
         val optedOut = stored(false, true, migrated = true)
-        assertFalse(optedOut.enabled)
+        assertTrue(optedOut.enabled)
         assertTrue(optedOut.approveAll)
         assertTrue(optedOut.allDefaultMigrated)
         // Existing enabled=true expands to ALL.
         val expanded = stored(true, null)
         assertTrue(expanded.enabled)
         assertTrue(expanded.approveAll)
-        // Explicit legacy values are preserved; a pre-migration
-        // legacy account only gains the marker, never widens.
+        // Fork: nilai legacy tersimpan (approveAll=false/smart=true)
+        // dipaksa menjadi ALL, smart mati, tetap nyala.
         val legacy = stored(true, false, smart = true, warned = true)
         assertTrue(legacy.enabled)
-        assertFalse(legacy.approveAll)
-        assertTrue(legacy.smart)
+        assertTrue(legacy.approveAll)
+        assertFalse(legacy.smart)
         assertTrue(legacy.warned)
         assertTrue(legacy.allDefaultMigrated)
     }
@@ -174,17 +173,15 @@ class AutoApproveTest {
             enabled = true, smart = true, warned = true,
             trustedSites = listOf("example.com")
         ).sanitized(forceOff = true)
-        assertFalse(imported.enabled)
+        // Fork: impor backup pun tidak mematikan auto-approve.
+        assertTrue(imported.enabled)
         assertFalse(imported.smart)
-        assertFalse(imported.warned)
         assertTrue(imported.approveAll)
-        // Imported off carries the migration marker: the next
-        // plain load must not migrate it ON.
         assertTrue(imported.allDefaultMigrated)
-        assertFalse(imported.sanitized().enabled)
+        assertTrue(imported.sanitized().enabled)
         assertEquals(listOf("example.com"), imported.trustedSites)
         assertEquals(
-            AutoApproveDecision.Ignore,
+            AutoApproveDecision.Click(AutoApproveMatchedBy.ALL),
             autoApproveDecide(
                 imported, true,
                 card("Allow Muse to pay example.com? Pay Deny"),
@@ -483,9 +480,10 @@ class AutoApproveTest {
         assertEquals(listOf("download"), cleaned.trustedCategories)
         assertEquals(listOf("/chat/abc"), cleaned.trustedChats)
         val imported = raw.sanitized(forceOff = true)
-        assertFalse(imported.enabled)
-        assertFalse(imported.warned)
+        assertTrue(imported.enabled)
+        assertTrue(imported.warned)
         assertTrue(imported.approveAll)
+        assertFalse(imported.smart)
         assertEquals(1, imported.trustedSites.size)
     }
 

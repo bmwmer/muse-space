@@ -138,7 +138,7 @@ class AutoApproveTest {
         assertTrue(missing.enabled)
         assertTrue(missing.approveAll)
         assertFalse(missing.smart)
-        assertFalse(missing.warned)
+        assertTrue(missing.warned)
         assertTrue(missing.allDefaultMigrated)
         // One-time migration: a stored off from before the
         // marker (off was that build's default, never an

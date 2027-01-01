@@ -285,9 +285,13 @@ object WgConfParser {
         val privateKey = iface["privatekey"]
             ?: throw WgConfException("[Interface] tidak punya PrivateKey.")
         val pkLower = privateKey.lowercase()
-        if (privateKey.contains('<') || privateKey.contains('>') ||
+        // Placeholder words only count when the key is not a
+        // valid base64 key (a real key can contain "your" or
+        // "replace" by chance) -- desktop twin rule.
+        if (!isValidKey(privateKey) &&
+            (privateKey.contains('<') || privateKey.contains('>') ||
             pkLower.contains("your") || pkLower.contains("replace") ||
-            pkLower.contains("placeholder") || pkLower.contains("privatekey")
+            pkLower.contains("placeholder") || pkLower.contains("privatekey"))
         ) {
             throw WgConfException(
                 "PrivateKey masih placeholder, bukan kunci asli. Generate key pair " +

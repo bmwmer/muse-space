@@ -103,9 +103,8 @@ fun transition(state: VpnState, event: VpnEvent): VpnState = when (event) {
  * tetap keluar direct.
  */
 fun ipChangeProven(ipBefore: String?, ipNow: String?): Boolean {
-    if (ipBefore.isNullOrBlank() || ipNow.isNullOrBlank()) return false
-    if (ipBefore == ipNow) return false
-    return ipBefore.contains(':') == ipNow.contains(':')
+    if (IpProbe.sameIp(ipBefore, ipNow)) return false
+    return IpProbe.sameIpFamily(ipBefore, ipNow) == true
 }
 
 fun isCurrent(state: VpnState, generation: Long): Boolean = state.generation == generation

@@ -35,6 +35,10 @@
       <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5h16v11H9l-5 4z"/></svg>
       <span id="room-badge" class="bell-badge hidden" aria-hidden="true">0</span>
     </button>
+    <button id="rail-downloads" class="rail-btn" type="button" data-panel="downloads"
+      data-i18n-aria="dlPanel" data-i18n-title="dlPanel" aria-label="Downloads" title="Downloads">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v10M7.5 10.5L12 15l4.5-4.5"/><path d="M4.5 17.5v1A1.5 1.5 0 0 0 6 20h12a1.5 1.5 0 0 0 1.5-1.5v-1"/></svg>
+    </button>
     <button id="rail-settings" class="rail-btn" type="button" data-panel="settings"
       data-i18n-aria="appBackupLock" data-i18n-title="appBackupLock" aria-label="App, backup &amp; lock" title="App, backup &amp; lock">
       <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h9M17 7h3M4 12h3M11 12h9M4 17h11M19 17h1"/><circle cx="15" cy="7" r="2"/><circle cx="9" cy="12" r="2"/><circle cx="17" cy="17" r="2"/></svg>
@@ -83,6 +87,7 @@
           <option value="name" data-i18n="sortName">Name</option>
           <option value="recent" data-i18n="sortRecent">Last active</option>
           <option value="pinned" data-i18n="sortPinned">Pinned first</option>
+          <option value="video" data-i18n="sortVideo">Video: least used</option>
         </select>
       </div>
       <div class="switch-row no-vpn-row" id="no-vpn-row">
@@ -119,6 +124,8 @@
         <button id="sleep-idle" class="btn btn-secondary btn-block" type="button" data-i18n="sleepIdle">Sleep idle accounts</button>
         <div class="bulk-row">
           <button id="bulk-sleep" class="bulk-link" type="button" data-i18n="bulkSleep">Sleep shown</button>
+          <span class="bulk-sep" aria-hidden="true">·</span>
+          <button id="sleep-all" class="bulk-link" type="button" data-i18n="sleepAll">Sleep all</button>
           <span class="bulk-sep" aria-hidden="true">·</span>
           <button id="bulk-wake" class="bulk-link" type="button" data-i18n="bulkWake">Wake shown</button>
         </div>
@@ -343,6 +350,7 @@
         <div class="row-gap">
           <button id="download-dir-pick" class="btn btn-secondary" data-i18n="chooseFolder">Choose folder…</button>
           <button id="download-dir-default" class="btn btn-ghost" data-i18n="useDefaultFolder">Use default</button>
+          <button id="download-manage" class="btn btn-secondary" type="button" data-i18n="dlManage">Manage downloads…</button>
         </div>
         <label class="check-row" for="set-notifications">
           <input id="set-notifications" type="checkbox" checked>
@@ -643,6 +651,28 @@
           </div>
         </div>
       </div>
+    </section>
+
+    <!-- Downloads: a full page of its own (rail icon), like Room.
+         Lists the files directly inside the download folder with
+         open / open-folder / delete. The native account webview
+         is hidden while this page is open. -->
+    <section id="panel-downloads" class="downloads-page hidden" data-i18n-aria="dlPanel" aria-label="Downloads">
+      <header class="downloads-head">
+        <button id="downloads-back" class="btn btn-secondary" type="button" data-i18n="dlBack">← Accounts</button>
+        <div class="downloads-head-main">
+          <h2 data-i18n="dlPanel">Downloads</h2>
+          <p class="note downloads-subtitle" data-i18n="dlSubtitle">Files saved in your download folder. Open one, open the folder, or delete files for good.</p>
+        </div>
+        <button id="downloads-refresh" class="btn btn-secondary" type="button" data-i18n="dlRefresh">Refresh</button>
+        <button id="downloads-open-folder" class="btn btn-secondary" type="button" data-i18n="dlOpenFolder">Open folder</button>
+        <button id="downloads-delete-all" class="btn btn-danger" type="button" data-i18n="dlDeleteAll" disabled>Delete all…</button>
+      </header>
+      <p id="downloads-folder" class="note downloads-folder"></p>
+      <p id="downloads-fallback" class="note note-warn hidden" data-i18n="dlFallbackWarn">Your chosen download folder is unavailable, so downloads go to the folder below instead. This list shows that folder.</p>
+      <p id="downloads-summary" class="note downloads-summary" aria-live="polite"></p>
+      <p id="downloads-status" class="note downloads-status" aria-live="polite"></p>
+      <div id="downloads-list" class="downloads-list"></div>
     </section>
     <div id="view-host">
       <div id="view-placeholder">

@@ -27,6 +27,7 @@ use crate::isolation::IsolationSettings;
 use crate::media::MediaPermission;
 use crate::organize::{AccountFolder, Project};
 use crate::route::RoutePref;
+use crate::video_ledger::VideoLedger;
 use base64::Engine;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -250,6 +251,16 @@ pub struct State {
     /// Projects with saved side chats, in display order.
     #[serde(default)]
     pub projects: Vec<Project>,
+    /// Video ledger per account id: clips recorded in Deck
+    /// automatically (no manual editing on either platform), block
+    /// marker. Never a remaining-quota number — none
+    /// exists to read. Absent in older state files/backups.
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        deserialize_with = "crate::video_ledger::deserialize_ledgers"
+    )]
+    pub video_ledgers: BTreeMap<String, VideoLedger>,
 }
 
 /// One activity-log entry. `ts` is unix seconds; `account_id` is
@@ -453,6 +464,20 @@ impl State {
         self.trim_activity();
     }
 
+    /// Repair video ledgers from disk or a backup: unknown
+    /// account ids dropped, each ledger strictly sanitized,
+    /// empty ledgers removed so the row line stays hidden.
+    pub fn sanitize_video_ledgers(&mut self, now: u64) {
+        let account_ids: std::collections::HashSet<&str> =
+            self.accounts.iter().map(|a| a.id.as_str()).collect();
+        self.video_ledgers
+            .retain(|id, _| account_ids.contains(id.as_str()));
+        for ledger in self.video_ledgers.values_mut() {
+            *ledger = std::mem::take(ledger).sanitized(now);
+        }
+        self.video_ledgers.retain(|_, ledger| !ledger.is_empty());
+    }
+
     fn trim_activity(&mut self) {
         if self.activity.len() > ACTIVITY_CAP {
             let excess = self.activity.len() - ACTIVITY_CAP;
@@ -514,6 +539,7 @@ impl Default for State {
             auto_approve_log: Vec::new(),
             folders: Vec::new(),
             projects: Vec::new(),
+            video_ledgers: BTreeMap::new(),
         }
     }
 }

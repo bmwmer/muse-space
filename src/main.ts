@@ -4,8 +4,13 @@ import { PROVIDERS, providerById, providerName } from "./providers";
 import { applyStaticI18n, plainBackendText, plainErrorText, setUiLanguage, t, uiLanguage, type UiLanguage } from "./i18n";
 import {
   chimeChoiceFromStorage, copyTextToClipboard, initRoomchat, playChime,
+  setAppLocked as setRoomAppLocked,
 } from "./roomchat";
 import { shouldShowWhatsNew, WHATS_NEW_VERSION } from "./whatsnew";
+import {
+  accountRowHeightPx, compareVideoSummaries,
+  type VideoSummary,
+} from "./video-ledger";
 import { placeTourCardRect, spotlightRect, tourRect, visibleIntersection } from "./tour-placement";
 import { ANNOUNCEMENT_JOIN_URL, ANNOUNCEMENT_SECTIONS } from "./announcement";
 import {
@@ -51,6 +56,8 @@ interface Account {
    *  until seen. Never estimated. */
   weeklyUsedPct?: number | null;
   additionalMillions?: number | null;
+  /** Clips recorded in Deck (never remaining quota). */
+  videoSummary?: VideoSummary;
   /** Auto-approve settings (on, approve ALL, by default). */
   autoApprove?: AutoApproveConfig;
   /** Folder grouping this account, or null/undefined ungrouped. */
@@ -269,6 +276,10 @@ let connectingSince: number | null = null;
 let connectingTimer: number | undefined;
 let manualType = "socks5";
 let toastTimer: number | undefined;
+/** Mirror of snapshot.locked for code that runs between renders
+ *  (toast, modal, tour/announcement key handlers). Set first in
+ *  render(), before any overlay handling. */
+let appLocked = false;
 /** No-VPN toggle: one action at a time, and a rapid double-click
  *  (or a label click that also fires the button) counts once.
  *  The switch itself is never flipped optimistically — its state
@@ -287,9 +298,9 @@ let lastNoVpnAction: { enabled: boolean; at: number } | null = null;
 // command when it exists; localStorage is the fallback store. No
 // token/quota numbers are ever shown — session + agent status only.
 
-type PanelId = "accounts" | "projects" | "route" | "privacy" | "settings" | "room";
+type PanelId = "accounts" | "projects" | "route" | "privacy" | "settings" | "room" | "downloads";
 type AccountFilter = "all" | "on" | "sleeping" | "pinned";
-type AccountSort = "name" | "recent" | "pinned";
+type AccountSort = "name" | "recent" | "pinned" | "video";
 type AgentStatusKind = "working" | "done" | "stuck" | "waiting-approval";
 
 interface AgentStatusInfo {
@@ -356,10 +367,10 @@ function avatarColor(account: Account): string {
 }
 
 let activePanel: PanelId = "accounts";
-/** Only Room is a full page. Projects is a sidebar like
- *  Accounts (wider, 340px) so the Muse stays visible. */
+/** Room and Downloads are full pages. Projects is a sidebar
+ *  like Accounts (wider, 340px) so the Muse stays visible. */
 function isFullPagePanel(panel: PanelId): boolean {
-  return panel === "room";
+  return panel === "room" || panel === "downloads";
 }
 /** Route country code shown on every account row (e.g. "SG"),
  *  derived from the effective isolation timezone/language. */
@@ -373,7 +384,12 @@ let lastRamMb: number | null = (() => {
 })();
 let accountQuery = "";
 let accountFilter: AccountFilter = "all";
-let accountSort: AccountSort = "name";
+let accountSort: AccountSort = (() => {
+  const saved = storageGet("muse-deck.accountSort");
+  return saved === "recent" || saved === "pinned" || saved === "video"
+    ? saved
+    : "name";
+})();
 let bulkBusy = false;
 let sheetAccountId: string | null = null;
 let inboxOpen = false;
@@ -711,6 +727,9 @@ function plainWarnings(snap: Snapshot): string[] {
 }
 
 function toast(text: string) {
+  // Behind the lock screen a toast can carry a download file
+  // name or account name; the lock screen must show none of it.
+  if (appLocked) return;
   const el = $("toast");
   // Never stack the same message the route panel already shows.
   // Compare gated-to-gated: the panel shows plainBackendText(
@@ -734,6 +753,7 @@ function toast(text: string) {
  *  only clickable part; it stays inside the account column so
  *  the native account webview never covers it. */
 function toastUndo(text: string, onUndo: () => Promise<void>) {
+  if (appLocked) return;
   const el = $("toast");
   $("toast-text").textContent = text;
   const button = $<HTMLButtonElement>("toast-undo");
@@ -777,6 +797,26 @@ function syncOverlayInert() {
   app.inert = overlayOpen;
   if (overlayOpen) app.setAttribute("inert", "");
   else app.removeAttribute("inert");
+  // Overlays live OUTSIDE #app, so the inert above never covered
+  // them: a modal open when the lock engaged stayed keyboard-
+  // activatable behind the lock screen (Tab trap cycled inside
+  // it, Enter confirmed a delete). While locked every shell
+  // overlay is inert; the lock screen itself is the only live
+  // surface. Room overlays are portaled to <body> by roomchat.ts
+  // and may not exist yet, hence getElementById.
+  for (const id of [
+    "modal-backdrop", "announcement", "tour", "language-picker",
+    "find-bar", "toast", "account-sheet", "decision-inbox",
+    "room-modal-backdrop", "room-create-modal-backdrop",
+    "room-media-popup", "room-new-msg",
+  ]) {
+    const el = document.getElementById(id) as
+      (HTMLElement & { inert?: boolean }) | null;
+    if (!el) continue;
+    el.inert = appLocked;
+    if (appLocked) el.setAttribute("inert", "");
+    else el.removeAttribute("inert");
+  }
 }
 
 function overlayBlockingShortcuts(): boolean {
@@ -835,6 +875,9 @@ interface ModalOptions {
   wide?: boolean;
   /** Return false to keep the modal open (e.g. file picker cancelled). */
   onOk?: (value: string) => void | boolean | Promise<void | boolean>;
+  /** Runs when the lock force-closes the modal (neither OK nor
+   *  Cancel ran). The media prompt re-queues itself here. */
+  onForceClose?: () => void;
 }
 
 let modalOpen = false;
@@ -927,6 +970,7 @@ function syncDrawer() {
   app.classList.toggle("sidebar-collapsed", !narrow && !sidebarOpenPref);
   app.classList.toggle("drawer-open", narrow && drawerOpen && !isFullPagePanel(activePanel));
   app.classList.toggle("room-open", activePanel === "room");
+  app.classList.toggle("downloads-open", activePanel === "downloads");
   app.classList.toggle("projects-open", activePanel === "projects");
   $("drawer-scrim").classList.toggle("hidden", !(narrow && drawerOpen && !isFullPagePanel(activePanel)));
   const toggle = $<HTMLButtonElement>("drawer-toggle");
@@ -984,7 +1028,7 @@ function toggleSidebar() {
 function setPanel(panel: PanelId) {
   activePanel = panel;
   if (isFullPagePanel(panel)) drawerOpen = false;
-  for (const id of ["accounts", "projects", "route", "privacy", "settings", "room"] as PanelId[]) {
+  for (const id of ["accounts", "projects", "route", "privacy", "settings", "room", "downloads"] as PanelId[]) {
     $(`panel-${id}`).classList.toggle("hidden", id !== panel);
   }
   syncDrawer();
@@ -997,6 +1041,9 @@ function setPanel(panel: PanelId) {
   // panel (and its height) becomes visible again.
   if (panel === "accounts") renderAccountWindow();
   if (panel === "projects" && snapshot) renderProjectsPage(snapshot);
+  // Fresh every entry: a download may have finished, or the
+  // folder may have changed in Settings, since the last look.
+  if (panel === "downloads") void loadDownloads();
 }
 
 /** Make the column visible without toggling it shut: rail icons,
@@ -1048,7 +1095,7 @@ function wireRail() {
   $("room-back").addEventListener("click", () => showPanel("accounts"));
   $("status-route").addEventListener("click", () => showPanel("route"));
   $("status-ram").addEventListener("click", () => showPanel("settings"));
-  $("status-download").addEventListener("click", () => showPanel("settings"));
+  $("status-download").addEventListener("click", () => showPanel("downloads"));
   $("status-warnings").addEventListener("click", () => showPanel("settings"));
 }
 
@@ -1075,15 +1122,550 @@ function wireDrawer() {
   syncDrawer();
 }
 
+// ------------------------------------------------- downloads page
+// Full-page manager for the files directly inside the download
+// folder. The backend (download_files.rs) owns every guard: the
+// shell sends only a plain file name plus the folder string the
+// backend handed out, and delete sends exactly the names that
+// were on screen when the user confirmed. File names are always
+// rendered as text, never HTML.
+
+interface DownloadFileEntry {
+  name: string;
+  sizeBytes: number;
+  modifiedMs: number;
+  isImage: boolean;
+}
+interface DownloadListing {
+  folder: string;
+  customFolderUnavailable: boolean;
+  files: DownloadFileEntry[];
+  totalFiles: number;
+  totalBytes: number;
+  truncated: boolean;
+}
+interface DownloadDeleteOutcome {
+  deleted: number;
+  failed: string[];
+  listing: DownloadListing;
+}
+
+let downloadsListing: DownloadListing | null = null;
+let downloadsError: string | null = null;
+let downloadsStatus = "";
+let downloadsBusy = false;
+let downloadsLoadSeq = 0;
+/** Thumbnail data URLs by folder+name+size+mtime; null means
+ *  "asked, none available" so scrolling never re-asks. */
+const downloadThumbCache = new Map<string, string | null>();
+let downloadThumbObserver: IntersectionObserver | null = null;
+let downloadThumbsInFlight = 0;
+const downloadThumbQueue: Array<() => void> = [];
+
+function clearDownloadsForLock() {
+  if (!downloadsListing && !downloadsError && !downloadsStatus) return;
+  downloadsListing = null;
+  downloadsError = null;
+  downloadsStatus = "";
+  downloadsLoadSeq++;
+  downloadThumbCache.clear();
+  renderDownloads();
+}
+
+function formatDownloadBytes(bytes: number): string {
+  const units = ["B", "KB", "MB", "GB", "TB"];
+  let value = Math.max(0, bytes);
+  let unit = 0;
+  while (value >= 1024 && unit < units.length - 1) {
+    value /= 1024;
+    unit++;
+  }
+  const text = new Intl.NumberFormat(uiLanguage() === "id" ? "id-ID" : "en-US", {
+    maximumFractionDigits: unit === 0 ? 0 : 1,
+  }).format(value);
+  return `${text} ${units[unit]}`;
+}
+
+function formatDownloadTime(modifiedMs: number): string {
+  if (!Number.isFinite(modifiedMs) || modifiedMs <= 0) return t("dlUnknownTime");
+  return new Intl.DateTimeFormat(uiLanguage() === "id" ? "id-ID" : "en-US", {
+    dateStyle: "medium",
+    timeStyle: "short",
+  }).format(new Date(modifiedMs));
+}
+
+/** Kinds that can run code or open a page when opened: one
+ *  explicit confirmation first, never a bare click. Grouped:
+ *  executables/installers, scripts, launchers/shortcuts,
+ *  macro-carrying documents, disk images, page-like files,
+ *  and certificate imports. Plain data (pdf, docx, zip,
+ *  images, media) opens directly. */
+const RISKY_DOWNLOAD_EXTS = new Set([
+  // Executables, installers, packages, loadable code.
+  "exe", "msi", "msp", "mst", "cab", "com", "scr", "pif", "cpl",
+  "msc", "dll", "sys", "drv", "ocx", "ax", "vxd", "dylib", "so",
+  "app", "appx", "appxbundle", "msix", "msixbundle", "appinstaller",
+  "application", "appref-ms", "gadget", "xbap", "xaml", "air",
+  "jnlp", "jar", "war", "ear", "class", "dex", "wasm", "swf",
+  "pkg", "mpkg", "xip", "deb", "rpm", "apk", "aab", "xapk", "ipa",
+  "appimage", "flatpak", "flatpakref", "snap", "run", "bin",
+  "elf", "out", "ko", "efi",
+  // Browser / editor extension packages install code.
+  "vsix", "crx", "xpi",
+  // Scripts and script hosts.
+  "bat", "cmd", "ps1", "ps2", "psm1", "psd1", "psc1", "psc2",
+  "vbs", "vbe", "vb", "js", "jse", "mjs", "cjs", "wsf", "wsh",
+  "sct", "wsc", "hta", "htc", "sh", "bash", "zsh", "fish", "ksh",
+  "csh", "tcsh", "dash", "ash", "nu", "elv", "xonsh", "command",
+  "terminal", "py", "pyw", "rb", "pl", "pm", "php", "php3",
+  "php4", "php5", "phar", "lua", "tcl", "awk", "groovy", "scala",
+  "r", "jl", "ipynb", "applescript", "scpt", "workflow", "action",
+  // Launchers, shortcuts, and shell-integration files.
+  "lnk", "url", "webloc", "desktop", "scf", "shb", "shs", "xnk",
+  "library-ms", "search-ms", "settingcontent-ms", "reg", "inf",
+  "ins", "isp", "theme", "themepack", "deskthemepack", "diagcab",
+  "diagcfg", "diagpack", "chm", "hlp", "ade", "adp", "bas",
+  "cda", "dscconfig", "fxp", "htr", "idc", "mde", "nsh", "pst",
+  "tmp",
+  // Macro-carrying documents (macro-enabled OOXML, legacy
+  // binary Office, LibreOffice, Access, RTF/HWP carriers).
+  "doc", "dot", "docm", "dotm", "docb", "xls", "xlt", "xlsm",
+  "xltm", "xlsb", "xlam", "xla", "xll", "wll", "ppt", "pot",
+  "pps", "ppa", "pptm", "potm", "ppam", "ppsm", "sldm", "vsd",
+  "vsdm", "vssm", "vstm", "mdb", "accdb", "accde", "accdt",
+  "odt", "ods", "odp", "odg", "odb", "rtf", "hwp",
+  // Disk / VM images (mounting one is an install step).
+  "iso", "img", "dmg", "sparseimage", "cdr", "toast", "nrg",
+  "mdf", "ccd", "cue", "daa", "uif", "vhd", "vhdx", "vmdk",
+  "vdi", "qcow", "qcow2", "hdd", "ova", "ovf", "wim", "esd",
+  "swm", "vfd",
+  // Page-like: opens in a browser/mail client and can script
+  // or phish from a local file.
+  "html", "htm", "xhtml", "xht", "shtml", "mht", "mhtml", "svg",
+  "xml", "xsl", "xslt", "htt", "asp", "aspx", "jsp", "eml", "msg",
+  // Certificate / key imports.
+  "cer", "crt", "der", "p7b", "pfx", "p12",
+]);
+function isRiskyDownload(name: string): boolean {
+  // A colon is an NTFS alternate-stream separator
+  // ("notes.txt:payload"), never a plain downloaded name.
+  if (name.includes(":")) return true;
+  // Windows strips trailing dots/spaces, so "setup.exe." and
+  // "setup.exe " still open as the executable.
+  const trimmed = name.replace(/[. ]+$/, "");
+  const dot = trimmed.lastIndexOf(".");
+  // No extension (or only a leading dot, ".hidden"): on
+  // Linux/macOS this is exactly how binaries and shebang
+  // scripts arrive, and the OS decides by content, not name.
+  if (dot <= 0) return true;
+  return RISKY_DOWNLOAD_EXTS.has(trimmed.slice(dot + 1).toLowerCase());
+}
+
+function downloadThumbKey(folder: string, entry: DownloadFileEntry): string {
+  return `${folder}\n${entry.name}\n${entry.sizeBytes}\n${entry.modifiedMs}`;
+}
+
+function queueDownloadThumb(job: () => Promise<void>) {
+  const run = () => {
+    downloadThumbsInFlight++;
+    void job().finally(() => {
+      downloadThumbsInFlight--;
+      downloadThumbQueue.shift()?.();
+    });
+  };
+  if (downloadThumbsInFlight < 3) run();
+  else downloadThumbQueue.push(run);
+}
+
+function fillDownloadThumb(
+  thumb: HTMLElement,
+  folder: string,
+  entry: DownloadFileEntry,
+) {
+  const key = downloadThumbKey(folder, entry);
+  const cached = downloadThumbCache.get(key);
+  if (cached !== undefined) {
+    if (cached) showDownloadThumb(thumb, cached);
+    return;
+  }
+  if (!downloadThumbObserver) {
+    downloadThumbObserver = new IntersectionObserver(
+      (records) => {
+        for (const record of records) {
+          if (!record.isIntersecting) continue;
+          const el = record.target as HTMLElement;
+          downloadThumbObserver?.unobserve(el);
+          const job = (el as HTMLElement & { __thumbJob?: () => Promise<void> })
+            .__thumbJob;
+          if (job) queueDownloadThumb(job);
+        }
+      },
+      { root: $("panel-downloads"), rootMargin: "200px" },
+    );
+  }
+  (thumb as HTMLElement & { __thumbJob?: () => Promise<void> }).__thumbJob =
+    async () => {
+      if (!thumb.isConnected || downloadThumbCache.has(key)) return;
+      let url: string | null = null;
+      try {
+        url = await invoke<string | null>("download_file_thumbnail", {
+          folder,
+          name: entry.name,
+        });
+      } catch {
+        url = null; // gone or unreadable: the icon stays, no toast spam
+      }
+      downloadThumbCache.set(key, url);
+      // Bound the cache: 500 scrolled-past thumbnails must not
+      // pin hundreds of MB of data URLs in the shell.
+      while (downloadThumbCache.size > 120) {
+        const oldest = downloadThumbCache.keys().next().value;
+        if (oldest === undefined) break;
+        downloadThumbCache.delete(oldest);
+      }
+      if (url && thumb.isConnected) showDownloadThumb(thumb, url);
+    };
+  downloadThumbObserver.observe(thumb);
+}
+
+function showDownloadThumb(thumb: HTMLElement, url: string) {
+  const img = document.createElement("img");
+  img.alt = "";
+  img.setAttribute("aria-hidden", "true");
+  // A file that changed mid-read can pass the header check yet
+  // fail to decode; fall back to the plain icon, never a
+  // broken-image glyph.
+  img.onerror = () => {
+    thumb.innerHTML =
+      '<svg viewBox="0 0 24 24"><path d="M7 3.5h7L19 8.5v12H7z"/><path d="M14 3.5v5h5"/></svg>';
+  };
+  img.src = url;
+  thumb.replaceChildren(img);
+}
+
+function renderDownloads() {
+  const list = $("downloads-list");
+  if (snapshot?.locked) {
+    // Nothing file-shaped renders behind the lock screen, even
+    // if an action that started before locking finishes now.
+    downloadThumbObserver?.disconnect();
+    list.replaceChildren();
+    $("downloads-folder").textContent = "";
+    $("downloads-summary").textContent = "";
+    $("downloads-status").textContent = "";
+    $("downloads-fallback").classList.add("hidden");
+    return;
+  }
+  const listing = downloadsListing;
+  $<HTMLButtonElement>("downloads-refresh").disabled = downloadsBusy;
+  $<HTMLButtonElement>("downloads-open-folder").disabled =
+    downloadsBusy || !listing;
+  $<HTMLButtonElement>("downloads-delete-all").disabled =
+    downloadsBusy || !listing || listing.files.length === 0;
+  $("downloads-folder").textContent = listing
+    ? t("dlFolderLine", { folder: listing.folder })
+    : "";
+  $("downloads-fallback").classList.toggle(
+    "hidden",
+    !(listing?.customFolderUnavailable),
+  );
+  $("downloads-summary").textContent = listing
+    ? listing.truncated
+      ? t("dlSummaryTruncated", {
+          shown: listing.files.length,
+          count: listing.totalFiles,
+          size: formatDownloadBytes(listing.totalBytes),
+        })
+      : t("dlSummary", {
+          count: listing.totalFiles,
+          size: formatDownloadBytes(listing.totalBytes),
+        })
+    : "";
+  $("downloads-status").textContent = downloadsStatus;
+  // Rows are rebuilt below; drop observations of the old ones so
+  // detached thumbs are not pinned by the observer.
+  downloadThumbObserver?.disconnect();
+  list.replaceChildren();
+
+  if (!listing) {
+    const box = document.createElement("div");
+    if (downloadsError) {
+      box.className = "downloads-error";
+      const note = document.createElement("p");
+      note.className = "note";
+      note.textContent = downloadsError;
+      const retry = document.createElement("button");
+      retry.className = "btn btn-primary";
+      retry.type = "button";
+      retry.textContent = t("dlRetry");
+      retry.disabled = downloadsBusy;
+      retry.addEventListener("click", () => void loadDownloads());
+      box.append(note, retry);
+    } else {
+      box.className = "downloads-empty";
+      const note = document.createElement("p");
+      note.className = "note";
+      note.textContent = t("dlLoading");
+      box.append(note);
+    }
+    list.append(box);
+    return;
+  }
+
+  if (listing.files.length === 0) {
+    const box = document.createElement("div");
+    box.className = "downloads-empty";
+    const title = document.createElement("p");
+    title.className = "downloads-empty-title";
+    title.textContent = t("dlEmptyTitle");
+    const body = document.createElement("p");
+    body.className = "note";
+    body.textContent = t("dlEmptyBody");
+    box.append(title, body);
+    list.append(box);
+    return;
+  }
+
+  listing.files.forEach((entry, index) => {
+    const row = document.createElement("div");
+    row.className = "download-row";
+    const thumb = document.createElement("div");
+    thumb.className = "download-thumb";
+    thumb.setAttribute("aria-hidden", "true");
+    thumb.innerHTML =
+      '<svg viewBox="0 0 24 24"><path d="M7 3.5h7L19 8.5v12H7z"/><path d="M14 3.5v5h5"/></svg>';
+    if (entry.isImage) fillDownloadThumb(thumb, listing.folder, entry);
+
+    const main = document.createElement("div");
+    main.className = "download-main";
+    const name = document.createElement("p");
+    name.className = "download-name";
+    name.textContent = entry.name;
+    name.title = entry.name;
+    const meta = document.createElement("p");
+    meta.className = "download-meta";
+    meta.textContent = `${formatDownloadBytes(entry.sizeBytes)} · ${formatDownloadTime(entry.modifiedMs)}`;
+    main.append(name, meta);
+
+    const actions = document.createElement("div");
+    actions.className = "download-actions";
+    const open = document.createElement("button");
+    open.className = "btn btn-secondary";
+    open.type = "button";
+    open.textContent = t("dlOpen");
+    open.disabled = downloadsBusy;
+    open.setAttribute("aria-label", `${t("dlOpen")} ${entry.name}`);
+    open.addEventListener("click", () => openDownload(entry));
+    const del = document.createElement("button");
+    del.className = "btn btn-danger download-delete";
+    del.type = "button";
+    del.textContent = t("dlDelete");
+    del.disabled = downloadsBusy;
+    del.setAttribute("aria-label", `${t("dlDelete")} ${entry.name}`);
+    del.addEventListener("click", () => confirmDeleteDownload(entry, index));
+    actions.append(open, del);
+    row.append(thumb, main, actions);
+    list.append(row);
+  });
+}
+
+async function loadDownloads() {
+  if (downloadsBusy) return;
+  const seq = ++downloadsLoadSeq;
+  downloadsBusy = true;
+  if (!downloadsListing) downloadsError = null;
+  renderDownloads();
+  try {
+    const listing = await invoke<DownloadListing>("list_download_files");
+    if (seq !== downloadsLoadSeq) return;
+    downloadsListing = listing;
+    downloadsError = null;
+  } catch (error) {
+    if (seq !== downloadsLoadSeq) return;
+    if (downloadsListing) fail(error);
+    else downloadsError = plainErrorText(error);
+  } finally {
+    // Always clear busy: locking mid-load invalidates the seq,
+    // and a stuck busy flag would disable the page for good.
+    downloadsBusy = false;
+    renderDownloads();
+  }
+}
+
+function openDownload(entry: DownloadFileEntry) {
+  const listing = downloadsListing;
+  if (!listing || downloadsBusy) return;
+  const doOpen = async () => {
+    downloadsBusy = true;
+    renderDownloads();
+    try {
+      await invoke("open_download_file", {
+        folder: listing.folder,
+        name: entry.name,
+      });
+    } catch (error) {
+      fail(error);
+    } finally {
+      downloadsBusy = false;
+      renderDownloads();
+    }
+  };
+  if (isRiskyDownload(entry.name)) {
+    showModal({
+      title: t("dlRiskyTitle", { name: entry.name }),
+      bodyHtml: `<p>${escapeHtml(t("dlRiskyBody"))}</p>`,
+      okLabel: t("dlRiskyConfirm"),
+      onOk: () => void doOpen(),
+    });
+    return;
+  }
+  void doOpen();
+}
+
+function failedNamesText(failed: string[]): string {
+  const shown = failed.slice(0, 5).join(", ");
+  return failed.length > 5 ? `${shown} … (+${failed.length - 5})` : shown;
+}
+
+async function runDeleteDownloads(
+  names: string[],
+  focusIndex: number,
+  successText: (outcome: DownloadDeleteOutcome) => string,
+) {
+  const listing = downloadsListing;
+  if (!listing || downloadsBusy) return;
+  downloadsBusy = true;
+  renderDownloads();
+  try {
+    const outcome = await invoke<DownloadDeleteOutcome>(
+      "delete_download_files",
+      { folder: listing.folder, names },
+    );
+    if (snapshot?.locked) {
+      clearDownloadsForLock();
+      return;
+    }
+    downloadsListing = outcome.listing;
+    downloadsError = null;
+    if (outcome.failed.length === 0) {
+      downloadsStatus = successText(outcome);
+    } else if (outcome.deleted > 0) {
+      downloadsStatus = t("dlDeletePartial", {
+        deleted: outcome.deleted,
+        failed: outcome.failed.length,
+        names: failedNamesText(outcome.failed),
+      });
+    } else {
+      downloadsStatus = t("dlDeleteFailedAll", {
+        failed: outcome.failed.length,
+        names: failedNamesText(outcome.failed),
+      });
+    }
+    toast(downloadsStatus);
+  } catch (error) {
+    fail(error);
+  } finally {
+    downloadsBusy = false;
+    renderDownloads();
+    // The button that opened the confirm may be gone with its
+    // row; land focus on the next row (or Refresh when empty)
+    // instead of dropping it to the page body.
+    if (activePanel === "downloads" && !snapshot?.locked) {
+      const buttons = document.querySelectorAll<HTMLButtonElement>(
+        "#downloads-list .download-delete",
+      );
+      const target =
+        buttons[Math.min(focusIndex, buttons.length - 1)] ??
+        $<HTMLButtonElement>("downloads-refresh");
+      target.focus();
+    }
+  }
+}
+
+function confirmDeleteDownload(entry: DownloadFileEntry, index: number) {
+  if (downloadsBusy) return;
+  showModal({
+    title: t("dlDeleteTitle", { name: entry.name }),
+    bodyHtml: `<p>${escapeHtml(t("dlDeleteBody"))}</p>`,
+    okLabel: t("dlDeleteConfirm"),
+    onOk: () =>
+      void runDeleteDownloads([entry.name], index, () =>
+        t("dlDeletedOne", { name: entry.name }),
+      ),
+  });
+}
+
+function confirmDeleteAllDownloads() {
+  const listing = downloadsListing;
+  if (!listing || downloadsBusy || listing.files.length === 0) return;
+  const names = listing.files.map((f) => f.name);
+  const shownBytes = listing.files.reduce((sum, f) => sum + f.sizeBytes, 0);
+  showModal({
+    title: t("dlDeleteAllTitle", { count: names.length }),
+    bodyHtml: `<p>${escapeHtml(
+      listing.truncated
+        ? t("dlDeleteAllTruncatedBody", {
+            shown: names.length,
+            size: formatDownloadBytes(shownBytes),
+          })
+        : t("dlDeleteAllBody", { size: formatDownloadBytes(shownBytes) }),
+    )}</p>`,
+    okLabel: t("dlDeleteConfirm"),
+    onOk: () =>
+      void runDeleteDownloads(names, 0, (outcome) =>
+        t("dlDeletedMany", { count: outcome.deleted }),
+      ),
+  });
+}
+
+function wireDownloads() {
+  $("downloads-back").addEventListener("click", () => showPanel("accounts"));
+  $("downloads-refresh").addEventListener("click", () => {
+    downloadsStatus = "";
+    void loadDownloads();
+  });
+  $("downloads-open-folder").addEventListener("click", async () => {
+    const listing = downloadsListing;
+    if (!listing || downloadsBusy) return;
+    downloadsBusy = true;
+    renderDownloads();
+    try {
+      await invoke("open_download_folder", { folder: listing.folder });
+    } catch (error) {
+      fail(error);
+    } finally {
+      downloadsBusy = false;
+      renderDownloads();
+    }
+  });
+  $("downloads-delete-all").addEventListener("click", confirmDeleteAllDownloads);
+  $("download-manage").addEventListener("click", () => showPanel("downloads"));
+  renderDownloads();
+}
+
 // A modal can open another modal from its OK handler (change-lock
 // asks current password, then the new one). The generation token
 // stops the outer handler's close() from closing the inner modal —
 // that bug made "change app lock password" impossible.
 let modalGeneration = 0;
 let modalBusy = false;
+let modalForceClose: (() => void) | null = null;
+
+/** Lock engaged with a modal open: close it without running OK
+ *  or Cancel. Bumping the generation invalidates an in-flight
+ *  onOk handler, so its completion cannot resurrect UI (or a
+ *  follow-up modal) behind the lock screen; the backend locked
+ *  gates refuse the destructive command itself. */
+function forceCloseModal() {
+  modalForceClose?.();
+}
 let pendingMediaRequests: MediaPermissionRequest[] = [];
 
 function showModal(options: ModalOptions) {
+  // No dialog may open behind the lock screen (an async handler
+  // finishing after lock used to stack one there). The lock
+  // reset flow uses native confirm, never this modal.
+  if (appLocked) return;
   closeAccountSheet();
   const generation = ++modalGeneration;
   modalBusy = false;
@@ -1163,6 +1745,7 @@ function showModal(options: ModalOptions) {
   const close = () => {
     if (!modalOpen || generation !== modalGeneration) return;
     modalOpen = false;
+    if (modalForceClose === forceClose) modalForceClose = null;
     backdrop.classList.add("hidden");
     window.removeEventListener("resize", fitModal);
     ok.onclick = null;
@@ -1177,8 +1760,26 @@ function showModal(options: ModalOptions) {
     // was queued, not dropped.
     flushPendingMedia();
   };
+  const forceClose = () => {
+    if (!modalOpen || generation !== modalGeneration) return;
+    modalGeneration++;
+    modalOpen = false;
+    modalBusy = false;
+    if (modalForceClose === forceClose) modalForceClose = null;
+    backdrop.classList.add("hidden");
+    window.removeEventListener("resize", fitModal);
+    ok.onclick = null;
+    cancel.onclick = null;
+    extra.onclick = null;
+    backdrop.onclick = null;
+    document.onkeydown = null;
+    input.onkeydown = null;
+    syncOverlayInert();
+    options.onForceClose?.();
+  };
+  modalForceClose = forceClose;
   cancel.onclick = async () => {
-    if (modalBusy) return;
+    if (modalBusy || appLocked) return;
     modalBusy = true;
     try {
       await options.onCancel?.();
@@ -1189,7 +1790,7 @@ function showModal(options: ModalOptions) {
     close();
   };
   extra.onclick = async () => {
-    if (extra.disabled || modalBusy) return;
+    if (extra.disabled || modalBusy || appLocked) return;
     modalBusy = true;
     extra.disabled = true;
     try {
@@ -1215,6 +1816,7 @@ function showModal(options: ModalOptions) {
     if (event.target === backdrop) dismiss();
   };
   document.onkeydown = (event) => {
+    if (appLocked) return;
     if (event.key === "Escape") dismiss();
     // Enter in a dialog field submits, like the modal's own input
     // always did — password fields in bodyHtml (session export/
@@ -1262,7 +1864,7 @@ function showModal(options: ModalOptions) {
     }
   };
   ok.onclick = async () => {
-    if (ok.disabled || modalBusy) return;
+    if (ok.disabled || modalBusy || appLocked) return;
     const value = input.value;
     const wasDisabled = ok.disabled;
     modalBusy = true;
@@ -1428,12 +2030,24 @@ function renderStatusStrip(snap: Snapshot) {
 
 function render(snap: Snapshot, force = false) {
   snapshot = snap;
+  appLocked = snap.locked;
+  // Share with roomchat overlays (portaled to <body>): locking
+  // closes them and refuses new asks instead of focus-stealing
+  // behind the lock screen.
+  setRoomAppLocked(snap.locked);
   // App UI language: the stored choice wins; until the user picks,
   // follow the system language (Indonesian system -> Bahasa
   // Indonesia, anything else -> English). Separate from the
   // privacy-isolation language pages see.
   const lang = snapshotLanguage(snap);
-  if (lang !== uiLanguage()) setUiLanguage(lang);
+  const langChanged = lang !== uiLanguage();
+  if (langChanged) setUiLanguage(lang);
+  // Dynamic download rows carry their own labels; a language
+  // flip re-renders them from the listing already in hand.
+  if (langChanged && downloadsListing) {
+    downloadsStatus = ""; // already-shown sentence is old-language
+    renderDownloads();
+  }
   else if (!staticI18nApplied) {
     // Static shell text must match the i18n table even when the
     // stored language equals the navigator default (setUiLanguage
@@ -1792,8 +2406,16 @@ function render(snap: Snapshot, force = false) {
   // it stayed focusable behind the lock screen (Enter could open a
   // rename/delete modal while locked).
   if (snap.locked) {
+    forceCloseModal();
     closeAccountSheet();
     closeInbox();
+    // A toast/find bar left up can carry a file name or search
+    // text; neither sits behind the lock screen.
+    $("toast").classList.add("hidden");
+    $("find-bar").classList.add("hidden");
+    // File names are the user's business: the lock screen must
+    // not leave a readable download list behind it.
+    clearDownloadsForLock();
   }
   lockScreen.classList.toggle("hidden", !snap.locked);
   syncOverlayInert();
@@ -2167,13 +2789,39 @@ function showEmailModal(account: Account) {
 // only — their webviews are the backend's business and stay
 // uncreated until woken (existing behaviour, untouched here).
 
-function rowHeightPx(): number {
-  const root =
-    Number.parseFloat(getComputedStyle(document.documentElement).fontSize) || 16;
-  // Two text lines (name + usage) need 42px at the default 16px
-  // root; rem-based so large system text grows rows instead of
-  // clipping/overlapping them (CSS max(42px, 2.625rem) matches).
-  return Math.max(42, Math.round(2.625 * root));
+function rootFontPx(): number {
+  return Number.parseFloat(
+    getComputedStyle(document.documentElement).fontSize,
+  ) || 16;
+}
+
+/** Per-row virtual height: account rows grow with their
+ *  wrapped Video line (blocked text, large system font in
+ *  the fixed 200px sidebar); folder/empty rows keep the
+ *  compact height. One prefix-sum window covers the list,
+ *  so many accounts still scroll like five. */
+function orgRowHeightPx(row: OrgRow, root = rootFontPx()): number {
+  if (row.kind === "account") {
+    return accountRowHeightPx(videoRowLine(row.account).text, root);
+  }
+  const compact = Math.max(42, Math.round(2.625 * root));
+  if (row.kind !== "empty") return compact;
+  // Empty-folder text wraps in the same narrow sidebar; at a
+  // large system font it needs several lines, not the compact
+  // folder height (overflow:hidden would clip it).
+  const fontPx = 0.6875 * root;
+  const charsPerLine = Math.max(6, Math.floor(140 / (0.52 * fontPx)));
+  const lines = Math.max(1, Math.ceil([...row.text].length / charsPerLine));
+  return Math.max(compact, Math.ceil(lines * fontPx * 1.45) + 12);
+}
+
+function orgRowOffsets(rows: OrgRow[]): number[] {
+  const root = rootFontPx();
+  const offsets = [0];
+  for (const row of rows) {
+    offsets.push(offsets[offsets.length - 1] + orgRowHeightPx(row, root));
+  }
+  return offsets;
 }
 
 function filteredAccounts(snap: Snapshot): Account[] {
@@ -2200,6 +2848,12 @@ function filteredAccounts(snap: Snapshot): Account[] {
     if (pin) return pin;
     if (accountSort === "recent") {
       return (b.lastActiveAt ?? 0) - (a.lastActiveAt ?? 0) || byName(a, b);
+    }
+    if (accountSort === "video") {
+      // Unblocked first, then fewest clips recorded in 7d;
+      // pinned still sits on top (handled above).
+      return compareVideoSummaries(a.videoSummary, b.videoSummary) ||
+        byName(a, b);
     }
     return byName(a, b);
   });
@@ -2283,14 +2937,41 @@ function idleTargets(snap: Snapshot): Account[] {
 async function runBulkSleeping(
   targets: Account[],
   sleeping: boolean,
-  kind: "shown" | "idle",
+  kind: "shown" | "idle" | "all",
+  // Busy accounts the user explicitly approved stopping
+  // (sleep-all confirm). Only these may be slept while busy;
+  // anything that turned busy after the confirm is skipped.
+  approvedBusyIds: ReadonlySet<string> = new Set(),
 ) {
   if (bulkBusy || targets.length === 0) return;
   bulkBusy = true;
   if (snapshot) renderAccountHub(snapshot);
   let done = 0;
   let failed = 0;
+  let skippedBusy = 0;
   for (const account of targets) {
+    // Recheck right before sleeping each account: work that
+    // started during the sequential loop must not be slept
+    // silently (the confirm only saw the click-time state).
+    if (sleeping && snapshot) {
+      const fresh = snapshot.accounts.find(
+        (item) => item.id === account.id,
+      );
+      const kindNow = fresh
+        ? agentStatusFor(snapshot, fresh)?.kind
+        : undefined;
+      if (
+        fresh && !fresh.sleeping &&
+        !approvedBusyIds.has(account.id) &&
+        (fresh.waitingExpired === true ||
+          kindNow === "working" ||
+          kindNow === "waiting-approval" ||
+          kindNow === "stuck")
+      ) {
+        skippedBusy += 1;
+        continue;
+      }
+    }
     try {
       await invoke("set_account_sleeping", {
         accountId: account.id,
@@ -2306,12 +2987,18 @@ async function runBulkSleeping(
     if (kind === "idle") {
       logActivity("activitySleepIdle", { n: done });
       toast(t("sleepIdleDone", { n: done }));
+    } else if (kind === "all") {
+      logActivity("activitySleepAll", { n: done });
+      toast(t("bulkSleepDone", { n: done }));
     } else {
       logActivity(sleeping ? "activityBulkSlept" : "activityBulkWoke", {
         n: done,
       });
       toast(t(sleeping ? "bulkSleepDone" : "bulkWakeDone", { n: done }));
     }
+  }
+  if (skippedBusy > 0) {
+    toast(t("bulkSleepSkippedBusy", { n: skippedBusy }));
   }
   if (failed > 0) toast(t("bulkFailed", { n: failed }));
   if (snapshot) renderAccountHub(snapshot);
@@ -2354,6 +3041,54 @@ async function bulkSetSleeping(sleeping: boolean) {
 async function sleepIdleAccounts() {
   if (bulkBusy || !snapshot) return;
   await runBulkSleeping(idleTargets(snapshot), true, "idle");
+}
+
+/** Sleep EVERY awake account in one click, ignoring the
+ *  search/filter — including the active account. Busy agents
+ *  (working / waiting / possibly stuck) are the one case that
+ *  confirms first: sleeping them stops their turn, and that
+ *  must be a deliberate choice, never a silent side effect. */
+async function sleepAllAccounts() {
+  if (bulkBusy || !snapshot) return;
+  const targets = snapshot.accounts.filter((a) => !a.sleeping);
+  if (targets.length === 0) return;
+  const busy = targets.filter((account) => {
+    const kind = agentStatusFor(snapshot!, account)?.kind;
+    return account.waitingExpired === true ||
+      kind === "working" || kind === "waiting-approval" ||
+      kind === "stuck";
+  });
+  if (busy.length > 0) {
+    showModal({
+      title: t("sleepAllConfirmTitle", { n: targets.length }),
+      bodyHtml: `<p>${t("sleepAllConfirmBody", { busy: busy.length })}</p>`,
+      okLabel: t("sleepAll"),
+      onOk: () => {
+        // Recheck at confirm time: if more accounts turned
+        // busy while the modal was open than the user just
+        // approved, ask again with the fresh numbers instead
+        // of sleeping work they never agreed to stop.
+        if (!snapshot) return;
+        const fresh = snapshot.accounts.filter((a) => !a.sleeping);
+        const approvedBusyIds = new Set(busy.map((a) => a.id));
+        const freshBusy = fresh.filter((account) => {
+          const kind = agentStatusFor(snapshot!, account)?.kind;
+          return account.waitingExpired === true ||
+            kind === "working" || kind === "waiting-approval" ||
+            kind === "stuck";
+        });
+        // Identity, not count: a different account turning
+        // busy while another finished is still unapproved work.
+        if (freshBusy.some((a) => !approvedBusyIds.has(a.id))) {
+          void sleepAllAccounts();
+          return;
+        }
+        void runBulkSleeping(fresh, true, "all", approvedBusyIds);
+      },
+    });
+    return;
+  }
+  await runBulkSleeping(targets, true, "all");
 }
 
 function renderAccountHub(snap: Snapshot) {
@@ -2421,6 +3156,9 @@ function renderAccountHub(snap: Snapshot) {
   const sleepTargets = list.filter((a) => !a.sleeping).length;
   const wakeTargets = list.filter((a) => a.sleeping).length;
   $<HTMLButtonElement>("bulk-sleep").disabled = bulkBusy || sleepTargets === 0;
+  const sleepAllBtn = $<HTMLButtonElement>("sleep-all");
+  sleepAllBtn.disabled = bulkBusy || onCount === 0;
+  sleepAllBtn.textContent = t("sleepAllCount", { n: onCount });
   $<HTMLButtonElement>("bulk-wake").disabled = bulkBusy || wakeTargets === 0;
 
   const sig = JSON.stringify([
@@ -2439,6 +3177,7 @@ function renderAccountHub(snap: Snapshot) {
         a.id, a.name, a.sleeping, a.sessionStatus, a.lastActiveAt,
         a.email, a.folderId ?? "", isPinned(a), info?.kind ?? "", info?.since ?? 0,
         a.weeklyUsedPct ?? null, a.additionalMillions ?? null,
+        a.videoSummary ?? null,
       ];
     }),
   ]);
@@ -2466,9 +3205,9 @@ function renderAccountHub(snap: Snapshot) {
   renderActivityLog();
 }
 
-/** Render only the visible slice of the organize rows (+ buffer).
- *  Folder/project/chat rows share the account row height, so one
- *  virtual window covers the whole grouped list. */
+/** Render only the visible slice of the organize rows
+ *  (+ buffer). Row heights vary (wrapped Video line), so
+ *  the window comes from prefix-sum offsets. */
 function renderAccountWindow() {
   const snap = snapshot;
   if (!snap) return;
@@ -2476,8 +3215,8 @@ function renderAccountWindow() {
   const viewport = $("account-viewport");
   const spacer = $("account-spacer");
   const ul = $("account-list");
-  const rowHeight = rowHeightPx();
-  const totalHeight = rows.length * rowHeight;
+  const offsets = orgRowOffsets(rows);
+  const totalHeight = offsets[rows.length];
   spacer.style.height = `${totalHeight}px`;
   viewport.classList.toggle("hidden", rows.length === 0);
   if (rows.length === 0) {
@@ -2488,17 +3227,25 @@ function renderAccountWindow() {
   }
   const maxScroll = Math.max(0, totalHeight - viewport.clientHeight);
   if (viewport.scrollTop > maxScroll) viewport.scrollTop = maxScroll;
-  const buffer = 6;
-  const visible = Math.ceil(viewport.clientHeight / rowHeight) || 10;
-  const start = Math.max(0, Math.floor(viewport.scrollTop / rowHeight) - buffer);
-  const end = Math.min(rows.length, start + visible + buffer * 2);
-  const windowKey = `${start}:${end}:${lastHubSig}:${flashAccountId ?? ""}`;
+  const bufferPx = 360;
+  const viewTop = viewport.scrollTop - bufferPx;
+  const viewBottom =
+    viewport.scrollTop + viewport.clientHeight + bufferPx;
+  let start = 0;
+  while (start < rows.length && offsets[start + 1] <= viewTop) {
+    start += 1;
+  }
+  let end = start;
+  while (end < rows.length && offsets[end] < viewBottom) {
+    end += 1;
+  }
+  const windowKey = `${start}:${end}:${rootFontPx()}:${lastHubSig}:${flashAccountId ?? ""}`;
   if (ul.dataset.windowKey === windowKey) {
     maybeRenderAzRail(snap);
     return;
   }
   ul.dataset.windowKey = windowKey;
-  ul.style.transform = `translateY(${start * rowHeight}px)`;
+  ul.style.transform = `translateY(${offsets[start]}px)`;
   ul.innerHTML = "";
   for (let index = start; index < end; index += 1) {
     ul.appendChild(buildOrgRow(rows[index], index));
@@ -2552,12 +3299,216 @@ function usageLine(account: Account, full = false): string {
   return parts.join(" · ");
 }
 
+
+/** Estimated reopen label: time only today, date+time when
+ *  the estimate lands on another day. */
+function formatBlockUntil(ts: number): string {
+  const date = new Date(ts * 1000);
+  const today = new Date();
+  const sameDay = date.getFullYear() === today.getFullYear() &&
+    date.getMonth() === today.getMonth() &&
+    date.getDate() === today.getDate();
+  return date.toLocaleString(undefined, sameDay
+    ? { hour: "2-digit", minute: "2-digit" }
+    : { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
+}
+
+function videoCountsText(sum: VideoSummary): string {
+  const counts = t("videoCounts", {
+    n1: sum.count1, n24: sum.count24, n7: sum.count7,
+  });
+  // Known seconds per window only; never a fake "(0s)".
+  const secs = ([
+    ["videoWindow1h", sum.seconds1],
+    ["videoWindow24h", sum.seconds24],
+    ["videoWindow7d", sum.seconds7],
+  ] as const)
+    .filter(([, v]) => v !== null)
+    .map(([key, v]) =>
+      t("videoSecondsWindow", { window: t(key), secs: v as number }));
+  return secs.length ? `${counts} · ${secs.join(" · ")}` : counts;
+}
+
+function videoWindowLabel(hours: number): string {
+  return t(hours === 1
+    ? "videoWindow1h"
+    : hours === 24 ? "videoWindow24h" : "videoWindow7d");
+}
+
+function videoDateTime(secs: number): string {
+  return new Date(secs * 1000).toLocaleString(undefined, {
+    day: "numeric", month: "short",
+    hour: "2-digit", minute: "2-digit",
+  });
+}
+
+/** Reset dates read date-only land at local midnight; show
+ *  the date alone instead of implying an exact midnight. */
+function videoResetDateTime(secs: number): string {
+  const date = new Date(secs * 1000);
+  return date.getHours() === 0 && date.getMinutes() === 0
+    ? date.toLocaleDateString(undefined, {
+        day: "numeric", month: "short", year: "numeric",
+      })
+    : videoDateTime(secs);
+}
+
+function videoBlockedText(sum: VideoSummary): string {
+  if (sum.blockUntil !== null) {
+    return t("videoBlockedUntil", { time: formatBlockUntil(sum.blockUntil) });
+  }
+  return sum.blockLatestUntil !== null
+    ? t("videoBlockedLatest", { time: formatBlockUntil(sum.blockLatestUntil) })
+    : t("videoBlockedUnknown");
+}
+
+/** Video-ledger line for the account row. ALWAYS rendered,
+ *  including zero recorded clips: hiding the empty state
+ *  made the whole feature undiscoverable (owner screenshot
+ *  2026-12-31). It gets its own full-width line under
+ *  name/usage — sharing the ~81px usage column ellipsized
+ *  the counts, worse with the A-Z rail up (many accounts).
+ *  Never a remaining-quota claim. */
+function videoRowLine(account: Account): { text: string; full: string; warn: boolean; blocked: boolean } {
+  const sum: VideoSummary = account.videoSummary ?? {
+    count1: 0, count24: 0, count7: 0,
+    seconds1: null, seconds24: null, seconds7: null,
+    blocked: false, blockUntil: null, blockWindowHours: null,
+    nextFree1: null, nextFree24: null, nextFree7: null,
+    lastRecordedAt: null, observedCeilings: [],
+    weeklyResetAt: null, blockLatestUntil: null,
+    blockClipsAtBlock: null, blockSecondsAtBlock: null,
+    recent: [],
+  };
+  const counts = videoCountsText(sum);
+  const rowCounts = t("videoRowCounts", { n24: sum.count24, n7: sum.count7 });
+  if (sum.blocked) {
+    return {
+      text: `${rowCounts} · ⛔ ${sum.blockUntil === null
+        ? t("videoBlockedUnknownRow")
+        : t("videoBlockedRow", { time: formatBlockUntil(sum.blockUntil) })}`,
+      full: `${videoBlockedText(sum)} · ${counts} · ${t("videoRecordedNote")}`,
+      warn: true,
+      blocked: true,
+    };
+  }
+  return {
+    text: rowCounts,
+    full: `${counts} · ${t("videoRecordedNote")}`,
+    warn: false,
+    blocked: false,
+  };
+}
+
+function videoLedgerBodyHtml(account: Account): string {
+  const sum = account.videoSummary;
+  const counts = sum
+    ? videoCountsText(sum)
+    : t("videoCounts", { n1: 0, n24: 0, n7: 0 });
+  const blocked = sum?.blocked
+    ? `<p class="note video-blocked-note">${escapeHtml(videoBlockedText(sum))}</p>` +
+      (sum.blockClipsAtBlock !== null
+        ? `<p class="note">${escapeHtml(t("videoBlockObserved", {
+            n: sum.blockClipsAtBlock,
+            secs: sum.blockSecondsAtBlock === null
+              ? ""
+              : t("videoBlockObservedSecs", { secs: sum.blockSecondsAtBlock }),
+          }))}</p>`
+        : "")
+    : "";
+  const nextFree = sum &&
+      (sum.nextFree1 !== null || sum.nextFree24 !== null ||
+        sum.nextFree7 !== null)
+    ? `<p class="note">${escapeHtml(t("videoNextFree", {
+        t1: sum.nextFree1 === null
+          ? t("videoNextFreeNone")
+          : formatBlockUntil(sum.nextFree1),
+        t24: sum.nextFree24 === null
+          ? t("videoNextFreeNone")
+          : formatBlockUntil(sum.nextFree24),
+        t7: sum.nextFree7 === null
+          ? t("videoNextFreeNone")
+          : formatBlockUntil(sum.nextFree7),
+      }))}</p>`
+    : "";
+  const ceilings = sum?.observedCeilings ?? [];
+  const ceilingHtml = ceilings.map((ceiling) => {
+    const nowCount = ceiling.windowHours === 1
+      ? sum!.count1
+      : ceiling.windowHours === 24 ? sum!.count24 : sum!.count7;
+    const nowSecs = ceiling.windowHours === 1
+      ? sum!.seconds1
+      : ceiling.windowHours === 24
+        ? sum!.seconds24 : sum!.seconds7;
+    return `<p class="note">${escapeHtml(t("videoCeiling", {
+      window: videoWindowLabel(ceiling.windowHours),
+      clips: ceiling.clips,
+      secs: ceiling.seconds == null
+        ? ""
+        : nowSecs === null
+          ? t("videoCeilingSecsUnknown", {
+              secs: ceiling.seconds,
+            })
+          : t("videoCeilingSecs", {
+              secs: ceiling.seconds, nowSecs,
+            }),
+      date: videoDateTime(ceiling.at),
+      now: nowCount,
+    }))}</p>`;
+  }).join("");
+  const weeklyReset = sum?.weeklyResetAt != null
+    ? `<p class="note">${escapeHtml(t("videoWeeklyReset", {
+        date: videoResetDateTime(sum.weeklyResetAt),
+      }))}</p>` +
+      (sum.blocked && sum.blockWindowHours === 168
+        ? `<p class="note">${escapeHtml(t(
+            "videoBlockBothEstimates", {
+              rolling: sum.blockUntil !== null
+                ? formatBlockUntil(sum.blockUntil)
+                : t("videoBlockedUnknownRow"),
+              reset: videoResetDateTime(sum.weeklyResetAt),
+            }))}</p>`
+        : "")
+    : "";
+  const recent = sum?.recent ?? [];
+  const recentHtml = recent.length
+    ? `<div class="video-recent">${recent.map((event) => {
+        const when = new Date(event.ts * 1000).toLocaleString(undefined, {
+          day: "numeric", month: "short", hour: "2-digit", minute: "2-digit",
+        });
+        const dur = typeof event.seconds === "number" ? ` · ${event.seconds}s` : "";
+        const src = event.source === "manual" ? t("videoSourceManual") : t("videoSourceAuto");
+        return `<p class="sheet-log-line">${escapeHtml(`${when}${dur} · ${src}`)}</p>`;
+      }).join("")}</div>`
+    : `<p class="note">${escapeHtml(t("videoEmpty"))}</p>`;
+  return `
+    <p>${escapeHtml(counts)}</p>
+    ${nextFree}
+    ${blocked}
+    ${weeklyReset}
+    ${ceilingHtml}
+    <p class="note">${escapeHtml(t("videoRecordedNote"))}</p>
+    <h4>${escapeHtml(t("videoRecent"))}</h4>
+    ${recentHtml}`;
+}
+
+function showVideoLedger(account: Account) {
+  showModal({
+    title: t("videoLedgerTitle", { name: account.name }),
+    bodyHtml: videoLedgerBodyHtml(account),
+    okLabel: t("videoClose"),
+    cancelLabel: null,
+    onOk: () => {},
+  });
+}
+
 function buildAccountRow(account: Account, index: number, inFolder = false): HTMLLIElement {
   const snap = snapshot as Snapshot;
   const li = document.createElement("li");
   const pinned = isPinned(account);
   const info = agentStatusFor(snap, account);
   li.className = [
+    "account-row",
     account.id === snap.activeAccountId ? "active" : "",
     account.sleeping ? "sleeping" : "",
     account.id === flashAccountId ? "flash" : "",
@@ -2568,8 +3519,10 @@ function buildAccountRow(account: Account, index: number, inFolder = false): HTM
   li.dataset.accountId = account.id;
   li.dataset.index = String(index);
   li.tabIndex = 0;
-  // One 42px row: coloured avatar (radar dot on its corner),
-  // name, route country code, pin, green toggle, … menu. Session
+  // One 58px row: coloured avatar (radar dot on its corner),
+  // name + usage, route country code, pin, green toggle,
+  // … menu, and the always-visible full-width Video line
+  // underneath. Session
   // status lives in the title/aria-label and the account sheet;
   // sleeping uses the short label so it stays readable.
   const statusText = info
@@ -2583,11 +3536,12 @@ function buildAccountRow(account: Account, index: number, inFolder = false): HTM
   // as "broken" — the short form fits the column, the full
   // instruction stays in title/aria-label.
   const usageHint = uiLanguage() === "id" ? "Buka Usage" : "Open Usage";
+  const video = videoRowLine(account);
   li.setAttribute(
     "aria-label",
-    `${account.name} — ${statusText} — ${usageFull || t("usageUnknown")}`,
+    `${account.name} — ${statusText} — ${usageFull || t("usageUnknown")} — ${video.full}`,
   );
-  li.title = `${account.name} — ${statusText} — ${usageFull || t("usageUnknown")}`;
+  li.title = `${account.name} — ${statusText} — ${usageFull || t("usageUnknown")} — ${video.full}`;
   const initial = escapeHtml(account.name.trim().charAt(0).toUpperCase() || "A");
   const on = !account.sleeping;
   li.innerHTML = `
@@ -2615,7 +3569,8 @@ function buildAccountRow(account: Account, index: number, inFolder = false): HTM
     </button>
     <button class="account-menu-btn" data-action="menu" type="button"
       aria-haspopup="dialog" aria-label="${escapeHtml(t("accountMenu"))}"
-      title="${escapeHtml(t("accountMenu"))}">…</button>`;
+      title="${escapeHtml(t("accountMenu"))}">…</button>
+    <button type="button" class="video-line${video.warn ? " video-warn" : ""}" data-action="video" title="${escapeHtml(video.full)}" aria-label="${escapeHtml(video.full)}">${escapeHtml(video.text)}</button>`;
   li.addEventListener("click", (event) => {
     if ((event.target as HTMLElement).closest("button")) return;
     void switchToAccount(account);
@@ -2639,6 +3594,9 @@ function buildAccountRow(account: Account, index: number, inFolder = false): HTM
   li.querySelector('[data-action="menu"]')?.addEventListener("click", (event) => {
     showAccountSheet(account, event.currentTarget as HTMLElement);
   });
+  li.querySelector('[data-action="video"]')?.addEventListener("click", () => {
+    showVideoLedger(account);
+  });
   // Drag onto a folder header (or the No folder header) to move;
   // Move to folder in the account sheet is the accessible path.
   wireDragSource(li, { type: "account", id: account.id });
@@ -2653,8 +3611,9 @@ function focusOrgRow(index: number) {
   const rows = buildOrgRows(snap);
   if (index < 0 || index >= rows.length) return;
   const viewport = $("account-viewport");
-  const rowHeight = rowHeightPx();
-  const top = index * rowHeight;
+  const offsets = orgRowOffsets(rows);
+  const top = offsets[index];
+  const rowHeight = offsets[index + 1] - top;
   if (top < viewport.scrollTop) viewport.scrollTop = top;
   else if (top + rowHeight > viewport.scrollTop + viewport.clientHeight) {
     viewport.scrollTop = top + rowHeight - viewport.clientHeight;
@@ -2683,7 +3642,7 @@ function renderAzRail(list: Account[]) {
     const key = letter >= "A" && letter <= "Z" ? letter : "#";
     if (!firstIndex.has(key)) firstIndex.set(key, index);
   });
-  const sig = [...firstIndex.entries()].map(([k, v]) => `${k}${v}`).join(",");
+  const sig = [...firstIndex.entries()].map(([k, v]) => `${k}${v}:${list[v]?.id ?? ""}`).join(",");
   if (sig === lastAzSig) return;
   lastAzSig = sig;
   rail.innerHTML = "";
@@ -2700,7 +3659,9 @@ function renderAzRail(list: Account[]) {
     button.setAttribute("aria-label", `${t("azRailLabel")}: ${letter}`);
     button.addEventListener("click", () => {
       const viewport = $("account-viewport");
-      viewport.scrollTop = index * rowHeightPx();
+      viewport.scrollTop = snapshot
+        ? orgRowOffsets(buildOrgRows(snapshot))[index] ?? 0
+        : 0;
       renderAccountWindow();
       flashRow(list[index]?.id ?? null);
     });
@@ -2751,7 +3712,10 @@ function jumpToAccount(accountId: string) {
   renderAccountHub(snap);
   if (index >= 0) {
     const viewport = $("account-viewport");
-    viewport.scrollTop = Math.max(0, index * rowHeightPx() - rowHeightPx() * 2);
+    viewport.scrollTop = Math.max(
+      0,
+      (orgRowOffsets(buildOrgRows(snap))[index] ?? 0) - 116,
+    );
     flashRow(accountId);
   }
   if (account) void switchToAccount(account);
@@ -3766,11 +4730,18 @@ function buildFolderRow(
 function buildOrgRow(row: OrgRow, index: number): HTMLLIElement {
   const li = document.createElement("li");
   li.dataset.index = String(index);
+  li.style.height = `${orgRowHeightPx(row)}px`;
   switch (row.kind) {
-    case "folder":
-      return buildFolderRow(row, index);
-    case "account":
-      return buildAccountRow(row.account, index, row.inFolder);
+    case "folder": {
+      const folderLi = buildFolderRow(row, index);
+      folderLi.style.height = li.style.height;
+      return folderLi;
+    }
+    case "account": {
+      const accountLi = buildAccountRow(row.account, index, row.inFolder);
+      accountLi.style.height = li.style.height;
+      return accountLi;
+    }
     case "ungrouped": {
       li.className = "org-head";
       li.innerHTML = `<span class="org-icon" aria-hidden="true">👥</span>
@@ -4754,6 +5725,7 @@ function renderAccountSheet() {
     approve.enabled, approve.warned, approve.approveAll,
     approveLog.length,
     approveLog.length ? approveLog[approveLog.length - 1].ts : 0,
+    account.videoSummary ?? null,
   ]);
   if (sig === lastSheetSig) return;
   lastSheetSig = sig;
@@ -4787,12 +5759,14 @@ function renderAccountSheet() {
       ${detailRow(t("accountEmail"), account.email ?? "—")}
       ${detailRow(t("pinnedLabel"), pinned ? t("filterPinned") : "—")}
       ${detailRow(t("folderLabel"), folderNameOf(snap, account) ?? t("noFolder"))}
+      ${detailRow(t("videoLedgerButton"), videoRowLine(account).text)}
     </div>
     <div class="sheet-group">
       ${actionRow("open", t("openAccount"), "sheet-action-primary")}
       ${actionRow("pin", pinned ? t("unpinAccount") : t("pinAccount"))}
       ${actionRow("sleep", account.sleeping ? t("wakeAccount") : t("sleepAccount"))}
       ${actionRow("move-folder", t("moveToFolder"))}
+      ${actionRow("video", t("videoLedgerButton"))}
     </div>
     <div class="sheet-group">
       ${detailRow(t("autoApprove"), !approve.enabled ? t("autoApproveOff") : approve.approveAll === false ? t("autoApproveOnLegacy") : t("autoApproveOn"))}
@@ -4830,6 +5804,7 @@ function renderAccountSheet() {
     moveAccountMenu(target);
   });
   on("sleep", () => void toggleAccountSleeping(fresh()));
+  on("video", () => showVideoLedger(fresh()));
   on("auto-approve", () => {
     const target = fresh();
     void setAutoApprove(target, !autoApproveOf(target).enabled);
@@ -4916,6 +5891,7 @@ function wireAccountHub() {
     });
   $<HTMLSelectElement>("account-sort").addEventListener("change", (event) => {
     accountSort = (event.target as HTMLSelectElement).value as AccountSort;
+    storageSet("muse-deck.accountSort", accountSort);
     $("account-viewport").scrollTop = 0;
     if (snapshot) renderAccountHub(snapshot);
   });
@@ -4923,6 +5899,7 @@ function wireAccountHub() {
   $("bulk-sleep").addEventListener("click", () => void bulkSetSleeping(true));
   $("bulk-wake").addEventListener("click", () => void bulkSetSleeping(false));
   $("sleep-idle").addEventListener("click", () => void sleepIdleAccounts());
+  $("sleep-all").addEventListener("click", () => void sleepAllAccounts());
 
   // Virtual window follows the viewport scroll (rAF-throttled).
   let scrollQueued = false;
@@ -4947,7 +5924,7 @@ function wireAccountHub() {
   $("inbox-close").addEventListener("click", closeInbox);
   $("sheet-close").addEventListener("click", closeAccountSheet);
   document.addEventListener("keydown", (event) => {
-    if (event.key !== "Escape" || modalOpen) return;
+    if (event.key !== "Escape" || modalOpen || appLocked) return;
     if (sheetAccountId !== null) closeAccountSheet();
     else if (inboxOpen) closeInbox();
   });
@@ -5876,7 +6853,11 @@ function wireEvents() {
     if (!sure) return;
     const really = window.confirm(t("resetConfirm2"));
     if (!really) return;
-    void invoke("reset_app_data").catch(fail);
+    void invoke("reset_app_data").catch((error) => {
+      const el = $("lock-error");
+      el.textContent = plainErrorText(error);
+      el.classList.remove("hidden");
+    });
   });
 
   // Idle activity for auto-lock (throttled).
@@ -6036,6 +7017,17 @@ function promptMediaPermission(request: MediaPermissionRequest) {
     onExtra: () => decide("once"),
     // Cancel means Block here, not "ask later".
     onCancel: () => decide("block"),
+    // Lock force-close is neither: re-queue so the prompt
+    // returns after unlock instead of silently deciding.
+    onForceClose: () => {
+      const duplicate = pendingMediaRequests.some(
+        (queued) =>
+          queued.accountId === request.accountId &&
+          queued.host === request.host &&
+          queued.kind === request.kind,
+      );
+      if (!duplicate) pendingMediaRequests.unshift(request);
+    },
   });
 }
 
@@ -6198,6 +7190,7 @@ const WHATS_NEW_STEPS: TourStep[] = [
     panel: "accounts",
     topic: "usage",
   },
+  { target: ".video-line", fallbackTarget: "#add-account", titleKey: "whatsNewVideoTitle", bodyKey: "whatsNewVideoBody", panel: "accounts" },
   { target: "#rail-projects", titleKey: "tourProjectsTitle", bodyKey: "tourProjectsBody", panel: "projects", topic: "projects" },
   { target: "#projects-new", titleKey: "tourProjectNewTitle", bodyKey: "tourProjectNewBody", panel: "projects", topic: "projects" },
   { target: "#rail-room", titleKey: "tourRoomTitle", bodyKey: "tourRoomBody", panel: "room", topic: "room" },
@@ -6560,6 +7553,7 @@ async function endTour() {
 }
 
 function tourKeys(event: KeyboardEvent) {
+  if (appLocked) return;
   if (tourIndex < 0) return;
   if (event.key === "Escape") void endTour();
   if (event.key === "ArrowRight") $("tour-next").click();
@@ -6678,6 +7672,7 @@ function fitAnnouncement() {
 }
 
 function announcementKeys(event: KeyboardEvent) {
+  if (appLocked) return;
   if (!announcementOpen) return;
   if (event.key === "Escape") {
     event.preventDefault();
@@ -6884,6 +7879,7 @@ async function main() {
   wireAccountHub();
   wireDrawer();
   wireRail();
+  wireDownloads();
   initRoomchat(
     () => (snapshot?.accounts ?? []).map((a) => ({ ...a, active: a.id === snapshot?.activeAccountId })),
     toast,

@@ -58,17 +58,25 @@ class ExternalLinksTest {
     fun signalRoundTrips() {
         val target =
             "https://github.com/moccalatte/muse-deck/releases/tag/v0.3.3?x=1&y=2"
-        val path = ExternalLinks.SIGNAL_PREFIX +
+        val path = ExternalLinks.SIGNAL_PREFIX + "test-nonce/" +
             URLEncoder.encode(target, "UTF-8")
         assertTrue(ExternalLinks.isSignalPath(path))
-        assertEquals(target, ExternalLinks.parseSignal(path))
+        assertEquals(
+            target, ExternalLinks.parseSignal(path, "test-nonce")
+        )
+        // Forged signal without the nonce never opens.
+        assertNull(ExternalLinks.parseSignal(path, "wrong"))
+        assertNull(ExternalLinks.parseSignal(
+            ExternalLinks.SIGNAL_PREFIX +
+                URLEncoder.encode(target, "UTF-8"), "test-nonce"
+        ))
     }
 
     @Test
     fun signalToInternalIsRefused() {
-        val path = ExternalLinks.SIGNAL_PREFIX +
+        val path = ExternalLinks.SIGNAL_PREFIX + "test-nonce/" +
             URLEncoder.encode("https://muse.ai/chat", "UTF-8")
-        assertNull(ExternalLinks.parseSignal(path))
+        assertNull(ExternalLinks.parseSignal(path, "test-nonce"))
     }
 
     @Test
@@ -205,9 +213,9 @@ class ExternalLinksTest {
             "&redirect_uri=https%3A%2F%2Fmuse.ai%2Fapi%2Fcallback"
         assertTrue(ExternalLinks.isOAuthAuthorizeUrl(authorize))
         assertNull(ExternalLinks.externalTarget(authorize))
-        val signal = ExternalLinks.SIGNAL_PREFIX +
+        val signal = ExternalLinks.SIGNAL_PREFIX + "test-nonce/" +
             URLEncoder.encode(authorize, "UTF-8")
-        assertNull(ExternalLinks.parseSignal(signal))
+        assertNull(ExternalLinks.parseSignal(signal, "test-nonce"))
         // Subdomain muse.ai + code_challenge saja cukup.
         assertTrue(
             ExternalLinks.isOAuthAuthorizeUrl(
@@ -235,15 +243,15 @@ class ExternalLinksTest {
         // Script halaman tidak boleh menyinyalkan authorize, dan
         // tidak mengintersepsi klik di halaman penyedia.
         assertTrue(
-            ExternalLinks.initScript.contains("isOAuthAuthorize")
+            ExternalLinks.initScript("test-nonce").contains("isOAuthAuthorize")
         )
         assertTrue(
-            ExternalLinks.initScript.contains(
+            ExternalLinks.initScript("test-nonce").contains(
                 "if (isOAuthAuthorize(u)) return null;"
             )
         )
         assertTrue(
-            ExternalLinks.initScript.contains(
+            ExternalLinks.initScript("test-nonce").contains(
                 "!isInAppHost(location.hostname)"
             )
         )
@@ -300,5 +308,31 @@ class ExternalLinksTest {
         assertFalse(ExternalLinks.isOAuthAuthorizeUrl(null))
         assertFalse(ExternalLinks.isOAuthAuthorizeUrl(""))
         assertFalse(ExternalLinks.isOAuthAuthorizeUrl("bukan url"))
+    }
+    @Test
+    fun privateIpv6FormsNeverLeave() {
+        for (raw in listOf(
+            "http://[::ffff:192.168.1.1]/",
+            "http://[64:ff9b::c0a8:101]/",
+            "http://[2001:db8::1]/",
+            "http://[ff02::1]/",
+            "http://[fe81::1]/",
+            "http://[fec0::1]/",
+            "http://[feff::1]/",
+            "http://[::ffff:8.8.8.8]/",
+            "http://[2001:2::1]/",
+            "http://[2001:20::1]/",
+            "http://[2001:2f::1]/",
+            "http://198.18.0.1/",
+            "http://[::1]/"
+        )) {
+            assertNull(raw, ExternalLinks.externalTarget(raw))
+        }
+        assertEquals(
+            "https://[2606:4700:4700::1111]/",
+            ExternalLinks.externalTarget(
+                "https://[2606:4700:4700::1111]/"
+            )
+        )
     }
 }

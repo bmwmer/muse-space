@@ -4,7 +4,7 @@ Real Postgres test of roomchat schema, simulating Dre's Supabase
 settings: Data API on (anon role calls RPCs), automatic table grants
 OFF (no default privileges granted), RLS auto-on (schema enables it).
 App calls RPCs exactly like src/roomchat.ts (same fn/arg names)."""
-import subprocess, tempfile, os, json, shutil, sys, glob
+import subprocess, tempfile, os, json, shutil, glob
 
 BIN = sorted(glob.glob("/usr/lib/postgresql/*/bin"))[-1]
 SCHEMA = os.environ.get("SCHEMA_PATH", os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "supabase", "schema.sql"))

@@ -235,9 +235,13 @@ fn is_private_or_loopback_host(host: &str) -> bool {
                             || v6.is_unicast_link_local()
                             || v6.is_multicast()
                             || v6_is_documentation(v6)
-                            || v6.to_ipv4_mapped().is_some_and(|v4| {
-                                v4.is_loopback() || v4.is_unspecified() || v4_is_non_global(v4)
-                            })
+                            || v6_is_special_non_global(v6)
+                            // The whole IPv4-mapped
+                            // ::ffff:0:0/96 form, even embedding
+                            // a public IPv4: no public website
+                            // is written that way, and stacks
+                            // disagree on connecting to it.
+                            || v6.to_ipv4_mapped().is_some()
                             // NAT64 (well-known 64:ff9b::/96 and
                             // local-use 64:ff9b:1::/48) embeds an
                             // IPv4 target: a non-global embedded
@@ -278,6 +282,17 @@ fn v6_is_documentation(v6: std::net::Ipv6Addr) -> bool {
     segments[0] == 0x2001 && segments[1] == 0x0db8
 }
 
+/// Special IPv6 ranges that are never a public website:
+/// site-local fec0::/10 (deprecated), benchmarking
+/// 2001:2::/48, ORCHIDv2 2001:20::/28. Android
+/// isNonGlobalIpBytes parity.
+fn v6_is_special_non_global(v6: std::net::Ipv6Addr) -> bool {
+    let segments = v6.segments();
+    (segments[0] & 0xffc0) == 0xfec0
+        || (segments[0] == 0x2001 && segments[1] == 0x0002)
+        || (segments[0] == 0x2001 && (0x0020..=0x002f).contains(&segments[1]))
+}
+
 /// The IPv4 address embedded in a NAT64 address (last 32 bits),
 /// for the well-known prefix 64:ff9b::/96 and the local-use
 /// prefix 64:ff9b:1::/48.
@@ -305,8 +320,16 @@ fn is_cgnat_host(host: &str) -> bool {
 /// Parse the signal navigation back into the external URL to open.
 /// Returns None for non-signal URLs and for targets that fail
 /// validation (the navigation is still denied by the caller).
-pub fn parse_signal(url: &Url) -> Option<String> {
-    let encoded = url.path().strip_prefix(SIGNAL_PREFIX)?;
+pub fn parse_signal(url: &Url, nonce: &str) -> Option<String> {
+    // Per-webview nonce known only to the init-script closure:
+    // page script navigating straight to the signal path (no
+    // click) cannot forge it and bounce the system browser —
+    // on the real IP — to an attacker URL.
+    if nonce.is_empty() {
+        return None;
+    }
+    let rest = url.path().strip_prefix(SIGNAL_PREFIX)?;
+    let encoded = rest.strip_prefix(nonce).and_then(|r| r.strip_prefix('/'))?;
     let decoded = percent_decode(encoded)?;
     let target = Url::parse(&decoded).ok()?;
     external_target(&target)
@@ -338,8 +361,11 @@ fn percent_decode(input: &str) -> Option<String> {
 /// routers cannot swallow the click; `window.open` is wrapped for
 /// script-opened external links. Internal links keep native
 /// behaviour, including auth popups.
-pub fn init_script() -> &'static str {
+pub fn init_script(nonce: &str) -> String {
+    // Nonce is a UUID generated natively; it lives only in
+    // this closure, never on window.
     r#"(function () {
+  var NONCE = '__NONCE__';
   // Top frame + https only: on Windows init scripts run in
   // every subframe, and a Muse Space (same-origin host frame +
   // blob: document) must never be navigated by our signals or
@@ -411,8 +437,19 @@ pub fn init_script() -> &'static str {
     } catch (e) { return null; }
   }
   function signal(href) {
-    location.assign('/__muse-deck-external/' + encodeURIComponent(href));
+    location.assign('/__muse-deck-external/' + NONCE + '/' + encodeURIComponent(href));
   }
+  document.addEventListener('auxclick', function (event) {
+    if (event.defaultPrevented || event.button !== 1) return;
+    var node = event.target;
+    while (node && node.tagName !== 'A') node = node.parentElement;
+    if (!node || !node.href || node.hasAttribute('download')) return;
+    var href = isExternal(node.href);
+    if (!href || !event.isTrusted) return;
+    event.preventDefault();
+    event.stopPropagation();
+    signal(href);
+  }, true);
   document.addEventListener('click', function (event) {
     if (event.defaultPrevented || event.button !== 0) return;
     var node = event.target;
@@ -444,7 +481,35 @@ pub fn init_script() -> &'static str {
     }
     return nativeOpen.apply(window, arguments);
   };
+  // Lock the wrapper: delete window.open must not hand the
+  // native opener back to page script.
+  try {
+    Object.defineProperty(window, 'open', {
+      value: window.open, writable: false, configurable: false
+    });
+  } catch (e) {}
+  // Synthetic form target=_blank submits carry no gesture;
+  // a real submit to an external action signals instead.
+  try {
+    var nativeSubmit = HTMLFormElement.prototype.submit;
+    var wrappedSubmit = function () {
+      var href = this.target === '_blank'
+        ? isExternal(this.action || '') : null;
+      if (href) {
+        if (navigator.userActivation &&
+            navigator.userActivation.isActive) {
+          signal(href);
+        }
+        return;
+      }
+      return nativeSubmit.apply(this, arguments);
+    };
+    Object.defineProperty(HTMLFormElement.prototype, 'submit', {
+      value: wrappedSubmit, writable: false, configurable: false
+    });
+  } catch (e) {}
 })();"#
+        .replace("__NONCE__", nonce)
 }
 
 #[cfg(test)]
@@ -524,6 +589,14 @@ mod tests {
             "http://[64:ff9b::c0a8:101]/",  // 192.168.1.1
             "http://[64:ff9b::6440:101]/",  // 100.64.1.1
             "http://[64:ff9b:1::a00:1]/",   // local-use NAT64, 10.0.0.1
+            // Site-local, benchmarking, ORCHIDv2, and the
+            // mapped form embedding even a public IPv4.
+            "http://[fec0::1]/",
+            "http://[feff::1]/",
+            "http://[2001:2::1]/",
+            "http://[2001:20::1]/",
+            "http://[2001:2f::1]/",
+            "http://[::ffff:8.8.8.8]/",
         ] {
             assert_eq!(external_target(&url(raw)), None, "{raw}");
         }
@@ -547,9 +620,17 @@ mod tests {
             .replace('?', "%3F")
             .replace('&', "%26")
             .replace('=', "%3D");
-        let signal = url(&format!("https://muse.ai{SIGNAL_PREFIX}{encoded}"));
+        let signal = url(&format!(
+            "https://muse.ai{SIGNAL_PREFIX}test-nonce/{encoded}"
+        ));
         assert!(is_signal(&signal));
-        assert_eq!(parse_signal(&signal), Some(target.to_string()));
+        assert_eq!(
+            parse_signal(&signal, "test-nonce"),
+            Some(target.to_string())
+        );
+        // Forged signal without the nonce never opens.
+        assert_eq!(parse_signal(&signal, "wrong"), None);
+        assert_eq!(parse_signal(&signal, ""), None);
     }
 
     #[test]
@@ -605,10 +686,10 @@ mod tests {
         // The deny above must not break real clicks: the init
         // script signals them and the shell opens the target.
         let signal = url(
-            "https://muse.ai/__muse-deck-external/https%3A%2F%2Fgithub.com%2Fmoccalatte%2Fmuse-deck",
+            "https://muse.ai/__muse-deck-external/test-nonce/https%3A%2F%2Fgithub.com%2Fmoccalatte%2Fmuse-deck",
         );
         assert_eq!(
-            parse_signal(&signal),
+            parse_signal(&signal, "test-nonce"),
             Some("https://github.com/moccalatte/muse-deck".to_string())
         );
     }
@@ -639,16 +720,20 @@ mod tests {
             false
         ));
         // Page script must not forge the click/open signals.
-        let script = init_script();
+        let script = init_script("test-nonce");
         assert!(script.contains("event.isTrusted"));
         assert!(script.contains("userActivation"));
     }
 
     #[test]
     fn signal_to_internal_or_scheme_is_refused() {
-        let signal = url("https://muse.ai/__muse-deck-external/https%3A%2F%2Fmuse.ai%2Fchat");
+        let signal =
+            url("https://muse.ai/__muse-deck-external/test-nonce/https%3A%2F%2Fmuse.ai%2Fchat");
         assert!(is_signal(&signal));
-        assert_eq!(parse_signal(&signal), None);
+        assert_eq!(parse_signal(&signal, "test-nonce"), None);
+        // No-nonce forge of a public target is refused too.
+        let forged = url("https://muse.ai/__muse-deck-external/https%3A%2F%2Fevil.example%2F");
+        assert_eq!(parse_signal(&forged, "test-nonce"), None);
     }
 
     #[test]
@@ -682,7 +767,7 @@ mod tests {
         }
         // The init script must not signal authorize URLs, and
         // must not intercept clicks on the provider page itself.
-        let script = init_script();
+        let script = init_script("test-nonce");
         assert!(script.contains("isOAuthAuthorize"));
         assert!(script.contains("if (isOAuthAuthorize(u)) return null;"));
         assert!(script.contains("!isInAppHost(location.hostname)"));

@@ -11,7 +11,12 @@
 // without the app: tests/whatsnew.test.mjs.
 
 /** Release whose features the current What's-new tour describes.
- *  v0.5.5: Android one-tap downloads, clean full-screen
+ *  v0.5.6: video ledger on desktop + Android (clips
+ *  recorded in Deck, blocked estimate, least-used sort;
+ *  automatic-only on both platforms), desktop Downloads
+ *  page, sleep-all, and the sweep fixes, on top of the
+ *  v0.5.5 tour:
+ *  Android one-tap downloads, clean full-screen
  *  Android chrome, and low-end perf (announced here too so
  *  desktop updaters hear it), on top of the v0.5.4 tour:
  *  password-encrypted session files (export/import one
@@ -22,7 +27,7 @@
  *  and Room (Supabase setup, replies/scenarios, notifications)
  *  — plus the stability/privacy audit. The tour steps live in
  *  main.ts (WHATS_NEW_STEPS); keep them in sync with this note. */
-export const WHATS_NEW_VERSION = "0.5.5";
+export const WHATS_NEW_VERSION = "0.5.6";
 
 /** Compare dotted numeric versions: -1, 0 or 1. Non-numeric or
  *  missing parts count as 0, so a damaged stored value can never

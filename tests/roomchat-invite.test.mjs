@@ -68,7 +68,7 @@ ok("full RPC contract wired with p_room/p_name/p_token auth");
 // Duplicate member name: honest error, no auto-rename retry loop.
 assert.match(room, /roomNameTaken/);
 assert.ok(!/attempt \+ 2|NameTakenRenamed/.test(room), "auto-rename remains");
-assert.match(room, /clearInvite\(\);\s*\n\s*busy\("room-invite-member"/);
+assert.match(room, /clearInvite\(\);[\s\S]{0,200}?busy\("room-invite-member", true/);
 ok("duplicate name errors honestly, stale invite cleared first");
 
 // Destructive actions confirm in the modal before the RPC fires.
@@ -106,7 +106,7 @@ ok("incremental poll, presence, clear empty states");
 // Every room/broadcast string the UI asks for exists in EN and ID.
 const used = new Set();
 for (const m of room.matchAll(/\bt\("((?:room|broadcast|prompt|exportChat)[A-Za-z]+)"/g)) used.add(m[1]);
-const panel = html.slice(html.indexOf('id="panel-room"'), html.indexOf('id="view-host"'));
+const panel = html.slice(html.indexOf('id="panel-room"'), html.indexOf('id="panel-downloads"'));
 for (const m of panel.matchAll(/data-i18n(?:-placeholder|-aria|-title)?="([A-Za-z]+)"/g)) used.add(m[1]);
 for (const s of ["Open", "Doing", "Blocked", "Done"]) used.add(`roomTaskStatus${s}`);
 for (const key of used) {

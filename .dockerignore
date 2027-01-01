@@ -1,0 +1,21 @@
+# Build context is the repo root; the image needs only server/,
+# roomchat/ (Full) and deploy/. Keep everything else — especially
+# local data, profiles and secrets — out of the context.
+.git
+.github
+node_modules
+**/node_modules
+**/data-server
+server/data*
+dist
+android
+src
+src-tauri
+scripts
+tests
+docs
+assets
+data-server
+*.md
+.env
+.env.*

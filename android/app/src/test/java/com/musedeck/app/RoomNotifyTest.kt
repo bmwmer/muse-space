@@ -565,4 +565,53 @@ class RoomNotifyTest {
             remapRenamedPeerInState(state, "Sari", "Sari")
         )
     }
+
+    @Test
+    fun unreadMarkerPlanAndCapture() {
+        // Watermark boundary, earlier-window, legacy, garbage:
+        // same vectors as the desktop twin.
+        assertNull(unreadMarkerPlan(listOf(1L, 2L, 3L), 1L, 0))
+        assertNull(unreadMarkerPlan(emptyList(), 0L, 5))
+        assertEquals(
+            UnreadMarkerPlan(2, false),
+            unreadMarkerPlan(listOf(1L, 2L, 3L, 4L), 2L, 2)
+        )
+        assertEquals(
+            UnreadMarkerPlan(0, true),
+            unreadMarkerPlan(listOf(10L, 11L, 12L), 5L, 8)
+        )
+        assertEquals(
+            UnreadMarkerPlan(2, false),
+            unreadMarkerPlan(listOf(1L, 2L, 3L, 4L, 5L), 2L, 1)
+        )
+        assertNull(unreadMarkerPlan(listOf(1L, 2L), 5L, 1))
+        assertEquals(
+            UnreadMarkerPlan(2, false),
+            unreadMarkerPlan(listOf(1L, 2L, 3L, 4L), 0L, 2)
+        )
+        assertEquals(
+            UnreadMarkerPlan(0, true),
+            unreadMarkerPlan(listOf(1L, 2L), 0L, 9)
+        )
+        assertEquals(
+            UnreadMarkerPlan(2, false),
+            unreadMarkerPlan(listOf(1L, 0L, 3L), 1L, 1)
+        )
+        val state = RoomNotifyState(
+            initialized = true, cursor = 20, unread = 5,
+            seenRoomUpTo = 12,
+            dmUnreadByPeer = mutableMapOf("Beta" to 2),
+            seenDmUpToByPeer = mutableMapOf("Beta" to 15L)
+        )
+        assertEquals(
+            UnreadMarkerCapture(12L, 3),
+            captureUnreadMarker(state, null)
+        )
+        assertEquals(
+            UnreadMarkerCapture(15L, 2),
+            captureUnreadMarker(state, "Beta")
+        )
+        assertNull(captureUnreadMarker(state, "Gamma"))
+        assertNull(captureUnreadMarker(null, null))
+    }
 }

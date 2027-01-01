@@ -3,6 +3,183 @@
 All notable changes to Muse Deck. Release downloads and checksums are on
 [GitHub Releases](https://github.com/moccalatte/muse-deck/releases).
 
+## Unreleased
+
+- **README + release notes tidied.** The README is now a
+  short, timeless overview for new users (what it is,
+  download, 5 steps, features, FAQ) with no layered
+  "New in vX / Since vY" changelog; each release page
+  carries only that version's "What's new in vX.Y.Z"
+  (template in `docs/release-notes/TEMPLATE.md`, enforced
+  by the release gate). Full history stays here.
+
+- **Auto-approve now sees browser upload/permission cards.**
+  The "Allow once / Always allow / Deny" card (Indonesian:
+  "Izinkan sekali / Selalu izinkan / Tolak") renders without
+  Muse's approval marker inside the transcript and was
+  skipped on every platform; it is now recognised by its
+  exact trio shape and approved with the narrowest option
+  (Allow once), desktop, Android, and the headless server
+  editions alike.
+- **Rooms open at the first unread message.** Opening a room
+  or DM (desktop + Android) now lands on a divider marking
+  where unread starts, with the unread count, instead of
+  jumping straight to the bottom. No setting needed; rooms
+  with nothing unread open at the bottom as before.
+- **Headless Slim & Full editions for VPS/LXC/container.**
+  No GUI/display: accounts run in headless Chromium on the
+  host, driven from a light web dashboard (admin-token
+  required, localhost bind by default), auto-approve ALL
+  runs continuously while an account is awake, route is
+  fail-closed with exit-IP proof (WireGuard `.conf` via
+  userspace wireproxy, SOCKS5/HTTP proxy, or explicit
+  direct), weekly token + video ledger, downloads saved on
+  the host, screenshot viewer for login/OTP. Slim removes
+  roomchat/projects/broadcast/prompt library; Full keeps
+  them (list/edit/delete in the dashboard). Docker + compose
+  (1c2g defaults, max 4 awake, health checks) and an
+  LXC/systemd installer that also installs checksum-pinned
+  wireproxy. Login cookie is HttpOnly, failed logins are
+  rate-limited, removing an account erases its login profile,
+  and a corrupt state file is backed up, never overwritten.
+  Build from source; not in releases yet, and a physical
+  LXC/VPS install is still unproven. See
+  `docs/server-hosting.md`.
+- **Windows ARM64 + Linux .rpm join the release matrix.**
+  From the next release, one page also carries a native
+  Windows ARM64 installer (NSIS + MSI) and `.rpm` packages
+  for Linux x64 and arm64 (Fedora/RHEL family), alongside
+  the existing Windows x64, macOS, Linux deb/AppImage and
+  Android assets. No iOS build. The Linux in-app updater now
+  matches the install format (AppImage/deb/rpm): a .deb or
+  .rpm install updates through apt/dnf instead of being handed
+  an AppImage, and a cancelled/failed package install keeps
+  the current version running instead of exiting.
+
+- **Android weekly token + bonus on the account row.**
+  The Android row now shows weekly % left plus the
+  additional/referral bonus, read from that account's own
+  Muse Usage screen (open Settings › Usage once to fill
+  it in) — the desktop line Android was missing.
+- **Bulk media attach in Muse chat (desktop + Android).**
+  Media file inputs on muse.ai now allow picking many
+  files at once instead of one picker trip per file.
+- **Video ledger false-clip fix.** History rendering in
+  stages no longer counts an old clip as a new generation:
+  the baseline always settles over several scans.
+
+## v0.5.6
+
+- **Video ledger is automatic-only (desktop + Android).**
+  All manual quota editing is removed on both platforms:
+  no +1/-1, manual seconds, manual mark/reset of a block,
+  observed-ceiling reset, or user threshold — the dialog
+  is read-only and the tracker only records what it sees.
+  Historical manual events keep counting until they age
+  out; a stored legacy threshold is ignored and dropped
+  on the next save.
+
+- **Video ledger accuracy (desktop + Android).** The dialog
+  now shows 1h/24h/7d recorded clips with known seconds per
+  window (the account row stays compact), a persistent
+  observed ceiling per window — the most clips/seconds Deck
+  had recorded when a block was first seen, kept as your
+  own measured standard with progress, never an official
+  limit — and the weekly
+  token reset date read from the account's Usage screen,
+  labelled separately
+  from video: a 7-day block shows both the rolling estimate
+  and the token reset, neither guaranteed, and the marker
+  never clears early just because the token reset passed.
+  The least-used sort now breaks ties by 24h,
+  1h, then least recently recorded, and the copy says plainly that a
+  failed/draft generation may drain the hidden budget
+  without leaving a clip Deck can record. Still no invented
+  remaining-quota number.
+
+- **Adversarial sweep fixes.** Long approval cards no longer
+  vanish silently (summary truncates instead of dropping the
+  card), pending-card refresh keeps the fresh click token,
+  the Downloads page confirms before opening installers and
+  scripts (dmg/pkg/msix/deb/command/py and friends), sleep-all
+  rechecks each account right before sleeping it, Android
+  keep-alive timeout cannot leave the service running with
+  the toggle off, the Android download dedupe message no
+  longer claims a file was saved when it only started,
+  negated video-limit mentions ("haven't reached…",
+  "…belum tercapai") never mark an account blocked, Android
+  what's-new introduces the video ledger, and a valid
+  WireGuard key containing "your"/"replace" imports on
+  Android too.
+
+- **Route/privacy sweep fixes.** Update check/download
+  re-checks the route as it goes instead of trusting a
+  stale decision: desktop update traffic always goes
+  through the forwarder (Direct included) and re-checks
+  route/lock before every stage and before launching the
+  verified installer; Android (in-app check, periodic
+  worker, and update download alike) re-checks per
+  connection/redirect hop/chunk and aborts fail-closed,
+  discarding partial downloads, when the route blocks
+  mid-flight. Privacy
+  isolation parses naive date strings in the presented
+  timezone (they used to reveal the real offset) and Intl
+  wrappers keep `instanceof` plus explicit-locale honesty.
+  Long approval cards bind their full text in the
+  auto-approve fingerprint, the Downloads page confirms a
+  much wider risky-file set (macro documents, disk images,
+  extensionless/trailing-dot/colon names), Android in-app
+  downloads connect only to a verified public https
+  address — the socket is pinned to the resolution that
+  passed the check, so a name cannot rebind to a
+  private/LAN/loopback target between check and connect,
+  and redirect hops are re-checked the same way, the Android suspect-route
+  freeze only clears on proof (and survives keep-alive
+  adoption), and Android account rows wrap name/status in
+  full at narrow width / large font.
+
+- **Video ledger, sharper (desktop + Android).** Block
+  detection now also reads the phrasing Muse shows in
+  other UI languages (weekly/daily/hourly limits and
+  quota-exhausted wording in English, Bahasa Indonesia,
+  Chinese, Japanese, Korean, and Vietnamese, plus the
+  `video_daily_budget_exhausted` error name) on all three
+  parsers, with the same baseline/quote guards. The ledger
+  dialog shows when the oldest recorded clip ages out of
+  the 24h and 7d windows, how many clips/seconds Deck had
+  recorded inside the window when a block was first seen
+  (your observed ceiling, not an official limit), and the
+  latest time an unanchored block marker clears. Still no
+  invented remaining-quota number.
+
+- **Video ledger (desktop + Android).** Muse publishes no
+  video quota and Usage shows weekly tokens only, so Deck
+  never invents a remaining number. Instead each account
+  can show clips recorded in Deck (24h / 7d + known recorded
+  seconds), counted when a new clip appears in an awake
+  account near the bottom of the chat (history already on
+  the page, and history lazy-loaded while scrolled up, is
+  not counted; tracking is automatic only on both
+  platforms), a blocked
+  marker with an
+  estimated reopen time when Muse reports the video limit
+  (last hour / 24 hours / 7 days; the estimate is labelled
+  unknown when no recorded clip anchors it, and an expired
+  marker clears itself), and a persisted "Video: least
+  used" sort. Suppression sticks: the same old message in history
+  never re-marks a cleared/expired marker. English
+  / Bahasa Indonesia.
+
+- **Desktop: Downloads page.** A rail icon opens a full page
+  listing the files directly inside your download folder
+  (name, size, time, image thumbnail), with open file, open
+  folder, and delete one / delete all behind a confirmation
+  that says the delete is permanent. Only that one folder is
+  reachable: names are validated, symlinks and subfolders are
+  never listed or deleted, and a locked app refuses. Opening
+  a program/page-like file asks first. English / Bahasa
+  Indonesia. Android unchanged.
+
 ## v0.5.5
 
 - **Android: session-file import works again.** It always

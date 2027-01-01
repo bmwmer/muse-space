@@ -1,6 +1,6 @@
 // Ultra-compact desktop shell contract test. Static checks over
 // index.html + src/: the single-density layout (44px rail, 200px
-// column, 36px top bar, 22px status strip, 42px rows) and the
+// column, 36px top bar, 22px status strip, 58px rows) and the
 // absence of any Comfortable/density toggle in UI, state or i18n.
 // Run: node tests/ui-shell.test.mjs
 import assert from "node:assert/strict";
@@ -22,8 +22,8 @@ const ok = (label) => console.log(`PASS ${++passed} ${label}`);
 // Layout dimensions from the design concept.
 assert.match(css, /grid-template-columns:\s*44px 200px 1fr/);
 assert.match(css, /grid-template-rows:\s*minmax\(36px, auto\) 1fr minmax\(22px, auto\)/);
-assert.match(css, /height:\s*max\(42px, 2\.625rem\)/);
-ok("rail 44px, column 200px, topbar 36px, status 22px, rows 42px");
+assert.match(css, /height:\s*max\(58px, 3\.625rem\)/);
+ok("rail 44px, column 200px, topbar 36px, status 22px, rows 58px");
 
 // Shell structure: rail panels, top bar, status strip.
 for (const id of [
@@ -41,7 +41,7 @@ ok("rail/topbar/status/panel elements present");
 // Every pre-redo function keeps a reachable control.
 for (const id of [
   "add-account", "tidy-accounts", "account-search", "account-sort",
-  "bulk-sleep", "bulk-wake", "vpn-switch", "profile-select",
+  "bulk-sleep", "sleep-all", "bulk-wake", "vpn-switch", "profile-select",
   "import-profile", "manual-apply", "alt-add", "ssh-add",
   "iso-tz-mode", "iso-lang-mode", "iso-geo", "iso-voice-block",
   "leak-test", "clean-up", "backup-export", "backup-import",

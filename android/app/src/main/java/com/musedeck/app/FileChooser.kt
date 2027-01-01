@@ -79,7 +79,36 @@ object FileChooser {
         return out.toList()
     }
 
-    fun spec(accept: Array<String>?, multiple: Boolean): Spec {
+    fun spec(
+        accept: Array<String>?,
+        multiple: Boolean,
+        host: String? = null
+    ): Spec {
+        // Bulk media attach: Muse's composer input is
+        // single-mode; the page script arms multiple, and
+        // this is the native belt — a media accept list
+        // always allows picking many at once. A specific
+        // document type stays single-purpose.
+        // Host-gated like the page snippet: only muse.ai
+        // gets the belt; a single-purpose upload elsewhere
+        // (ID check, avatar) stays single.
+        val onMuse = host == "muse.ai" ||
+            host?.endsWith(".muse.ai") == true
+        val parts = (accept ?: emptyArray())
+            .flatMap { it.split(',') }
+            .map { it.trim().lowercase() }
+            .filter { it.isNotEmpty() }
+        val media = onMuse && (parts.isEmpty() || parts.any {
+            it == "*/*" || it == "image/*" ||
+                it == "video/*" || it == "audio/*" ||
+                it in setOf(
+                    ".png", ".jpg", ".jpeg", ".gif", ".webp",
+                    ".heic", ".mp4", ".mov", ".webm",
+                    ".mp3", ".wav"
+                )
+        })
+        @Suppress("NAME_SHADOWING")
+        val multiple = multiple || media
         val mimes = mimeTypes(accept)
         return when {
             mimes.isNullOrEmpty() -> Spec("*/*", emptyList(), multiple)
@@ -88,8 +117,12 @@ object FileChooser {
         }
     }
 
-    fun intent(accept: Array<String>?, multiple: Boolean): Intent {
-        val spec = spec(accept, multiple)
+    fun intent(
+        accept: Array<String>?,
+        multiple: Boolean,
+        host: String? = null
+    ): Intent {
+        val spec = spec(accept, multiple, host)
         return Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
             addCategory(Intent.CATEGORY_OPENABLE)
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)

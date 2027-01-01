@@ -24,6 +24,10 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: src-tauri
+      - uses: actions/setup-go@v5
+        if: matrix.name == 'windows-arm64'
+        with:
+          go-version: stable
       - run: npm ci
       - run: npm run typecheck
       - run: npm run build
@@ -44,6 +48,10 @@ jobs:
             name: windows
             target: x86_64-pc-windows-msvc
             bundles: nsis,msi
+          - os: windows-11-arm
+            name: windows-arm64
+            target: aarch64-pc-windows-msvc
+            bundles: nsis,msi
           - os: macos-latest
             name: macos-arm64
             target: aarch64-apple-darwin
@@ -55,11 +63,11 @@ jobs:
           - os: ubuntu-latest
             name: linux
             target: x86_64-unknown-linux-gnu
-            bundles: appimage,deb
+            bundles: appimage,deb,rpm
           - os: ubuntu-24.04-arm
             name: linux-arm64
             target: aarch64-unknown-linux-gnu
-            bundles: appimage,deb
+            bundles: appimage,deb,rpm
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -86,6 +94,17 @@ jobs:
       - run: node scripts/fetch-xray.mjs ${{ matrix.target }}
       - name: Build installers
         run: npx tauri build --target ${{ matrix.target }} --bundles ${{ matrix.bundles }}
+      - name: Verify every bundle produced a file
+        shell: bash
+        run: |
+          IFS=',' read -ra kinds <<< "${{ matrix.bundles }}"
+          for kind in "${kinds[@]}"; do
+            subdir="$kind"; [ "$kind" = app ] && subdir=macos
+            dir="src-tauri/target/${{ matrix.target }}/release/bundle/$subdir"
+            count=$(find "$dir" -mindepth 1 -maxdepth 1 2>/dev/null | wc -l)
+            echo "$kind: $count file(s)"
+            [ "$count" -ge 1 ] || { echo "::error::no $kind bundle produced"; exit 1; }
+          done
       - name: Upload installers
         uses: actions/upload-artifact@v4
         with:
@@ -97,3 +116,54 @@ jobs:
             src-tauri/target/${{ matrix.target }}/release/bundle/dmg/*.dmg
             src-tauri/target/${{ matrix.target }}/release/bundle/appimage/*.AppImage
             src-tauri/target/${{ matrix.target }}/release/bundle/deb/*.deb
+            src-tauri/target/${{ matrix.target }}/release/bundle/rpm/*.rpm
+
+  # Headless Slim/Full server editions: both images must build,
+  # the Slim container must answer /healthz and refuse unauthed
+  # API calls, and the LXC installer must pass its dry-run from
+  # an unrelated cwd. (Physical LXC/VPS proof is still owed —
+  # see docs/verify.md; this gate only proves build + boot.)
+  server:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: LXC installer dry-run (slim + full, foreign cwd)
+        run: |
+          sh -n deploy/install-lxc.sh
+          cd /tmp
+          MUSE_DECK_LXC_DRY_RUN=1 EDITION=slim sh "$GITHUB_WORKSPACE/deploy/install-lxc.sh"
+          MUSE_DECK_LXC_DRY_RUN=1 EDITION=full sh "$GITHUB_WORKSPACE/deploy/install-lxc.sh"
+          if MUSE_DECK_LXC_DRY_RUN=1 EDITION=bogus sh "$GITHUB_WORKSPACE/deploy/install-lxc.sh"; then
+            echo "::error::bogus EDITION accepted"; exit 1
+          fi
+      - name: Build Slim + Full images
+        run: |
+          docker build -f deploy/Dockerfile --build-arg EDITION=slim -t muse-deck-slim .
+          docker build -f deploy/Dockerfile --build-arg EDITION=full -t muse-deck-full .
+      - name: Slim image has no roomchat sources, Full does
+        run: |
+          if docker run --rm --entrypoint sh muse-deck-slim -c 'test -e /app/roomchat-full'; then
+            echo "::error::roomchat sources leaked into Slim"; exit 1
+          fi
+          docker run --rm --entrypoint sh muse-deck-full -c 'test -d /app/roomchat-full'
+          docker run --rm --entrypoint wireproxy muse-deck-slim --help >/dev/null 2>&1 || \
+            docker run --rm --entrypoint sh muse-deck-slim -c 'command -v wireproxy'
+      - name: Boot Slim, health + auth gate smoke
+        run: |
+          docker run -d --name muse-deck-smoke -p 127.0.0.1:8787:8787 \
+            -e MUSE_DECK_ADMIN_TOKEN=ci-smoke-token-0123456789 muse-deck-slim
+          for i in $(seq 1 30); do
+            curl -fsS http://127.0.0.1:8787/healthz && break
+            sleep 2
+          done
+          curl -fsS http://127.0.0.1:8787/healthz | grep -q '"edition":"slim"'
+          code=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8787/api/state)
+          [ "$code" = "401" ] || { echo "::error::unauthed /api/state = $code, want 401"; exit 1; }
+          curl -fsS -H "Authorization: Bearer ci-smoke-token-0123456789" \
+            http://127.0.0.1:8787/api/state | grep -q '"edition":"slim"'
+          code=$(curl -s -o /dev/null -w '%{http_code}' \
+            -H "Authorization: Bearer ci-smoke-token-0123456789" \
+            http://127.0.0.1:8787/api/projects)
+          [ "$code" = "404" ] || { echo "::error::slim /api/projects = $code, want 404"; exit 1; }
+          docker logs muse-deck-smoke
+          docker rm -f muse-deck-smoke

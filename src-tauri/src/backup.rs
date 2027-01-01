@@ -337,6 +337,15 @@ pub fn validate_payload(payload: &mut BackupPayload) -> Result<(), String> {
     // account is not in this backup stays, marked account-gone.
     crate::organize::validate_strict(&state.folders, &state.projects)?;
     state.sanitize_organize();
+    // Video ledgers ride the backup (they are the user's own
+    // clip history) but strictly sanitized: unknown accounts
+    // dropped, caps/future timestamps repaired, never trusted.
+    state.sanitize_video_ledgers(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0),
+    );
     let account_ids: HashSet<&str> = state.accounts.iter().map(|a| a.id.as_str()).collect();
     state
         .auto_approve_log

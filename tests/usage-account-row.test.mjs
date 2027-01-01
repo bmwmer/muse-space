@@ -18,7 +18,7 @@ const read = (p) => readFileSync(new URL(`../${p}`, import.meta.url), "utf8");
 // ---- 1. Radar probe script, executed as the page runs it --------
 const radar = read("src-tauri/src/radar.rs");
 const scriptMatch = radar.match(
-  /pub fn init_script\(\)[^{]*\{\s*r#"([\s\S]*?)"#\s*\}/,
+  /const INIT_SCRIPT: &str = r#"([\s\S]*?)"#;/,
 );
 assert.ok(scriptMatch, "radar init_script not found");
 const probeScript = scriptMatch[1];
@@ -76,17 +76,18 @@ const usageBlock = [
 {
   const { assigns, scan } = runProbe({ bodyText: usageBlock });
   scan();
-  assert.deepEqual(
-    assigns,
-    ["/__muse-deck-agent/usage-w3-a1000"],
+  assert.equal(assigns.length, 1);
+  assert.match(
+    assigns[0],
+    /^\/__muse-deck-agent\/usage-w3-a1000-rx-__VIDEO_NONCE__$/,
     `first scan must send only the usage signal, got ${assigns}`,
   );
   // The deferred status report still goes out on the next scan —
   // deferring must not lose the idle/working radar.
   scan();
   assert.deepEqual(
-    assigns,
-    ["/__muse-deck-agent/usage-w3-a1000", "/__muse-deck-agent/idle"],
+    assigns.slice(1),
+    ["/__muse-deck-agent/idle"],
     `second scan must send the deferred status, got ${assigns}`,
   );
   console.log("ok - usage signal not overwritten by status send");
@@ -101,9 +102,10 @@ const usageBlock = [
     dialogText: usageBlock,
   });
   scan();
-  assert.deepEqual(
-    assigns,
-    ["/__muse-deck-agent/usage-w3-a1000"],
+  assert.equal(assigns.length, 1);
+  assert.match(
+    assigns[0],
+    /^\/__muse-deck-agent\/usage-w3-a1000-rx-__VIDEO_NONCE__$/,
     `usage after long chat must be found, got ${assigns}`,
   );
   console.log("ok - usage dialog after long chat found");
@@ -117,9 +119,12 @@ const usageBlock = [
   ].join("\n");
   const { assigns, scan } = runProbe({ bodyText: variant });
   scan();
-  assert.deepEqual(
-    assigns,
-    ["/__muse-deck-agent/usage-w3-a1500"],
+  assert.equal(assigns.length, 1);
+  // "Resets in 4 days" also captures the weekly token
+  // reset date (epoch secs) behind the nonce.
+  assert.match(
+    assigns[0],
+    /^\/__muse-deck-agent\/usage-w3-a1500-r\d+-__VIDEO_NONCE__$/,
     `percent-left + referral variant must parse, got ${assigns}`,
   );
   console.log("ok - percent-left / referral / comma-decimal wording");

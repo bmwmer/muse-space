@@ -1,10 +1,14 @@
 //! Update check against the public GitHub repo's latest release.
 //!
-//! Runs on the app's own direct connection (not through the account
-//! route/forwarder — the check must work while the route is blocked,
-//! and it sends nothing but a plain HTTPS GET to api.github.com).
-//! Never downloads or installs anything; the UI only offers a link
-//! to the release page. Failures (offline, rate limit) are silent
+//! Always runs through the account route forwarder — including
+//! an explicit Direct route, which the forwarder dials direct.
+//! Sampling "direct, no proxy" once at the start used to pin a
+//! long download to the real IP even after the user switched
+//! to a VPN (or locked the app) mid-download; through the
+//! forwarder, a route/lock change aborts the live connection
+//! (Blocked refuses, fail-closed) and the install guard stops
+//! the next stage, so GitHub never sees the real IP behind a
+//! desired VPN. Failures (offline, rate limit) are silent
 //! unless the user asked manually.
 
 use serde::Serialize;
@@ -89,12 +93,12 @@ pub fn parse_release_json(body: &str) -> Option<(String, String)> {
 
 /// Ok(Some) = newer release exists, Ok(None) = up to date,
 /// Err = check failed (caller decides whether to stay silent).
-pub fn check_for_update(current_version: &str) -> Result<Option<UpdateInfo>, String> {
-    let agent = ureq::AgentBuilder::new()
-        .timeout_connect(std::time::Duration::from_secs(5))
-        .timeout_read(std::time::Duration::from_secs(8))
-        .user_agent("MuseDeck/0.1 (+https://github.com/moccalatte/muse-deck)")
-        .build();
+pub fn check_for_update(
+    current_version: &str,
+    proxy_url: Option<&str>,
+) -> Result<Option<UpdateInfo>, String> {
+    let agent =
+        agent_for(proxy_url, 8).map_err(|e| e.replace("Download failed", "Update check failed"))?;
     // Capped read like fetch_text: the release JSON is small and a
     // broken/hostile endpoint must not stream unbounded data.
     let body = {
@@ -132,20 +136,92 @@ pub struct ReleaseAsset {
     pub url: String,
 }
 
-/// Pick the asset for this OS/arch from a release asset list.
-/// Linux prefers the AppImage (self-replacing); the .deb is the
-/// fallback. Returns None when no asset fits (honest error upstream).
-pub fn pick_asset<'a>(
+/// How this Linux copy was installed, so the updater fetches the
+/// same format. A .deb/.rpm user handed an AppImage (the old
+/// always-AppImage preference) got a file the opener could not
+/// install in place — and the app exited anyway.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinuxFormat {
+    AppImage,
+    Deb,
+    Rpm,
+    Unknown,
+}
+
+/// Pure format verdict from probe results (unit-tested); the
+/// probing itself lives in `detect_linux_format`.
+pub fn linux_format_from(
+    appimage_env: bool,
+    deb_installed: bool,
+    rpm_installed: bool,
+) -> LinuxFormat {
+    if appimage_env {
+        LinuxFormat::AppImage
+    } else if deb_installed {
+        LinuxFormat::Deb
+    } else if rpm_installed {
+        LinuxFormat::Rpm
+    } else {
+        LinuxFormat::Unknown
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn detect_linux_format() -> LinuxFormat {
+    let appimage = std::env::var_os("APPIMAGE").is_some();
+    let probe = |cmd: &str, args: &[&str]| {
+        std::process::Command::new(cmd)
+            .args(args)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    };
+    // Tauri bundle package name for "Muse Deck" is muse-deck.
+    // dpkg-query -W also succeeds for a removed package whose
+    // config remains, so check the status text itself.
+    let deb = !appimage
+        && std::process::Command::new("dpkg-query")
+            .args(["-W", "-f=${Status}", "muse-deck"])
+            .output()
+            .map(|o| {
+                o.status.success()
+                    && String::from_utf8_lossy(&o.stdout).contains("install ok installed")
+            })
+            .unwrap_or(false);
+    let rpm = !appimage && !deb && probe("rpm", &["-q", "muse-deck"]);
+    linux_format_from(appimage, deb, rpm)
+}
+
+/// Pick the asset for this OS/arch (and, on Linux, install format)
+/// from a release asset list. A known format only ever gets its
+/// own package; Unknown prefers the self-replacing AppImage.
+/// Returns None when no asset fits (honest error upstream).
+pub fn pick_asset_for<'a>(
     assets: &'a [ReleaseAsset],
     os: &str,
     arch: &str,
+    linux_format: LinuxFormat,
 ) -> Option<&'a ReleaseAsset> {
-    let want: &[&str] = match (os, arch) {
-        ("windows", _) => &["x64-setup.exe"],
-        ("macos", "aarch64") => &["aarch64.dmg"],
-        ("macos", _) => &["x64.dmg"],
-        ("linux", "x86_64") => &["amd64.AppImage", "amd64.deb"],
-        ("linux", "aarch64") => &["aarch64.AppImage", "arm64.AppImage", "arm64.deb"],
+    let want: &[&str] = match (os, arch, linux_format) {
+        ("windows", "aarch64", _) => &["arm64-setup.exe"],
+        ("windows", _, _) => &["x64-setup.exe"],
+        ("macos", "aarch64", _) => &["aarch64.dmg"],
+        ("macos", _, _) => &["x64.dmg"],
+        ("linux", "x86_64", LinuxFormat::AppImage) => &["amd64.AppImage"],
+        ("linux", "x86_64", LinuxFormat::Deb) => &["amd64.deb"],
+        ("linux", "x86_64", LinuxFormat::Rpm) => &["x86_64.rpm"],
+        ("linux", "x86_64", LinuxFormat::Unknown) => &["amd64.AppImage", "amd64.deb", "x86_64.rpm"],
+        ("linux", "aarch64", LinuxFormat::AppImage) => &["aarch64.AppImage", "arm64.AppImage"],
+        ("linux", "aarch64", LinuxFormat::Deb) => &["arm64.deb"],
+        ("linux", "aarch64", LinuxFormat::Rpm) => &["aarch64.rpm"],
+        ("linux", "aarch64", LinuxFormat::Unknown) => &[
+            "aarch64.AppImage",
+            "arm64.AppImage",
+            "arm64.deb",
+            "aarch64.rpm",
+        ],
         _ => return None,
     };
     for suffix in want {
@@ -154,6 +230,57 @@ pub fn pick_asset<'a>(
         }
     }
     None
+}
+
+/// The package-manager command that installs `package` in place,
+/// per format. Pure so the argv shape is unit-tested: .deb goes
+/// through apt (resolves dependencies, unlike bare dpkg -i which
+/// left half-configured installs), .rpm through dnf when present
+/// and bare rpm -U on minimal systems without it. The choice is
+/// made BEFORE the pkexec prompt: retrying with rpm after a
+/// failed dnf run re-prompted for a password right after the
+/// user had just cancelled the first prompt.
+#[cfg(any(target_os = "linux", test))]
+fn linux_install_argv(
+    format: LinuxFormat,
+    package: &std::path::Path,
+    dnf_available: bool,
+) -> Option<Vec<String>> {
+    let pkg = package.display().to_string();
+    match format {
+        LinuxFormat::Deb => Some(vec![
+            "pkexec".into(),
+            "apt-get".into(),
+            "install".into(),
+            "-y".into(),
+            pkg,
+        ]),
+        LinuxFormat::Rpm if dnf_available => Some(vec![
+            "pkexec".into(),
+            "dnf".into(),
+            "install".into(),
+            "-y".into(),
+            pkg,
+        ]),
+        LinuxFormat::Rpm => Some(vec!["pkexec".into(), "rpm".into(), "-U".into(), pkg]),
+        _ => None,
+    }
+}
+
+/// Is `name` an executable on PATH? (dnf presence decides the
+/// rpm installer before any password prompt.)
+#[cfg(target_os = "linux")]
+fn on_path(name: &str) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::env::var_os("PATH")
+        .map(|paths| {
+            std::env::split_paths(&paths).any(|dir| {
+                std::fs::metadata(dir.join(name))
+                    .map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+                    .unwrap_or(false)
+            })
+        })
+        .unwrap_or(false)
 }
 
 /// Expected SHA-256 for `name` from a SHA256SUMS.txt body.
@@ -179,13 +306,21 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     digest.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn fetch_text(url: &str) -> Result<String, String> {
-    use std::io::Read;
-    let agent = ureq::AgentBuilder::new()
+fn agent_for(proxy_url: Option<&str>, read_secs: u64) -> Result<ureq::Agent, String> {
+    let mut builder = ureq::AgentBuilder::new()
         .timeout_connect(std::time::Duration::from_secs(10))
-        .timeout_read(std::time::Duration::from_secs(30))
-        .user_agent("MuseDeck update (+https://github.com/moccalatte/muse-deck)")
-        .build();
+        .timeout_read(std::time::Duration::from_secs(read_secs))
+        .user_agent("MuseDeck update (+https://github.com/moccalatte/muse-deck)");
+    if let Some(url) = proxy_url {
+        builder =
+            builder.proxy(ureq::Proxy::new(url).map_err(|e| format!("Download failed: {e}"))?);
+    }
+    Ok(builder.build())
+}
+
+fn fetch_text(url: &str, proxy_url: Option<&str>) -> Result<String, String> {
+    use std::io::Read;
+    let agent = agent_for(proxy_url, 30)?;
     let response = agent
         .get(url)
         .set("Accept", "application/vnd.github+json")
@@ -202,13 +337,9 @@ fn fetch_text(url: &str) -> Result<String, String> {
     Ok(text)
 }
 
-fn fetch_bytes(url: &str) -> Result<Vec<u8>, String> {
+fn fetch_bytes(url: &str, proxy_url: Option<&str>) -> Result<Vec<u8>, String> {
     use std::io::Read;
-    let agent = ureq::AgentBuilder::new()
-        .timeout_connect(std::time::Duration::from_secs(10))
-        .timeout_read(std::time::Duration::from_secs(300))
-        .user_agent("MuseDeck update (+https://github.com/moccalatte/muse-deck)")
-        .build();
+    let agent = agent_for(proxy_url, 300)?;
     let response = agent
         .get(url)
         .call()
@@ -260,8 +391,21 @@ fn safe_asset_name(name: &str) -> Option<String> {
     }
 }
 
-pub fn download_verified_update(current_version: &str) -> Result<std::path::PathBuf, String> {
-    let body = fetch_text(LATEST_API)?;
+/// `still_allowed` is re-checked before every network stage
+/// (release list, checksums, package) and again before the
+/// verified package is written: a route change or an app lock
+/// landing between stages must stop the download instead of
+/// letting the next stage leave on the new route (e.g. Direct,
+/// exposing the real IP the user just routed away from) or
+/// staging an installer behind the lock screen. The caller
+/// re-checks once more immediately before launching it.
+pub fn download_verified_update(
+    current_version: &str,
+    proxy_url: Option<&str>,
+    still_allowed: &dyn Fn() -> Result<(), String>,
+) -> Result<std::path::PathBuf, String> {
+    still_allowed()?;
+    let body = fetch_text(LATEST_API, proxy_url)?;
     let value: serde_json::Value =
         serde_json::from_str(&body).map_err(|_| "Release list unreadable.".to_string())?;
     let (tag, _url) =
@@ -281,9 +425,18 @@ pub fn download_verified_update(current_version: &str) -> Result<std::path::Path
                 .collect()
         })
         .unwrap_or_default();
-    let asset = pick_asset(&assets, std::env::consts::OS, std::env::consts::ARCH)
-        .ok_or_else(|| "No update package for this platform in the latest release.".to_string())?
-        .clone();
+    #[cfg(target_os = "linux")]
+    let linux_format = detect_linux_format();
+    #[cfg(not(target_os = "linux"))]
+    let linux_format = LinuxFormat::Unknown;
+    let asset = pick_asset_for(
+        &assets,
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        linux_format,
+    )
+    .ok_or_else(|| "No update package for this platform in the latest release.".to_string())?
+    .clone();
     let sums_asset = assets
         .iter()
         .find(|a| a.name == "SHA256SUMS.txt")
@@ -294,10 +447,12 @@ pub fn download_verified_update(current_version: &str) -> Result<std::path::Path
                 .to_string(),
         );
     }
-    let sums = fetch_text(&sums_asset.url)?;
+    still_allowed()?;
+    let sums = fetch_text(&sums_asset.url, proxy_url)?;
     let expected = expected_checksum(&sums, &asset.name)
         .ok_or_else(|| format!("{} is not listed in SHA256SUMS.txt.", asset.name))?;
-    let bytes = fetch_bytes(&asset.url)?;
+    still_allowed()?;
+    let bytes = fetch_bytes(&asset.url, proxy_url)?;
     let actual = sha256_hex(&bytes);
     if actual != expected {
         return Err(format!(
@@ -305,6 +460,7 @@ pub fn download_verified_update(current_version: &str) -> Result<std::path::Path
             asset.name
         ));
     }
+    still_allowed()?;
     let file_name = safe_asset_name(&asset.name)
         .ok_or_else(|| "The update package name is not valid.".to_string())?;
     // Unique private staging dir: the old predictable
@@ -441,21 +597,41 @@ pub fn launch_installer(package: &std::path::Path) -> Result<(), String> {
                 relaunch_delayed(&target)?;
             } else {
                 // Not running as an AppImage: hand the package to
-                // the system opener and let the user finish.
+                // the system opener and let the user finish — but
+                // report Err so the caller does NOT exit: nothing
+                // was installed yet, and exiting left no app.
                 tauri_plugin_opener::open_path(package, None::<&str>).map_err(|e| e.to_string())?;
+                return Err(
+                    "The update package was opened for manual install; Muse Deck stays open until you finish installing it."
+                        .to_string(),
+                );
             }
-        } else {
-            // .deb: system package install (password prompt), then
-            // relaunch. Failure leaves the current app untouched.
-            let status = std::process::Command::new("pkexec")
-                .args(["dpkg", "-i"])
-                .arg(package)
+        } else if name.ends_with(".deb") || name.ends_with(".rpm") {
+            let format = if name.ends_with(".deb") {
+                LinuxFormat::Deb
+            } else {
+                LinuxFormat::Rpm
+            };
+            let argv = linux_install_argv(format, package, on_path("dnf"))
+                .ok_or_else(|| "No installer for this package format.".to_string())?;
+            // One attempt, one password prompt: a cancelled or
+            // failed install is reported, never retried through a
+            // second prompt the user did not ask for.
+            let status = std::process::Command::new(&argv[0])
+                .args(&argv[1..])
                 .status()
                 .map_err(|e| format!("Could not start the installer: {e}"))?;
             if !status.success() {
-                return Err("Package install was cancelled or failed.".to_string());
+                // Cancelled/failed: Err, so the caller keeps the
+                // current app running instead of exiting.
+                return Err(
+                    "Package install was cancelled or failed; the current version keeps running."
+                        .to_string(),
+                );
             }
             relaunch_delayed(&exe)?;
+        } else {
+            return Err(format!("Unknown update package format: {name}"));
         }
     }
     #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
@@ -620,6 +796,19 @@ mod tests {
     }
 
     #[test]
+    fn download_stops_when_guard_refuses() {
+        // Route changed / app locked before the first stage:
+        // the guard's error wins and no network fetch happens
+        // (an unreachable proxy would otherwise error first
+        // with a download message, not the guard's).
+        let err = download_verified_update("0.1.5", Some("socks5://127.0.0.1:1"), &|| {
+            Err("route changed".to_string())
+        })
+        .unwrap_err();
+        assert_eq!(err, "route changed");
+    }
+
+    #[test]
     fn skip_this_version_silences_only_that_release() {
         assert!(should_offer("0.1.9", None, false));
         assert!(!should_offer("0.1.9", Some("0.1.9"), false));
@@ -653,12 +842,101 @@ mod tests {
                 name: "MuseDeck-0.3.6-android.apk".into(),
                 url: "u6".into(),
             },
+            ReleaseAsset {
+                name: "Muse.Deck_0.3.6_arm64-setup.exe".into(),
+                url: "u7".into(),
+            },
         ];
-        assert_eq!(pick_asset(&assets, "windows", "x86_64").unwrap().url, "u1");
-        assert_eq!(pick_asset(&assets, "macos", "aarch64").unwrap().url, "u2");
-        assert_eq!(pick_asset(&assets, "macos", "x86_64").unwrap().url, "u3");
-        assert_eq!(pick_asset(&assets, "linux", "x86_64").unwrap().url, "u4");
-        assert!(pick_asset(&assets, "linux", "aarch64").is_none());
+        assert_eq!(
+            pick_asset_for(&assets, "windows", "x86_64", LinuxFormat::Unknown)
+                .unwrap()
+                .url,
+            "u1"
+        );
+        assert_eq!(
+            pick_asset_for(&assets, "windows", "aarch64", LinuxFormat::Unknown)
+                .unwrap()
+                .url,
+            "u7"
+        );
+        assert_eq!(
+            pick_asset_for(&assets, "macos", "aarch64", LinuxFormat::Unknown)
+                .unwrap()
+                .url,
+            "u2"
+        );
+        assert_eq!(
+            pick_asset_for(&assets, "macos", "x86_64", LinuxFormat::Unknown)
+                .unwrap()
+                .url,
+            "u3"
+        );
+        assert_eq!(
+            pick_asset_for(&assets, "linux", "x86_64", LinuxFormat::Unknown)
+                .unwrap()
+                .url,
+            "u4"
+        );
+        assert!(pick_asset_for(&assets, "linux", "aarch64", LinuxFormat::Unknown).is_none());
+        // Format-aware: a deb/rpm install never gets the AppImage,
+        // and a missing same-format asset is an honest None.
+        let mut with_rpm = assets.clone();
+        with_rpm.push(ReleaseAsset {
+            name: "Muse.Deck-0.3.6-1.x86_64.rpm".into(),
+            url: "u8".into(),
+        });
+        assert_eq!(
+            pick_asset_for(&with_rpm, "linux", "x86_64", LinuxFormat::Deb)
+                .unwrap()
+                .url,
+            "u5"
+        );
+        assert_eq!(
+            pick_asset_for(&with_rpm, "linux", "x86_64", LinuxFormat::Rpm)
+                .unwrap()
+                .url,
+            "u8"
+        );
+        assert_eq!(
+            pick_asset_for(&with_rpm, "linux", "x86_64", LinuxFormat::AppImage)
+                .unwrap()
+                .url,
+            "u4"
+        );
+        assert!(pick_asset_for(&assets, "linux", "x86_64", LinuxFormat::Rpm).is_none());
+        assert_eq!(linux_format_from(true, true, true), LinuxFormat::AppImage);
+        assert_eq!(linux_format_from(false, true, true), LinuxFormat::Deb);
+        assert_eq!(linux_format_from(false, false, true), LinuxFormat::Rpm);
+        assert_eq!(linux_format_from(false, false, false), LinuxFormat::Unknown);
+        let deb_argv = linux_install_argv(
+            LinuxFormat::Deb,
+            std::path::Path::new("/tmp/muse-deck.deb"),
+            true,
+        )
+        .unwrap();
+        assert_eq!(deb_argv[..4], ["pkexec", "apt-get", "install", "-y"]);
+        let rpm_argv = linux_install_argv(
+            LinuxFormat::Rpm,
+            std::path::Path::new("/tmp/muse-deck.rpm"),
+            true,
+        )
+        .unwrap();
+        assert_eq!(rpm_argv[..4], ["pkexec", "dnf", "install", "-y"]);
+        // No dnf: rpm -U is chosen up front, so cancelling the
+        // one prompt never triggers a second one.
+        let rpm_no_dnf = linux_install_argv(
+            LinuxFormat::Rpm,
+            std::path::Path::new("/tmp/muse-deck.rpm"),
+            false,
+        )
+        .unwrap();
+        assert_eq!(rpm_no_dnf[..3], ["pkexec", "rpm", "-U"]);
+        assert!(linux_install_argv(
+            LinuxFormat::AppImage,
+            std::path::Path::new("/tmp/x.AppImage"),
+            true
+        )
+        .is_none());
         let hash = sha256_hex(b"hello");
         assert_eq!(
             hash,

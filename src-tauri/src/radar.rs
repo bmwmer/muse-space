@@ -83,7 +83,7 @@ impl<T: Copy> UsageHalf<T> {
 /// One whitelisted token from the page script. `WorkingQuiet` is
 /// the working heartbeat that saw no DOM change; it never moves
 /// the last-change clock, which is what lets stuck be derived.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PageSignal {
     /// Usage screen values read off the page itself: weekly
     /// percent used and additional (referral/bonus) tokens left
@@ -92,16 +92,57 @@ pub enum PageSignal {
     Usage {
         weekly_used_pct: UsageHalf<u8>,
         additional_millions: UsageHalf<u64>,
+        /// Weekly TOKEN reset (unix secs) read off the same
+        /// Usage screen, when its date parsed unambiguously.
+        /// Persisted into the video ledger for display only;
+        /// it never clears a video block marker.
+        weekly_reset_at: Option<u64>,
+        /// Per-webview nonce, required before the reset date
+        /// is persisted (page JS must not forge it). Legacy
+        /// tokens without a reset carry None.
+        nonce: Option<String>,
     },
     Idle,
     Working,
     WorkingQuiet,
     WaitingApproval,
     Done,
+    /// A new <video> clip appeared on the page after the
+    /// first-scan baseline (history is seeded, never counted).
+    /// Duration in seconds when the page exposed a finite one.
+    /// `nonce` is the per-webview secret embedded in the init
+    /// script closure: unlike status tokens, video signals
+    /// persist a ledger, so the page itself must not be able
+    /// to forge them by navigating to a guessed path.
+    VideoClip {
+        seconds: Option<u32>,
+        nonce: String,
+    },
+    /// The page reported a NEW video-limit phrase occurrence
+    /// for a rolling window (1, 24 or 168 hours); `count` is
+    /// the phrase occurrences on the page, for suppression.
+    /// No quota number rides along: none is published.
+    VideoBlock {
+        window_hours: u32,
+        count: u32,
+        /// Hash of the chat pathname: suppression is scoped
+        /// to the chat the phrase was seen in, so a reset in
+        /// one chat never suppresses a genuine block in
+        /// another. Empty = legacy signal without a path.
+        path: String,
+        nonce: String,
+    },
 }
 
 pub fn is_signal(url: &Url) -> bool {
     url.path().starts_with(SIGNAL_PREFIX)
+}
+
+/// Per-webview video-signal nonce shape (uuid text). The
+/// value itself is checked against the account's live nonce
+/// in lib.rs; this only rejects malformed tokens early.
+fn valid_video_nonce(nonce: &str) -> bool {
+    nonce.len() == 36 && nonce.chars().all(|c| c.is_ascii_hexdigit() || c == '-')
 }
 
 /// Parse the signal navigation. Exact token match only: extra path
@@ -110,10 +151,17 @@ pub fn is_signal(url: &Url) -> bool {
 pub fn parse_signal(url: &Url) -> Option<PageSignal> {
     let token = url.path().strip_prefix(SIGNAL_PREFIX)?;
     if let Some(rest) = token.strip_prefix("usage-") {
-        // usage-w<0..100|x|n>-a<millions|x|n>, exact shape only.
+        // usage-w<0..100|x|n>-a<millions|x|n>
+        //   [-r<unix secs|x>-<nonce>], exact shape only.
         // x = unknown (partial scan, merge), n = proven absent
-        // from a complete scan (clear that half).
-        let (w, a) = rest.split_once("-a")?;
+        // from a complete scan (clear that half). The reset
+        // date rides only with the per-webview nonce; a bare
+        // reset value without it is refused whole.
+        let (w, rest) = rest.split_once("-a")?;
+        let (a, reset_part) = match rest.split_once("-r") {
+            Some((a, reset)) => (a, Some(reset)),
+            None => (rest, None),
+        };
         let weekly = match w.strip_prefix('w')? {
             "x" => UsageHalf::Unknown,
             "n" => UsageHalf::Absent,
@@ -124,19 +172,99 @@ pub fn parse_signal(url: &Url) -> Option<PageSignal> {
             "n" => UsageHalf::Absent,
             v => UsageHalf::Present(v.parse::<u64>().ok().filter(|n| *n <= 1_000_000)?),
         };
+        let (weekly_reset_at, nonce) = match reset_part {
+            None => (None, None),
+            Some(reset) => {
+                let (value, nonce) = reset.split_once('-')?;
+                if !valid_video_nonce(nonce) {
+                    return None;
+                }
+                let at = match value {
+                    "x" => None,
+                    v => Some(
+                        v.parse::<u64>()
+                            .ok()
+                            .filter(|at| (1_000_000_000..=4_102_444_800).contains(at))?,
+                    ),
+                };
+                (at, Some(nonce.to_string()))
+            }
+        };
         // No anchor: a scan that parsed neither half, or claims
         // both sections gone, never proved it was the Usage
         // screen at all — the page script only sends `n` beside
         // a parsed other half.
-        if matches!(
-            (weekly, additional),
-            (UsageHalf::Unknown, UsageHalf::Unknown) | (UsageHalf::Absent, UsageHalf::Absent)
-        ) {
+        if weekly_reset_at.is_none()
+            && matches!(
+                (weekly, additional),
+                (UsageHalf::Unknown, UsageHalf::Unknown) | (UsageHalf::Absent, UsageHalf::Absent)
+            )
+        {
             return None;
         }
         return Some(PageSignal::Usage {
             weekly_used_pct: weekly,
             additional_millions: additional,
+            weekly_reset_at,
+            nonce,
+        });
+    }
+    if let Some(rest) = token.strip_prefix("video-clip-") {
+        // video-clip-<seconds|n>-<nonce>: n = duration not
+        // readable. Over the 3600s cap is a broken read,
+        // refused whole (the probe sends n instead).
+        // Split from the left: the uuid nonce contains dashes.
+        let (value, nonce) = rest.split_once('-')?;
+        if !valid_video_nonce(nonce) {
+            return None;
+        }
+        let seconds = match value {
+            "n" => None,
+            v => Some(
+                v.parse::<u32>()
+                    .ok()
+                    .filter(|seconds| (1..=3600).contains(seconds))?,
+            ),
+        };
+        return Some(PageSignal::VideoClip {
+            seconds,
+            nonce: nonce.to_string(),
+        });
+    }
+    if let Some(rest) = token.strip_prefix("video-block-") {
+        // video-block-<1|24|168>-<count>-<pathhash>-<nonce>
+        // (legacy without pathhash still parses, path empty).
+        let (window, rest) = rest.split_once('-')?;
+        let (count, rest) = rest.split_once('-')?;
+        let (path, nonce) = match rest.split_once('-') {
+            Some((path, nonce))
+                if !path.is_empty()
+                    && path.len() <= 8
+                    && path.chars().all(|c| c.is_ascii_hexdigit())
+                    && valid_video_nonce(nonce) =>
+            {
+                (path.to_string(), nonce)
+            }
+            _ => (String::new(), rest),
+        };
+        if !valid_video_nonce(nonce) {
+            return None;
+        }
+        let window_hours = match window {
+            "1" => 1,
+            "24" => 24,
+            "168" => 168,
+            _ => return None,
+        };
+        let count = count
+            .parse::<u32>()
+            .ok()
+            .filter(|c| (1..=10000).contains(c))?;
+        return Some(PageSignal::VideoBlock {
+            window_hours,
+            count,
+            path,
+            nonce: nonce.to_string(),
         });
     }
     match token {
@@ -215,6 +343,7 @@ impl Tracker {
         if let PageSignal::Usage {
             weekly_used_pct,
             additional_millions,
+            ..
         } = signal
         {
             // Partial scans merge, proven-absent halves clear:
@@ -239,8 +368,13 @@ impl Tracker {
             stuck_reported: false,
             waiting_expired_reported: false,
         });
+        let is_quiet = signal == PageSignal::WorkingQuiet;
         let next = match signal {
-            PageSignal::Usage { .. } => unreachable!("handled above"),
+            PageSignal::Usage { .. }
+            | PageSignal::VideoClip { .. }
+            | PageSignal::VideoBlock { .. } => {
+                unreachable!("handled by the caller, never radar state")
+            }
             PageSignal::Idle => AgentStatus::Idle,
             PageSignal::Working | PageSignal::WorkingQuiet => AgentStatus::Working,
             PageSignal::WaitingApproval => AgentStatus::WaitingApproval,
@@ -252,7 +386,7 @@ impl Tracker {
             entry.last_change_at = now;
             entry.stuck_reported = false;
             entry.waiting_expired_reported = false;
-        } else if signal != PageSignal::WorkingQuiet {
+        } else if !is_quiet {
             // Same status, but the page is visibly changing
             // (streaming heartbeat): the stuck clock restarts and
             // the working-since time is preserved.
@@ -360,8 +494,11 @@ impl Tracker {
 /// the DOM mutated since the previous heartbeat, `working-quiet`
 /// when it did not. Only muse.ai pages (or the loopback smoke
 /// home) run the script at all; Rust re-checks the host anyway.
-pub fn init_script() -> &'static str {
-    r#"(function () {
+pub fn init_script(video_nonce: &str) -> String {
+    INIT_SCRIPT.replace("__VIDEO_NONCE__", video_nonce)
+}
+
+const INIT_SCRIPT: &str = r#"(function () {
   // Top frame + https only: on Windows init scripts run in
   // every subframe, and a Muse Space (same-origin host frame +
   // blob: document) must never be navigated by our signals or
@@ -376,6 +513,58 @@ pub fn init_script() -> &'static str {
   if (!onMuse && !onLoopback) return;
   if (window.__museDeckAgentRadar) return;
   window.__museDeckAgentRadar = true;
+
+// __MULTI_ATTACH_BEGIN__
+// Bulk media attach: Muse's composer file input is
+// single-mode, so attaching media meant one picker trip
+// per file. On muse.ai only, arm multiple on media file
+// inputs (accept empty, image/*, video/* or */*) right
+// before the picker opens; single-purpose inputs (a
+// specific document type) stay single. The page receives
+// every picked file through its normal change event.
+(function () {
+  try {
+    if (window.top !== window.self) return;
+    var host = (location.hostname || '').toLowerCase();
+    if (host !== 'muse.ai' &&
+        host.slice(-8) !== '.muse.ai') return;
+    var proto = window.HTMLInputElement &&
+      window.HTMLInputElement.prototype;
+    if (!proto || proto.__museDeckMultiAttach) return;
+    function arm(el) {
+      try {
+        if (!el || el.type !== 'file') return;
+        var accept = String(el.accept || '').toLowerCase();
+        if (!accept || accept.indexOf('image/*') >= 0 ||
+            accept.indexOf('video/*') >= 0 ||
+            accept.indexOf('audio/*') >= 0 ||
+            accept.indexOf('*/*') >= 0 ||
+            /(^|,)\s*\.(png|jpe?g|gif|webp|heic|mp4|mov|webm|mp3|wav)(\s|,|$)/.test(accept)) {
+          el.multiple = true;
+        }
+      } catch (e) {}
+    }
+    var origClick = proto.click;
+    proto.click = function () {
+      arm(this);
+      return origClick.apply(this, arguments);
+    };
+    if (typeof proto.showPicker === 'function') {
+      var origShowPicker = proto.showPicker;
+      proto.showPicker = function () {
+        arm(this);
+        return origShowPicker.apply(this, arguments);
+      };
+    }
+    document.addEventListener('click', function (event) {
+      arm(event.target);
+    }, true);
+    Object.defineProperty(proto, '__museDeckMultiAttach', {
+      value: true
+    });
+  } catch (e) {}
+})();
+// __MULTI_ATTACH_END__
 
   var APPROVE = /^(approve|allow|accept|setujui|izinkan|terima)\b/;
   var DENY = /^(deny|reject|decline|tolak|batalkan)\b/;
@@ -397,6 +586,30 @@ pub fn init_script() -> &'static str {
   try {
     new MutationObserver(function (records) {
       lastMutation = Date.now();
+      // Video ledger: remember added <video> elements (a clip
+      // can appear and leave between scans) and flag added
+      // text mentioning video for a block-phrase check. Cheap
+      // marker first; the text scan itself is gated below.
+      for (var vr = 0; vr < records.length && vr < 20; vr++) {
+        var vnodes = records[vr].addedNodes || [];
+        for (var vn = 0; vn < vnodes.length && vn < 10; vn++) {
+          var vnode = vnodes[vn];
+          try {
+            if (vnode.nodeName === 'VIDEO') queueVideo(vnode);
+            else if (vnode.querySelectorAll) {
+              var found = vnode.querySelectorAll('video');
+              for (var vf = 0; vf < found.length && vf < 10; vf++) {
+                queueVideo(found[vf]);
+              }
+            }
+          } catch (e) {}
+          var vtext = vnode.textContent || '';
+          if (vtext.length > 20000) vtext = vtext.slice(0, 20000);
+          if (/(video|额度|上限|한도)/i.test(vtext) && /(limit|batas|quota|kuota|额度|上限|한도|giới hạn|hạn mức|exhausted)/i.test(vtext)) {
+            blockCheckPending = true;
+          }
+        }
+      }
       // The Usage screen is inserted into the page (settings
       // overlay) and its numbers often fill in a beat later.
       // A 2s interval alone misses an open-glance-close visit,
@@ -516,6 +729,9 @@ pub fn init_script() -> &'static str {
   // section clears it instead of ghosting forever.
   var seenWeekly = null;
   var seenAdditional = null;
+  var seenWeeklyReset = null;
+  // Per-webview nonce (video signals + reset date).
+  var VIDEO_NONCE = '__VIDEO_NONCE__';
   // When each half was first proven absent in the current
   // unbroken run of complete scans. Absence is only sent
   // after it holds for 2s: a section that is merely still
@@ -540,6 +756,144 @@ pub fn init_script() -> &'static str {
     return value >= 0 && value <= 1000000 ? value : null;
   }
 
+  // Weekly TOKEN reset date (EN/ID) from Usage screen text.
+  // Twin of parseWeeklyResetText in src/video-ledger.ts;
+  // shared WEEKLY_RESET_VECTORS. Ambiguous/past/far dates
+  // are rejected, never guessed. This date is the token
+  // reset, not a video reopen promise.
+  function parseWeeklyReset(text, nowMs) {
+    var MONTHS = {
+      jan:0, january:0, januari:0, feb:1, february:1,
+      februari:1, mar:2, march:2, maret:2, apr:3, april:3,
+      may:4, mei:4, jun:5, june:5, juni:5, jul:6, july:6,
+      juli:6, aug:7, august:7, agu:7, ags:7, agustus:7,
+      sep:8, sept:8, september:8, oct:9, october:9, okt:9,
+      oktober:9, nov:10, november:10, dec:11, december:11,
+      des:11, desember:11
+    };
+    var MONTH_RE = Object.keys(MONTHS).sort(function (a, b) {
+      return b.length - a.length;
+    }).join('|');
+    var DAY_MS = 86400000;
+    function candidate(year, month, day, hour, minute, now) {
+      if (day < 1 || day > 31 || month < 0 || month > 11) {
+        return null;
+      }
+      if (hour !== null && (hour > 23 || minute > 59)) {
+        return null;
+      }
+      function build(y) {
+        return new Date(y, month, day, hour || 0,
+          hour === null ? 0 : minute);
+      }
+      function valid(d) {
+        return d.getMonth() === month && d.getDate() === day;
+      }
+      var today = new Date(now.getFullYear(), now.getMonth(),
+        now.getDate());
+      var latest = now.getTime() + 8 * DAY_MS + 300000;
+      var floor = hour === null ? today.getTime()
+        : now.getTime() - 300000;
+      if (year !== null) {
+        var d = build(year);
+        return valid(d) && d.getTime() >= floor &&
+          d.getTime() <= latest ? d.getTime() : null;
+      }
+      var years = [now.getFullYear(), now.getFullYear() + 1];
+      for (var i = 0; i < years.length; i++) {
+        var cand = build(years[i]);
+        if (valid(cand) && cand.getTime() >= floor &&
+            cand.getTime() <= latest) {
+          return cand.getTime();
+        }
+      }
+      return null;
+    }
+    var lower = ' ' + String(text || '').toLowerCase()
+      .replace(/\s+/g, ' ') + ' ';
+    var anchorRe = /weekly[^.]{0,40}?\bresets?\b|mingguan[^.]{0,40}?\b(?:diatur ulang|reset)\b|\bresets?\b[^.]{0,40}?\bweekly\b|\b(?:diatur ulang|reset)\b[^.]{0,40}?\bmingguan\b/g;
+    var anchor = anchorRe.exec(lower);
+    if (!anchor) return null;
+    var after = lower.slice(anchor.index + anchor[0].length);
+    var tail = /^\s*(?:on|pada|tanggal|at|:|-|in|dalam|tomorrow|besok|today|hari ini|\d)/
+      .test(after)
+      ? after
+      : lower.slice(anchor.index)
+          .replace(/^.*?\b(?:resets?|diatur ulang)\b/, '');
+    var now = new Date(nowMs);
+    var body = tail
+      .replace(/^\s*(?:on|pada(?:\s+tanggal)?|tanggal|at|:|-)\s+/, '')
+      .replace(/^\s+/, '');
+    var m;
+    if ((m = /^(?:in|dalam)\s+(\d{1,3})\s+(days?|hari|hours?|jam|minutes?|menit)\b/.exec(body))) {
+      var n = Number(m[1]);
+      var unit = /^(day|hari)/.test(m[2]) ? DAY_MS
+        : /^(hour|jam)/.test(m[2]) ? 3600000 : 60000;
+      var at = nowMs + n * unit;
+      return n > 0 && at <= nowMs + 8 * DAY_MS ? at : null;
+    }
+    if (/^(tomorrow|besok)\b/.test(body)) {
+      return new Date(now.getFullYear(), now.getMonth(),
+        now.getDate() + 1).getTime();
+    }
+    if (/^(today|hari ini)\b/.test(body)) {
+      return new Date(now.getFullYear(), now.getMonth(),
+        now.getDate()).getTime();
+    }
+    function timeOf(rest) {
+      var tm = /^\s*,?\s*(?:at|pukul|jam)?\s*(\d{1,2})[:.](\d{2})\s*(am|pm)?\b/
+        .exec(rest);
+      if (!tm) return [null, 0];
+      var hour = Number(tm[1]);
+      if (tm[3]) {
+        if (hour < 1 || hour > 12) return null;
+        if (tm[3] === 'pm' && hour !== 12) hour += 12;
+        if (tm[3] === 'am' && hour === 12) hour = 0;
+      }
+      return [hour, Number(tm[2])];
+    }
+    if ((m = /^(\d{4})-(\d{2})-(\d{2})(?:[t ](\d{2}):(\d{2})(?::\d{2})?(z|[+-]\d{2}:?\d{2})?)?\b/.exec(body))) {
+      if (m[6]) {
+        var parsed = Date.parse(m[0].replace(' ', 'T'));
+        return isFinite(parsed) &&
+          parsed >= nowMs - 300000 &&
+          parsed <= nowMs + 8 * DAY_MS + 300000
+          ? parsed : null;
+      }
+      var timed = m[4] !== undefined;
+      return candidate(Number(m[1]), Number(m[2]) - 1,
+        Number(m[3]), timed ? Number(m[4]) : null,
+        timed ? Number(m[5]) : 0, now);
+    }
+    var monthFirst = new RegExp('^(' + MONTH_RE +
+      ')\\.?\\s+(\\d{1,2})(?:st|nd|rd|th)?(?:,?\\s+(\\d{4}))?\\b');
+    if ((m = monthFirst.exec(body))) {
+      var t1 = timeOf(body.slice(m[0].length));
+      if (!t1) return null;
+      return candidate(m[3] ? Number(m[3]) : null,
+        MONTHS[m[1]], Number(m[2]), t1[0], t1[1], now);
+    }
+    var dayFirst = new RegExp('^(\\d{1,2})(?:st|nd|rd|th)?\\s+(' +
+      MONTH_RE + ')\\.?(?:,?\\s+(\\d{4}))?\\b');
+    if ((m = dayFirst.exec(body))) {
+      var t2 = timeOf(body.slice(m[0].length));
+      if (!t2) return null;
+      return candidate(m[3] ? Number(m[3]) : null,
+        MONTHS[m[2]], Number(m[1]), t2[0], t2[1], now);
+    }
+    if ((m = /^(\d{1,2})[/.-](\d{1,2})[/.-](\d{4})\b/.exec(body))) {
+      var a = Number(m[1]), b = Number(m[2]);
+      if (a <= 12 && b <= 12 && a !== b) return null;
+      var day = a > 12 ? a : b;
+      var month = a > 12 ? b : a;
+      var t3 = timeOf(body.slice(m[0].length));
+      if (!t3) return null;
+      return candidate(Number(m[3]), month - 1, day,
+        t3[0], t3[1], now);
+    }
+    return null;
+  }
+
   // Parse one candidate text (a dialog, or the body). Returns
   // [weeklyUsedPct, additionalMillions, weeklyAbsent,
   // additionalAbsent]. A half is absent only when this
@@ -555,7 +909,7 @@ pub fn init_script() -> &'static str {
   // weekly regex happily steals when the weekly number is
   // absent or further away than the search window.
   function parseUsage(text, bounded) {
-    if (!text) return [null, null, false, false];
+    if (!text) return [null, null, false, false, null];
     // Context gate: a chat merely mentioning "weekly limit …
     // 50% used … additional tokens" must not persist as usage.
     // The real screen always pairs its sections with a reset
@@ -567,7 +921,7 @@ pub fn init_script() -> &'static str {
         /(additional tokens|token tambahan|referral bonus|bonus referral)/i
           .test(text) &&
         /(resets|diatur ulang|expires|kedaluwarsa)/i.test(text));
-    if (!screenShape) return [null, null, false, false];
+    if (!screenShape) return [null, null, false, false, null];
     var weekly = null, additional = null;
     var addLabel = text.search(
       /(additional tokens|token tambahan|referral(?: bonus)?|bonus (?:tokens|token|referral))/i);
@@ -625,7 +979,8 @@ pub fn init_script() -> &'static str {
         additional !== null),
       !!(bounded && additional === null && addLabel < 0 &&
         weekly !== null &&
-        !/(additional|tambahan|referral|bonus)/i.test(text))];
+        !/(additional|tambahan|referral|bonus)/i.test(text)),
+      parseWeeklyReset(text, Date.now())];
   }
 
   function usageDialogCandidates() {
@@ -678,11 +1033,13 @@ pub fn init_script() -> &'static str {
     // forever when an account opened or woke directly on the
     // Usage screen.
     var best = [null, null];
+    var bestReset = null;
     var absent = [false, false];
     var candidates = usageDialogCandidates();
     var bodyTried = false;
     for (var c = 0; c < candidates.length; c++) {
       var parsed = parseUsage(candidates[c][0], candidates[c][1]);
+      if (bestReset === null && parsed[4]) bestReset = parsed[4];
       if (parsed[0] !== null && parsed[1] !== null) {
         best = [parsed[0], parsed[1]];
         absent = [false, false];
@@ -710,9 +1067,10 @@ pub fn init_script() -> &'static str {
         var bodyParsed = parseUsage(onlyBody[0], onlyBody[1]);
         best = [bodyParsed[0], bodyParsed[1]];
         absent = [bodyParsed[2], bodyParsed[3]];
+        bestReset = bodyParsed[4];
       }
     }
-    if (best[0] === null && best[1] === null) {
+    if (best[0] === null && best[1] === null && !bestReset) {
       // Usage screen closed (or never opened): forget the last
       // token so reopening Usage resends even the same values.
       // One lost signal must not mute the account for the
@@ -742,11 +1100,15 @@ pub fn init_script() -> &'static str {
     else if (absent[0]) seenWeekly = 'none';
     if (best[1] !== null) seenAdditional = best[1];
     else if (absent[1]) seenAdditional = 'none';
+    if (bestReset) seenWeeklyReset = bestReset;
     var token = 'usage-w' +
       (seenWeekly === null ? 'x' : seenWeekly === 'none' ? 'n' : seenWeekly) +
       '-a' +
       (seenAdditional === null ? 'x'
-        : seenAdditional === 'none' ? 'n' : seenAdditional);
+        : seenAdditional === 'none' ? 'n' : seenAdditional) +
+      '-r' + (seenWeeklyReset
+        ? Math.floor(seenWeeklyReset / 1000) : 'x') +
+      '-' + VIDEO_NONCE;
     // Same values still on screen: resend at most every 30s,
     // in case the first signal was dropped on the floor (the
     // Rust side dedupes and only emits on a real change).
@@ -757,6 +1119,415 @@ pub fn init_script() -> &'static str {
     return true;
   }
 
+  // ---- video ledger probe ----
+  // Clips: first scan seeds a baseline of seen srcs WITHOUT
+  // recording (history is not new usage); a chat switch
+  // reseeds. Keyed by src only — a duration metadata update
+  // on the same src never recounts. A clip lazy-loaded while
+  // the user is scrolled up is history too: seeded only. A
+  // blob: remount (new blob src, same duration+dimensions,
+  // original element gone) dedupes instead of recounting.
+  // Block phrases: baseline counts per window (body tail and
+  // dialogs separately) seed silently on first scan, chat
+  // switch and reload; only a count increase after baseline,
+  // or a dialog/alert appearing after baseline, reports —
+  // with the total count, so native suppression after a
+  // manual reset can tell history from a new occurrence.
+  // Signals carry the per-webview nonce from this closure;
+  // the page cannot read it, so it cannot forge a clip/block
+  // by navigating to a guessed signal path.
+  var videoBaseline = false;
+  var videoSettleScans = 0;
+  var videoHref = location.pathname || location.href;
+  var seenVideoSrcs = [];
+  var videoFingerprints = [];
+  var pendingVideos = [];
+  var readyClips = [];
+  var drainTimer = null;
+  var blockCheckPending = false;
+  var lastBlockScanAt = 0;
+  var blockBaseline = { body: {}, dialog: {} };
+  var blockSent = { body: {}, dialog: {} };
+
+  function queueVideo(el) {
+    if (pendingVideos.length >= 30) return;
+    for (var i = 0; i < pendingVideos.length; i++) {
+      if (pendingVideos[i].el === el) return;
+    }
+    var wasScrolled = false;
+    try { wasScrolled = scrolledUp(el); } catch (e) {}
+    pendingVideos.push({
+      el: el, since: Date.now(), scrolled: wasScrolled
+    });
+  }
+
+  function videoInfo(el) {
+    var src = el.currentSrc || el.src || '';
+    if (!src) return null;
+    var dur = el.duration;
+    var known = typeof dur === 'number' && isFinite(dur) &&
+      dur > 0 && dur <= 3600;
+    return {
+      src: src,
+      fpDur: known ? String(Math.round(dur * 10) / 10) : null,
+      part: known ? String(Math.max(1, Math.round(dur))) : 'n',
+      settled: dur === Infinity ||
+        (typeof dur === 'number' && isFinite(dur) && dur > 3600),
+      width: el.videoWidth || 0,
+      height: el.videoHeight || 0
+    };
+  }
+
+  function rememberSrc(src) {
+    if (seenVideoSrcs.indexOf(src) < 0) {
+      seenVideoSrcs.push(src);
+      if (seenVideoSrcs.length > 500) seenVideoSrcs.shift();
+    }
+  }
+
+  function fingerprintOf(info) {
+    // Real dimensions only: a 0x0 fingerprint matches every
+    // clip of that duration and dedupes genuine generations.
+    if (!info.fpDur || !info.width || !info.height) return null;
+    return info.fpDur + 'x' + info.width + 'x' + info.height;
+  }
+
+  function rememberFingerprint(info) {
+    var fp = fingerprintOf(info);
+    if (!fp) return;
+    for (var i = 0; i < videoFingerprints.length; i++) {
+      if (videoFingerprints[i].fp === fp &&
+          videoFingerprints[i].src === info.src) {
+        videoFingerprints[i].at = Date.now();
+        return;
+      }
+    }
+    videoFingerprints.push({ fp: fp, src: info.src, at: Date.now() });
+    if (videoFingerprints.length > 200) videoFingerprints.shift();
+  }
+
+  // Scrolled up in the chat scroller = reading history; a
+  // clip appearing there is lazy-loaded history, not a fresh
+  // generation. No scrollable ancestor (dialog/preview) or
+  // near the bottom counts as live.
+  function scrolledUp(el) {
+    var node = el.parentElement;
+    for (var hop = 0; node && hop < 14; hop++) {
+      if (node.scrollHeight > node.clientHeight + 240) {
+        var overflow = '';
+        try {
+          overflow = getComputedStyle(node).overflowY || '';
+        } catch (e) {}
+        if (!overflow || overflow === 'auto' ||
+            overflow === 'scroll' || overflow === 'overlay') {
+          return node.scrollTop + node.clientHeight <
+            node.scrollHeight - 400;
+        }
+      }
+      node = node.parentElement;
+    }
+    var root = document.scrollingElement || document.documentElement;
+    if (root && root.scrollHeight > root.clientHeight + 240) {
+      return root.scrollTop + root.clientHeight <
+        root.scrollHeight - 400;
+    }
+    return false;
+  }
+
+  // Block phrase counts, EN + ID + zh/ja/ko/vi: limit phrasing with its
+  // rolling window nearest to it (twin of parseVideoBlockText
+  // in src/video-ledger.ts; shared vectors). Body text also
+  // needs a reached/exceeded word near the phrase, so quoting
+  // it in chat never blocks; dialogs/alerts are authoritative.
+  var LIMIT_RE =
+    /video (?:generation )?limit\b|video (?:generation )?quota\b|quota video\b|kuota video\b|limit (?:on|for) videos?\b|limit video\b|batas (?:pembuatan )?video\b|video[^.]{0,20}?batas\b|video_daily_budget_exhausted|视频额度|影片額度|视频生成上限|影片生成上限|视频上限|影片上限|本周额度|本週額度|動画生成上限|動画上限|동영상 생성 한도|비디오 생성 한도|giới hạn (?:tạo )?video|hạn mức (?:tạo )?video/g;
+  var WINDOW_RE =
+    /\b(?:last|past) (?:7 days|1 week|week)\b|\bweekly\b|\b7 hari terakhir\b|\bdalam 7 hari\b|\bseminggu terakhir\b|\bdalam seminggu\b|\b1 minggu terakhir\b|\bdalam 1 minggu\b|\b7 hari\b|\bmingguan\b|本周|本週|每周|每週|週間|주간|hàng tuần|\b(?:last|past) (?:24 hours|1 day|day)\b|\bdaily\b|\b24 jam terakhir\b|\bdalam 24 jam\b|\b1 hari terakhir\b|\bsehari terakhir\b|\bdalam (?:1 hari|sehari)\b|\b24 jam\b|\bharian\b|每天|每日|24時間|_daily_|\b(?:last|past) (?:1 hour|hour)\b|\bhourly\b|\b1 jam terakhir\b|\bdalam 1 jam\b|\bsejam terakhir\b|\bdalam sejam\b|\b1 jam\b|每小时/g;
+  var REACHED_RE =
+    /(reached|exceeded|exhausted|hit (the|your)|tercapai|mencapai|kena batas|melebihi|melampaui|habis|已用完|已達|达到|達到|上限|達しました|한도|đã đạt)/;
+
+  function windowHoursOf(text) {
+    if (/7 days|week|weekly|7 hari|seminggu|1 minggu|mingguan|本周|本週|每周|每週|週間|주간|tuần/.test(text)) return 168;
+    if (/24 hours|day|daily|24 jam|1 hari|sehari|harian|每天|每日|24時間/.test(text)) return 24;
+    return 1;
+  }
+
+  function countBlockPhrasesIn(text, needReached, counts) {
+    var lower = ' ' + String(text || '').toLowerCase()
+      .replace(/\s+/g, ' ') + ' ';
+    var windows = [];
+    var m;
+    WINDOW_RE.lastIndex = 0;
+    while ((m = WINDOW_RE.exec(lower)) !== null) {
+      windows.push({
+        start: m.index, end: m.index + m[0].length,
+        hours: windowHoursOf(m[0])
+      });
+    }
+    if (!windows.length) return;
+    LIMIT_RE.lastIndex = 0;
+    while ((m = LIMIT_RE.exec(lower)) !== null) {
+      var limit = { start: m.index, end: m.index + m[0].length };
+      var best = null;
+      for (var i = 0; i < windows.length; i++) {
+        var gap = Math.max(0,
+          Math.max(limit.start, windows[i].start) -
+          Math.min(limit.end, windows[i].end));
+        if (gap <= 80 && (!best || gap < best.gap)) {
+          best = { hours: windows[i].hours, gap: gap, end: Math.max(limit.end, windows[i].end) };
+        }
+      }
+      if (!best) continue;
+      if (/(?:\b(?:not|never|tidak|belum|bukan)\b|n['’]t\b)[^.]{0,40}$/.test(
+          lower.slice(Math.max(0, limit.start - 48),
+            limit.start))) {
+        continue;
+      }
+      if (/^\s*(?:belum|tidak|not yet)\b/.test(
+          lower.slice(best.end, best.end + 40))) {
+        continue;
+      }
+      if (needReached && !REACHED_RE.test(lower.slice(
+          Math.max(0, limit.start - 80), limit.end + 160))) {
+        continue;
+      }
+      counts[best.hours] = (counts[best.hours] || 0) + 1;
+    }
+  }
+
+  function countBlockPhrases() {
+    var counts = { body: {}, dialog: {} };
+    var dialogs = document.querySelectorAll(
+      '[role="dialog"], [role="alertdialog"], [role="alert"]');
+    var dialogTexts = [];
+    for (var d = 0; d < dialogs.length && d < 20; d++) {
+      // Hidden dialogs never mark.
+      if (dialogs[d].getClientRects &&
+          !dialogs[d].getClientRects().length) continue;
+      var dtext = (dialogs[d].innerText || '').slice(0, 4000);
+      if (!dtext) continue;
+      dialogTexts.push(dtext);
+      countBlockPhrasesIn(dtext, false, counts.dialog);
+    }
+    var body = (document.body && document.body.innerText) || '';
+    // Dialog text also sits inside body innerText: subtract
+    // it so one occurrence counts once, not twice.
+    for (var dt = 0; dt < dialogTexts.length; dt++) {
+      var dat = body.indexOf(dialogTexts[dt].trim());
+      if (dat >= 0 && dialogTexts[dt].trim().length >= 8) {
+        body = body.slice(0, dat) + ' ' +
+          body.slice(dat + dialogTexts[dt].trim().length);
+      }
+    }
+    // A composer draft quoting the phrase is the user typing,
+    // not Muse blocking: subtract one copy of each draft.
+    try {
+      var drafts = document.querySelectorAll(
+        'textarea, [contenteditable="true"]');
+      for (var c = 0; c < drafts.length && c < 5; c++) {
+        var draft = drafts[c].value || drafts[c].innerText || '';
+        draft = String(draft).trim();
+        if (draft.length >= 8) {
+          var at = body.indexOf(draft);
+          if (at >= 0) {
+            body = body.slice(0, at) + ' ' +
+              body.slice(at + draft.length);
+          }
+        }
+      }
+    } catch (e) {}
+    // Newest messages only: deep history never counts, and
+    // scroll-up lazy loads land above this tail.
+    countBlockPhrasesIn(body.slice(-6000), true, counts.body);
+    return counts;
+  }
+
+  function seedVideoBaseline() {
+    pendingVideos = [];
+    // readyClips survive a chat switch: a clip already proven
+    // new in the previous chat still records.
+    var videos = document.querySelectorAll('video');
+    var startAt = Math.max(0, videos.length - 100);
+    for (var i = startAt; i < videos.length; i++) {
+      var info = videoInfo(videos[i]);
+      if (!info) continue;
+      rememberSrc(info.src);
+      rememberFingerprint(info);
+    }
+    blockBaseline = countBlockPhrases();
+    blockSent = { body: {}, dialog: {} };
+    lastBlockScanAt = Date.now();
+    // History renders in stages: the first scan may hold
+    // only part of it and later scans surface older clips
+    // near the bottom, which counted as a false generation
+    // (2027-01-01). Always re-seed 2 more scans, empty or
+    // not, so async history + late metadata seed silently.
+    if (videoSettleScans < 2) {
+      videoSettleScans += 1;
+      return;
+    }
+    videoSettleScans = 0;
+    videoBaseline = true;
+  }
+
+  function scheduleDrain() {
+    if (!readyClips.length || drainTimer !== null ||
+        typeof setTimeout !== 'function') return;
+    drainTimer = setTimeout(function () {
+      drainTimer = null;
+      try { scanVideo(); } catch (e) {}
+    }, 400);
+  }
+
+  function drainReadyClip() {
+    if (!readyClips.length) return false;
+    var part = readyClips.shift();
+    var secs = part === 'n' ? 'n'
+      : (Number(part) >= 1 && Number(part) <= 3600 ? part : 'n');
+    location.assign('/__muse-deck-agent/video-clip-' + secs +
+      '-' + VIDEO_NONCE);
+    scheduleDrain();
+    return true;
+  }
+
+  function scanVideo() {
+    // Chat switch: the other chat's clips and block phrases
+    // are history again — reseed both baselines.
+    var videoPath = location.pathname || location.href;
+    if (videoPath !== videoHref) {
+      videoHref = videoPath;
+      videoBaseline = false;
+      videoSettleScans = 0;
+    }
+    if (!videoBaseline) {
+      seedVideoBaseline();
+      return drainReadyClip();
+    }
+    // Block check on mutation flag, plus a slow periodic
+    // recount in case a mutation batch was capped away.
+    var nowMs = Date.now();
+    if (blockCheckPending || nowMs - lastBlockScanAt >= 15000) {
+      blockCheckPending = false;
+      lastBlockScanAt = nowMs;
+      var counts = countBlockPhrases();
+      var windows = [1, 24, 168];
+      var reportHours = 0;
+      var reportCount = 0;
+      for (var w = 0; w < windows.length; w++) {
+        var hours = windows[w];
+        var body = counts.body[hours] || 0;
+        var dialog = counts.dialog[hours] || 0;
+        // High-water mark: a phrase that vanishes
+        // (virtualization/tail window) and returns is the
+        // same history, never a new occurrence.
+        var bodyNew = body > Math.max(
+          blockBaseline.body[hours] || 0, blockSent.body[hours] || 0);
+        var dialogNew = dialog > Math.max(
+          blockBaseline.dialog[hours] || 0,
+          blockSent.dialog[hours] || 0);
+        if (bodyNew || dialogNew) {
+          blockSent.body[hours] = body;
+          blockSent.dialog[hours] = dialog;
+          // Longest increased window wins, reported once;
+          // the others are marked sent so the badge never
+          // flip-flops between windows on later scans.
+          if (hours > reportHours) {
+            reportHours = hours;
+            reportCount = body + dialog;
+          }
+        }
+      }
+      if (reportHours) {
+        var pathHash = 2166136261;
+        var pathText = location.pathname || '';
+        for (var ph = 0; ph < pathText.length; ph++) {
+          pathHash ^= pathText.charCodeAt(ph);
+          pathHash = Math.imul(pathHash, 16777619);
+        }
+        location.assign('/__muse-deck-agent/video-block-' +
+          reportHours + '-' + reportCount + '-' +
+          (pathHash >>> 0).toString(16) + '-' + VIDEO_NONCE);
+        scheduleDrain();
+        return true;
+      }
+    }
+    // Collect clips: observer-queued elements plus whatever
+    // is on the page now (poll catches src set after insert).
+    var videos = document.querySelectorAll('video');
+    var currentSrcs = [];
+    var pollStart = Math.max(0, videos.length - 100);
+    for (var i = pollStart; i < videos.length; i++) {
+      var current = videoInfo(videos[i]);
+      if (current) {
+        currentSrcs.push(current.src);
+        rememberFingerprint(current);
+      }
+      // Only unseen (or not-yet-loaded) elements queue: the
+      // 30-deep pending cap filled with already-seen history
+      // otherwise, and a new clip at the end never entered.
+      if (!current || seenVideoSrcs.indexOf(current.src) < 0) {
+        queueVideo(videos[i]);
+      }
+    }
+    var stillPending = [];
+    var freshClips = [];
+    for (var q = 0; q < pendingVideos.length; q++) {
+      var item = pendingVideos[q];
+      if (item.el.isConnected === false) continue;
+      var info = videoInfo(item.el);
+      if (!info) {
+        if (Date.now() - item.since < 30000) stillPending.push(item);
+        continue;
+      }
+      if (seenVideoSrcs.indexOf(info.src) >= 0) continue;
+      if (info.part === 'n' && !info.settled &&
+          Date.now() - item.since < 30000) {
+        // Metadata may still load; wait for a real duration,
+        // then record without seconds rather than invent one.
+        stillPending.push(item);
+        continue;
+      }
+      if (item.scrolled) {
+        // First seen while reading up: lazy history, seed
+        // only — judged at first sight, not scan time, so
+        // scrolling during the metadata wait changes nothing.
+        rememberSrc(info.src);
+        rememberFingerprint(info);
+        continue;
+      }
+      // Remount: new src (blob remount or signed-URL
+      // rotation), same duration+dimensions as a clip seen
+      // in the last 10 minutes whose element is no longer
+      // on the page.
+      var fp = fingerprintOf(info);
+      var remount = false;
+      if (fp) {
+        for (var f = 0; f < videoFingerprints.length; f++) {
+          var seenFp = videoFingerprints[f];
+          if (seenFp.fp === fp && seenFp.src !== info.src &&
+              Date.now() - seenFp.at < 600000 &&
+              currentSrcs.indexOf(seenFp.src) < 0) {
+            remount = true;
+            break;
+          }
+        }
+      }
+      rememberSrc(info.src);
+      rememberFingerprint(info);
+      if (remount) continue;
+      freshClips.push(info.part);
+    }
+    pendingVideos = stillPending;
+    // Flood guard (Android twin): >5 fresh at once is a
+    // history render, record zero (all seeded above); a
+    // small burst caps at 2 per scan, remainder seeded.
+    if (freshClips.length <= 5) {
+      for (var fc = 0; fc < freshClips.length && fc < 2; fc++) {
+        if (readyClips.length < 20) readyClips.push(freshClips[fc]);
+      }
+    }
+    return drainReadyClip();
+  }
   function scan() {
     if (document.readyState !== 'complete') return;
     // Throttle, never skip outright: a hidden awake account
@@ -769,7 +1540,9 @@ pub fn init_script() -> &'static str {
     if (scanNow - lastScanAt < minScanGap) return;
     lastScanAt = scanNow;
     // One signal navigation per tick (see scanUsage): a usage
-    // send defers the status report to the next scan.
+    // send defers the status report to the next scan. Video
+    // ledger signals are rare and go first.
+    try { if (scanVideo()) return; } catch (e) {}
     try { if (scanUsage()) return; } catch (e) {}
     var raw = null;
     try { raw = classify(); } catch (e) { return; }
@@ -828,8 +1601,7 @@ pub fn init_script() -> &'static str {
   // from its own clock to keep the waiting heartbeat honest.
   window.__museDeckRadarPoke = function () { scan(); };
   setInterval(scan, 2000);
-})();"#
-}
+})();"#;
 
 /// Eval script the monitor loop uses to poke the radar scan
 /// from native code (see `__museDeckRadarPoke` above).
@@ -852,14 +1624,18 @@ mod tests {
             parse_signal(&url("https://muse.ai/__muse-deck-agent/usage-w3-a1000")),
             Some(PageSignal::Usage {
                 weekly_used_pct: Present(3),
-                additional_millions: Present(1000)
+                additional_millions: Present(1000),
+                weekly_reset_at: None,
+                nonce: None,
             })
         );
         assert_eq!(
             parse_signal(&url("https://muse.ai/__muse-deck-agent/usage-wx-a250")),
             Some(PageSignal::Usage {
                 weekly_used_pct: Unknown,
-                additional_millions: Present(250)
+                additional_millions: Present(250),
+                weekly_reset_at: None,
+                nonce: None,
             })
         );
         // n = a complete scan proved that section is gone.
@@ -867,14 +1643,18 @@ mod tests {
             parse_signal(&url("https://muse.ai/__muse-deck-agent/usage-w9-an")),
             Some(PageSignal::Usage {
                 weekly_used_pct: Present(9),
-                additional_millions: Absent
+                additional_millions: Absent,
+                weekly_reset_at: None,
+                nonce: None,
             })
         );
         assert_eq!(
             parse_signal(&url("https://muse.ai/__muse-deck-agent/usage-wn-a250")),
             Some(PageSignal::Usage {
                 weekly_used_pct: Absent,
-                additional_millions: Present(250)
+                additional_millions: Present(250),
+                weekly_reset_at: None,
+                nonce: None,
             })
         );
         for raw in [
@@ -893,7 +1673,9 @@ mod tests {
             "a",
             PageSignal::Usage {
                 weekly_used_pct: Present(3),
-                additional_millions: Present(1000)
+                additional_millions: Present(1000),
+                weekly_reset_at: None,
+                nonce: None,
             },
             10
         ));
@@ -905,7 +1687,9 @@ mod tests {
             "a",
             PageSignal::Usage {
                 weekly_used_pct: Present(9),
-                additional_millions: Unknown
+                additional_millions: Unknown,
+                weekly_reset_at: None,
+                nonce: None,
             },
             20
         ));
@@ -914,7 +1698,9 @@ mod tests {
             "a",
             PageSignal::Usage {
                 weekly_used_pct: Unknown,
-                additional_millions: Present(1000)
+                additional_millions: Present(1000),
+                weekly_reset_at: None,
+                nonce: None,
             },
             30
         ));
@@ -925,7 +1711,9 @@ mod tests {
             "a",
             PageSignal::Usage {
                 weekly_used_pct: Present(9),
-                additional_millions: Absent
+                additional_millions: Absent,
+                weekly_reset_at: None,
+                nonce: None,
             },
             40
         ));
@@ -936,7 +1724,9 @@ mod tests {
             "a",
             PageSignal::Usage {
                 weekly_used_pct: Present(9),
-                additional_millions: Absent
+                additional_millions: Absent,
+                weekly_reset_at: None,
+                nonce: None,
             },
             50
         ));
@@ -944,7 +1734,9 @@ mod tests {
             "a",
             PageSignal::Usage {
                 weekly_used_pct: Unknown,
-                additional_millions: Unknown
+                additional_millions: Unknown,
+                weekly_reset_at: None,
+                nonce: None,
             },
             60
         ));
@@ -955,7 +1747,9 @@ mod tests {
             "a",
             PageSignal::Usage {
                 weekly_used_pct: Absent,
-                additional_millions: Present(250)
+                additional_millions: Present(250),
+                weekly_reset_at: None,
+                nonce: None,
             },
             70
         ));
@@ -1120,8 +1914,68 @@ mod tests {
     }
 
     #[test]
+    fn video_signals_require_nonce_shape_and_caps() {
+        let nonce = "123e4567-e89b-12d3-a456-426614174000";
+        assert_eq!(
+            parse_signal(&url(&format!(
+                "https://muse.ai/__muse-deck-agent/video-clip-12-{nonce}"
+            ))),
+            Some(PageSignal::VideoClip {
+                seconds: Some(12),
+                nonce: nonce.to_string()
+            })
+        );
+        assert_eq!(
+            parse_signal(&url(&format!(
+                "https://muse.ai/__muse-deck-agent/video-clip-n-{nonce}"
+            ))),
+            Some(PageSignal::VideoClip {
+                seconds: None,
+                nonce: nonce.to_string()
+            })
+        );
+        assert_eq!(
+            parse_signal(&url(&format!(
+                "https://muse.ai/__muse-deck-agent/video-block-24-3-{nonce}"
+            ))),
+            Some(PageSignal::VideoBlock {
+                window_hours: 24,
+                count: 3,
+                path: String::new(),
+                nonce: nonce.to_string()
+            })
+        );
+        assert_eq!(
+            parse_signal(&url(&format!(
+                "https://muse.ai/__muse-deck-agent/video-block-24-3-ab12-{nonce}"
+            ))),
+            Some(PageSignal::VideoBlock {
+                window_hours: 24,
+                count: 3,
+                path: "ab12".to_string(),
+                nonce: nonce.to_string()
+            })
+        );
+        for raw in [
+            // No nonce: a guessed path from page JS never parses.
+            "https://muse.ai/__muse-deck-agent/video-clip-12".to_string(),
+            "https://muse.ai/__muse-deck-agent/video-block-24".to_string(),
+            format!("https://muse.ai/__muse-deck-agent/video-clip-3601-{nonce}"),
+            format!("https://muse.ai/__muse-deck-agent/video-clip-0-{nonce}"),
+            format!("https://muse.ai/__muse-deck-agent/video-block-48-1-{nonce}"),
+            format!("https://muse.ai/__muse-deck-agent/video-block-24-0-{nonce}"),
+            "https://muse.ai/__muse-deck-agent/video-clip-12-short".to_string(),
+        ] {
+            assert_eq!(parse_signal(&url(&raw)), None, "{raw}");
+        }
+        let script = init_script(nonce);
+        assert!(script.contains(nonce), "nonce rides the closure");
+        assert!(!script.contains("__VIDEO_NONCE__"));
+    }
+
+    #[test]
     fn script_carries_detection_and_signal() {
-        let script = init_script();
+        let script = init_script("123e4567-e89b-12d3-a456-426614174000");
         assert!(script.contains("/__muse-deck-agent/"));
         assert!(script.contains("waiting-approval"));
         assert!(script.contains("working-quiet"));

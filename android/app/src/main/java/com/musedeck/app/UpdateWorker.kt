@@ -36,24 +36,41 @@ class UpdateWorker(context: Context, params: WorkerParameters) :
         // Same fail-closed gate as the room worker: while the
         // VPN is desired but this app's tunnel is not proven up,
         // the periodic check must not reveal the real IP (and
-        // app version) to the release host. Skipping keeps the
+        // app version) to the release host. The gate is not a
+        // one-time pre-flight: it is rechecked inside the
+        // shared fetch before every hop/chunk and once more
+        // below before anything is recorded or notified, so a
+        // tunnel dropping mid-check aborts fail-closed instead
+        // of finishing over the real IP. Skipping keeps the
         // daily schedule; the next run tries again.
         if (RoomNotifyEngine.workerVpnBlocked(applicationContext, store)) {
             return Result.success()
         }
         val current = BuildConfig.VERSION_NAME
         val latest = try {
-            fetchLatestAndroidRelease(current)
+            fetchLatestAndroidRelease(current) {
+                RoomNotifyEngine.workerVpnBlocked(
+                    applicationContext, store
+                )
+            }
         } catch (e: UpdateFetchException) {
             AppLog.init(applicationContext)
             AppLog.log("update_check_failed ${e.kind.name.lowercase()}")
-            // Repo private / jaringan sesaat: coba lagi jadwal berikut,
-            // jangan berisik ke pengguna.
-            return if (e.kind == UpdateFetchError.NETWORK) {
-                Result.retry()
-            } else {
-                Result.success()
+            // Route abort: nothing was recorded, the check
+            // stays due for the next schedule — no retry storm
+            // against a blocked route. Repo private / jaringan
+            // sesaat: coba lagi jadwal berikut, jangan berisik
+            // ke pengguna.
+            return when (e.kind) {
+                UpdateFetchError.NETWORK -> Result.retry()
+                // Explicit: a route abort is a held check,
+                // not a failure to retry or record.
+                UpdateFetchError.ROUTE_BLOCKED -> Result.success()
+                else -> Result.success()
             }
+        }
+        if (RoomNotifyEngine.workerVpnBlocked(applicationContext, store)) {
+            return Result.success()
         }
         store.lastUpdateCheckMs = System.currentTimeMillis()
         if (latest != null) store.lastKnownUpdateVersion = latest.version

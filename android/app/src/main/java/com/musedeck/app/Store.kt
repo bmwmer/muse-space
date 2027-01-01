@@ -37,7 +37,30 @@ data class Account(
     var autoApprove: AutoApproveConfig = AutoApproveConfig(),
     /** Folder pengelompok akun; null = tanpa folder. Hapus
      *  folder mengosongkan ini, akunnya tidak ikut terhapus. */
-    var folderId: String? = null
+    var folderId: String? = null,
+    /**
+     * Buku catatan video akun ini (klip tercatat otomatis di
+     * Deck + tanda block).
+     * BUKAN sisa kuota: tidak ada sumber resmi untuk itu
+     * (lihat VideoLedger.kt). Ikut entri akun: hapus akun =
+     * hapus ledger, tidur tidak menyentuhnya.
+     */
+    var videoLedger: VideoLedger = VideoLedger(),
+    /**
+     * Token mingguan akun ini dari layar Usage Muse akun
+     * itu sendiri (probe radar, twin desktop radar.rs
+     * parseUsage): persen terpakai 0..100, null = belum
+     * pernah terbaca / seksinya terbukti hilang. Baris hub
+     * menampilkan sisanya (100 - ini); tidak pernah
+     * dikarang dari sumber lain.
+     */
+    var weeklyUsedPct: Int? = null,
+    /**
+     * Token tambahan/referral tersisa dalam juta (bonus),
+     * dari layar Usage yang sama; null = belum terbaca /
+     * seksinya terbukti hilang. Bukan sisa kuota video.
+     */
+    var additionalMillions: Int? = null
 )
 
 /**
@@ -70,6 +93,36 @@ class Store(context: Context) {
     private val prefs = appContext.getSharedPreferences("musedeck", Context.MODE_PRIVATE)
     private val profilesDir = File(appContext.filesDir, "profiles").apply { mkdirs() }
     private val cookiesDir = File(appContext.filesDir, "cookies").apply { mkdirs() }
+
+    // ---------- JSON rusak: simpan mentah sekali ----------
+    // Desktop parity (store.rs backup_corrupt): a corrupt stored
+    // file is backed up and the app starts from defaults with a
+    // warning, instead of the empty fallback being saved over
+    // the only copy. Here the raw string is preserved once
+    // under "<key>_corrupt_backup" (never overwritten: the
+    // first corrupt copy is the recoverable one) and the key
+    // is recorded so the UI can warn. Preservation happens at
+    // load AND again before any save overwrites the key, so no
+    // path can destroy the raw copy first.
+    private val corruptKeys = linkedSetOf<String>()
+
+    /** Keys whose stored JSON was corrupt this process. */
+    fun corruptDataKeys(): List<String> = corruptKeys.toList()
+
+    private fun preserveCorrupt(key: String, raw: String) {
+        corruptKeys.add(key)
+        val backupKey = corruptBackupKey(key)
+        if (!prefs.contains(backupKey)) {
+            prefs.edit().putString(backupKey, raw).commit()
+        }
+    }
+
+    /** Before overwriting [key]: if what is stored now does not
+     *  parse as a JSON array, preserve it first. */
+    private fun guardCorruptBeforeOverwrite(key: String) {
+        val raw = prefs.getString(key, null) ?: return
+        if (isCorruptJsonArray(raw)) preserveCorrupt(key, raw)
+    }
 
     // ---------- akun ----------
     fun loadAccounts(): MutableList<Account> {
@@ -128,53 +181,248 @@ class Store(context: Context) {
                                 "autoApproveAllDefaultMigrated"
                             )
                         ),
-                        o.optString("folderId", "").ifBlank { null }
+                        o.optString("folderId", "").ifBlank { null },
+                        // Ledger video rusak = ledger kosong,
+                        // akunnya tetap masuk (satu field rusak
+                        // tidak membuang akun).
+                        parseVideoLedger(
+                            o.optJSONObject("videoLedger")
+                        ),
+                        // Usage rusak/bentuk asing = belum
+                        // diketahui, bukan ditebak (tipe
+                        // ketat, sama seperti ledger video).
+                        storedUsageInt(o.opt("weeklyUsedPct"), 100),
+                        storedUsageInt(
+                            o.opt("additionalMillions"), 1_000_000
+                        )
                     )
                 )
             }
+            // Entries dropped as unusable (non-object, blank or
+            // duplicate id) are still the user's data: preserve
+            // the raw array before the next save overwrites it.
+            if (result.size != arr.length()) {
+                preserveCorrupt(KEY_ACCOUNTS, raw)
+            }
             result
         } catch (e: Exception) {
+            preserveCorrupt(KEY_ACCOUNTS, raw)
             mutableListOf()
         }
     }
 
     fun saveAccounts(accounts: List<Account>) {
+        guardCorruptBeforeOverwrite(KEY_ACCOUNTS)
         val arr = JSONArray()
         for (a in accounts) {
-            arr.put(
-                JSONObject()
-                    .put("id", a.id)
-                    .put("name", a.name)
-                    .put("email", a.email)
-                    .put("emailAutofill", a.emailAutofill)
-                    .put("lastActiveMs", a.lastActiveMs)
-                    .put("sessionStatus", a.sessionStatus.name)
-                    .put("sleeping", a.sleeping)
-                    .put("pinned", a.pinned)
-                    .put("autoApproveEnabled", a.autoApprove.enabled)
-                    .put("autoApproveAll", a.autoApprove.approveAll)
-                    .put("autoApproveWarned", a.autoApprove.warned)
-                    .put("autoApproveSmart", a.autoApprove.smart)
-                    .put(
-                        "autoApproveAllDefaultMigrated",
-                        a.autoApprove.allDefaultMigrated
+            val obj = JSONObject()
+                .put("id", a.id)
+                .put("name", a.name)
+                .put("email", a.email)
+                .put("emailAutofill", a.emailAutofill)
+                .put("lastActiveMs", a.lastActiveMs)
+                .put("sessionStatus", a.sessionStatus.name)
+                .put("sleeping", a.sleeping)
+                .put("pinned", a.pinned)
+                .put("autoApproveEnabled", a.autoApprove.enabled)
+                .put("autoApproveAll", a.autoApprove.approveAll)
+                .put("autoApproveWarned", a.autoApprove.warned)
+                .put("autoApproveSmart", a.autoApprove.smart)
+                .put(
+                    "autoApproveAllDefaultMigrated",
+                    a.autoApprove.allDefaultMigrated
+                )
+                .put(
+                    "trustedSites",
+                    JSONArray(a.autoApprove.trustedSites)
+                )
+                .put(
+                    "trustedCategories",
+                    JSONArray(a.autoApprove.trustedCategories)
+                )
+                .put(
+                    "trustedChats",
+                    JSONArray(a.autoApprove.trustedChats)
+                )
+                .put("folderId", a.folderId ?: "")
+                .put(
+                    "videoLedger",
+                    videoLedgerJson(
+                        sanitizeVideoLedger(
+                            a.videoLedger,
+                            System.currentTimeMillis()
+                        )
                     )
-                    .put(
-                        "trustedSites",
-                        JSONArray(a.autoApprove.trustedSites)
-                    )
-                    .put(
-                        "trustedCategories",
-                        JSONArray(a.autoApprove.trustedCategories)
-                    )
-                    .put(
-                        "trustedChats",
-                        JSONArray(a.autoApprove.trustedChats)
-                    )
-                    .put("folderId", a.folderId ?: "")
-            )
+                )
+            // Usage: null = kunci tidak ditulis (belum
+            // diketahui / terbukti hilang); versi lama
+            // mengabaikan kunci ini, muat ulang = null.
+            a.weeklyUsedPct?.let { obj.put("weeklyUsedPct", it) }
+            a.additionalMillions?.let {
+                obj.put("additionalMillions", it)
+            }
+            arr.put(obj)
         }
         prefs.edit().putString(KEY_ACCOUNTS, arr.toString()).commit()
+    }
+
+    /**
+     * Baca ledger video tersimpan dengan tipe ketat: angka
+     * harus angka JSON (string "123" dari data rusak ditolak,
+     * bukan ditebak), sumber hanya auto/manual lama, sisanya
+     * disanitasi [sanitizeVideoLedger] (prune >30 hari, maks
+     * 500, masa depan jauh + durasi raksasa dibuang). Objek
+     * hilang/rusak = ledger kosong.
+     */
+    private fun parseVideoLedger(raw: JSONObject?): VideoLedger {
+        if (raw == null) return VideoLedger()
+        val events = mutableListOf<VideoEvent>()
+        val arr = raw.optJSONArray("events")
+        if (arr != null) {
+            // Baca paling banyak 2000 entri terakhir; sanitasi
+            // memangkas ke 500 terbaru. Array raksasa dari data
+            // rusak tidak boleh membebani muat akun.
+            val start = maxOf(0, arr.length() - 2000)
+            for (i in start until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                val ts = (o.opt("tsMs") as? Number)?.toLong()
+                    ?: continue
+                val source = when (o.optString("source", "")) {
+                    "auto" -> VideoEventSource.AUTO
+                    "manual" -> VideoEventSource.MANUAL
+                    else -> continue
+                }
+                val seconds = (o.opt("seconds") as? Number)
+                    ?.toDouble()
+                // Hash src klip otomatis (bukan URL) untuk
+                // pelengkapan durasi; bentuk lain dibuang
+                // sanitasi ledger.
+                val key = o.optString("key", "")
+                    .ifBlank { null }
+                events.add(VideoEvent(ts, seconds, source, key))
+            }
+        }
+        val blockRaw = raw.optJSONObject("block")
+        val block = if (blockRaw == null) {
+            null
+        } else {
+            val window = (blockRaw.opt("windowHours") as? Number)
+                ?.toInt()
+            val since = (blockRaw.opt("sinceMs") as? Number)
+                ?.toLong()
+            if (window != null && since != null) {
+                VideoBlock(window, since)
+            } else {
+                null
+            }
+        }
+        // Penekanan block kedaluwarsa persisten: pesan lama
+        // yang sama tidak menandai ulang sesudah restart.
+        val suppressionRaw = raw.optJSONObject("blockSuppression")
+        val suppression = if (suppressionRaw == null) {
+            null
+        } else {
+            val window = (suppressionRaw.opt("windowHours")
+                as? Number)?.toInt()
+            val count = (suppressionRaw.opt("count")
+                as? Number)?.toInt()
+            if (window != null && count != null) {
+                VideoBlockSuppression(
+                    window, count,
+                    suppressionRaw.optString("pathKey", "")
+                )
+            } else {
+                null
+            }
+        }
+        // Plafon teramati + reset token mingguan: tipe angka
+        // ketat, sisanya disanitasi ledger.
+        val ceilings = mutableListOf<ObservedCeiling>()
+        val ceilingsArr = raw.optJSONArray("observedCeilings")
+        if (ceilingsArr != null) {
+            for (i in 0 until minOf(ceilingsArr.length(), 12)) {
+                val o = ceilingsArr.optJSONObject(i) ?: continue
+                val window = (o.opt("windowHours") as? Number)
+                    ?.toInt() ?: continue
+                val clips = (o.opt("clips") as? Number)
+                    ?.toInt() ?: continue
+                val at = (o.opt("atMs") as? Number)
+                    ?.toLong() ?: continue
+                val secs = (o.opt("seconds") as? Number)
+                    ?.toDouble()
+                ceilings.add(
+                    ObservedCeiling(window, clips, secs, at)
+                )
+            }
+        }
+        val weeklyReset = (raw.opt("weeklyResetAtMs") as? Number)
+            ?.toLong()
+        return sanitizeVideoLedger(
+            VideoLedger(
+                events = events, block = block,
+                blockSuppression = suppression,
+                observedCeilings = ceilings,
+                weeklyResetAtMs = weeklyReset
+            ),
+            System.currentTimeMillis()
+        )
+    }
+
+    /** Tulis ledger video: events {tsMs, seconds?, source,
+     *  key?}, block {windowHours, sinceMs}?,
+     *  blockSuppression {windowHours, count, pathKey}?. Ambang
+     *  lama (threshold7d) tidak lagi dibaca/ditulis. */
+    private fun videoLedgerJson(ledger: VideoLedger): JSONObject {
+        val events = JSONArray()
+        for (event in ledger.events) {
+            val o = JSONObject()
+                .put("tsMs", event.tsMs)
+                .put(
+                    "source",
+                    if (event.source == VideoEventSource.AUTO) {
+                        "auto"
+                    } else {
+                        "manual"
+                    }
+                )
+            event.seconds?.let { o.put("seconds", it) }
+            event.key?.let { o.put("key", it) }
+            events.put(o)
+        }
+        val out = JSONObject().put("events", events)
+        ledger.block?.let { block ->
+            out.put(
+                "block",
+                JSONObject()
+                    .put("windowHours", block.windowHours)
+                    .put("sinceMs", block.sinceMs)
+            )
+        }
+        ledger.blockSuppression?.let { suppression ->
+            out.put(
+                "blockSuppression",
+                JSONObject()
+                    .put("windowHours", suppression.windowHours)
+                    .put("count", suppression.count)
+                    .put("pathKey", suppression.pathKey)
+            )
+        }
+        if (ledger.observedCeilings.isNotEmpty()) {
+            val arr = JSONArray()
+            for (ceiling in ledger.observedCeilings) {
+                val o = JSONObject()
+                    .put("windowHours", ceiling.windowHours)
+                    .put("clips", ceiling.clips)
+                    .put("atMs", ceiling.atMs)
+                ceiling.seconds?.let { o.put("seconds", it) }
+                arr.put(o)
+            }
+            out.put("observedCeilings", arr)
+        }
+        ledger.weeklyResetAtMs?.let {
+            out.put("weeklyResetAtMs", it)
+        }
+        return out
     }
 
     var activeAccountId: String?
@@ -265,13 +513,18 @@ class Store(context: Context) {
                     )
                 )
             }
+            if (result.size != arr.length()) {
+                preserveCorrupt(KEY_PROFILES, raw)
+            }
             result
         } catch (e: Exception) {
+            preserveCorrupt(KEY_PROFILES, raw)
             mutableListOf()
         }
     }
 
     private fun saveProfiles(profiles: List<VpnProfile>) {
+        guardCorruptBeforeOverwrite(KEY_PROFILES)
         val arr = JSONArray()
         for (p in profiles) {
             arr.put(
@@ -793,13 +1046,18 @@ class Store(context: Context) {
                     )
                 )
             }
+            if (result.size != arr.length()) {
+                preserveCorrupt(KEY_FOLDERS, raw)
+            }
             result
         } catch (e: Exception) {
+            preserveCorrupt(KEY_FOLDERS, raw)
             mutableListOf()
         }
     }
 
     fun saveFolders(folders: List<AccountFolder>) {
+        guardCorruptBeforeOverwrite(KEY_FOLDERS)
         val arr = JSONArray()
         for (f in folders) {
             arr.put(
@@ -818,6 +1076,7 @@ class Store(context: Context) {
         return try {
             val arr = JSONArray(raw)
             val result = mutableListOf<Project>()
+            var droppedEntries = false
             for (i in 0 until arr.length()) {
                 val o = arr.optJSONObject(i) ?: continue
                 val id = o.optString("id", "")
@@ -826,9 +1085,16 @@ class Store(context: Context) {
                 val chatArr = o.optJSONArray("chats")
                 if (chatArr != null) {
                     for (j in 0 until chatArr.length()) {
-                        val c = chatArr.optJSONObject(j) ?: continue
+                        val c = chatArr.optJSONObject(j)
+                        if (c == null) {
+                            droppedEntries = true
+                            continue
+                        }
                         val chatId = c.optString("id", "")
-                        if (chatId.isBlank()) continue
+                        if (chatId.isBlank()) {
+                            droppedEntries = true
+                            continue
+                        }
                         // Data lama tanpa tags/status tetap
                         // masuk (default kosong); nilai rusak
                         // dibersihkan sanitizeOrganize di UI.
@@ -857,9 +1123,15 @@ class Store(context: Context) {
                 if (decisionArr != null) {
                     for (j in 0 until decisionArr.length()) {
                         val d = decisionArr.optJSONObject(j)
-                            ?: continue
+                        if (d == null) {
+                            droppedEntries = true
+                            continue
+                        }
                         val noteId = d.optString("id", "")
-                        if (noteId.isBlank()) continue
+                        if (noteId.isBlank()) {
+                            droppedEntries = true
+                            continue
+                        }
                         decisions.add(
                             DecisionNote(
                                 noteId,
@@ -880,13 +1152,18 @@ class Store(context: Context) {
                     )
                 )
             }
+            if (droppedEntries || result.size != arr.length()) {
+                preserveCorrupt(KEY_PROJECTS, raw)
+            }
             result
         } catch (e: Exception) {
+            preserveCorrupt(KEY_PROJECTS, raw)
             mutableListOf()
         }
     }
 
     fun saveProjects(projects: List<Project>) {
+        guardCorruptBeforeOverwrite(KEY_PROJECTS)
         val arr = JSONArray()
         for (project in projects) {
             val chats = JSONArray()
@@ -975,3 +1252,37 @@ private fun JSONObject.storedBoolean(key: String): Boolean? =
         }
         else -> null
     }
+
+/**
+ * Nilai Usage tersimpan (weeklyUsedPct /
+ * additionalMillions) dengan tipe ketat: hanya angka JSON
+ * bulat dalam 0..[max]. String "3", boolean, pecahan,
+ * negatif, atau di luar rentang dari data rusak/asing
+ * dibuang jadi null (belum diketahui), tidak ditebak --
+ * sama seperti angka ledger video.
+ */
+internal fun storedUsageInt(raw: Any?, max: Int): Int? {
+    val number = raw as? Number ?: return null
+    val value = number.toDouble()
+    if (!value.isFinite() || value % 1.0 != 0.0) return null
+    return value.toInt().takeIf {
+        value >= 0.0 && value <= max.toDouble()
+    }
+}
+
+/** Backup key holding the first corrupt raw copy of [key]. */
+internal fun corruptBackupKey(key: String): String =
+    key + "_corrupt_backup"
+
+/**
+ * True when [raw] is not a JSON array at all (truncated write,
+ * hand-edited prefs, wrong shape). A parseable array with some
+ * unusable entries is handled by the loaders' dropped-entry
+ * check, not here.
+ */
+internal fun isCorruptJsonArray(raw: String): Boolean = try {
+    JSONArray(raw)
+    false
+} catch (e: Exception) {
+    true
+}

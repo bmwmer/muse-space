@@ -645,13 +645,13 @@ fun sanitizeAutoApproveLog(
 // terintersep di desktop).
 
 private val PAGE_CORE = """
-  var ALLOW_ONCE = /^(allow once|approve once|izinkan sekali|setujui sekali)\b/;
+  var ALLOW_ONCE = /^(allow once|approve once|allow this time|izinkan sekali|setujui sekali|izinkan satu kali)\b/;
   var ALLOW = /^(allow|approve|accept|izinkan|setujui|terima)\b/;
   var ALLOW_ALWAYS = /^(always allow|always approve|allow always|approve always|allow for all chats|selalu izinkan|selalu setujui|izinkan selalu)\b/;
   var ACTION_ALLOW = /^(send|post|publish|share|reply|comment|create|update|edit|add|invite|join|follow|connect|grant|authorize|read|search|check|view|list|fetch|find|open|download|delete|remove|pay|buy|checkout|confirm|proceed|yes|run|execute|upload|transfer|subscribe|order|book|schedule|kirim|posting|publikasikan|bagikan|balas|komentar|buat|ubah|tambah|undang|gabung|ikuti|hubungkan|baca|cari|cek|lihat|tampilkan|buka|unduh|periksa|hapus|bayar|beli|konfirmasi|lanjut|ya|jalankan|unggah|berlangganan|pesan)\b/;
   var NAV_ACTION = /^(view|read|open|check|see|show|buka|lihat|baca|cek|periksa|tampilkan)\b/;
   var DENY = /^(deny|reject|decline|cancel|not now|skip|dismiss|no|don't|do not|keep|tolak|batalkan|batal|lewati|nanti saja|tidak|jangan|pertahankan)\b/;
-  var CONTEXT = /(allow|approve|permission|izinkan|setujui|persetujuan)/;
+  var CONTEXT = /(allow|approve|permission|izinkan|setujui|persetujuan|izin|unggah|upload)/;
   var STRONG_CONTEXT = /(needs? (your )?approval|approval required|waiting for (your )?approval|permission|membutuhkan persetujuan|perlu persetujuan|menunggu persetujuan|meminta izin|izin untuk)/;
   var MARKER = '[data-testid="hatch-inline-approval-card"]';
   var CHECKOUT = /(^|[^a-z0-9])(checkout|buy|buying|purchase|purchasing|pay|paying|payment|paid|order|ordering|price|pricing|cart|billing|invoice|refund|subscribe|subscription|credit card|debit card|bank transfer|charge|charged|top up|total due|amount due|beli|membeli|pembelian|bayar|membayar|pembayaran|harga|keranjang|tagihan|langganan|pesan sekarang|kasir|transaksi|transfer uang|transfer dana|kartu kredit|kartu debit|transfer funds|donate|donation|donating|withdraw|withdrawal|deposit|send money|wire transfer|donasi|sumbangan|tarik tunai|setor tunai|kirim uang|berlangganan|berbayar)([^a-z0-9]|\u0024)/;
@@ -812,6 +812,16 @@ private val PAGE_CORE = """
     return result;
   }
 
+  // textContent only (no layout): the cheap pre-filter for
+  // transcript buttons, where an innerText read per button
+  // was the freeze. Only trio-rank survivors pay label().
+  function cheapLabel(el) {
+    var raw = el.textContent ||
+      (el.getAttribute && (el.getAttribute('aria-label') ||
+      el.getAttribute('title'))) || '';
+    return raw.trim().toLowerCase().replace(/\s+/g, ' ');
+  }
+
   function buttonsIn(node) {
     if (scanMemo && scanMemo.buttons.has(node)) {
       return scanMemo.buttons.get(node);
@@ -954,6 +964,28 @@ private val PAGE_CORE = """
   // text. A marked card may be combined (several items, several
   // Deny/action buttons): the lowest-rank Allow in it wins.
   // Unmarked containers stay strict: exactly one Deny.
+  // Exact permission-trio shape over visible buttons: one
+  // allow-once, one always-allow, one deny, and no plain or
+  // action grant beside them (rank 4 navigation is fine).
+  function trioShape(buttons) {
+    var once = 0;
+    var always = 0;
+    var deny = 0;
+    var other = 0;
+    for (var i = 0; i < buttons.length; i++) {
+      var b = buttons[i];
+      if (!b || b.disabled || !visible(b)) continue;
+      var lbl = label(b);
+      if (!lbl || lbl.length > 40) continue;
+      if (DENY.test(lbl)) deny++;
+      var r = allowRank(lbl);
+      if (r === 0) once++;
+      else if (r === 3) always++;
+      else if (r === 1 || r === 2) other++;
+    }
+    return once === 1 && always === 1 && deny === 1 && other === 0;
+  }
+
   function findCards() {
     var prevMemo = scanMemo;
     scanMemo = (typeof WeakMap === 'function') ? {
@@ -1043,8 +1075,19 @@ private val PAGE_CORE = """
           allowBtn.getAttribute('aria-disabled') === 'true') continue;
       var markedRoot = allowBtn.closest ? allowBtn.closest(MARKER) : null;
       if (markedRoot && rootDone(markedRoot)) continue;
+      // Unmarked transcript buttons stay skipped, except the
+      // permission trio ranks: browser upload/permission cards
+      // (Allow once / Always allow / Deny, ID: Izinkan sekali /
+      // Selalu izinkan / Tolak) render unmarked inside the
+      // transcript, and skipping them outright left those cards
+      // waiting forever. The trio shape is re-checked against
+      // the whole container below before anything is reported.
+      // The pre-filter reads textContent only, never innerText.
       if (!markedRoot && allowBtn.closest &&
-          allowBtn.closest('[role="log"]')) continue;
+          allowBtn.closest('[role="log"]')) {
+        var cheapRank = allowRank(cheapLabel(allowBtn));
+        if (cheapRank !== 0 && cheapRank !== 3) continue;
+      }
       var rank = allowRank(label(allowBtn));
       if (rank < 0) continue;
       if (!visible(allowBtn)) continue;
@@ -1086,14 +1129,22 @@ private val PAGE_CORE = """
         for (var dd = 0; dd < rootButtons.length; dd++) {
           if (rootButtons[dd] && rootButtons[dd].disabled) rootDisabled++;
         }
-        var rootText = textOf(markedRoot);
-        if (rootText.length < 10 || rootText.length > 4000) continue;
+        var rootTextFull = textOf(markedRoot);
+        if (rootTextFull.length < 10) continue;
+        // Summary stays capped at 4000 for transport, but the
+        // fingerprint binds the FULL text plus its length:
+        // hashing only the capped head made two long cards
+        // differing past the cap (or only in the tail) share
+        // one fingerprint, so the second stalled behind the
+        // first card's clicked state.
+        var rootText = rootTextFull.length > 4000
+          ? rootTextFull.slice(0, 4000) : rootTextFull;
         pushCard({
           container: markedRoot,
           allowBtn: bestBtn,
           rank: bestRank,
           text: rootText,
-          fingerprint: fingerprint(rootText + '|' + rootButtons.length + '|' + rootDenies + '|' + rootDisabled) + '-' + instanceId(markedRoot)
+          fingerprint: fingerprint(rootTextFull + '|' + rootTextFull.length + '|' + rootButtons.length + '|' + rootDenies + '|' + rootDisabled) + '-' + instanceId(markedRoot)
         });
         continue;
       }
@@ -1115,6 +1166,18 @@ private val PAGE_CORE = """
               visible(inner[j])) found++;
         }
         if (found > 0) {
+          // Trio buttons may sit in sibling rows: for a
+          // transcript trio candidate, keep climbing (bounded
+          // by the 8-button cap) until the whole trio is in
+          // one container, instead of settling for the first
+          // Deny row and reporting Always allow alone.
+          var inLogCand = allowBtn.closest &&
+            allowBtn.closest('[role="log"]');
+          if (inLogCand && inner.length < 8 &&
+              !trioShape(inner)) {
+            node = node.parentElement;
+            continue;
+          }
           container = node;
           containerButtons = inner;
           denyCount = found;
@@ -1123,15 +1186,25 @@ private val PAGE_CORE = """
         node = node.parentElement;
       }
       if (!container || denyCount !== 1) continue;
+      var inLogEarly = !!(allowBtn.closest &&
+        allowBtn.closest('[role="log"]'));
+      var trio = false;
+      if (inLogEarly) {
+        trio = trioShape(containerButtons);
+        if (!trio) continue;
+      }
       var cardText = textOf(container);
-      if (cardText.length < 10 || cardText.length > 1200) continue;
+      if (cardText.length < 10) continue;
+      var cardTextFull = cardText;
+      if (cardText.length > 1200) cardText = cardText.slice(0, 600) + ' … ' + cardText.slice(-600);
       var marked = !!(allowBtn.closest && allowBtn.closest(MARKER));
       var lower = contextText(cardText, containerButtons || []);
       var strong = STRONG_CONTEXT.test(lower);
-      if (!marked && !strong && !CONTEXT.test(lower)) continue;
+      if (!marked && !strong && !CONTEXT.test(lower) &&
+          !(trio && siteIn(lower))) continue;
       if (!marked && rank >= 2 && rank !== 3 && !strong) continue;
       var inLog = !!(allowBtn.closest && allowBtn.closest('[role="log"]'));
-      if (inLog && !marked) continue;
+      if (inLog && !marked && !trio) continue;
       var existing = -1;
       for (var k = 0; k < cards.length; k++) {
         if (cards[k].container === container) { existing = k; break; }
@@ -1141,7 +1214,10 @@ private val PAGE_CORE = """
         allowBtn: allowBtn,
         rank: rank,
         text: cardText,
-        fingerprint: fingerprint(cardText + '|' + (containerButtons ? containerButtons.length : 0)) + '-' + instanceId(container)
+        // Full text + length, not the head/tail summary:
+        // a long card differing only in the middle must
+        // not share the clicked fingerprint.
+        fingerprint: fingerprint(cardTextFull + '|' + cardTextFull.length + '|' + (containerButtons ? containerButtons.length : 0)) + '-' + instanceId(container)
       };
       if (existing >= 0) {
         if (rank < cards[existing].rank) cards[existing] = entry;

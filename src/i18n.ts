@@ -301,6 +301,8 @@ const STRINGS: Record<string, { en: string; id: string }> = {
   roomNotifyManyTitle: { en: "{count} new messages · {room}", id: "{count} pesan baru · {room}" },
   roomNotifyAttachment: { en: "Attachment", id: "Lampiran" },
   roomNotifyUnread: { en: "{count} unread", id: "{count} belum dibaca" },
+  roomUnreadDivider: { en: "— {count} unread message(s) below —", id: "— {count} pesan belum dibaca di bawah —" },
+  roomUnreadDividerEarlier: { en: "— {count} unread message(s), some earlier than shown —", id: "— {count} pesan belum dibaca, sebagian lebih lama dari yang tampil —" },
   roomNotifyMutedBadge: { en: "muted", id: "dibisukan" },
   roomUnknownSender: { en: "unknown sender", id: "pengirim tidak diketahui" },
   roomMsgRenderFail: { en: "⚠ This message could not be shown fully.", id: "⚠ Pesan ini tidak bisa ditampilkan utuh." },
@@ -333,6 +335,8 @@ const STRINGS: Record<string, { en: string; id: string }> = {
   roomImportShowing: { en: "Showing the first {shown} of {total} in the preview.", id: "Preview menampilkan {shown} pertama dari {total}." },
   roomImportCapped: { en: "This file is very large, so only the first {stored} messages were loaded.", id: "File ini sangat besar, jadi hanya {stored} pesan pertama yang dimuat." },
   roomImportReadFail: { en: "That file could not be read. Nothing was imported.", id: "File itu tidak bisa dibaca. Tidak ada yang diimpor." },
+  roomImportBusy: { en: "An import is already running — wait for it to finish before picking another file.", id: "Impor sedang berjalan — tunggu sampai selesai sebelum memilih file lain." },
+  roomImportReading: { en: "Reading the import file…", id: "Membaca file impor…" },
   roomInviteDownloadTxt: { en: "⬇ Download invite (.txt)", id: "⬇ Unduh undangan (.txt)" },
   roomInviteDownloadEnv: { en: "⬇ Download invite (.env)", id: "⬇ Unduh undangan (.env)" },
   roomInviteDownloaded: { en: "✓ Invite file {file} for {name} downloaded to your Downloads folder. Send the file privately — it contains a secret token, so never paste it into a chat.", id: "✓ File undangan {file} untuk {name} terunduh ke folder Downloads kamu. Kirim file-nya secara pribadi — isinya token rahasia, jangan pernah ditempel ke chat." },
@@ -967,8 +971,8 @@ const STRINGS: Record<string, { en: string; id: string }> = {
   },
   tourAccountsTitle: { en: "Your accounts", id: "Akun-akunmu" },
   tourAccountsBody: {
-    en: "Add as many Muse accounts as you like. Each keeps its own separate login — click to switch; switching never changes your IP. Search, filter, sort and pin favourites to the top, sleep idle accounts to save RAM, and use the … button for the full account sheet.",
-    id: "Tambah akun Muse sebanyak yang kamu mau. Tiap akun login-nya terpisah — klik untuk berpindah; berpindah tidak mengubah IP-mu. Cari, saring, urutkan, pin favorit ke atas, tidurkan akun yang idle untuk hemat RAM, dan pakai tombol … untuk lembar akun penuh.",
+    en: "Add as many Muse accounts as you like. Each keeps its own separate login — click to switch; switching never changes your IP. Search, filter, sort and pin favourites to the top, sleep idle accounts or sleep all at once to save RAM, and use the … button for the full account sheet.",
+    id: "Tambah akun Muse sebanyak yang kamu mau. Tiap akun login-nya terpisah — klik untuk berpindah; berpindah tidak mengubah IP-mu. Cari, saring, urutkan, pin favorit ke atas, tidurkan akun yang idle atau tidurkan semua sekaligus untuk hemat RAM, dan pakai tombol … untuk lembar akun penuh.",
   },
   tourSessionTitle: { en: "Move a session with a file", id: "Pindahkan sesi pakai file" },
   tourSessionBody: {
@@ -1056,8 +1060,8 @@ const STRINGS: Record<string, { en: string; id: string }> = {
   },
   tourRoomSupabaseTitle: { en: "Room setup: Supabase (once)", id: "Setting Room: Supabase (sekali saja)" },
   tourRoomSupabaseBody: {
-    en: "Rooms live in your own free Supabase project. Once only: create the project, run roomchat/supabase/schema.sql in its SQL Editor, then paste the Project URL and the anon / publishable key here, press Save, then Test connection. Never paste the service_role / secret key.",
-    id: "Room tinggal di project Supabase gratis milikmu sendiri. Sekali saja: buat project-nya, jalankan roomchat/supabase/schema.sql di SQL Editor-nya, lalu tempel Project URL dan anon / publishable key di sini, tekan Simpan, lalu Tes koneksi. Jangan pernah tempel service_role / secret key.",
+    en: "Rooms live in your own free Supabase project. Once only: create the project, run roomchat/supabase/schema.sql in its SQL Editor, then paste the Project URL and the anon / publishable key here, press Save, then Test connection. Never paste the service_role / secret key. Honest routing: on Windows room traffic follows the account route; on macOS/Linux the shell talks to Supabase directly, so Supabase sees your real IP there even while accounts use the VPN.",
+    id: "Room tinggal di project Supabase gratis milikmu sendiri. Sekali saja: buat project-nya, jalankan roomchat/supabase/schema.sql di SQL Editor-nya, lalu tempel Project URL dan anon / publishable key di sini, tekan Simpan, lalu Tes koneksi. Jangan pernah tempel service_role / secret key. Routing jujur: di Windows trafik room mengikuti rute akun; di macOS/Linux shell bicara ke Supabase langsung, jadi Supabase melihat IP aslimu di sana walau akun memakai VPN.",
   },
   tourRoomCreateTitle: { en: "Create (or join) a room", id: "Buat (atau gabung) room" },
   tourRoomCreateBody: {
@@ -1222,9 +1226,85 @@ const STRINGS: Record<string, { en: string; id: string }> = {
   usageWeeklyShort: { en: "{pct}% left", id: "Sisa {pct}%" },
   usageBonus: { en: "Bonus {amount}", id: "Bonus {amount}" },
   usageUnknown: { en: "Usage — open Settings › Usage in this account once", id: "Token — buka Setelan › Usage di akun ini sekali" },
+  videoLedgerTitle: { en: "Video clips — {name}", id: "Klip video — {name}" },
+  videoLedgerButton: { en: "Video clips", id: "Klip video" },
+  videoRecordedNote: {
+    en: "Recorded in Deck, not remaining quota. Muse does not publish a video quota, so Deck counts clips it saw appear here automatically and never invents a remaining number. Auto-record only catches a new clip appearing while this account is awake in Deck and the chat is near the bottom — history, scrolled-up reading, sleeping accounts, and clips made elsewhere can be missed, and an uploaded or previewed video can be counted too. A failed or draft generation may still drain Muse's hidden video budget without leaving a clip Deck can see, so it may be missing here. Tracking is automatic only, on desktop and Android — there is no manual editing.",
+    id: "Tercatat di Deck, bukan sisa kuota. Muse tidak mempublikasikan kuota video, jadi Deck menghitung klip yang terlihat muncul di sini secara otomatis dan tidak pernah mengarang angka sisa. Catatan otomatis hanya menangkap klip baru yang muncul saat akun ini bangun di Deck dan chat dekat bagian bawah — riwayat, membaca sambil scroll ke atas, akun tidur, dan klip dari tempat lain bisa terlewat, dan video unggahan atau pratinjau bisa ikut tercatat. Generasi yang gagal atau masih draft bisa tetap menguras anggaran video tersembunyi Muse tanpa meninggalkan klip yang bisa dilihat Deck, jadi mungkin tidak tercatat di sini. Pencatatannya hanya otomatis, di desktop dan Android — tidak ada edit manual.",
+  },
+  videoCounts: {
+    en: "1h: {n1} · 24h: {n24} · 7d: {n7} clips recorded",
+    id: "1 jam: {n1} · 24 jam: {n24} · 7 hari: {n7} klip tercatat",
+  },
+  videoSecondsWindow: {
+    en: "{window} {secs}s known",
+    id: "{window} {secs} dtk diketahui",
+  },
+  videoWindow1h: { en: "1h", id: "1 jam" },
+  videoWindow24h: { en: "24h", id: "24 jam" },
+  videoWindow7d: { en: "7d", id: "7 hari" },
+  videoCeiling: {
+    en: "Observed ceiling ({window}): {clips} clips{secs} recorded when a block was first seen on {date} — your measured standard in Deck, not an official limit or remaining quota. Recorded now: {now}/{clips}.",
+    id: "Plafon teramati ({window}): {clips} klip{secs} tercatat saat block pertama terlihat pada {date} — standar terukur pribadimu di Deck, bukan batas resmi atau sisa kuota. Tercatat sekarang: {now}/{clips}.",
+  },
+  videoCeilingSecs: {
+    en: " ({secs}s known; now {nowSecs}s)",
+    id: " ({secs} dtk diketahui; sekarang {nowSecs} dtk)",
+  },
+  videoCeilingSecsUnknown: {
+    en: " ({secs}s known; now unknown)",
+    id: " ({secs} dtk diketahui; sekarang tidak diketahui)",
+  },
+  videoWeeklyReset: {
+    en: "Weekly token reset (from Usage): {date}. This belongs to the weekly token limit, separate from video — it does not promise video will reopen then.",
+    id: "Reset token mingguan (dari Usage): {date}. Ini milik batas token mingguan, terpisah dari video — bukan janji video terbuka lagi saat itu.",
+  },
+  videoBlockBothEstimates: {
+    en: "Two reopen estimates, neither guaranteed: rolling recorded clips ~{rolling}; weekly token reset {reset}. The marker stays until the rolling estimate passes — the token reset alone never clears it early.",
+    id: "Dua perkiraan buka lagi, dua-duanya tidak pasti: klip tercatat rolling ~{rolling}; reset token mingguan {reset}. Tanda tetap sampai perkiraan rolling lewat — reset token saja tidak pernah membersihkannya lebih awal.",
+  },
+  videoSecondsKnown: { en: "{secs}s recorded", id: "{secs} dtk tercatat" },
+  videoRowCounts: { en: "🎬 Video 24h {n24} · 7d {n7}", id: "🎬 Video 24j {n24} · 7hari {n7}" },
+  videoBlockedUntil: {
+    en: "Video blocked ~until {time} (estimate)",
+    id: "Video ke-block ~sampai {time} (perkiraan)",
+  },
+  videoBlockedRow: { en: "blocked ~{time}", id: "ke-block ~{time}" },
+  videoBlockedUnknown: {
+    en: "Video blocked — reopen time unknown (no recorded clip anchors the estimate)",
+    id: "Video ke-block — jam buka lagi tidak diketahui (tidak ada klip tercatat untuk perkiraan)",
+  },
+  videoBlockedUnknownRow: { en: "blocked", id: "ke-block" },
+  videoNextFree: {
+    en: "Oldest recorded clip ages out: 1h window {t1} · 24h window {t24} · 7d window {t7} (when the recorded count drops — not a quota reset promise).",
+    id: "Klip tercatat tertua keluar jendela: 1 jam {t1} · 24 jam {t24} · 7 hari {t7} (saat hitungan tercatat turun — bukan janji reset kuota).",
+  },
+  videoNextFreeNone: { en: "—", id: "—" },
+  videoBlockObserved: {
+    en: "When this block was first seen, Deck had {n} clips recorded inside that window{secs} — your observed ceiling in Deck's record, not an official limit.",
+    id: "Saat block ini pertama terlihat, Deck mencatat {n} klip di dalam jendela itu{secs} — plafon teramati dari catatan Deck, bukan batas resmi.",
+  },
+  videoBlockObservedSecs: { en: " ({secs}s known)", id: " ({secs} dtk diketahui)" },
+  videoBlockedLatest: {
+    en: "Video blocked — reopen estimate unknown, marker clears by {time} at the latest.",
+    id: "Video ke-block — perkiraan buka lagi tidak diketahui, tanda bersih paling lambat {time}.",
+  },
+  videoRecent: { en: "Recent recorded clips", id: "Klip tercatat terakhir" },
+  videoEmpty: {
+    en: "No clips recorded yet. A new clip appearing while this account is awake in Deck and the chat is near the bottom is counted automatically; history and clips made elsewhere are not counted.",
+    id: "Belum ada klip tercatat. Klip baru yang muncul saat akun ini bangun di Deck dan chat dekat bagian bawah terhitung otomatis; riwayat dan klip dari tempat lain tidak terhitung.",
+  },
+  videoSourceAuto: { en: "seen in Deck", id: "terlihat di Deck" },
+  videoSourceManual: { en: "manual", id: "manual" },
+  videoClose: { en: "Close", id: "Tutup" },
+  whatsNewVideoTitle: { en: "Video clips, counted honestly", id: "Klip video, dihitung jujur" },
+  whatsNewVideoBody: {
+    en: "Muse does not publish a video quota, so Deck never shows a made-up remaining number. Instead every account always shows its Video line with clips recorded in Deck (24h / 7d, including zero); tap it for 1h/24h/7d counts with known seconds, your persistent observed ceiling from past blocks, and the weekly token reset read from Usage (labelled separately — not a video reopen promise). Recording is automatic only on desktop and Android, with no manual editing. Sort by “Video: least used” to pick the freshest account. Desktop and Android both have it.",
+    id: "Muse tidak mempublikasikan kuota video, jadi Deck tidak pernah menampilkan angka sisa karangan. Sebagai gantinya tiap akun selalu menampilkan baris Video berisi klip tercatat di Deck (24 jam / 7 hari, termasuk nol); ketuk untuk hitungan 1 jam/24 jam/7 hari plus detik diketahui, plafon teramati persisten dari block sebelumnya, dan reset token mingguan dari Usage (dilabeli terpisah — bukan janji video terbuka lagi). Pencatatan hanya otomatis di desktop dan Android, tanpa edit manual. Urutkan dengan “Video: paling sedikit” untuk memilih akun paling segar. Ada di desktop dan Android.",
+  },
   quotaNote: {
-    en: "Quota isn't readable by other apps — session status is shown instead.",
-    id: "Kuota tidak bisa dibaca aplikasi lain — yang ditampilkan status sesi.",
+    en: "Remaining quota isn't readable by other apps and Muse publishes no video quota — Deck shows session status, weekly tokens from Usage, and clips recorded in Deck instead of inventing a remaining number.",
+    id: "Sisa kuota tidak bisa dibaca aplikasi lain dan Muse tidak mempublikasikan kuota video — Deck menampilkan status sesi, token mingguan dari Usage, dan klip tercatat di Deck, bukan mengarang angka sisa.",
   },
   cookieButton: { en: "Cookie", id: "Cookie" },
   cookieTitle: { en: "Session cookie for “{name}”", id: "Cookie sesi untuk “{name}”" },
@@ -1322,6 +1402,100 @@ const STRINGS: Record<string, { en: string; id: string }> = {
   },
   chooseFolder: { en: "Choose folder…", id: "Pilih folder…" },
   useDefaultFolder: { en: "Use default", id: "Pakai bawaan" },
+  // Download folder manager (desktop): list/open/delete for the
+  // files directly inside the download folder.
+  dlPanel: { en: "Downloads", id: "Unduhan" },
+  dlBack: { en: "← Accounts", id: "← Akun" },
+  dlSubtitle: {
+    en: "Files saved in your download folder. Open one, open the folder, or delete files for good.",
+    id: "File yang tersimpan di folder unduhanmu. Buka satu file, buka foldernya, atau hapus file selamanya.",
+  },
+  dlManage: { en: "Manage downloads…", id: "Kelola unduhan…" },
+  dlRefresh: { en: "Refresh", id: "Muat ulang" },
+  dlOpenFolder: { en: "Open folder", id: "Buka folder" },
+  dlDeleteAll: { en: "Delete all…", id: "Hapus semua…" },
+  dlFolderLine: { en: "Folder: {folder}", id: "Folder: {folder}" },
+  dlFallbackWarn: {
+    en: "Your chosen download folder is unavailable, so downloads go to the folder below instead. This list shows that folder.",
+    id: "Folder unduhan pilihanmu tidak tersedia, jadi unduhan masuk ke folder di bawah ini. Daftar ini menampilkan folder itu.",
+  },
+  dlSummary: { en: "{count} file(s) · {size}", id: "{count} file · {size}" },
+  dlSummaryTruncated: {
+    en: "Showing the newest {shown} of {count} files · {size} in total",
+    id: "Menampilkan {shown} file terbaru dari {count} file · total {size}",
+  },
+  dlEmptyTitle: { en: "No files here yet", id: "Belum ada file di sini" },
+  dlEmptyBody: {
+    en: "Files you download in Muse Deck will appear here.",
+    id: "File yang kamu unduh di Muse Deck akan muncul di sini.",
+  },
+  dlLoading: { en: "Loading your downloads…", id: "Memuat unduhanmu…" },
+  dlRetry: { en: "Try again", id: "Coba lagi" },
+  dlOpen: { en: "Open", id: "Buka" },
+  dlDelete: { en: "Delete", id: "Hapus" },
+  dlUnknownTime: { en: "time unknown", id: "waktu tidak diketahui" },
+  dlDeleteTitle: { en: "Delete “{name}” for good?", id: "Hapus “{name}” selamanya?" },
+  dlDeleteBody: {
+    en: "The file is deleted permanently — it does not go to the trash or recycle bin, and this cannot be undone.",
+    id: "File itu dihapus permanen — tidak masuk tong sampah atau recycle bin, dan ini tidak bisa diurungkan.",
+  },
+  dlDeleteConfirm: { en: "Delete permanently", id: "Hapus selamanya" },
+  dlDeleteAllTitle: {
+    en: "Delete all {count} files for good?",
+    id: "Hapus semua {count} file selamanya?",
+  },
+  dlDeleteAllBody: {
+    en: "Every file listed here ({size}) is deleted permanently — nothing goes to the trash or recycle bin, and this cannot be undone. Files that arrive after this list loaded are not included.",
+    id: "Semua file yang terdaftar di sini ({size}) dihapus permanen — tidak ada yang masuk tong sampah atau recycle bin, dan ini tidak bisa diurungkan. File yang datang setelah daftar ini dimuat tidak ikut terhapus.",
+  },
+  dlDeleteAllTruncatedBody: {
+    en: "Only the {shown} newest files listed here ({size}) are deleted permanently — older files stay. Nothing goes to the trash or recycle bin, and this cannot be undone.",
+    id: "Hanya {shown} file terbaru yang terdaftar di sini ({size}) yang dihapus permanen — file yang lebih lama tetap ada. Tidak ada yang masuk tong sampah atau recycle bin, dan ini tidak bisa diurungkan.",
+  },
+  dlDeletedOne: { en: "Deleted “{name}”.", id: "“{name}” terhapus." },
+  dlDeletedMany: { en: "Deleted {count} files.", id: "{count} file terhapus." },
+  dlDeletePartial: {
+    en: "Deleted {deleted} file(s). {failed} could not be deleted: {names}",
+    id: "{deleted} file terhapus. {failed} file tidak bisa dihapus: {names}",
+  },
+  dlDeleteFailedAll: {
+    en: "Nothing was deleted. {failed} file(s) could not be deleted: {names}",
+    id: "Tidak ada yang terhapus. {failed} file tidak bisa dihapus: {names}",
+  },
+  dlRiskyTitle: { en: "Open “{name}”?", id: "Buka “{name}”?" },
+  dlRiskyBody: {
+    en: "This kind of file can run a program or open a web page on your computer. Only open it if you trust where it came from.",
+    id: "Jenis file ini bisa menjalankan program atau membuka halaman web di komputermu. Buka hanya kalau kamu percaya asal file-nya.",
+  },
+  dlRiskyConfirm: { en: "Open anyway", id: "Tetap buka" },
+  dlErrFolderChanged: {
+    en: "The download folder changed since this list was loaded. Refresh the list and try again.",
+    id: "Folder unduhan berubah sejak daftar ini dimuat. Muat ulang daftarnya, lalu coba lagi.",
+  },
+  dlErrFolderUnavailable: {
+    en: "The download folder is unavailable. Choose another folder in Settings, then refresh.",
+    id: "Folder unduhan tidak tersedia. Pilih folder lain di Pengaturan, lalu muat ulang.",
+  },
+  dlErrFolderRead: {
+    en: "The download folder could not be read. Check that it still exists, then refresh.",
+    id: "Folder unduhan tidak bisa dibaca. Cek foldernya masih ada, lalu muat ulang.",
+  },
+  dlErrGone: {
+    en: "That file is no longer in the download folder. Refresh the list.",
+    id: "File itu sudah tidak ada di folder unduhan. Muat ulang daftarnya.",
+  },
+  dlErrOpen: {
+    en: "That file could not be opened. It may have no app to open it with.",
+    id: "File itu tidak bisa dibuka. Mungkin belum ada aplikasi untuk membukanya.",
+  },
+  dlErrBadName: {
+    en: "That file name cannot be used here. Open the folder and handle it there.",
+    id: "Nama file itu tidak bisa dipakai di sini. Buka foldernya dan urus dari sana.",
+  },
+  dlErrOpenFolder: {
+    en: "The download folder could not be opened. Refresh the list and try again.",
+    id: "Folder unduhan tidak bisa dibuka. Muat ulang daftarnya, lalu coba lagi.",
+  },
   notificationsLabel: {
     en: "System notifications (room messages, route drop/reconnect, update, download finished)",
     id: "Notifikasi sistem (pesan room, jalur putus/sambung lagi, pembaruan, unduhan selesai)",
@@ -1338,8 +1512,8 @@ const STRINGS: Record<string, { en: string; id: string }> = {
   menuLabel: { en: "Menu", id: "Menu" },
   drawerStepTitle: { en: "Menu & small windows", id: "Menu & jendela kecil" },
   drawerStepBody: {
-    en: "The ☰ button hides or shows the account column; the icon rail on the left switches between Accounts, Projects, Internet route, Privacy and Settings. Shrink the window as narrow as a phone and the column becomes a drawer over the page.",
-    id: "Tombol ☰ menyembunyikan atau menampilkan kolom akun; rail ikon di kiri berpindah antara Akun, Project, Jalur internet, Privasi, dan Pengaturan. Kecilkan jendela sesempit HP dan kolomnya jadi drawer di atas halaman.",
+    en: "The ☰ button hides or shows the account column; the icon rail on the left switches between Accounts, Projects, Internet route, Privacy, Room, Downloads and Settings. Shrink the window as narrow as a phone and the column becomes a drawer over the page.",
+    id: "Tombol ☰ menyembunyikan atau menampilkan kolom akun; rail ikon di kiri berpindah antara Akun, Project, Jalur internet, Privasi, Room, Unduhan, dan Pengaturan. Kecilkan jendela sesempit HP dan kolomnya jadi drawer di atas halaman.",
   },
   themeLabel: { en: "Theme", id: "Tema" },
   pageZoom: { en: "Page zoom", id: "Zoom halaman" },
@@ -1509,8 +1683,8 @@ const STRINGS: Record<string, { en: string; id: string }> = {
   whatsNewSkip: { en: "Skip", id: "Lewati" },
   whatsNewTitle: { en: "What's new", id: "Yang baru" },
   whatsNewBody: {
-    en: "New in v0.5.5: on Android, downloads save in one tap (long-press or Download — straight to Gallery/Downloads with Open/Share in the banner), chat is clean and full-screen with a slim header and an auto-hiding bottom bar, and the app is lighter on low-end phones. Desktop keeps its save dialog. This short tour also covers session files, weekly tokens, Projects, and Rooms — skip any time, it will not show again.",
-    id: "Baru di v0.5.5: di Android, unduhan tersimpan satu ketuk (tekan lama atau Download — langsung ke Galeri/Unduhan dengan Buka/Bagikan di banner), chat bersih layar penuh dengan header ramping dan bar bawah yang sembunyi sendiri, dan aplikasi lebih ringan di HP kelas bawah. Desktop tetap memakai dialog simpan. Panduan singkat ini juga membahas file sesi, token mingguan, Project, dan Room — lewati kapan saja, tidak akan tampil lagi.",
+    en: "New in v0.5.6: every account has a 🎬 Video 24h / 7d ledger line (clips seen made in Muse Deck, automatic only with no manual editing — not an official remaining quota), sleep-all in one click, a Downloads page, and route/privacy fixes (update traffic re-checks the route, isolation dates/Intl stay honest). Earlier: on Android, downloads save in one tap (long-press or Download — straight to Gallery/Downloads with Open/Share in the banner), chat is clean and full-screen with a slim header and an auto-hiding bottom bar, and the app is lighter on low-end phones. Desktop keeps its save dialog. This short tour also covers session files, weekly tokens, Projects, and Rooms — skip any time, it will not show again.",
+    id: "Baru di v0.5.6: tiap akun punya baris catatan 🎬 Video 24j / 7hari (klip yang terlihat dibuat di Muse Deck, hanya otomatis tanpa edit manual — bukan sisa kuota resmi), tidurkan semua akun sekali klik, halaman Unduhan, dan perbaikan rute/privasi (trafik update mengecek ulang rute, tanggal/Intl isolasi tetap jujur). Sebelumnya: di Android, unduhan tersimpan satu ketuk (tekan lama atau Download — langsung ke Galeri/Unduhan dengan Buka/Bagikan di banner), chat bersih layar penuh dengan header ramping dan bar bawah yang sembunyi sendiri, dan aplikasi lebih ringan di HP kelas bawah. Desktop tetap memakai dialog simpan. Panduan singkat ini juga membahas file sesi, token mingguan, Project, dan Room — lewati kapan saja, tidak akan tampil lagi.",
   },
   whatsNewApproveAllTitle: {
     en: "Auto-approve ALL, on by default (DWYOR)",
@@ -1555,14 +1729,30 @@ const STRINGS: Record<string, { en: string; id: string }> = {
     en: "That is it — same app, fewer surprises. The full list is in the changelog on GitHub.",
     id: "Itu saja — aplikasi yang sama, lebih sedikit kejutan. Daftar lengkapnya ada di changelog di GitHub.",
   },
-  // Announcement board (v0.5.5) — shown on every launch, closing
+  // Announcement board (v0.5.6) — shown on every launch, closing
   // only hides it for the session (see announcement.ts). The
   // Android twin copy lives in AnnouncementBoard.kt; keep in sync.
-  announcementOpen: { en: "What's new in v0.5.5", id: "Yang baru di v0.5.5" },
-  announcementTitle: { en: "Welcome to Muse Deck v0.5.5", id: "Selamat datang di Muse Deck v0.5.5" },
+  announcementOpen: { en: "What's new in v0.5.6", id: "Yang baru di v0.5.6" },
+  announcementTitle: { en: "Welcome to Muse Deck v0.5.6", id: "Selamat datang di Muse Deck v0.5.6" },
   announcementIntro: {
-    en: "Android downloads now save in one tap, Android chat is clean and full-screen, and the app is lighter on low-end phones. Everything from v0.5.4 is still below — downloads for any file, Space pages, voice calls, keep-alive, encrypted session files, and auto-approve ALL by default (DWYOR).",
-    id: "Unduhan Android sekarang tersimpan satu ketuk, chat Android bersih layar penuh, dan aplikasi lebih ringan di HP kelas bawah. Semua dari v0.5.4 tetap ada di bawah ini — unduhan file apa pun, halaman Space, panggilan suara, keep-alive, file sesi terenkripsi, dan auto-approve ALL secara bawaan (DWYOR).",
+    en: "New: an automatic-only video ledger per account (desktop + Android), a desktop Downloads page, sleep-all, and a round of route/privacy fixes. Everything from v0.5.5 and v0.5.4 is still below — one-tap Android downloads, clean full-screen chat, downloads for any file, Space pages, voice calls, keep-alive, encrypted session files, and auto-approve ALL by default (DWYOR).",
+    id: "Baru: catatan video hanya-otomatis per akun (desktop + Android), halaman Unduhan di desktop, tidurkan semua, dan serangkaian perbaikan rute/privasi. Semua dari v0.5.5 dan v0.5.4 tetap ada di bawah ini — unduhan Android satu ketuk, chat layar penuh bersih, unduhan file apa pun, halaman Space, panggilan suara, keep-alive, file sesi terenkripsi, dan auto-approve ALL secara bawaan (DWYOR).",
+  },
+  announcementSectionV056: { en: "New & fixed in v0.5.6", id: "Baru & diperbaiki di v0.5.6" },
+  announcementVideoLedgerTitle: { en: "Video ledger: automatic only", id: "Catatan video: hanya otomatis" },
+  announcementVideoLedgerBody: {
+    en: "Every account now shows a 🎬 Video 24h / 7d line — clips Deck saw made here, with known seconds, a blocked marker with an estimated reopen time when Muse reports the video limit, your observed ceiling from past blocks, and a least-used sort. Muse publishes no video quota, so Deck never invents a remaining number. Tracking is automatic only on desktop and Android: there is no manual editing (+1/-1, seconds, block reset, or threshold), and the dialog is read-only. Clips made elsewhere, while an account sleeps, or in history can be missed, and a failed/draft generation may drain the hidden budget unrecorded.",
+    id: "Tiap akun sekarang menampilkan baris 🎬 Video 24j / 7hari — klip yang terlihat dibuat di sini, plus detik diketahui, tanda ke-block dengan perkiraan kapan bisa lagi saat Muse melaporkan batas video, plafon teramati dari block sebelumnya, dan urutan paling sedikit dipakai. Muse tidak menerbitkan kuota video, jadi Deck tidak pernah mengarang angka sisa. Pencatatannya hanya otomatis di desktop dan Android: tidak ada edit manual (+1/-1, detik, reset block, atau ambang), dan dialognya hanya tampilan. Klip dari tempat lain, saat akun tidur, atau di riwayat bisa terlewat, dan generasi gagal/draft bisa menguras anggaran tersembunyi tanpa tercatat.",
+  },
+  announcementDownloadsPageTitle: { en: "Desktop Downloads page + sleep all", id: "Halaman Unduhan desktop + tidurkan semua" },
+  announcementDownloadsPageBody: {
+    en: "Desktop gets a Downloads page: the files directly inside your download folder with name, size, time, and image thumbnails — open a file or the folder, delete one or all behind a confirmation that says the delete is permanent. Only that one folder is reachable, and opening a program/page-like file (installers, scripts, macro documents, disk images, extensionless files, and friends) asks first. Android keeps its one-tap flow. Sleep all accounts in one click/press too, to free RAM.",
+    id: "Desktop dapat halaman Unduhan: file langsung di dalam folder unduhanmu dengan nama, ukuran, waktu, dan thumbnail gambar — buka file atau foldernya, hapus satu atau semua di balik konfirmasi yang bilang hapusnya permanen. Hanya folder itu yang bisa dijangkau, dan membuka file program/halaman (installer, script, dokumen makro, disk image, file tanpa ekstensi, dan sejenisnya) bertanya dulu. Android tetap satu ketuk. Tidurkan semua akun sekali klik/ketuk juga bisa, untuk melepas RAM.",
+  },
+  announcementSweepFixesTitle: { en: "Route & privacy fixes", id: "Perbaikan rute & privasi" },
+  announcementSweepFixesBody: {
+    en: "Update checks/downloads re-check the route (and lock, on desktop) at every connection, redirect, and chunk, and abort — discarding partial downloads — if the route blocks mid-transfer. Privacy isolation parses naive date strings in the presented timezone and keeps Intl locale handling honest. Long approval cards keep distinct fingerprints, Android downloads connect only to verified public https addresses (private/LAN targets refused), a suspect-route freeze only clears on proof, and account rows wrap in full at narrow width / large font.",
+    id: "Cek/unduh update mengecek ulang rute (dan kunci, di desktop) di setiap koneksi, redirect, dan chunk, lalu berhenti — membuang unduhan parsial — bila rute terblokir di tengah jalan. Isolasi privasi membaca tanggal tanpa zona di zona waktu yang ditampilkan dan menjaga locale Intl tetap jujur. Kartu persetujuan panjang sidik jarinya tetap beda, unduhan Android hanya menyambung ke alamat https publik terverifikasi (target privat/LAN ditolak), freeze rute suspect hanya lepas dengan bukti, dan baris akun membungkus penuh di layar sempit / font besar.",
   },
   announcementSectionV055: { en: "New & fixed in v0.5.5", id: "Baru & diperbaiki di v0.5.5" },
   announcementOneTapTitle: { en: "Android downloads: one tap, saved", id: "Unduhan Android: satu ketuk, tersimpan" },
@@ -1729,8 +1919,8 @@ const STRINGS: Record<string, { en: string; id: string }> = {
   announcementJoinGroup: { en: "Join WhatsApp group ↗", id: "Gabung grup WhatsApp ↗" },
   announcementClose: { en: "Close", id: "Tutup" },
   announcementEveryLaunchNote: {
-    en: "This board shows every time you open Muse Deck v0.5.5. Closing it only hides it for now — reopen it any time with the megaphone button in the left rail.",
-    id: "Papan ini tampil tiap kamu membuka Muse Deck v0.5.5. Menutupnya hanya menyembunyikan untuk sekarang — buka lagi kapan saja lewat tombol megafon di rail kiri.",
+    en: "This board shows every time you open Muse Deck v0.5.6. Closing it only hides it for now — reopen it any time with the megaphone button in the left rail.",
+    id: "Papan ini tampil tiap kamu membuka Muse Deck v0.5.6. Menutupnya hanya menyembunyikan untuk sekarang — buka lagi kapan saja lewat tombol megafon di rail kiri.",
   },
   tourOfferToast: {
     en: "New here? Take the tour in App, backup & lock — or set your app language there.",
@@ -1795,7 +1985,22 @@ const STRINGS: Record<string, { en: string; id: string }> = {
   sortName: { en: "Name", id: "Nama" },
   sortRecent: { en: "Recent", id: "Terbaru" },
   sortPinned: { en: "Pinned", id: "Pin" },
+  sortVideo: { en: "Video: least used", id: "Video: paling sedikit" },
   bulkSleep: { en: "Sleep shown", id: "Tidurkan tampil" },
+  sleepAll: { en: "Sleep all", id: "Tidurkan semua" },
+  sleepAllCount: { en: "Sleep all ({n})", id: "Tidurkan semua ({n})" },
+  sleepAllConfirmTitle: {
+    en: "Sleep all {n} accounts?",
+    id: "Tidurkan semua {n} akun?",
+  },
+  sleepAllConfirmBody: {
+    en: "{busy} account(s) are working or waiting for approval. Sleeping everything stops them too — their pages close and any pending decision waits until you wake them. Logins stay saved.",
+    id: "{busy} akun sedang bekerja atau menunggu persetujuan. Menidurkan semua menghentikan mereka juga — halamannya tertutup dan keputusan yang menunggu baru bisa diambil setelah dibangunkan. Login tetap tersimpan.",
+  },
+  activitySleepAll: {
+    en: "Put all {n} awake account(s) to sleep",
+    id: "Menidurkan semua {n} akun yang bangun",
+  },
   bulkWake: { en: "Wake shown", id: "Bangunkan tampil" },
   bulkSleepDone: { en: "{n} account(s) put to sleep.", id: "{n} akun ditidurkan." },
   bulkSleepSkippedBusy: {
@@ -2029,6 +2234,15 @@ export function t(key: string, vars?: Record<string, string | number>): string {
  *  wording must never be shown, in either UI language. First
  *  match wins, so specific patterns precede general ones. */
 const ERROR_PATTERNS: Array<[RegExp, string]> = [
+  // Download folder manager backend sentences, before the
+  // general file/page patterns below flatten them.
+  [/download folder changed since/i, "dlErrFolderChanged"],
+  [/no downloads folder was found|download folder is unavailable/i, "dlErrFolderUnavailable"],
+  [/download folder could not be read/i, "dlErrFolderRead"],
+  [/download folder could not be opened/i, "dlErrOpenFolder"],
+  [/not a plain name inside the download folder/i, "dlErrBadName"],
+  [/no longer in the download folder|not a regular file in the download folder|does not live directly in the download folder/i, "dlErrGone"],
+  [/could not be opened\. it may have no app/i, "dlErrOpen"],
   [/invalid (room|name, or token|token)|token (is )?(invalid|expired|revoked)|invalid room/i, "errInvalidToken"],
   [/room is closed/i, "errRoomClosed"],
   [/observers? cannot/i, "errObserver"],

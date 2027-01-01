@@ -53,6 +53,43 @@ object IpProbe {
     }
 
     /**
+     * Canonical bytes of a valid IP literal, IPv4-mapped IPv6
+     * folded to IPv4. String comparison is not identity:
+     * "2001:db8::1" and "2001:0db8:0000:...:0001" are the same
+     * address, and reading them as different once proved a
+     * false "IP changed". Desktop same_ip twin.
+     */
+    fun canonicalIp(value: String?): ByteArray? {
+        val v = value?.trim().orEmpty()
+        if (!isValidIpLiteral(v)) return null
+        val bytes = try {
+            java.net.InetAddress.getByName(v).address
+        } catch (e: Exception) {
+            return null
+        }
+        if (bytes.size == 16 &&
+            bytes.copyOfRange(0, 10).all { it == 0.toByte() } &&
+            bytes[10] == 0xff.toByte() && bytes[11] == 0xff.toByte()
+        ) {
+            return bytes.copyOfRange(12, 16)
+        }
+        return bytes
+    }
+
+    fun sameIp(a: String?, b: String?): Boolean {
+        val x = canonicalIp(a) ?: return false
+        val y = canonicalIp(b) ?: return false
+        return x.contentEquals(y)
+    }
+
+    /** Same address family after canonicalisation, or null. */
+    fun sameIpFamily(a: String?, b: String?): Boolean? {
+        val x = canonicalIp(a) ?: return null
+        val y = canonicalIp(b) ?: return null
+        return x.size == y.size
+    }
+
+    /**
      * Panggil dari thread latar. Null bila semua endpoint gagal.
      * [shouldContinue] dicek di antara endpoint: pemanggil yang
      * generasinya sudah basi (toggle VPN cepat) tidak perlu

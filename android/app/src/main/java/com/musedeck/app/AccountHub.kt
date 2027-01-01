@@ -35,7 +35,16 @@ enum class HubFilter {
  * urutan terpilih berlaku di dalam kelompok pin dan non-pin.
  * MANUAL = urutan susunan pengguna (Pindah lebih awal/akhir).
  */
-enum class HubSort { MANUAL, NAME_ASC, RECENT, STATUS }
+enum class HubSort {
+    MANUAL, NAME_ASC, RECENT, STATUS,
+
+    /**
+     * Saran urutan video: akun tanpa tanda block video di atas,
+     * lalu catatan klip 7 hari terendah. Bukan sisa kuota —
+     * hanya catatan Deck (lihat VideoLedger.kt).
+     */
+    VIDEO_LEAST
+}
 
 /**
  * Bawaan urutan hub: Nama A-Z, supaya grup PIN + huruf A-Z dan
@@ -103,7 +112,15 @@ data class HubAccount(
      * busy — kedaluwarsa berarti "belum dibuktikan", bukan
      * "sudah ditangani".
      */
-    val waitingExpired: Boolean = false
+    val waitingExpired: Boolean = false,
+    /** Klip tercatat di Deck per jendela (bukan kuota). */
+    val videoCount1h: Int = 0,
+    val videoCount24h: Int = 0,
+    val videoCount7d: Int = 0,
+    /** Klip tercatat terbaru (ms); 0 = belum pernah. */
+    val videoLastRecordedMs: Long = 0L,
+    /** Akun terdeteksi kena batas video (pesan block terlihat). */
+    val videoBlocked: Boolean = false
 )
 
 /** Angka chip ringkasan hub. Semua dihitung, tidak ada yang dikarang. */
@@ -180,6 +197,16 @@ fun filterHubAccounts(
         HubSort.STATUS ->
             compareBy<HubAccount> { statusRank(it.agentStatus) }
                 .thenByDescending { it.lastActiveMs }
+                .thenBy { it.manualIndex }
+        // Block paling bawah, lalu catatan 7 hari, 24 jam,
+        // 1 jam terendah, lalu paling lama tidak tercatat
+        // (LRU); seri dipecah urutan manual supaya stabil.
+        HubSort.VIDEO_LEAST ->
+            compareBy<HubAccount> { it.videoBlocked }
+                .thenBy { it.videoCount7d }
+                .thenBy { it.videoCount24h }
+                .thenBy { it.videoCount1h }
+                .thenBy { it.videoLastRecordedMs }
                 .thenBy { it.manualIndex }
     }
     return visible.sortedWith(
@@ -538,20 +565,58 @@ data class BulkSleepPlan(
     val skippedBusyIds: List<String>
 )
 
+private fun isBusyAwake(account: HubAccount): Boolean =
+    !account.sleeping && (
+        account.agentStatus == AgentStatus.WORKING ||
+            account.agentStatus == AgentStatus.STUCK_SUSPECTED ||
+            account.agentStatus == AgentStatus.WAITING_APPROVAL ||
+            account.waitingExpired
+        )
+
 fun bulkSleepPlan(visible: List<HubAccount>): BulkSleepPlan {
     val awake = visible.filter { !it.sleeping }
-    val busy = awake.filter {
-        it.agentStatus == AgentStatus.WORKING ||
-            it.agentStatus == AgentStatus.STUCK_SUSPECTED ||
-            it.agentStatus == AgentStatus.WAITING_APPROVAL ||
-            it.waitingExpired
-    }
+    val busy = awake.filter { isBusyAwake(it) }
     return BulkSleepPlan(
         sleepableIds = awake.filter { it !in busy }.map { it.id },
         skippedBusyIds = busy.map { it.id }
     )
 }
 
+/**
+ * Rencana "tidurkan semua": SEMUA akun bangun tanpa peduli
+ * saringan/pencarian, termasuk yang aktif dan yang sibuk.
+ * Akun sibuk tetap dilaporkan terpisah supaya UI wajib
+ * konfirmasi dulu sebelum menghentikan pekerjaan mereka —
+ * satu klik hanya bila tidak ada yang sibuk.
+ */
+data class SleepAllPlan(
+    val sleepIds: List<String>,
+    val busyIds: List<String>
+)
+
+fun sleepAllPlan(all: List<HubAccount>): SleepAllPlan {
+    val awake = all.filter { !it.sleeping }
+    return SleepAllPlan(
+        sleepIds = awake.map { it.id },
+        busyIds = awake.filter { isBusyAwake(it) }.map { it.id }
+    )
+}
+
 /** Rencana bangun massal: hanya akun tidur yang sedang tampil. */
 fun bulkWakeIds(visible: List<HubAccount>): List<String> =
     visible.filter { it.sleeping }.map { it.id }
+
+/**
+ * Konfirmasi "tidurkan semua" wajib diulang bila keadaan
+ * segar memuat identitas yang TIDAK disetujui pengguna:
+ * akun sibuk baru (walau jumlah sibuk sama/lebih sedikit —
+ * yang disetujui identitasnya, bukan angkanya) atau akun
+ * bangun baru di luar daftar yang ditampilkan. Akun yang
+ * berhenti sibuk / sudah tidur tidak memicu tanya ulang.
+ */
+fun sleepAllNeedsReconfirm(
+    approved: SleepAllPlan,
+    fresh: SleepAllPlan
+): Boolean =
+    !fresh.busyIds.all { it in approved.busyIds } ||
+        !fresh.sleepIds.all { it in approved.sleepIds }

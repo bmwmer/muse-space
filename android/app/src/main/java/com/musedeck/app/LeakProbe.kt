@@ -176,20 +176,57 @@ fun webViewProbeVerdict(
         // frozen); a result here is stale and proves nothing.
         return WebViewProbeVerdict.NO_PROBE
     }
-    if (probe.ipv4 != null && probe.ipv4 == directIpv4) {
+    if (probe.rtcMode == RtcProbeMode.UDP_LEAK) {
         return WebViewProbeVerdict.LEAK
     }
-    if (probe.ipv6 != null && directIpv6 != null &&
-        probe.ipv6 == directIpv6
-    ) {
+    if (IpProbe.sameIp(probe.ipv4, directIpv4)) {
+        return WebViewProbeVerdict.LEAK
+    }
+    if (IpProbe.sameIp(probe.ipv6, directIpv6)) {
         return WebViewProbeVerdict.LEAK
     }
     val ipv4Proven = ipChangeProven(directIpv4, probe.ipv4)
     val ipv6Contained = probe.ipv6 == null ||
-        (directBaselineKnown && probe.ipv6 != directIpv6)
+        (directBaselineKnown && !IpProbe.sameIp(probe.ipv6, directIpv6))
     return if (ipv4Proven && ipv6Contained) {
         WebViewProbeVerdict.CONTAINED
     } else {
         WebViewProbeVerdict.UNPROVEN
     }
+}
+
+
+enum class SignalVerdict { MATCH, MISMATCH, UNMEASURED }
+
+/**
+ * Timezone/language the page actually presented vs the values
+ * the isolation config promised. A null expected value means
+ * System mode (deliberate real values): nothing to compare,
+ * so the probe reading itself is the honest display and the
+ * verdict is UNMEASURED, never a checkmark. Missing probe
+ * fields are likewise unmeasured, not a match.
+ */
+fun signalVerdict(
+    probe: WebViewLeakProbe?,
+    expectedTimeZone: String?,
+    expectedLanguage: String?
+): SignalVerdict {
+    if (probe == null) return SignalVerdict.UNMEASURED
+    var measured = false
+    if (expectedTimeZone != null) {
+        val tz = probe.timeZone ?: return SignalVerdict.UNMEASURED
+        measured = true
+        if (!tz.equals(expectedTimeZone, ignoreCase = true)) {
+            return SignalVerdict.MISMATCH
+        }
+    }
+    if (expectedLanguage != null) {
+        val lang = probe.language ?: return SignalVerdict.UNMEASURED
+        measured = true
+        if (!lang.equals(expectedLanguage, ignoreCase = true)) {
+            return SignalVerdict.MISMATCH
+        }
+    }
+    return if (measured) SignalVerdict.MATCH
+    else SignalVerdict.UNMEASURED
 }

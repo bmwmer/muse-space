@@ -30,11 +30,22 @@ assert.match(extlink, /pub enum NavigationOutcome/);
 assert.match(extlink, /NavigationOutcome::Deny/);
 ok("account + auth navigation share the silent-deny policy");
 
-// Genuine clicks still open externally: extlink signal in both
-// webviews, plus the user-gesture new-window handler.
-assert.equal(lib.split("extlink::parse_signal(url)").length - 1, 2);
-assert.ok(lib.includes("open_external_system(&app_popup, &url)"));
+// Genuine clicks still open externally via the extlink
+// signal in both webviews (isTrusted/userActivation checked
+// in the init script). The new-window handler has no
+// gesture proof, so an external target there is denied —
+// page script must not reach the system browser (real IP)
+// through native window.open or a synthetic form submit.
+assert.equal(lib.split("extlink::parse_signal(url, &").length - 1, 2,
+  "signal requires per-webview nonce (forge refused)");
+assert.ok(!lib.includes("open_external_system(&app_popup, &url)"),
+  "new-window handler never opens external targets");
 assert.match(extlink, /__muse-deck-external\//);
-ok("clicked external links still open via signal + new-window handler");
+assert.match(extlink, /auxclick/, "middle-click claimed with isTrusted");
+assert.match(extlink, /defineProperty\(window, 'open'/,
+  "window.open wrapper locked against delete");
+assert.match(extlink, /HTMLFormElement\.prototype, 'submit'/,
+  "form submit wrapper locked");
+ok("clicked external links open via signal only; new-window external denied");
 
 console.log(`\nALL ${passed} CHECKS PASSED`);

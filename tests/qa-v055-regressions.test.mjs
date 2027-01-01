@@ -287,14 +287,14 @@ ok("emulator awake-switch needle fixed + behavioural probe");
                       "docs/release-notes/"]) {
     assert.ok(wf.includes(spot), `guard checks ${spot}`);
   }
-  // Version spots all read 0.5.5 / code 27.
-  assert.ok(read("package.json").includes('"version": "0.5.5"'));
-  assert.ok(read("src-tauri/Cargo.toml").includes('version = "0.5.5"'));
-  assert.ok(read("src-tauri/tauri.conf.json").includes('"version":"0.5.5"'));
+  // Version spots all read 0.5.6 / code 28 (bumped since v0.5.5).
+  assert.ok(read("package.json").includes('"version": "0.5.6"'));
+  assert.ok(read("src-tauri/Cargo.toml").includes('version = "0.5.6"'));
+  assert.ok(read("src-tauri/tauri.conf.json").includes('"version":"0.5.6"'));
   const gradle = read("android/app/build.gradle.kts");
-  assert.ok(gradle.includes("versionCode = 27"));
-  assert.ok(gradle.includes('versionName = "0.5.5"'));
-  ok("release tag glob exact; tag==version guard; 0.5.5/code27");
+  assert.ok(gradle.includes("versionCode = 28"));
+  assert.ok(gradle.includes('versionName = "0.5.6"'));
+  ok("release tag glob exact; tag==version guard; 0.5.6/code28");
 }
 
 // ---- Emulator: announcement board dismissed, not asserted over ----

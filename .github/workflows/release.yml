@@ -43,16 +43,85 @@ jobs:
                   r'versionName = "([^"]+)"',
                   open("android/app/build.gradle.kts")
                   .read()).group(1),
+              "server/package.json": json.load(
+                  open("server/package.json"))["version"],
+              "server/package-lock.json": json.load(
+                  open("server/package-lock.json"))["version"],
           }
           bad = {k: v for k, v in spots.items() if v != version}
           if bad:
               print(f"tag {tag} != version spots: {bad}")
               sys.exit(1)
+          # Announcement/what's-new versions describe the board/
+          # tour content, not the binary: a patch release with no
+          # new board must not be forced to bump (and re-announce)
+          # them. They may lag the tag, never lead it, and the
+          # desktop/Android copies must agree with each other.
+          lagging = {
+              "whatsnew desktop": re.search(
+                  r'WHATS_NEW_VERSION = "([^"]+)"',
+                  open("src/whatsnew.ts").read()).group(1),
+              "whatsnew android": re.search(
+                  r'WHATS_NEW_VERSION = "([^"]+)"',
+                  open("android/app/src/main/java/com/musedeck/app/"
+                       "UiLanguage.kt").read()).group(1),
+              "announcement desktop": re.search(
+                  r'ANNOUNCEMENT_VERSION = "([^"]+)"',
+                  open("src/announcement.ts").read()).group(1),
+              "announcement android": re.search(
+                  r'ANNOUNCEMENT_VERSION = "([^"]+)"',
+                  open("android/app/src/main/java/com/musedeck/app/"
+                       "AnnouncementBoard.kt").read()).group(1),
+          }
+          def vt(v):
+              return tuple(int(x) for x in v.split("."))
+          for pair in [("whatsnew desktop", "whatsnew android"),
+                       ("announcement desktop",
+                        "announcement android")]:
+              if lagging[pair[0]] != lagging[pair[1]]:
+                  print(f"{pair[0]} {lagging[pair[0]]} != "
+                        f"{pair[1]} {lagging[pair[1]]}")
+                  sys.exit(1)
+          ahead = {k: v for k, v in lagging.items()
+                   if vt(v) > vt(version)}
+          if ahead:
+              print(f"announcement/whatsnew ahead of tag {tag}: "
+                    f"{ahead}")
+              sys.exit(1)
           notes = f"docs/release-notes/{tag}.md"
           if not os.path.isfile(notes):
               print(f"missing release notes: {notes}")
               sys.exit(1)
-          print(f"tag {tag} == all version spots; {notes} present")
+          # README must point at THIS release's notes and the
+          # CHANGELOG must carry its heading: a release page
+          # whose docs still describe the previous version is a
+          # broken release, caught here instead of by users.
+          readme = open("README.md").read()
+          if notes not in readme:
+              print(f"README.md does not link {notes}")
+              sys.exit(1)
+          # Owner order 2027-01-01: README is a timeless
+          # overview (no layered "New in vX / Since vY"),
+          # and a release page carries only THIS version's
+          # what's-new — older versions live in CHANGELOG.
+          if re.search(r"New in \*\*v\d|Since v\d", readme):
+              print("README.md has layered whats-new wording")
+              sys.exit(1)
+          notes_text = open(notes).read()
+          if f"## What's new in {tag}" not in notes_text:
+              print(f"{notes} lacks \"## What's new in {tag}\"")
+              sys.exit(1)
+          if ("What's new since" in notes_text
+                  or "Everything from v" in notes_text):
+              print(f"{notes} layers older versions; "
+                    "keep only this version")
+              sys.exit(1)
+          if not re.search(rf"(?m)^## {re.escape(tag)}\b",
+                           open("CHANGELOG.md").read()):
+              print(f"CHANGELOG.md has no '## {tag}' heading")
+              sys.exit(1)
+          print(f"tag {tag} == all version spots; {notes} present; "
+                "README + CHANGELOG current")
           PY
   build:
     needs: verify-version
@@ -63,6 +132,10 @@ jobs:
           - os: windows-latest
             name: windows
             target: x86_64-pc-windows-msvc
+            bundles: nsis,msi
+          - os: windows-11-arm
+            name: windows-arm64
+            target: aarch64-pc-windows-msvc
             bundles: nsis,msi
           - os: macos-latest
             name: macos-arm64
@@ -75,11 +148,11 @@ jobs:
           - os: ubuntu-latest
             name: linux
             target: x86_64-unknown-linux-gnu
-            bundles: appimage,deb
+            bundles: appimage,deb,rpm
           - os: ubuntu-24.04-arm
             name: linux-arm64
             target: aarch64-unknown-linux-gnu
-            bundles: appimage,deb
+            bundles: appimage,deb,rpm
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -98,6 +171,10 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: src-tauri
+      - uses: actions/setup-go@v5
+        if: matrix.name == 'windows-arm64'
+        with:
+          go-version: stable
       - run: npm ci
       - run: node scripts/fetch-wireproxy.mjs ${{ matrix.target }}
       - run: node scripts/fetch-xray.mjs ${{ matrix.target }}
@@ -108,6 +185,17 @@ jobs:
           cargo test --manifest-path src-tauri/Cargo.toml
       - name: Build installers
         run: npx tauri build --target ${{ matrix.target }} --bundles ${{ matrix.bundles }}
+      - name: Verify every bundle produced a file
+        shell: bash
+        run: |
+          IFS=',' read -ra kinds <<< "${{ matrix.bundles }}"
+          for kind in "${kinds[@]}"; do
+            subdir="$kind"; [ "$kind" = app ] && subdir=macos
+            dir="src-tauri/target/${{ matrix.target }}/release/bundle/$subdir"
+            count=$(find "$dir" -mindepth 1 -maxdepth 1 2>/dev/null | wc -l)
+            echo "$kind: $count file(s)"
+            [ "$count" -ge 1 ] || { echo "::error::no $kind bundle produced"; exit 1; }
+          done
       - name: Upload installers
         uses: actions/upload-artifact@v4
         with:
@@ -119,6 +207,7 @@ jobs:
             src-tauri/target/${{ matrix.target }}/release/bundle/dmg/*.dmg
             src-tauri/target/${{ matrix.target }}/release/bundle/appimage/*.AppImage
             src-tauri/target/${{ matrix.target }}/release/bundle/deb/*.deb
+            src-tauri/target/${{ matrix.target }}/release/bundle/rpm/*.rpm
 
   android:
     needs: verify-version
@@ -150,6 +239,9 @@ jobs:
           # APK Android wajib ada di rilis gabungan; gagal keras
           # daripada menerbitkan rilis desktop-saja diam-diam.
           ls MuseDeck-*-android.apk
+          # Windows ARM64 + Linux rpm wajib ada mulai rilis
+          # berikutnya; gagal keras daripada diam-diam hilang.
+          ls *_arm64-setup.exe *_x86_64.rpm *_aarch64.rpm
           sha256sum * > SHA256SUMS.txt
           cat SHA256SUMS.txt
           sha256sum -c SHA256SUMS.txt

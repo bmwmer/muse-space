@@ -1,8 +1,6 @@
 package com.musedeck.app
 
 import org.json.JSONArray
-import java.net.HttpURLConnection
-import java.net.URL
 
 /**
  * Cek pembaruan dari GitHub Releases repo proyek ini.
@@ -104,6 +102,10 @@ fun parseReleasesJson(json: String): List<ReleaseInfo> {
                 val asset = assets.optJSONObject(j) ?: continue
                 val name = asset.optString("name", "")
                 val download = asset.optString("browser_download_url", "")
+                // Hanya URL unduhan rilis repo ini yang
+                // dipercaya: APK+sums dari host lain akan
+                // "terverifikasi" terhadap sums-nya sendiri.
+                if (!isTrustedReleaseAssetUrl(download)) continue
                 when {
                     name.endsWith("-android.apk") -> {
                         apkUrl = download
@@ -118,7 +120,16 @@ fun parseReleasesJson(json: String): List<ReleaseInfo> {
     return result
 }
 
-enum class UpdateFetchError { NOT_ACCESSIBLE, NETWORK, BAD_RESPONSE }
+/** URL aset rilis tepercaya: https github.com repo ini. */
+fun isTrustedReleaseAssetUrl(url: String): Boolean =
+    url.startsWith(
+        "https://github.com/moccalatte/muse-deck/" +
+            "releases/download/"
+    )
+
+enum class UpdateFetchError {
+    NOT_ACCESSIBLE, NETWORK, BAD_RESPONSE, ROUTE_BLOCKED
+}
 
 class UpdateFetchException(val kind: UpdateFetchError, message: String) :
     Exception(message)
@@ -130,58 +141,146 @@ const val UPDATE_RELEASES_URL =
  * Ambil daftar rilis. Harus dipanggil dari thread latar.
  * 404/403 = daftar rilis tidak bisa diakses — dilaporkan apa
  * adanya, bukan disamarkan jadi "sudah versi terbaru".
+ *
+ * Satu-satunya jalur cek pembaruan Android: cek di aplikasi
+ * dan worker berkala sama-sama lewat sini, supaya disiplin
+ * rutenya tidak bisa berbeda lagi. [routeBlocked] dicek
+ * sebelum resolusi/koneksi di setiap hop redirect (diikuti
+ * manual, https saja, host publik saja) dan sebelum setiap
+ * chunk badan; rute yang jatuh di tengah jalan membatalkan
+ * cek secara fail-closed ([UpdateFetchError.ROUTE_BLOCKED])
+ * alih-alih menyelesaikannya lewat IP asli. Koneksi dipin ke
+ * alamat terverifikasi publik (PinnedHttp.kt), jadi nama
+ * yang menjawab publik saat dicek tidak bisa rebind ke LAN
+ * saat koneksi sungguhan dibuka.
  */
-fun fetchLatestAndroidRelease(currentVersion: String): ReleaseInfo? {
-    val connection = try {
-        (URL(UPDATE_RELEASES_URL).openConnection() as HttpURLConnection).apply {
-            connectTimeout = 10_000
-            readTimeout = 10_000
-            setRequestProperty("Accept", "application/vnd.github+json")
-            setRequestProperty("User-Agent", "MuseDeck/$currentVersion (Android)")
-        }
-    } catch (e: Exception) {
-        throw UpdateFetchException(UpdateFetchError.NETWORK, e.message ?: "network")
-    }
-    try {
-        val code = connection.responseCode
-        if (code == 404 || code == 403) {
+fun fetchLatestAndroidRelease(
+    currentVersion: String,
+    routeBlocked: () -> Boolean = { false }
+): ReleaseInfo? {
+    var currentUrl = UPDATE_RELEASES_URL
+    var redirects = 0
+    while (true) {
+        if (routeBlocked()) {
             throw UpdateFetchException(
-                UpdateFetchError.NOT_ACCESSIBLE, "HTTP $code"
+                UpdateFetchError.ROUTE_BLOCKED, "route-blocked"
             )
         }
-        if (code != 200) {
-            throw UpdateFetchException(UpdateFetchError.NETWORK, "HTTP $code")
+        if (!currentUrl.startsWith("https://", ignoreCase = true) ||
+            isBlockedDownloadUrl(currentUrl)
+        ) {
+            throw UpdateFetchException(
+                UpdateFetchError.NETWORK, "blocked-host"
+            )
         }
-        // Daftar rilis dibatasi: jawaban raksasa tidak dimuat utuh.
-        val body = connection.inputStream.use { input ->
-            val buffer = ByteArray(2 * 1024 * 1024 + 1)
-            var count = 0
-            while (count < buffer.size) {
-                val read = input.read(buffer, count, buffer.size - count)
-                if (read < 0) break
-                count += read
-            }
-            if (count > 2 * 1024 * 1024) {
-                throw UpdateFetchException(
-                    UpdateFetchError.BAD_RESPONSE, "too-large"
-                )
-            }
-            String(buffer, 0, count, Charsets.UTF_8)
-        }
-        val releases = try {
-            parseReleasesJson(body)
+        val response = try {
+            openPinnedPublicHttp(
+                currentUrl,
+                headers = mapOf(
+                    "Accept" to "application/vnd.github+json",
+                    "User-Agent" to
+                        "MuseDeck/$currentVersion (Android)"
+                ),
+                connectTimeoutMs = 10_000,
+                readTimeoutMs = 10_000,
+                routeGate = {
+                    if (routeBlocked()) {
+                        throw UpdateFetchException(
+                            UpdateFetchError.ROUTE_BLOCKED,
+                            "route-blocked"
+                        )
+                    }
+                }
+            )
+        } catch (e: UpdateFetchException) {
+            throw e
         } catch (e: Exception) {
             throw UpdateFetchException(
-                UpdateFetchError.BAD_RESPONSE, e.message ?: "parse"
+                UpdateFetchError.NETWORK, e.message ?: "network"
             )
         }
-        return latestAndroidRelease(releases)
-    } catch (e: UpdateFetchException) {
-        throw e
-    } catch (e: Exception) {
-        throw UpdateFetchException(UpdateFetchError.NETWORK, e.message ?: "network")
-    } finally {
-        connection.disconnect()
+        try {
+            val code = response.statusCode
+            if (code in 300..399) {
+                val location = response.header("Location")
+                if (location.isNullOrEmpty() || redirects >= 5) {
+                    throw UpdateFetchException(
+                        UpdateFetchError.NETWORK, "HTTP $code"
+                    )
+                }
+                val nextUrl = java.net.URL(
+                    java.net.URL(currentUrl), location
+                ).toString()
+                // https only, public host only, on every hop.
+                if (!nextUrl.startsWith("https://", ignoreCase = true) ||
+                    isBlockedDownloadUrl(nextUrl)
+                ) {
+                    throw UpdateFetchException(
+                        UpdateFetchError.NETWORK, "blocked-redirect"
+                    )
+                }
+                currentUrl = nextUrl
+                redirects++
+                continue
+            }
+            if (code == 404 || code == 403) {
+                throw UpdateFetchException(
+                    UpdateFetchError.NOT_ACCESSIBLE, "HTTP $code"
+                )
+            }
+            if (code != 200) {
+                throw UpdateFetchException(
+                    UpdateFetchError.NETWORK, "HTTP $code"
+                )
+            }
+            // Daftar rilis dibatasi: jawaban raksasa tidak
+            // dimuat utuh. Rute dicek per chunk.
+            val body = response.inputStream.use { input ->
+                val out = java.io.ByteArrayOutputStream()
+                val buffer = ByteArray(64 * 1024)
+                while (true) {
+                    if (routeBlocked()) {
+                        throw UpdateFetchException(
+                            UpdateFetchError.ROUTE_BLOCKED,
+                            "route-blocked"
+                        )
+                    }
+                    val read = input.read(buffer)
+                    if (read < 0) break
+                    out.write(buffer, 0, read)
+                    if (out.size() > 2 * 1024 * 1024) {
+                        throw UpdateFetchException(
+                            UpdateFetchError.BAD_RESPONSE,
+                            "too-large"
+                        )
+                    }
+                }
+                if (routeBlocked()) {
+                    throw UpdateFetchException(
+                        UpdateFetchError.ROUTE_BLOCKED,
+                        "route-blocked"
+                    )
+                }
+                out.toString("UTF-8")
+            }
+            val releases = try {
+                parseReleasesJson(body)
+            } catch (e: Exception) {
+                throw UpdateFetchException(
+                    UpdateFetchError.BAD_RESPONSE,
+                    e.message ?: "parse"
+                )
+            }
+            return latestAndroidRelease(releases)
+        } catch (e: UpdateFetchException) {
+            throw e
+        } catch (e: Exception) {
+            throw UpdateFetchException(
+                UpdateFetchError.NETWORK, e.message ?: "network"
+            )
+        } finally {
+            response.disconnect()
+        }
     }
 }
 

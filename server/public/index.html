@@ -1,0 +1,191 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Muse Deck — headless</title>
+<style>
+body{font:15px system-ui,sans-serif;margin:0;background:#111;color:#eee;overflow-wrap:anywhere}
+main{max-width:880px;margin:auto;padding:16px}h1{font-size:20px}
+.card{background:#1c1c22;border:1px solid #333;border-radius:12px;padding:14px;margin:12px 0}
+button{background:#2563eb;color:#fff;border:0;border-radius:8px;padding:8px 14px;cursor:pointer}
+button.ghost{background:#333}button:disabled{opacity:.5;cursor:wait}
+input,textarea,select{background:#111;color:#eee;border:1px solid #444;border-radius:8px;padding:8px;width:100%;box-sizing:border-box;margin:4px 0}
+.row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}.muted{color:#9aa}.bad{color:#f87171}.ok{color:#4ade80}
+img.shot{width:100%;border-radius:8px;border:1px solid #444;cursor:crosshair}small{color:#9aa}
+pre{white-space:pre-wrap;word-break:break-word;background:#111;border:1px solid #333;border-radius:8px;padding:8px}
+a{color:#93c5fd}
+</style></head><body><main>
+<div class="row" style="justify-content:space-between"><h1>Muse Deck <span id="edition"></span> — headless</h1>
+<button class="ghost" id="langBtn" data-action="lang">Bahasa Indonesia</button></div>
+<p class="muted" data-i18n="intro">Accounts run in headless Chromium on this host — no GUI/display. Auto-approve ALL (DWYOR) clicks every recognised approval card while an account is awake. Route is fail-closed: nothing loads until the exit IP is proven.</p>
+<div class="card" id="auth"><b data-i18n="adminToken">Admin token</b>
+<input id="token" type="password" placeholder="MUSE_DECK_ADMIN_TOKEN" autocomplete="off">
+<div class="row"><button data-action="login" data-i18n="saveToken">Save token</button>
+<button class="ghost" data-action="logout" data-i18n="logout">Log out</button></div>
+<small data-i18n="cookieNote">Stored as an HttpOnly cookie by the server; page scripts cannot read it.</small></div>
+<div class="card"><b data-i18n="route">Internet route</b> <span id="routeState"></span>
+<select id="routeMode"><option value="blocked">Blocked (fail-closed)</option>
+<option value="direct">Direct — no VPN (real IP visible)</option>
+<option value="proxy">Proxy SOCKS5/HTTP</option>
+<option value="wireguard">WireGuard .conf (embedded, userspace)</option></select>
+<input id="proxyUrl" placeholder="socks5://user:pass@host:1080" style="display:none" autocomplete="off">
+<textarea id="wgConf" rows="6" placeholder="[Interface]&#10;PrivateKey = …" style="display:none" autocomplete="off"></textarea>
+<button data-action="set-route" data-i18n="applyRoute">Apply route + prove exit IP</button></div>
+<div class="card"><b data-i18n="accounts">Accounts</b> <span class="muted" id="cap"></span>
+<div class="row"><input id="newName" data-i18n-ph="accountName" placeholder="Account name" style="flex:1">
+<input id="newTz" placeholder="Timezone (UTC)" style="flex:1"><input id="newLoc" placeholder="Locale (en-US)" style="flex:1">
+<button data-action="add-account" data-i18n="add">+ Add</button>
+<button class="ghost" data-action="sleep-all" data-i18n="sleepAll">Sleep all</button></div>
+<small data-i18n="dwyorNote">New accounts start with auto-approve ALL on (DWYOR): every recognised approval card is clicked, including send/pay/delete. Turn it off per account if you do not want that.</small>
+<div id="accounts"></div></div>
+<div class="card" id="viewer" style="display:none"><b id="viewerTitle"></b>
+<p><small data-i18n="viewerHint">Click the screenshot to click the page (login, OTP…). Type below + Enter.</small></p>
+<img class="shot" id="shot" alt="account page">
+<div class="row"><input id="typeText" data-i18n-ph="typeInto" placeholder="type into page…" style="flex:1" autocomplete="off">
+<button data-action="type-text" data-i18n="typeEnter">Type + Enter</button>
+<button class="ghost" data-action="refresh-shot" data-i18n="refresh">Refresh</button>
+<button class="ghost" data-action="send-key" data-key="Tab">Tab</button><button class="ghost" data-action="send-key" data-key="Backspace">⌫</button><button class="ghost" data-action="send-key" data-key="Escape">Esc</button><button class="ghost" data-action="close-viewer" data-i18n="close">Close</button></div></div>
+<div class="card"><b data-i18n="approveLog">Auto-approve log</b><div id="log" class="muted"></div></div>
+<div class="card"><b data-i18n="downloads">Downloads</b><div id="downloads" class="muted"></div></div>
+<div id="full"></div>
+<p class="bad" id="err"></p>
+<script>
+let S=null, viewing=null, lang=localStorage.getItem('md_lang')||'en', editing=null;
+const $=id=>document.getElementById(id);
+const I18N={
+en:{intro:"Accounts run in headless Chromium on this host — no GUI/display. Auto-approve ALL (DWYOR) clicks every recognised approval card while an account is awake. Route is fail-closed: nothing loads until the exit IP is proven.",adminToken:"Admin token",saveToken:"Save token",logout:"Log out",cookieNote:"Stored as an HttpOnly cookie by the server; page scripts cannot read it.",route:"Internet route",applyRoute:"Apply route + prove exit IP",accounts:"Accounts",accountName:"Account name",add:"+ Add",sleepAll:"Sleep all",dwyorNote:"New accounts start with auto-approve ALL on (DWYOR): every recognised approval card is clicked, including send/pay/delete. Turn it off per account if you do not want that.",viewerHint:"Click the screenshot to click the page (login, OTP…). Type below + Enter.",typeInto:"type into page…",typeEnter:"Type + Enter",refresh:"Refresh",close:"Close",approveLog:"Auto-approve log",downloads:"Downloads",awake:"● awake",launching:"◐ launching…",sleeping:"○ sleeping",wake:"Wake",sleep:"Sleep",view:"View / login",aaOff:"Turn auto-approve off",aaOn:"Turn auto-approve ALL on",remove:"Remove",noAccounts:"No accounts yet.",nothing:"Nothing yet.",tokenHint:"token: open Usage once",weekly:"weekly",left:"left",bonus:"bonus",maxAwake:"max",engineMissing:"⚠ Chromium engine missing on host",proven:"● proven, exit",blocked:"● blocked —",noRoute:"● no route set",routeProven:"Route proven: exit ",routeBlocked:"BLOCKED: ",deleteConfirm:n=>`Remove "${n}" AND erase its login profile from disk? This cannot be undone — you will have to log in again if you re-add it.`,aaConfirm:"Turn auto-approve ALL on? Every recognised approval card will be clicked automatically (DWYOR) — including send, pay, upload and delete cards — while this account is awake.",fullTitle:"Full edition",fullHint:"Projects, prompt library, broadcast draft and roomchat link — kept in the Full host build, removed from Slim.",saveProject:"Save project",savePrompt:"Save prompt",saveEdit:"Save edit",cancelEdit:"Cancel edit",edit:"Edit",del:"Delete",broadcast:"Broadcast draft",saveBroadcast:"Save broadcast",clear:"Clear",roomchat:"Roomchat link (https)",saveRoomchat:"Save link",open:"Open",namePh:"Project / prompt name",textPh:"Prompt or project note",broadcastPh:"Broadcast text…",roomchatPh:"https://…"},
+id:{intro:"Akun berjalan di Chromium headless di host ini — tanpa GUI/display. Auto-approve ALL (DWYOR) mengklik setiap kartu persetujuan yang dikenali selama akun bangun. Rute fail-closed: tidak ada yang dimuat sebelum IP keluar terbukti.",adminToken:"Token admin",saveToken:"Simpan token",logout:"Keluar",cookieNote:"Disimpan server sebagai cookie HttpOnly; skrip halaman tidak bisa membacanya.",route:"Rute internet",applyRoute:"Terapkan rute + buktikan IP keluar",accounts:"Akun",accountName:"Nama akun",add:"+ Tambah",sleepAll:"Tidurkan semua",dwyorNote:"Akun baru mulai dengan auto-approve ALL menyala (DWYOR): setiap kartu persetujuan yang dikenali diklik, termasuk kirim/bayar/hapus. Matikan per akun kalau tidak mau.",viewerHint:"Klik screenshot untuk mengklik halaman (login, OTP…). Ketik di bawah + Enter.",typeInto:"ketik ke halaman…",typeEnter:"Ketik + Enter",refresh:"Muat ulang",close:"Tutup",approveLog:"Log auto-approve",downloads:"Unduhan",awake:"● bangun",launching:"◐ menyalakan…",sleeping:"○ tidur",wake:"Bangunkan",sleep:"Tidurkan",view:"Lihat / login",aaOff:"Matikan auto-approve",aaOn:"Nyalakan auto-approve ALL",remove:"Hapus",noAccounts:"Belum ada akun.",nothing:"Belum ada.",tokenHint:"token: buka Usage sekali",weekly:"mingguan",left:"sisa",bonus:"bonus",maxAwake:"maks",engineMissing:"⚠ Mesin Chromium tidak ada di host",proven:"● terbukti, keluar",blocked:"● terblokir —",noRoute:"● rute belum diatur",routeProven:"Rute terbukti: keluar ",routeBlocked:"TERBLOKIR: ",deleteConfirm:n=>`Hapus "${n}" DAN hapus profil loginnya dari disk? Ini tidak bisa dibatalkan — kamu harus login lagi kalau menambahkannya kembali.`,aaConfirm:"Nyalakan auto-approve ALL? Setiap kartu persetujuan yang dikenali akan diklik otomatis (DWYOR) — termasuk kartu kirim, bayar, unggah, dan hapus — selama akun ini bangun.",fullTitle:"Edisi Full",fullHint:"Proyek, pustaka prompt, draf broadcast, dan tautan roomchat — dipertahankan di build Full, dibuang dari Slim.",saveProject:"Simpan proyek",savePrompt:"Simpan prompt",saveEdit:"Simpan edit",cancelEdit:"Batal edit",edit:"Edit",del:"Hapus",broadcast:"Draf broadcast",saveBroadcast:"Simpan broadcast",clear:"Bersihkan",roomchat:"Tautan roomchat (https)",saveRoomchat:"Simpan tautan",open:"Buka",namePh:"Nama proyek / prompt",textPh:"Prompt atau catatan proyek",broadcastPh:"Teks broadcast…",roomchatPh:"https://…"}};
+const t=k=>I18N[lang][k]||I18N.en[k]||k;
+function applyLang(){document.documentElement.lang=lang;$('langBtn').textContent=lang==='en'?'Bahasa Indonesia':'English';
+document.querySelectorAll('[data-i18n]').forEach(el=>el.textContent=t(el.dataset.i18n));
+document.querySelectorAll('[data-i18n-ph]').forEach(el=>el.placeholder=t(el.dataset.i18nPh));}
+const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+function showErr(e){$('err').textContent=e?String(e.message||e):''}
+async function api(p,m='GET',b){const r=await fetch(p,{method:m,headers:{'content-type':'application/json'},body:b?JSON.stringify(b):undefined});const j=await r.json().catch(()=>({}));if(!r.ok){const e=new Error(j.error||('HTTP '+r.status));e.status=r.status;throw e}return j}
+// Double-click guard: one in-flight run per button; the button is
+// disabled meanwhile so wake/route/delete cannot double-fire.
+const busy=new Set();
+async function guarded(btn,key,fn){if(busy.has(key))return;busy.add(key);if(btn)btn.disabled=true;
+try{showErr('');await fn()}catch(e){showErr(e);alert(e.message)}finally{busy.delete(key);if(btn)btn.disabled=false;load()}}
+function syncRouteFields(){const m=$('routeMode').value;$('proxyUrl').style.display=m==='proxy'?'':'none';$('wgConf').style.display=m==='wireguard'?'':'none'}
+$('routeMode').onchange=syncRouteFields;
+async function refreshShot(){if(!viewing)return;try{const r=await fetch(`/api/accounts/${encodeURIComponent(viewing)}/screenshot`);
+if(!r.ok){const j=await r.json().catch(()=>({}));throw new Error(j.error||('HTTP '+r.status))}
+const old=$('shot').src;$('shot').src=URL.createObjectURL(await r.blob());if(old.startsWith('blob:'))URL.revokeObjectURL(old)}catch(e){showErr(e)}}
+$('shot').onclick=e=>{if(!viewing)return;const img=e.target,r=img.getBoundingClientRect();
+const x=(e.clientX-r.left)/r.width*1280,y=(e.clientY-r.top)/r.height*800;
+guarded(null,'interact',async()=>{await api(`/api/accounts/${encodeURIComponent(viewing)}/interact`,'POST',{kind:'click',x,y});setTimeout(refreshShot,800)})};
+// All clicks go through delegation with data-* attributes: account
+// names/ids are never interpolated into inline handler code, so a
+// name like  x');alert(1);//  cannot break out (stored XSS).
+document.addEventListener('click',e=>{
+const btn=e.target.closest('[data-action]');if(!btn)return;
+const a=btn.dataset.action,id=btn.dataset.id;
+if(a==='lang'){lang=lang==='en'?'id':'en';localStorage.setItem('md_lang',lang);applyLang();load();return}
+if(a==='login')return guarded(btn,'login',async()=>{await api('/api/login','POST',{token:$('token').value});$('token').value=''});
+if(a==='logout')return guarded(btn,'logout',async()=>{await api('/api/logout','POST',{});clearDashboard()});
+if(a==='set-route')return guarded(btn,'route',async()=>{const mode=$('routeMode').value;
+  try{const r=await api('/api/route','POST',{mode,url:$('proxyUrl').value,conf:$('wgConf').value});
+  alert(r.proof.ok?t('routeProven')+r.proof.exitIp:t('routeBlocked')+r.proof.reason)}
+  finally{$('proxyUrl').value='';$('wgConf').value=''}}); // secrets never linger in the form
+if(a==='add-account')return guarded(btn,'add',async()=>{
+  await api('/api/accounts','POST',{name:$('newName').value,timezone:$('newTz').value||undefined,locale:$('newLoc').value||undefined});
+  $('newName').value='';$('newTz').value='';$('newLoc').value=''});
+if(a==='sleep-all')return guarded(btn,'sleep-all',()=>api('/api/sleep-all','POST',{}));
+if(a==='wake'||a==='sleep')return guarded(btn,a+id,()=>api(`/api/accounts/${encodeURIComponent(id)}/${a}`,'POST',{}));
+if(a==='auto-approve'){const enabled=btn.dataset.enabled==='1';
+  if(enabled&&!confirm(t('aaConfirm')))return;
+  return guarded(btn,'aa'+id,()=>api(`/api/accounts/${encodeURIComponent(id)}/auto-approve`,'POST',{enabled}))}
+if(a==='delete'){const acct=(S?.accounts||[]).find(x=>x.id===id);
+  if(!confirm(t('deleteConfirm')(acct?acct.name:id)))return;
+  return guarded(btn,'del'+id,async()=>{if(viewing===id){viewing=null;$('viewer').style.display='none'}
+  await api(`/api/accounts/${encodeURIComponent(id)}/delete`,'POST',{})})}
+if(a==='view'){viewing=id;const acct=(S?.accounts||[]).find(x=>x.id===id);
+  $('viewer').style.display='';$('viewerTitle').textContent=acct?acct.name:id;refreshShot();return}
+if(a==='close-viewer'){viewing=null;$('viewer').style.display='none';return}
+if(a==='refresh-shot')return refreshShot();
+if(a==='type-text')return guarded(btn,'type',async()=>{
+  await api(`/api/accounts/${encodeURIComponent(viewing)}/interact`,'POST',{kind:'type',text:$('typeText').value});
+  $('typeText').value='';
+  await api(`/api/accounts/${encodeURIComponent(viewing)}/interact`,'POST',{kind:'key',key:'Enter'});
+  setTimeout(refreshShot,800)});
+if(a==='send-key')return guarded(btn,'key',async()=>{
+  await api(`/api/accounts/${encodeURIComponent(viewing)}/interact`,'POST',{kind:'key',key:btn.dataset.key});
+  setTimeout(refreshShot,600)});
+// Full edition
+if(a==='full-add')return guarded(btn,'full-add',async()=>{
+  const kind=btn.dataset.kind;
+  if(editing&&editing.kind===kind){await api(`/api/${kind}/${encodeURIComponent(editing.id)}`,'POST',{name:$('projName').value,text:$('projText').value});editing=null}
+  else await api('/api/'+kind,'POST',{name:$('projName').value,text:$('projText').value});
+  $('projName').value='';$('projText').value=''});
+if(a==='full-edit'){const item=(S?.[btn.dataset.kind]||[]).find(x=>x.id===id);if(!item)return;
+  editing={kind:btn.dataset.kind,id};$('projName').value=item.name;$('projText').value=item.text;$('projName').focus();load();return}
+if(a==='full-cancel-edit'){editing=null;$('projName').value='';$('projText').value='';load();return}
+if(a==='full-delete'){if(!confirm(t('del')+'?'))return;
+  return guarded(btn,'full-del'+id,()=>api(`/api/${btn.dataset.kind}/${encodeURIComponent(id)}/delete`,'POST',{}))}
+if(a==='broadcast-save')return guarded(btn,'bc',()=>api('/api/broadcast','POST',{text:$('broadcastText').value}));
+if(a==='broadcast-clear')return guarded(btn,'bc',async()=>{await api('/api/broadcast','POST',{text:''});$('broadcastText').value=''});
+if(a==='roomchat-save')return guarded(btn,'rc',()=>api('/api/roomchat','POST',{url:$('roomchatUrl').value}));
+if(a==='roomchat-clear')return guarded(btn,'rc',async()=>{await api('/api/roomchat','POST',{url:''});$('roomchatUrl').value=''});
+});
+// Logout (or a 401 on load) must clear everything the dashboard
+// rendered — accounts, logs, downloads, viewer screenshot, Full
+// data — not just drop S: the DOM kept showing it all behind the
+// login card on a shared screen.
+function clearDashboard(){S=null;viewing=null;editing=null;
+$('accounts').innerHTML='';$('log').innerHTML='';$('downloads').innerHTML='';
+$('full').innerHTML='';$('routeState').innerHTML='';$('edition').textContent='';
+$('cap').textContent='';$('viewer').style.display='none';$('viewerTitle').textContent='';
+const shot=$('shot');if(shot.src.startsWith('blob:'))URL.revokeObjectURL(shot.src);
+shot.removeAttribute('src');$('typeText').value='';$('token').value='';
+$('proxyUrl').value='';$('wgConf').value='';$('newName').value=''}
+function fullList(kind,items,icon){return (items||[]).map(p=>`<div class="card"><b>${icon} ${esc(p.name)}</b>
+<pre>${esc(p.text)}</pre><div class="row">
+<button class="ghost" data-action="full-edit" data-kind="${kind}" data-id="${esc(p.id)}">${t('edit')}</button>
+<button class="ghost" data-action="full-delete" data-kind="${kind}" data-id="${esc(p.id)}">${t('del')}</button></div></div>`).join('')}
+async function load(){try{S=await api('/api/state')}catch(e){if(e.status===401||e.status===429)clearDashboard();$('routeState').innerHTML='<span class="bad">'+esc(e.message)+'</span>';return}
+$('edition').textContent='('+S.edition+')';$('cap').textContent=`· ${t('maxAwake')} ${S.maxActive}`+(S.engineAvailable?'':' · '+t('engineMissing'));
+// Route sync: reflect the server's actual mode unless the user is
+// mid-edit in the route form.
+if(!['routeMode','proxyUrl','wgConf'].includes(document.activeElement?.id)&&S.route?.mode){
+  $('routeMode').value=S.route.mode;syncRouteFields()}
+const rp=S.routeProof;$('routeState').innerHTML=rp?(rp.ok?`<span class="ok">${t('proven')} ${esc(rp.exitIp||'direct')}</span>`:`<span class="bad">${t('blocked')} ${esc(rp.reason)}</span>`):`<span class="bad">${t('noRoute')}</span>`;
+$('accounts').innerHTML=S.accounts.map(a=>`<div class="card"><b>${esc(a.name)}</b>
+<span class="${a.awake?'ok':'muted'}">${a.status==='launching'?t('launching'):a.awake?t('awake'):t('sleeping')}</span>
+<span class="muted">${a.usage?`${t('weekly')} ${a.usage.weeklyLeftPct??'?'}% ${t('left')}${a.usage.bonus?' · '+t('bonus')+' '+esc(a.usage.bonus):''}`:t('tokenHint')} · 🎬 Video 24h ${a.video.h24.clips} · 7d ${a.video.d7.clips} · auto-approve ${a.autoApprove?'ALL':'off'} · ${esc(a.isolation?.timezone||'UTC')} ${esc(a.isolation?.locale||'')}</span>
+<div class="row">${a.awake?`<button class="ghost" data-action="sleep" data-id="${esc(a.id)}">${t('sleep')}</button><button data-action="view" data-id="${esc(a.id)}">${t('view')}</button>`:a.status==='launching'?`<button class="ghost" data-action="sleep" data-id="${esc(a.id)}">${t('sleep')}</button>`:`<button data-action="wake" data-id="${esc(a.id)}">${t('wake')}</button>`}
+<button class="ghost" data-action="auto-approve" data-id="${esc(a.id)}" data-enabled="${a.autoApprove?'0':'1'}">${a.autoApprove?t('aaOff'):t('aaOn')}</button>
+<button class="ghost" data-action="delete" data-id="${esc(a.id)}">${t('remove')}</button></div></div>`).join('')||`<p class="muted">${t('noAccounts')}</p>`;
+$('log').innerHTML=S.approveLog.map(l=>`<div>${new Date(l.at).toLocaleTimeString()} · ${esc(l.accountId)} · ${esc(l.label)} ${l.clicked?'✓':'✗'} · ${esc(l.summary)}</div>`).join('')||t('nothing');
+try{const d=await api('/api/downloads');
+$('downloads').innerHTML=d.map(f=>`<div><a href="/api/downloads/file?name=${encodeURIComponent(f.name)}">${esc(f.name)}</a> · ${(f.size/1024).toFixed(1)} KB</div>`).join('')||t('nothing');
+}catch(e){$('downloads').innerHTML='<span class="bad">'+esc(e.message)+'</span>'}
+if(S.edition==='full'){
+const active=document.activeElement?.id;
+const keep={};for(const fid of ['projName','projText','broadcastText','roomchatUrl'])if($(fid))keep[fid]=$(fid).value;
+$('full').innerHTML=`<div class="card"><b>${t('fullTitle')}</b>
+<p class="muted">${t('fullHint')}</p>
+<div class="row"><input id="projName" placeholder="${t('namePh')}" style="flex:1"></div>
+<textarea id="projText" rows="3" placeholder="${t('textPh')}"></textarea>
+<div class="row"><button data-action="full-add" data-kind="projects">${editing?.kind==='projects'?t('saveEdit'):t('saveProject')}</button>
+<button data-action="full-add" data-kind="prompts">${editing?.kind==='prompts'?t('saveEdit'):t('savePrompt')}</button>
+${editing?`<button class="ghost" data-action="full-cancel-edit">${t('cancelEdit')}</button>`:''}</div>
+${fullList('projects',S.projects,'📁')}${fullList('prompts',S.prompts,'✎')}
+<b>${t('broadcast')}</b><textarea id="broadcastText" rows="3" placeholder="${t('broadcastPh')}"></textarea>
+<div class="row"><button data-action="broadcast-save">${t('saveBroadcast')}</button>
+<button class="ghost" data-action="broadcast-clear">${t('clear')}</button></div>
+<b>${t('roomchat')}</b><div class="row"><input id="roomchatUrl" placeholder="${t('roomchatPh')}" style="flex:1">
+<button data-action="roomchat-save">${t('saveRoomchat')}</button>
+<button class="ghost" data-action="roomchat-clear">${t('clear')}</button>
+${/^https:\/\//.test(S.roomchat?.url||'')?`<a href="${esc(S.roomchat.url)}" target="_blank" rel="noopener noreferrer">${t('open')}</a>`:''}</div></div>`;
+for(const fid of ['projName','projText','broadcastText','roomchatUrl']){
+  if(fid===active&&keep[fid]!==undefined)$(fid).value=keep[fid];
+  // Broadcast/roomchat mirror the server unless being edited:
+  // keeping any stale local text (keep[fid]||server) resurrected
+  // a just-cleared broadcast on the next load.
+  else if(fid==='broadcastText')$(fid).value=S.broadcast||'';
+  else if(fid==='roomchatUrl')$(fid).value=S.roomchat?.url||'';
+  else if(keep[fid])$(fid).value=keep[fid];}
+if(active&&$(active))$(active).focus();
+}else $('full').innerHTML='';
+}
+applyLang();load();setInterval(()=>{if(viewing)refreshShot();else load()},15000);
+</script></main></body></html>

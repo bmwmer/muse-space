@@ -24,6 +24,11 @@ const ASSETS = {
     sha256: "1262522266337b824f07beb8e1375786b437683b3890105469088f8e17e0a69d",
     exe: "xray.exe",
   },
+  "aarch64-pc-windows-msvc": {
+    file: "Xray-windows-arm64-v8a.zip",
+    sha256: "9fdd48ff890e54ffdc37f92df9037c940fe4d4f914755b70cc644b97e9678a83",
+    exe: "xray.exe",
+  },
   "x86_64-apple-darwin": {
     file: "Xray-macos-64.zip",
     sha256: "488963e676e06f5e48547f9dd38116aaca8de4234959b4272ae8f284e658dfd0",
@@ -50,6 +55,7 @@ function hostTriple() {
   const key = `${process.platform}-${process.arch}`;
   const map = {
     "win32-x64": "x86_64-pc-windows-msvc",
+    "win32-arm64": "aarch64-pc-windows-msvc",
     "darwin-x64": "x86_64-apple-darwin",
     "darwin-arm64": "aarch64-apple-darwin",
     "linux-x64": "x86_64-unknown-linux-gnu",

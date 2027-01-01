@@ -96,6 +96,319 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 /**
+ * Non-global IP bytes: private, loopback, link-local,
+ * site-local fec0::/10, CGNAT, documentation, benchmarking
+ * (198.18.0.0/15 and 2001:2::/48), ORCHIDv2 2001:20::/28,
+ * multicast/reserved, ULA, the whole IPv4-mapped
+ * ::ffff:0:0/96 form, and embedded-IPv4 forms (NAT64 / 6to4 /
+ * Teredo) whose embedded address is non-global. Parity with
+ * the external-link host check, plus the embedded forms a
+ * redirect target could otherwise hide behind. Malformed
+ * lengths fail closed.
+ */
+internal fun isNonGlobalIpBytes(bytes: ByteArray): Boolean {
+    fun v4NonGlobal(b: ByteArray, off: Int): Boolean {
+        val a = b[off].toInt() and 0xff
+        val c = b[off + 1].toInt() and 0xff
+        return a == 0 || a == 10 || a == 127 ||
+            (a == 172 && c in 16..31) || (a == 192 && c == 168) ||
+            (a == 169 && c == 254) || (a == 100 && c in 64..127) ||
+            (a == 198 && c in 18..19) ||
+            (a == 192 && c == 0) || (a == 198 && c == 51) ||
+            (a == 203 && c == 0) || a >= 224
+    }
+    if (bytes.size == 4) return v4NonGlobal(bytes, 0)
+    if (bytes.size != 16) return true
+    // The whole IPv4-mapped ::ffff:0:0/96 form is non-global
+    // here, even embedding a public IPv4: no public host
+    // legitimately resolves to (or is written as) a mapped
+    // address, and stacks disagree on connecting to one.
+    if (bytes.copyOfRange(0, 10).all { it == 0.toByte() } &&
+        bytes[10] == 0xff.toByte() && bytes[11] == 0xff.toByte()
+    ) {
+        return true
+    }
+    val seg = IntArray(8) {
+        ((bytes[it * 2].toInt() and 0xff) shl 8) or
+            (bytes[it * 2 + 1].toInt() and 0xff)
+    }
+    if (seg.all { it == 0 }) return true // ::
+    if (seg.copyOfRange(0, 7).all { it == 0 } && seg[7] == 1) {
+        return true // ::1
+    }
+    if (seg[0] in 0xfe80..0xfebf) return true // link-local /10
+    if (seg[0] and 0xffc0 == 0xfec0) return true // site-local /10
+    if (seg[0] and 0xfe00 == 0xfc00) return true // ULA
+    if (seg[0] and 0xff00 == 0xff00) return true // multicast
+    if (seg[0] == 0x2001 && seg[1] == 0x0db8) return true // doc
+    if (seg[0] == 0x2001 && seg[1] == 0x0002) {
+        return true // 2001:2::/48 benchmarking
+    }
+    if (seg[0] == 0x2001 && seg[1] in 0x0020..0x002f) {
+        return true // 2001:20::/28 ORCHIDv2
+    }
+    if (seg[0] == 0x0100 && seg[1] == 0 && seg[2] == 0 &&
+        seg[3] == 0
+    ) return true // 100::/64 discard-only
+    val nat64 = (seg.copyOfRange(0, 6)
+        .contentEquals(intArrayOf(0x64, 0xff9b, 0, 0, 0, 0))) ||
+        (seg[0] == 0x64 && seg[1] == 0xff9b && seg[2] == 1)
+    if (nat64) return v4NonGlobal(bytes, 12)
+    if (seg[0] == 0x2002) return v4NonGlobal(bytes, 2) // 6to4
+    if (seg[0] == 0x2001 && seg[1] == 0) {
+        return v4NonGlobal(bytes, 4) // Teredo server IPv4
+    }
+    return false
+}
+
+/**
+ * The 16 bytes of a valid IPv6 literal, parsed structurally.
+ * InetAddress/canonicalIp fold ::ffff:a.b.c.d to 4-byte IPv4,
+ * which would hide the mapped form from [isNonGlobalIpBytes];
+ * a literal target must be judged in the form it was written.
+ * Null when [host] is not a valid IPv6 literal.
+ */
+internal fun ipv6LiteralBytes(host: String): ByteArray? {
+    if (!host.contains(':') || !IpProbe.isValidIpLiteral(host)) {
+        return null
+    }
+    fun groups(part: String): List<Int>? {
+        if (part.isEmpty()) return emptyList()
+        val out = mutableListOf<Int>()
+        for (piece in part.split(':')) {
+            if (piece.contains('.')) {
+                val v4 = piece.split('.')
+                    .map { it.toIntOrNull() ?: return null }
+                if (v4.size != 4 || v4.any { it !in 0..255 }) {
+                    return null
+                }
+                out.add((v4[0] shl 8) or v4[1])
+                out.add((v4[2] shl 8) or v4[3])
+            } else {
+                out.add(piece.toIntOrNull(16) ?: return null)
+            }
+        }
+        return out
+    }
+    val halves = host.split("::")
+    if (halves.size > 2) return null
+    val left = groups(halves[0]) ?: return null
+    val right = if (halves.size == 2) {
+        groups(halves[1]) ?: return null
+    } else {
+        emptyList()
+    }
+    if (halves.size == 1 && left.size != 8) return null
+    if (left.size + right.size > 8) return null
+    val seg = left + List(8 - left.size - right.size) { 0 } + right
+    if (seg.size != 8 || seg.any { it !in 0..0xffff }) return null
+    val bytes = ByteArray(16)
+    for (i in 0 until 8) {
+        bytes[i * 2] = (seg[i] shr 8).toByte()
+        bytes[i * 2 + 1] = seg[i].toByte()
+    }
+    return bytes
+}
+
+/**
+ * Host an in-app download must never connect to: local names,
+ * single-label LAN names, non-global IP literals, and numeric
+ * spellings (integer / hex / octal / short forms) that a
+ * resolver might still interpret as an address even though
+ * they are not canonical dotted quads.
+ */
+internal fun isBlockedDownloadHost(rawHost: String?): Boolean {
+    val host = rawHost?.trim()?.lowercase()?.trimEnd('.')
+        ?.trim('[', ']')
+    if (host.isNullOrEmpty()) return true
+    if (host == "localhost" || host.endsWith(".localhost") ||
+        host.endsWith(".local") || host.endsWith(".internal") ||
+        host.endsWith(".home.arpa")
+    ) return true
+    // IPv6 literals are judged unfolded (mapped form stays
+    // visible); other literals via canonical bytes.
+    ipv6LiteralBytes(host)?.let { return isNonGlobalIpBytes(it) }
+    IpProbe.canonicalIp(host)?.let { return isNonGlobalIpBytes(it) }
+    // Not a canonical IP literal. A numeric-looking host is a
+    // resolver-interpreted address in disguise; a single label
+    // is a LAN name. Neither is a public download host.
+    if (host.split('.').all { part ->
+            part.matches(Regex("^[0-9]+$")) ||
+                part.matches(Regex("^0[xX][0-9a-fA-F]+$"))
+        }
+    ) return true
+    if (!host.contains('.') && !host.contains(':')) return true
+    return false
+}
+
+/** Download URL refused before any connection is opened. */
+internal fun isBlockedDownloadUrl(rawUrl: String): Boolean {
+    val uri = try {
+        java.net.URI(rawUrl)
+    } catch (e: Exception) {
+        return true
+    }
+    val scheme = uri.scheme?.lowercase()
+    if (scheme != "http" && scheme != "https") return true
+    if (uri.userInfo != null) return true
+    return isBlockedDownloadHost(uri.host)
+}
+
+/**
+ * Resolved addresses for a download host: empty (resolution
+ * produced nothing) or any non-global address blocks the
+ * connection. The pinned client (PinnedHttp.kt) connects to
+ * an address from this same verified set, so no second
+ * resolution can rebind the name to the LAN afterwards.
+ */
+internal fun downloadAddressesBlocked(
+    addresses: List<ByteArray>
+): Boolean =
+    addresses.isEmpty() || addresses.any { isNonGlobalIpBytes(it) }
+
+/**
+ * A monitor probe clears the suspect freeze ONLY on proof:
+ * tunnel up and a public IP that is not the direct IP. A
+ * failed probe (no IP) is no proof — the freeze stays until
+ * a later probe proves healthy or confirms the drop.
+ */
+internal fun monitorProbeClearsSuspect(
+    up: Boolean,
+    ip: String?,
+    directIp: String?
+): Boolean =
+    up && ip != null && !IpProbe.sameIp(ip, directIp)
+
+/**
+ * Update traffic (check + download) aborts fail-closed when
+ * the route blocks mid-flight, unless the user explicitly
+ * confirmed a direct bypass for this check.
+ */
+internal fun updateRouteAbort(
+    routeBlocked: Boolean,
+    bypassConfirmed: Boolean
+): Boolean = routeBlocked && !bypassConfirmed
+
+/**
+ * Unique staging name for one update-download attempt. Two
+ * attempts (cancel + redownload, or a recreated activity while
+ * the old instance's download still runs on its own executor)
+ * must never share a path: the first attempt's error cleanup
+ * deleting by the shared APK name deleted the second
+ * attempt's file. [token] is a per-attempt UUID.
+ */
+internal fun updateStagingFileName(
+    apkName: String,
+    token: String
+): String {
+    val safe = safeDownloadFileName(apkName)
+    val base = safe.removeSuffix(".apk").ifBlank { "update" }
+    return "$base.$token.part"
+}
+
+/** Verified APK name for one attempt; unique like the staging
+ *  name so no attempt can overwrite another's verified file. */
+internal fun updateFinalFileName(
+    apkName: String,
+    token: String
+): String {
+    val safe = safeDownloadFileName(apkName)
+    val base = safe.removeSuffix(".apk").ifBlank { "update" }
+    return "$base-$token.apk"
+}
+
+/**
+ * Next active account after the active one is deleted: prefer
+ * an awake account (desktop parity) so deleting one account
+ * never lands on — or wakes — a sleeping one while an awake
+ * account exists. Null only when no accounts remain.
+ */
+internal fun nextActiveAccountId(
+    accounts: List<Account>
+): String? =
+    accounts.firstOrNull { !it.sleeping }?.id
+        ?: accounts.firstOrNull()?.id
+
+/**
+ * Account row at narrow width / large font: the avatar,
+ * route-country chip, and On/Off label yield so the
+ * name/status column keeps readable width (320dp at font
+ * 2.0 collapsed it to a few characters). The switch and
+ * menu touch targets never yield.
+ */
+internal fun accountRowYieldControls(
+    widthDp: Int,
+    fontScale: Float
+): Boolean =
+    widthDp <= 320 ||
+        (widthDp <= 380 && fontScale >= 1.3f) ||
+        (widthDp <= 480 && fontScale >= 1.8f)
+
+/**
+ * Merge one Usage half from the radar probe (twin of
+ * desktop UsageHalf::merge in radar.rs): a present number
+ * replaces, "n" (absent -- a complete Usage scan proved
+ * that section is gone) clears, "x" (unknown -- partial
+ * scan) merges and keeps the stored value. An invalid
+ * token changes nothing; the page can never forge a
+ * clear or an out-of-range number.
+ */
+internal fun mergeUsageHalf(
+    prev: Int?,
+    token: String,
+    max: Int
+): Int? = when {
+    token == "x" -> prev
+    token == "n" -> null
+    token.isNotEmpty() && token.all { it.isDigit() } ->
+        token.toIntOrNull()?.takeIf { it in 0..max } ?: prev
+    else -> prev
+}
+
+/**
+ * Account-row Usage line under the name (twin of desktop
+ * usageLine full form): weekly percent LEFT plus the
+ * bonus, floored so the row never claims more bonus than
+ * the Usage screen showed (1999M = "+1.9B", never "+2B").
+ * Nothing read yet says how to reveal it instead of
+ * inventing numbers.
+ */
+internal fun usageRowLine(
+    weeklyUsedPct: Int?,
+    additionalMillions: Int?,
+    indonesian: Boolean
+): String {
+    val parts = mutableListOf<String>()
+    if (weeklyUsedPct != null) {
+        val left = 100 - weeklyUsedPct
+        parts.add(
+            if (indonesian) "Mingguan sisa $left%"
+            else "Weekly $left% left"
+        )
+    }
+    if (additionalMillions != null) {
+        val bonus = additionalMillions
+        val amount = if (bonus >= 1000) {
+            if (bonus % 1000 != 0) {
+                String.format(
+                    java.util.Locale.US, "%.1fB",
+                    Math.floor(bonus / 100.0) / 10.0
+                )
+            } else {
+                "${bonus / 1000}B"
+            }
+        } else {
+            "${bonus}M"
+        }
+        parts.add("Bonus +$amount")
+    }
+    if (parts.isEmpty()) {
+        return if (indonesian) "Buka Usage" else "Open Usage"
+    }
+    return parts.joinToString(" · ")
+}
+
+/**
  * Muse Deck Android: banyak akun Muse (WebView profil terisolasi) + VPN
  * WireGuard tanam satu klik, GLOBAL untuk seluruh aplikasi.
  *
@@ -439,6 +752,19 @@ class MainActivity : AppCompatActivity() {
     private var testArtifact = false
     private val isolationHandlers = mutableMapOf<WebView, ScriptHandler>()
     private val appliedIsolationScript = mutableMapOf<WebView, String>()
+    // Per-WebView external-link signal nonce (init-script
+    // closure only); page script cannot forge the signal.
+    private val extlinkNonces =
+        java.util.Collections.synchronizedMap(
+            java.util.WeakHashMap<WebView, String>()
+        )
+
+    private fun extlinkNonceFor(web: WebView): String =
+        synchronized(extlinkNonces) {
+            extlinkNonces.getOrPut(web) {
+                java.util.UUID.randomUUID().toString()
+            }
+        }
     // Keadaan jalur panggilan suara terakhir yang dipasang ke
     // halaman: transisi boleh->diblokir atau ganti rute menutup
     // panggilan yang sedang jalan (refreshIsolation).
@@ -553,6 +879,7 @@ class MainActivity : AppCompatActivity() {
     private var hubClearButton: Button? = null
     private var hubInboxNote: TextView? = null
     private var hubBulkSleepButton: Button? = null
+    private var hubSleepAllButton: Button? = null
     private var hubBulkWakeButton: Button? = null
     private var hubSortButton: Button? = null
     private var hubActivityFooter: LinearLayout? = null
@@ -588,6 +915,16 @@ class MainActivity : AppCompatActivity() {
     private var hubFilter: HubFilter = HubFilter.ALL
     private var hubSort: HubSort = HubSort.NAME_ASC
     private val agentTracker = AgentTracker()
+    // Pelacak klip video terlihat per akun (baseline anti-
+    // riwayat + penekanan tanda block ulang). Di memori saja;
+    // ledgernya sendiri persisten di Store per akun.
+    private val videoTrackers =
+        mutableMapOf<String, VideoSeenTracker>()
+    // Absent Usage half must repeat on the next probe
+    // before it clears (dialog rendering in stages must
+    // not flicker the bonus away); present resets it.
+    private val usageAbsentStreak =
+        mutableMapOf<String, IntArray>()
     private var activityLog: List<ActivityEntry> = emptyList()
     private var activityResumed: Boolean = false
     private var agentProbeCursor: Int = 0
@@ -1320,6 +1657,45 @@ class MainActivity : AppCompatActivity() {
     private fun systemLanguage(): String? =
         resources.configuration.locales.get(0)?.language
 
+    /**
+     * Stored JSON that failed to parse was preserved raw by
+     * Store (desktop corrupt-backup parity) and that list
+     * started empty. Say so plainly once at startup instead of
+     * silently presenting an empty account/profile list.
+     */
+    private fun warnCorruptStoredData() {
+        val keys = store.corruptDataKeys()
+        if (keys.isEmpty()) return
+        val labels = keys.map { key ->
+            when (key) {
+                "accounts" -> s("daftar akun", "account list")
+                "profiles" -> s("daftar profil VPN", "VPN profile list")
+                "accountFolders" -> s("folder akun", "account folders")
+                "projects" -> s("project", "projects")
+                else -> key
+            }
+        }
+        AlertDialog.Builder(this)
+            .setTitle(s("Data tersimpan rusak", "Stored data was corrupt"))
+            .setMessage(
+                s(
+                    "Data berikut tidak bisa dibaca dan dimulai " +
+                        "kosong: " + labels.joinToString(", ") +
+                        ". Salinan mentah aslinya disimpan di " +
+                        "perangkat ini untuk pemulihan dan tidak " +
+                        "ditimpa data baru.",
+                    "This stored data could not be read and " +
+                        "started empty: " +
+                        labels.joinToString(", ") +
+                        ". The original raw copy is preserved " +
+                        "on this device for recovery and is not " +
+                        "overwritten by new data."
+                )
+            )
+            .setPositiveButton(s("Mengerti", "Got it"), null)
+            .show()
+    }
+
     /** UI utama + startup VPN fail-closed. Sekali saja per proses. */
     private fun startMainUi() {
         if (mainUiStarted) return
@@ -1349,6 +1725,7 @@ class MainActivity : AppCompatActivity() {
         }
         buildUi()
         renderAccounts()
+        warnCorruptStoredData()
         if (store.keepAliveEnabled && !KeepAliveService.running) {
             startKeepAliveConfirmed(fromToggle = false)
         } else if (store.keepAliveEnabled) {
@@ -2147,6 +2524,14 @@ class MainActivity : AppCompatActivity() {
         intentionalStopAtMs = owner.intentionalStopAtMs
         vpnWasFailed = owner.vpnWasFailed
         monitorGeneration = owner.monitorGeneration
+        // Suspect freeze ikut diwarisi: instance baru lahir
+        // tidak terblokir, dan tanpa salinan ini adopsi akan
+        // resumeTimers + membuka gerbang trafik di belakang
+        // rute yang sedang dicurigai putus. Direct eksplisit
+        // tidak pernah membawa freeze (tidak ada monitor yang
+        // bisa melepasnya di sana).
+        monitorSuspect = owner.monitorSuspect &&
+            vpnState.status != VpnStatus.DIRECT
         // Probe owner yang masih terbang hasilnya dibuang
         // (generation owner dinaikkan saat retire); flag-nya
         // tidak boleh ikut terbawa atau monitor instance ini
@@ -2188,6 +2573,11 @@ class MainActivity : AppCompatActivity() {
             // retained yang timer-nya sedang jalan tidak boleh
             // sempat jalan di celah adopsi.
             liveWebViews.values.firstOrNull()?.pauseTimers()
+        } else if (monitorSuspect) {
+            // Rute dipertahankan tapi sedang suspect: timer
+            // tetap beku sampai monitor instance ini membuktikan
+            // sehat (atau mengonfirmasi putus).
+            liveWebViews.values.firstOrNull()?.pauseTimers()
         }
         for ((accountId, web) in liveWebViews) {
             val account = accounts.firstOrNull { it.id == accountId }
@@ -2216,7 +2606,7 @@ class MainActivity : AppCompatActivity() {
             configureWebView(web, accountId)
             pushAutoApproveConfig(account)
         }
-        if (vpnState.blocked) stopAllLoading()
+        if (routeTrafficBlocked()) stopAllLoading()
         owner.retireAfterAdoption(keepTunnelCallback = true)
         AppLog.log("keepalive_session_adopted route=$action")
         return action
@@ -2393,8 +2783,8 @@ class MainActivity : AppCompatActivity() {
                     // nyala. Matikan service yang mungkin baru
                     // naik belakangan (toggle OFF membuatnya
                     // stopSelf di onStartCommand).
-                    KeepAliveService.stop(this)
                     settle(false)
+                    KeepAliveService.stop(this)
                 }
                 else -> {
                     // Toggle sudah dimatikan pengguna selagi
@@ -2980,7 +3370,15 @@ class MainActivity : AppCompatActivity() {
                 updateRouteIndicator()
                 syncNoVpnToggle()
             }
-            DeckTab.ACCOUNTS -> refreshHub()
+            DeckTab.ACCOUNTS -> {
+                refreshHub()
+                // Glance-close Usage: probe the active
+                // account now instead of waiting for the
+                // 15s round-robin to notice the visit.
+                activeAccountId?.let { id ->
+                    webViews[id]?.let { probeAgentStatus(it, id) }
+                }
+            }
             DeckTab.PROJECTS -> refreshProjects()
             DeckTab.ROOM -> ensureRoomPage()
             DeckTab.FILES -> refreshFiles()
@@ -3196,7 +3594,6 @@ class MainActivity : AppCompatActivity() {
             .show()
         syncNoVpnToggle()
     }
-
 
     /**
      * Banner pelacakan side chat baru: teks + satu tombol aksi
@@ -4454,7 +4851,6 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-
     /**
      * Room & broadcast: halaman FULL-SCREEN (overlay ScrollView di
      * rootFrame), bukan dialog sempit. Daftar room tersimpan di
@@ -4553,6 +4949,48 @@ class MainActivity : AppCompatActivity() {
         private val openDmPeers = mutableListOf<String>()
         private var activeDmPeer: String? = null
         private var detailLoaded: Boolean = false
+        // Unread divider for the channel being opened: captured
+        // before mark-read clears the watermark, scrolled to
+        // once messages render, left in the stream afterwards.
+        private var pendingUnreadSlug: String? = null
+        private var pendingUnreadPeer: String? = null
+        private var pendingUnreadCapture: UnreadMarkerCapture? = null
+        private var pendingUnreadScroll: Boolean = false
+        private var pendingUnreadFirstId: Long = 0L
+        private var pendingScrollRetries: Int = 0
+        private var roomTabVisible: Boolean = false
+
+        private fun capturePendingUnread(
+            slug: String,
+            dmPeer: String?
+        ) {
+            val snap = RoomNotifyEngine.unreadMarkerFor(
+                this@MainActivity, slug, dmPeer
+            )
+            if (snap != null) {
+                pendingUnreadSlug = slug
+                pendingUnreadPeer = dmPeer
+                pendingUnreadCapture = snap
+                pendingUnreadFirstId = 0L
+                pendingScrollRetries = 0
+                pendingUnreadScroll = true
+            } else if (pendingUnreadCapture != null &&
+                pendingUnreadSlug == slug &&
+                pendingUnreadPeer == dmPeer
+            ) {
+                // Re-open/re-tap after the first capture cleared
+                // the badge: keep the divider, land again.
+                pendingScrollRetries = 0
+                pendingUnreadScroll = true
+                messagesSig = ""
+            } else {
+                pendingUnreadSlug = slug
+                pendingUnreadPeer = dmPeer
+                pendingUnreadCapture = null
+                pendingUnreadFirstId = 0L
+                pendingUnreadScroll = false
+            }
+        }
 
         // Form drafts survive re-renders (mode chips, polling, ...).
         private var setupExpanded: Boolean =
@@ -4742,7 +5180,17 @@ class MainActivity : AppCompatActivity() {
 
         fun setTabVisible(visible: Boolean) {
             backCallback?.isEnabled = visible
+            val returning = visible && !roomTabVisible
+            roomTabVisible = visible
             if (visible) {
+                // Returning to the Room tab is opening the room:
+                // capture the unread boundary before the refresh
+                // below marks it read.
+                if (returning) {
+                    openSlug?.let {
+                        capturePendingUnread(it, activeDmPeer)
+                    }
+                }
                 // Back on screen: this room counts as seen
                 // again, and stale data refreshes now, not
                 // at the next 6s poll. The poll re-arms
@@ -4783,14 +5231,20 @@ class MainActivity : AppCompatActivity() {
                 } else {
                     // Already looking at it: mark the channel
                     // on screen read (DM unread stays).
+                    capturePendingUnread(slug, activeDmPeer)
                     RoomNotifyEngine.markRoomRead(
                         this@MainActivity, slug, lastMessageId,
                         activeDmPeer
                     )
+                    messagesSig = ""
+                    render()
                 }
                 return true
             }
-            openRoom(room)
+            openRoom(
+                room,
+                landingDmPeer = dmPeer?.takeIf { it != room.myName }
+            )
             if (dmPeer != null && dmPeer != room.myName) {
                 openDm(dmPeer)
             }
@@ -5360,6 +5814,7 @@ class MainActivity : AppCompatActivity() {
             // Opening a channel reads it: that channel's
             // unread clears, the other channel's stays.
             openSlug?.let { slug ->
+                capturePendingUnread(slug, peer)
                 RoomNotifyEngine.markRoomRead(
                     this@MainActivity, slug, lastMessageId, peer
                 )
@@ -5380,6 +5835,12 @@ class MainActivity : AppCompatActivity() {
             if (activeDmPeer == peer) {
                 activeDmPeer = null
                 RoomNotifyRuntime.openDmPeer = null
+                openSlug?.let { slug ->
+                    capturePendingUnread(slug, null)
+                    RoomNotifyEngine.markRoomRead(
+                        this@MainActivity, slug, lastMessageId, null
+                    )
+                }
             }
             messagesSig = ""
             // The DM draft stays saved for that peer; closing
@@ -5917,7 +6378,7 @@ class MainActivity : AppCompatActivity() {
             // Fail-closed covers native RPC too, not just WebView:
             // a dropped tunnel must never leak the room token from
             // the real IP.
-            if (this@MainActivity.vpnState.blocked) {
+            if (this@MainActivity.routeTrafficBlocked()) {
                 throw java.io.IOException("VPN blocked (fail-closed)")
             }
             val conn = java.net.URL(
@@ -6242,7 +6703,10 @@ class MainActivity : AppCompatActivity() {
             loading = false
         }
 
-        private fun openRoom(room: SavedRoom) {
+        private fun openRoom(
+            room: SavedRoom,
+            landingDmPeer: String? = null
+        ) {
             captureDrafts()
             invalidateRefresh()
             openSlug = room.slug
@@ -6253,9 +6717,16 @@ class MainActivity : AppCompatActivity() {
             // (refreshDetail marks read up to lastMessageId).
             RoomNotifyRuntime.openRoomSlug = room.slug
             RoomNotifyRuntime.openDmPeer = null
-            // Room channel only: unread DMs survive opening
-            // the room until their own channel is opened.
-            RoomNotifyEngine.markRoomRead(this@MainActivity, room.slug)
+            if (landingDmPeer == null) {
+                capturePendingUnread(room.slug, null)
+                // Room channel only: unread DMs survive opening
+                // the room until their own channel is opened.
+                RoomNotifyEngine.markRoomRead(
+                    this@MainActivity, room.slug
+                )
+            }
+            // Landing in a DM: room unread survives; openDm's
+            // switchChannel captures + marks that DM only.
             room.lastOpenedMs = System.currentTimeMillis()
             modeChoice = room.mode
             info = null
@@ -7391,7 +7862,7 @@ class MainActivity : AppCompatActivity() {
                 // Fail-closed covers injection too: while the
                 // route is blocked nothing is typed into any
                 // account page, and the result says so.
-                if (this@MainActivity.vpnState.blocked) {
+                if (this@MainActivity.routeTrafficBlocked()) {
                     lines.add(
                         "✗ ${account.name} — " + s(
                             "rute VPN terblokir (fail-closed), tidak dikirim",
@@ -7466,7 +7937,7 @@ class MainActivity : AppCompatActivity() {
                 )
                 return
             }
-            if (this@MainActivity.vpnState.blocked) {
+            if (this@MainActivity.routeTrafficBlocked()) {
                 onLine(
                     "✗ ${account.name} — " + s(
                         "rute VPN terblokir (fail-closed), invite tidak dikirim (link tersimpan)",
@@ -7533,7 +8004,7 @@ class MainActivity : AppCompatActivity() {
                         // only then claim ✓. A route drop in
                         // between downgrades to not-verified.
                         Handler(Looper.getMainLooper()).postDelayed({
-                            if (this@MainActivity.vpnState.blocked) {
+                            if (this@MainActivity.routeTrafficBlocked()) {
                                 settle(
                                     "✗ ${account.name} — " + s(
                                         "invite mungkin sudah terkirim tapi rute terputus, tidak bisa diverifikasi (cek chat utama akun tersebut sebelum menempel apa pun lagi)",
@@ -9174,9 +9645,16 @@ class MainActivity : AppCompatActivity() {
             )
             val peerBlock = dmPeer?.let { dmPeerBlockFor(it) }
                 ?: DmPeerBlock.NONE
+            val markerCapture = pendingUnreadCapture?.takeIf {
+                pendingUnreadSlug == room.slug &&
+                    pendingUnreadPeer == dmPeer
+            }
             val sig = detailLoaded.toString() + "|" +
                 (dmPeer ?: "") + "|" + sendBlock + "|" +
                 peerBlock + "|" +
+                (markerCapture?.let {
+                    "unread:${it.seenUpTo}:${it.count}|"
+                } ?: "") +
                 visible.joinToString(",") {
                     it.optLong("id", 0L).toString() + ":" +
                         (messageDmTo(it) ?: "") + ":" +
@@ -9214,7 +9692,61 @@ class MainActivity : AppCompatActivity() {
                 )
                 return
             }
-            for (message in visible) {
+            val visibleIds = visible.map { m -> m.optLong("id", 0L) }
+            var markerPlan = markerCapture?.let {
+                unreadMarkerPlan(visibleIds, it.seenUpTo, it.count)
+            }
+            if (markerPlan != null && pendingUnreadFirstId == 0L) {
+                pendingUnreadFirstId =
+                    visibleIds.getOrNull(markerPlan.index) ?: 0L
+            }
+            if (pendingUnreadFirstId > 0L &&
+                pendingUnreadFirstId !in visibleIds
+            ) {
+                // Window slid past the first unread: the divider
+                // expires instead of being reborn at the top row
+                // with a stale count.
+                markerPlan = null
+                pendingUnreadCapture = null
+                pendingUnreadScroll = false
+            }
+            if (markerPlan == null && markerCapture != null &&
+                detailLoaded && pendingUnreadScroll
+            ) {
+                // Unread never landed in the loaded window: expire
+                // so a later message cannot yank the scroll.
+                pendingUnreadCapture = null
+                pendingUnreadScroll = false
+            }
+            val markerCountLabel = markerCapture?.let {
+                if (it.count >= 999) "999+" else it.count.toString()
+            } ?: ""
+            var unreadDivider: TextView? = null
+            for ((index, message) in visible.withIndex()) {
+                if (markerPlan != null && index == markerPlan.index &&
+                    markerCapture != null
+                ) {
+                    val divider = wrapLabel(
+                        if (markerPlan.earlier) {
+                            s(
+                                "— $markerCountLabel pesan belum dibaca, sebagian lebih lama dari yang tampil —",
+                                "— $markerCountLabel unread message(s), some earlier than shown —"
+                            )
+                        } else {
+                            s(
+                                "— $markerCountLabel pesan belum dibaca di bawah —",
+                                "— $markerCountLabel unread message(s) below —"
+                            )
+                        },
+                        size = 14f, bold = true, color = accent
+                    ).apply {
+                        tag = "unreadDivider"
+                        gravity = Gravity.CENTER
+                        setPadding(dp(8), dp(8), dp(8), dp(8))
+                    }
+                    box.addView(divider)
+                    unreadDivider = divider
+                }
                 val from = optStringAny(message, "from", "name", "sender")
                 val body = message.optString("body")
                 // Roomy bubble, accent stripe + small label in
@@ -9293,6 +9825,38 @@ class MainActivity : AppCompatActivity() {
                     )
                 }
                 box.addView(card)
+            }
+            // Land on the first unread, once. Later polls keep
+            // the divider but never steal the user's scroll.
+            val divider = unreadDivider
+            if (divider != null && pendingUnreadScroll) {
+                pendingUnreadScroll = false
+                divider.post {
+                    if (!divider.isAttachedToWindow ||
+                        overlay == null
+                    ) {
+                        // Full re-render detached it before the
+                        // scroll ran: rebuild once (bounded) so
+                        // the new divider queues its own scroll.
+                        if (pendingScrollRetries < 3) {
+                            pendingScrollRetries++
+                            pendingUnreadScroll = true
+                            messagesSig = ""
+                            currentRoom()?.let { renderMessages(it) }
+                        }
+                        return@post
+                    }
+                    val ov = overlay ?: return@post
+                    val loc = IntArray(2)
+                    val ovLoc = IntArray(2)
+                    divider.getLocationOnScreen(loc)
+                    ov.getLocationOnScreen(ovLoc)
+                    ov.scrollTo(
+                        0,
+                        (ov.scrollY + loc[1] - ovLoc[1] - dp(8))
+                            .coerceAtLeast(0)
+                    )
+                }
             }
         }
 
@@ -12220,6 +12784,9 @@ class MainActivity : AppCompatActivity() {
                         this@MainActivity, room.slug,
                         oldName, newName
                     )
+                    if (pendingUnreadPeer == oldName) {
+                        pendingUnreadPeer = newName
+                    }
                     if (replyToFrom == oldName) {
                         replyToFrom = newName
                     }
@@ -12413,7 +12980,6 @@ class MainActivity : AppCompatActivity() {
             }
             if (!started) endBusy()
         }
-
 
         /**
          * Owner-only commander appointment via
@@ -14042,8 +14608,9 @@ class MainActivity : AppCompatActivity() {
 
     // ---------------- Layar Akun full-screen ----------------
 
-    private fun hubAccounts(): List<HubAccount> =
-        accounts.mapIndexed { index, account ->
+    private fun hubAccounts(): List<HubAccount> {
+        val nowMs = System.currentTimeMillis()
+        return accounts.mapIndexed { index, account ->
             HubAccount(
                 id = account.id,
                 name = account.name,
@@ -14060,9 +14627,28 @@ class MainActivity : AppCompatActivity() {
                 folderId = account.folderId,
                 waitingExpired = agentTracker.isWaitingExpired(
                     account.id, System.currentTimeMillis()
+                ),
+                videoCount1h = videoCount1h(
+                    account.videoLedger, nowMs
+                ),
+                videoCount24h = videoCount24h(
+                    account.videoLedger, nowMs
+                ),
+                videoCount7d = videoCount7d(
+                    account.videoLedger, nowMs
+                ),
+                videoLastRecordedMs = videoLastRecordedMs(
+                    account.videoLedger
+                ) ?: 0L,
+                // Hanya block yang perkiraan buka laginya
+                // masih di masa depan yang mengurutkan akun
+                // ke bawah; block kedaluwarsa tidak.
+                videoBlocked = videoBlockActive(
+                    account.videoLedger, nowMs
                 )
             )
         }
+    }
 
     private fun visibleHubAccounts(): List<HubAccount> =
         visibleOrgAccounts(
@@ -14347,7 +14933,7 @@ class MainActivity : AppCompatActivity() {
         content.addView(hubUndoBar)
         // Footer nempel di bawah: + Tambah akun + Tidurkan
         // idle (akun tampil yang tidak bekerja/menunggu),
-        // lalu Bangunkan tampil.
+        // Tidurkan semua, lalu Bangunkan tampil.
         val footerRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -14367,6 +14953,17 @@ class MainActivity : AppCompatActivity() {
         }
         footerRow.addView(hubBulkSleepButton)
         content.addView(footerRow)
+        hubSleepAllButton = smallButton("") {
+            sleepAllAccounts()
+        }.apply {
+            textSize = 14f
+            minHeight = dp(48)
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(6) }
+        }
+        content.addView(hubSleepAllButton)
         hubBulkWakeButton = smallButton("") {
             bulkWakeVisible()
         }.apply {
@@ -14465,6 +15062,19 @@ class MainActivity : AppCompatActivity() {
             isEnabled = sleepPlan.sleepableIds.isNotEmpty()
             alpha = if (isEnabled) 1f else 0.4f
         }
+        val sleepAllCount = sleepAllPlan(all).sleepIds.size
+        hubSleepAllButton?.apply {
+            text = s(
+                "Tidurkan semua ($sleepAllCount)",
+                "Sleep all ($sleepAllCount)"
+            )
+            isEnabled = sleepAllCount > 0
+            alpha = if (isEnabled) 1f else 0.4f
+            contentDescription = s(
+                "Tidurkan semua $sleepAllCount akun yang bangun",
+                "Sleep all $sleepAllCount awake accounts"
+            )
+        }
         val wakeCount = bulkWakeIds(visible).size
         hubBulkWakeButton?.apply {
             text = s(
@@ -14536,7 +15146,6 @@ class MainActivity : AppCompatActivity() {
         }
         refreshActivityFooter()
     }
-
 
     /**
      * Layar Project full-screen (tab sendiri, keluar dari
@@ -14824,6 +15433,10 @@ class MainActivity : AppCompatActivity() {
         HubSort.NAME_ASC -> s("Nama A–Z", "Name A–Z")
         HubSort.RECENT -> s("Terakhir aktif", "Recently active")
         HubSort.STATUS -> s("Status", "Status")
+        HubSort.VIDEO_LEAST -> s(
+            "Video tercatat 7 hari paling sedikit",
+            "Fewest recorded videos (7d)"
+        )
     }
 
     private fun hubSortDialog() {
@@ -14975,7 +15588,9 @@ class MainActivity : AppCompatActivity() {
             val dot: TextView,
             val avatar: TextView,
             val name: TextView,
+            val usage: TextView,
             val status: TextView,
+            val video: TextView,
             val country: TextView,
             val onOff: TextView,
             val switch: SwitchCompat,
@@ -15570,13 +16185,41 @@ class MainActivity : AppCompatActivity() {
                     )
                 }
                 val name = label("", 15f)
+                // Baris Usage di bawah nama (twin desktop):
+                // sisa % mingguan + bonus dari layar Usage
+                // akun itu sendiri, atau petunjuk Buka Usage
+                // sebelum pernah terbaca. Wrap utuh di kolom
+                // main yang sempit, tidak pernah ellipsize.
+                val usage = label("", 12f, color = inkSecondary)
                 val status = label("", 12f, color = inkSecondary)
+                // Baris catatan video: SELALU tampil (nol
+                // termasuk) selebar baris akun di bawah
+                // nama/status. Di kolom main yang sempit
+                // (kontrol kanan makan ~190dp) teksnya
+                // ter-ellipsize; selebar baris ia wrap utuh
+                // walau font besar. Target ketuk >= 48dp.
+                val video = label("", 12f, bold = true)
+                    .apply {
+                        minHeight = dp(48)
+                        gravity = Gravity.CENTER_VERTICAL
+                        background = roundedBg(fillControl, 8)
+                        setPadding(dp(8), dp(4), dp(8), dp(4))
+                        layoutParams = LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.WRAP_CONTENT
+                        ).apply {
+                            marginStart = dp(8)
+                            marginEnd = dp(8)
+                            bottomMargin = dp(4)
+                        }
+                    }
                 val main = LinearLayout(this@MainActivity).apply {
                     orientation = LinearLayout.VERTICAL
                     layoutParams = LinearLayout.LayoutParams(
                         0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f
                     ).apply { marginStart = dp(10) }
                     addView(name)
+                    addView(usage)
                     addView(status)
                 }
                 // Kode negara rute global (satu rute untuk
@@ -15616,7 +16259,7 @@ class MainActivity : AppCompatActivity() {
                     background = roundedBg(Color.TRANSPARENT, 10)
                     setPadding(dp(4), dp(2), dp(4), dp(2))
                 }
-                val inner = LinearLayout(this@MainActivity).apply {
+                val topRow = LinearLayout(this@MainActivity).apply {
                     orientation = LinearLayout.HORIZONTAL
                     gravity = Gravity.CENTER_VERTICAL
                     setPadding(dp(8), dp(3), dp(2), dp(3))
@@ -15627,6 +16270,11 @@ class MainActivity : AppCompatActivity() {
                     addView(onOff)
                     addView(switch)
                     addView(menu)
+                }
+                val inner = LinearLayout(this@MainActivity).apply {
+                    orientation = LinearLayout.VERTICAL
+                    addView(topRow)
+                    addView(video)
                 }
                 row = FrameLayout(this@MainActivity).apply {
                     setPadding(
@@ -15642,8 +16290,8 @@ class MainActivity : AppCompatActivity() {
                     )
                 }
                 holder = Holder(
-                    inner, dot, avatar, name, status, country,
-                    onOff, switch, menu
+                    inner, dot, avatar, name, usage, status,
+                    video, country, onOff, switch, menu
                 )
                 row.tag = holder
             } else {
@@ -15693,12 +16341,43 @@ class MainActivity : AppCompatActivity() {
                 if (selected) Typeface.BOLD else Typeface.NORMAL
             )
             holder.name.setTextColor(ink)
-            // Nama boleh 2 baris: di HP sempit/font besar nama
-            // panjang tidak terpotong jadi tidak terbaca.
+            // Nama wrap utuh, tanpa cap baris/ellipsize: di
+            // 320dp font 2.0 kolom nama menyempit dan cap 2
+            // baris memotong nama jadi tidak terbaca (M11).
+            // Baris tumbuh, teks tidak hilang — sama seperti
+            // baris video di bawahnya.
             holder.name.isSingleLine = false
-            holder.name.maxLines = 2
-            holder.name.ellipsize =
-                android.text.TextUtils.TruncateAt.END
+            holder.name.maxLines = Int.MAX_VALUE
+            holder.name.ellipsize = null
+            // Sempit/font besar: avatar, chip negara, dan label
+            // On/Off mengalah (info duplikat: nama, indikator
+            // rute, posisi switch) supaya kolom nama/status
+            // dapat lebarnya. Switch + menu tetap, target
+            // sentuh tidak mengecil. Bind ulang tiap recycle
+            // mengembalikan semuanya di layar lebar.
+            val yieldControls = accountRowYieldControls(
+                resources.configuration.screenWidthDp,
+                resources.configuration.fontScale
+            )
+            holder.avatar.visibility =
+                if (yieldControls) View.GONE else View.VISIBLE
+            holder.country.visibility =
+                if (yieldControls) View.GONE else View.VISIBLE
+            holder.onOff.visibility =
+                if (yieldControls) View.GONE else View.VISIBLE
+            // Usage mingguan + bonus: selalu tampil (petunjuk
+            // Buka Usage sebelum terbaca), wrap utuh tanpa
+            // cap/ellipsize (M11, sama seperti nama/status)
+            // supaya angkanya tidak terpotong di 320dp /
+            // font 2.0 -- baris tumbuh, teks tidak hilang.
+            holder.usage.text = usageRowLine(
+                account?.weeklyUsedPct,
+                account?.additionalMillions,
+                uiLang == UiLanguage.INDONESIAN
+            )
+            holder.usage.isSingleLine = false
+            holder.usage.maxLines = Int.MAX_VALUE
+            holder.usage.ellipsize = null
             val agentLabel = agentStatusLabel(item.agentStatus)
             holder.status.text = buildString {
                 if (agentLabel != null) {
@@ -15722,12 +16401,47 @@ class MainActivity : AppCompatActivity() {
                     )
                 )
             }
-            // Status agent ("Menunggu persetujuanmu") tidak boleh
-            // ter-ellipsize hilang: bungkus sampai 3 baris.
+            // Status agent ("Menunggu persetujuanmu") wrap utuh
+            // tanpa cap/ellipsize (M11, sama seperti nama).
             holder.status.isSingleLine = false
-            holder.status.maxLines = 3
-            holder.status.ellipsize =
-                android.text.TextUtils.TruncateAt.END
+            holder.status.maxLines = Int.MAX_VALUE
+            holder.status.ellipsize = null
+            // Catatan video: selalu tampil, nol termasuk.
+            // Ketuk membuka dialog ledger akun ini (anak
+            // clickable tidak menelan ketuk baris).
+            val videoLine = account?.let { videoLedgerLine(it) }
+                ?: s(
+                    "🎬 Video 24j 0 · 7hari 0",
+                    "🎬 Video 24h 0 · 7d 0"
+                )
+            holder.video.text = videoLine
+            holder.video.visibility = View.VISIBLE
+            holder.video.isSingleLine = false
+            holder.video.maxLines = Int.MAX_VALUE
+            // Blocked text is long; at font scale 2.0
+            // it needs many lines. Wrap fully, never ellipsize
+            // the reopen time away.
+            holder.video.ellipsize = null
+            holder.video.setTextColor(
+                when {
+                    account != null && videoBlockActive(
+                        account.videoLedger,
+                        System.currentTimeMillis()
+                    ) -> danger
+                    else -> ink
+                }
+            )
+            holder.video.contentDescription = s(
+                "$videoLine. Ketuk untuk catatan video akun " +
+                    "${item.name}.",
+                "$videoLine. Tap for the video ledger of " +
+                    "${item.name}."
+            )
+            holder.video.setOnClickListener {
+                accounts.firstOrNull { it.id == item.id }?.let {
+                    videoLedgerDialog(it)
+                }
+            }
             val eff = currentEffectiveIsolation()
             val code = countryCodeForRoute(
                 eff.timeZone, eff.language
@@ -15797,6 +16511,7 @@ class MainActivity : AppCompatActivity() {
                     append(s(", di-pin", ", pinned"))
                 }
                 agentLabel?.let { append(", $it") }
+                append(", ${holder.usage.text}")
                 append(
                     if (item.sleeping) {
                         s(", tidur", ", sleeping")
@@ -16150,7 +16865,6 @@ class MainActivity : AppCompatActivity() {
             }
         }
     }
-
 
     /**
      * Side chat baru per project: pilih akun (+ judul opsional),
@@ -17691,61 +18405,141 @@ class MainActivity : AppCompatActivity() {
                 )
             )
             .setPositiveButton(s("Tidurkan", "Sleep")) { _, _ ->
-                var slept = 0
-                for (id in plan.sleepableIds) {
-                    val account = accounts.firstOrNull {
-                        it.id == id
-                    } ?: continue
-                    if (sleepAccountInternal(account)) slept++
+                // Cek ulang identitas saat konfirmasi: akun
+                // yang baru sibuk sejak dialog tampil tidak
+                // ikut ditidurkan, dilaporkan sebagai dilewati.
+                val fresh = bulkSleepPlan(visibleHubAccounts())
+                val stillSleepable = plan.sleepableIds.filter {
+                    it in fresh.sleepableIds
                 }
-                accounts.firstOrNull {
-                    it.id == activeAccountId
-                }?.let { active ->
-                    if (active.sleeping) {
-                        val next = accounts.firstOrNull {
-                            !it.sleeping
-                        }
-                        if (next != null) {
-                            activeAccountId = next.id
-                            store.activeAccountId = next.id
-                            touchAccount(next.id, null)
-                            showAccount(
-                                next.id, loadHome = !vpnState.blocked
-                            )
-                        } else {
-                            showAccount(active.id, loadHome = false)
-                        }
-                    }
-                }
-                if (slept > 0) {
-                    accounts.firstOrNull()?.let {
-                        recordActivity(
-                            ActivityKind.BULK_SLEPT, it, slept
-                        )
-                    }
-                }
-                renderAccounts()
-                toast(
-                    s(
-                        "$slept akun ditidurkan." +
-                            if (skipped > 0) {
-                                " $skipped dilewati (sedang " +
-                                    "bekerja/menunggu)."
-                            } else {
-                                ""
-                            },
-                        "$slept accounts slept." +
-                            if (skipped > 0) {
-                                " $skipped skipped (working/" +
-                                    "waiting)."
-                            } else {
-                                ""
-                            }
-                    )
+                val newlyBusy = plan.sleepableIds.size -
+                    stillSleepable.size
+                executeBulkSleep(
+                    stillSleepable, skipped + newlyBusy
                 )
             }
             .setNegativeButton(s("Batal", "Cancel"), null)
             .show()
+    }
+
+    /**
+     * Tidurkan SEMUA akun bangun sekali klik, tanpa peduli
+     * saringan/pencarian, termasuk akun aktif. Satu-satunya
+     * konfirmasi: ada akun bekerja/menunggu — menidurkan
+     * mereka menghentikan pekerjaannya, itu harus pilihan
+     * sadar, bukan efek samping diam-diam.
+     */
+    private fun sleepAllAccounts() {
+        val plan = sleepAllPlan(hubAccounts())
+        if (plan.sleepIds.isEmpty()) return
+        if (plan.busyIds.isEmpty()) {
+            executeBulkSleep(plan.sleepIds, skipped = 0)
+            return
+        }
+        AlertDialog.Builder(this)
+            .setTitle(
+                s(
+                    "Tidurkan semua ${plan.sleepIds.size} akun?",
+                    "Sleep all ${plan.sleepIds.size} accounts?"
+                )
+            )
+            .setMessage(
+                s(
+                    "${plan.busyIds.size} akun sedang bekerja " +
+                        "atau menunggu persetujuan. " +
+                        "Menidurkan semua menghentikan mereka " +
+                        "juga — halamannya tertutup dan " +
+                        "keputusan yang menunggu baru bisa " +
+                        "diambil setelah dibangunkan. " +
+                        "Login tetap tersimpan.",
+                    "${plan.busyIds.size} account(s) are " +
+                        "working or waiting for approval. " +
+                        "Sleeping everything stops them too " +
+                        "— their pages close and any pending " +
+                        "decision waits until you wake them. " +
+                        "Logins stay saved."
+                )
+            )
+            .setPositiveButton(
+                s("Tidurkan semua", "Sleep all")
+            ) { _, _ ->
+                // Cek ulang IDENTITAS saat konfirmasi: akun
+                // sibuk/bangun baru yang tidak ada di daftar
+                // yang disetujui (walau jumlahnya sama) wajib
+                // ditanyakan lagi — jangan tidurkan kerja
+                // yang tak disetujui.
+                val fresh = sleepAllPlan(hubAccounts())
+                if (sleepAllNeedsReconfirm(plan, fresh)) {
+                    sleepAllAccounts()
+                } else {
+                    executeBulkSleep(fresh.sleepIds, skipped = 0)
+                }
+            }
+            .setNegativeButton(s("Batal", "Cancel"), null)
+            .show()
+    }
+
+    private fun executeBulkSleep(ids: List<String>, skipped: Int) {
+        if (ids.isEmpty()) return
+        var slept = 0
+        for (id in ids) {
+            val account = accounts.firstOrNull {
+                it.id == id
+            } ?: continue
+            // Tanpa commit per akun: satu saveAccounts()
+            // sesudah loop (commit sinkron per akun = jank
+            // di HP low-end). Mati di tengah loop hanya
+            // mengembalikan akun bangun, bukan kehilangan data.
+            if (sleepAccountInternal(account, save = false)) {
+                slept++
+            }
+        }
+        if (slept > 0) saveAccounts()
+        accounts.firstOrNull {
+            it.id == activeAccountId
+        }?.let { active ->
+            if (active.sleeping) {
+                val next = accounts.firstOrNull {
+                    !it.sleeping
+                }
+                if (next != null) {
+                    activeAccountId = next.id
+                    store.activeAccountId = next.id
+                    touchAccount(next.id, null)
+                    showAccount(
+                        next.id, loadHome = !vpnState.blocked
+                    )
+                } else {
+                    showAccount(active.id, loadHome = false)
+                }
+            }
+        }
+        if (slept > 0) {
+            accounts.firstOrNull()?.let {
+                recordActivity(
+                    ActivityKind.BULK_SLEPT, it, slept
+                )
+            }
+        }
+        renderAccounts()
+        toast(
+            s(
+                "$slept akun ditidurkan." +
+                    if (skipped > 0) {
+                        " $skipped dilewati (sedang " +
+                            "bekerja/menunggu)."
+                    } else {
+                        ""
+                    },
+                "$slept accounts slept." +
+                    if (skipped > 0) {
+                        " $skipped skipped (working/" +
+                            "waiting)."
+                    } else {
+                        ""
+                    }
+            )
+        )
     }
 
     /**
@@ -17886,10 +18680,27 @@ class MainActivity : AppCompatActivity() {
         web.evaluateJavascript(script) { raw ->
             val parts = raw?.trim('"')?.split(",")
                 ?: return@evaluateJavascript
-            if (parts.size != 4) return@evaluateJavascript
+            // 4 = radar saja (halaman lama); 12 = radar +
+            // catatan video + reset token mingguan + Usage
+            // mingguan/bonus (8/9/10 = bentuk lama tanpa
+            // reset / tanpa posisi scroll / tanpa Usage,
+            // klip barunya tidak dicatat). Bentuk lain
+            // ditolak utuh.
+            if (parts.size != 4 && parts.size != 8 &&
+                parts.size != 9 && parts.size != 10 &&
+                parts.size != 12
+            ) {
+                return@evaluateJavascript
+            }
             val account = accounts.firstOrNull { it.id == accountId }
                 ?: return@evaluateJavascript
             if (account.sleeping) return@evaluateJavascript
+            if (parts.size >= 8) {
+                handleVideoScan(account, host, parts)
+            }
+            if (parts.size == 12) {
+                handleUsageScan(account, host, parts)
+            }
             val statusBefore = agentTracker.statusFor(
                 accountId, false, System.currentTimeMillis()
             )
@@ -17948,6 +18759,619 @@ class MainActivity : AppCompatActivity() {
                 this, store, account.id, account.name, event
             )
         }
+    }
+
+    // ---------------- Catatan video per akun ----------------
+    // Ledger jujur (VideoLedger.kt): klip tercatat di Deck,
+    // BUKAN sisa kuota — tidak ada sumber resmi batas video.
+
+    /**
+     * Satu scan video dari probe radar akun ini. Semua nilai
+     * halaman divalidasi ulang di native: host muse.ai saja,
+     * kunci klip hanya hash hex, durasi hingga + dibatasi,
+     * jumlah klip dibatasi, jendela block hanya 1/24/168.
+     * Sinyal duplikat/palsu tidak bisa mengarang catatan
+     * berulang: pelacak baseline + sidik jari src menahannya.
+     */
+    private fun handleVideoScan(
+        account: Account,
+        host: String,
+        parts: List<String>
+    ) {
+        if (host != "muse.ai" && !host.endsWith(".muse.ai")) {
+            return
+        }
+        val blockWindow = parts[4].toIntOrNull() ?: return
+        // Hitungan per jendela "1-24-168"; bentuk lama satu
+        // angka tetap diterima.
+        val countParts = parts[5].split("-")
+        val blockCounts = if (countParts.size == 3) {
+            val parsed = countParts.map { it.toIntOrNull() }
+            if (parsed.any { it == null }) return
+            mapOf(
+                1 to parsed[0]!!, 24 to parsed[1]!!,
+                168 to parsed[2]!!
+            )
+        } else {
+            val single = parts[5].toIntOrNull() ?: return
+            mapOf(blockWindow to single)
+        }
+        val blockCount = blockCounts[blockWindow] ?: 0
+        val pathKey = parts[6]
+        if (!pathKey.matches(Regex("[0-9a-f]{1,16}"))) return
+        if (blockWindow != 0 &&
+            blockWindow !in VIDEO_BLOCK_WINDOWS
+        ) {
+            return
+        }
+        // Posisi scroll terdeteksi probe: dekat bawah atau
+        // tidak. Bentuk payload lama tanpa field ini =
+        // tidak terdeteksi = klip baru tidak dicatat.
+        val nearBottom = parts.getOrNull(8) == "1"
+        val clips = parts[7].split(";")
+            .filter { it.isNotEmpty() }
+            .take(VIDEO_SCAN_MAX_CLIPS)
+            .mapNotNull { entry ->
+                // key:detik[:WxH:blob] — hash + angka saja.
+                val split = entry.split(":")
+                if (split.size != 2 && split.size != 4) {
+                    return@mapNotNull null
+                }
+                val key = split[0]
+                if (!key.matches(Regex("[0-9a-f]{1,16}"))) {
+                    return@mapNotNull null
+                }
+                val seconds = split[1].toDoubleOrNull()
+                    ?.takeIf { it >= 0.0 }
+                var width = 0
+                var height = 0
+                var blob = false
+                if (split.size == 4) {
+                    val dims = split[2].split("x")
+                    if (dims.size != 2) {
+                        return@mapNotNull null
+                    }
+                    width = dims[0].toIntOrNull()
+                        ?.takeIf { it in 0..10_000 }
+                        ?: return@mapNotNull null
+                    height = dims[1].toIntOrNull()
+                        ?.takeIf { it in 0..10_000 }
+                        ?: return@mapNotNull null
+                    blob = split[3] == "1"
+                }
+                VideoClipSignal(
+                    key, sanitizeVideoSeconds(seconds),
+                    width, height, blob
+                )
+            }
+        val tracker = videoTrackers.getOrPut(account.id) {
+            VideoSeenTracker()
+        }
+        // Penekanan block kedaluwarsa persisten dari Store ikut
+        // menahan tanda ulang sesudah restart.
+        tracker.restoreSuppression(
+            account.videoLedger.blockSuppression
+        )
+        val result = tracker.onScan(
+            pathKey, clips, blockWindow,
+            blockCount.coerceIn(0, 99), nearBottom,
+            blockCounts = blockCounts
+        )
+        val now = System.currentTimeMillis()
+        // Sanitasi membuang block kedaluwarsa: perubahan itu
+        // saja sudah layak disimpan walau scan ini kosong.
+        var ledger = sanitizeVideoLedger(account.videoLedger, now)
+        for (update in result.durationUpdates) {
+            ledger = updateVideoClipDuration(
+                ledger, update.key, update.seconds, now
+            )
+        }
+        for (clip in result.newClips) {
+            ledger = recordAutoVideoClip(
+                ledger, now, clip.seconds, clip.key,
+                clearsBlock = result.clearsBlock
+            )
+        }
+        // Hanya kemunculan pesan block yang bertambah sesudah
+        // baseline yang sampai ke sini (pelacak); klip baru
+        // dekat bawah pada scan yang sama membuktikan block
+        // lewat dan pelacak sudah menahan tandanya.
+        result.blockWindowHours?.let { window ->
+            ledger = applyVideoBlock(ledger, window, now)
+        }
+        // Reset token mingguan dari layar Usage (field
+        // opsional probe): hanya rentang masuk akal yang
+        // disimpan; nilai rusak diabaikan, tidak menimpa
+        // yang sah. Tidak pernah membersihkan tanda block.
+        val resetMs = parts.getOrNull(9)?.toLongOrNull()
+        if (resetMs != null && resetMs > 0L &&
+            resetMs > now - VIDEO_WINDOW_24H_MS &&
+            resetMs <= now + 8L * VIDEO_WINDOW_24H_MS +
+                VIDEO_CLOCK_SKEW_MS &&
+            ledger.weeklyResetAtMs != resetMs
+        ) {
+            ledger = setWeeklyResetAt(ledger, resetMs, now)
+        }
+        if (ledger == account.videoLedger) return
+        account.videoLedger = ledger
+        saveAccounts()
+        if (currentTab == DeckTab.ACCOUNTS) refreshHub()
+    }
+
+    /**
+     * Satu scan Usage dari probe radar akun ini (field 10/11:
+     * persen mingguan terpakai + bonus juta, masing-masing
+     * angka / "n" terbukti hilang / "x" belum diketahui).
+     * Twin merge desktop: unknown menggabung (nilai lama
+     * utuh), absent membersihkan, present mengganti. Host
+     * muse.ai saja, token divalidasi ulang di native --
+     * halaman tidak bisa mengarang angka atau penghapusan.
+     */
+    private fun handleUsageScan(
+        account: Account,
+        host: String,
+        parts: List<String>
+    ) {
+        if (host != "muse.ai" && !host.endsWith(".muse.ai")) {
+            return
+        }
+        val streak = usageAbsentStreak.getOrPut(account.id) {
+            intArrayOf(0, 0)
+        }
+        fun sustained(index: Int, token: String): String {
+            if (token == "n") {
+                streak[index] += 1
+                return if (streak[index] >= 2) "n" else "x"
+            }
+            streak[index] = 0
+            return token
+        }
+        val weekly = mergeUsageHalf(
+            account.weeklyUsedPct,
+            sustained(0, parts[10]), 100
+        )
+        val additional = mergeUsageHalf(
+            account.additionalMillions,
+            sustained(1, parts[11]), 1_000_000
+        )
+        if (weekly == account.weeklyUsedPct &&
+            additional == account.additionalMillions
+        ) {
+            return
+        }
+        account.weeklyUsedPct = weekly
+        account.additionalMillions = additional
+        saveAccounts()
+        if (currentTab == DeckTab.ACCOUNTS) refreshHub()
+    }
+
+    private fun videoClock(ms: Long): String =
+        SimpleDateFormat("HH:mm", Locale.US).format(Date(ms))
+
+    private fun videoDateTime(ms: Long): String =
+        SimpleDateFormat(
+            "d MMM HH:mm", Locale.getDefault()
+        ).format(Date(ms))
+
+    /** Reset tanggal-saja mendarat tengah malam lokal;
+     *  tampilkan tanggalnya saja, bukan jam pasti karangan. */
+    private fun videoResetDateTime(ms: Long): String {
+        val cal = java.util.Calendar.getInstance()
+            .apply { timeInMillis = ms }
+        return if (
+            cal.get(java.util.Calendar.HOUR_OF_DAY) == 0 &&
+            cal.get(java.util.Calendar.MINUTE) == 0
+        ) {
+            SimpleDateFormat(
+                "d MMM yyyy", Locale.getDefault()
+            ).format(Date(ms))
+        } else {
+            videoDateTime(ms)
+        }
+    }
+
+    /** Label jendela block: "1 jam"/"24 jam"/"7 hari". */
+    private fun videoWindowLabel(windowHours: Int): String =
+        when (windowHours) {
+            1 -> s("1 jam", "1h")
+            24 -> s("24 jam", "24h")
+            else -> s("7 hari", "7d")
+        }
+
+    /**
+     * Baris catatan video untuk baris hub; SELALU ada,
+     * termasuk nol klip (keadaan kosong yang disembunyikan
+     * membuat fiturnya tidak ketemu). Angka = klip tercatat
+     * di Deck, bukan sisa kuota.
+     */
+    private fun videoLedgerLine(account: Account): String {
+        val now = System.currentTimeMillis()
+        val ledger = sanitizeVideoLedger(account.videoLedger, now)
+        val parts = mutableListOf<String>()
+        val seconds = videoKnownSeconds7d(ledger, now)
+        val secondsPart = if (seconds == null) {
+            ""
+        } else {
+            val rounded = Math.round(seconds)
+            s(" ($rounded dtk)", " (${rounded}s)")
+        }
+        parts.add(
+            s(
+                "🎬 Video 24j ${videoCount24h(ledger, now)} · " +
+                    "7hari ${videoCount7d(ledger, now)}" +
+                    secondsPart,
+                "🎬 Video 24h ${videoCount24h(ledger, now)} · " +
+                    "7d ${videoCount7d(ledger, now)}$secondsPart"
+            )
+        )
+        ledger.block?.let { block ->
+            val estimate = videoBlockReopenEstimateMs(ledger)
+            val estimatePart = when {
+                // Block kedaluwarsa sudah dibuang sanitasi,
+                // jadi perkiraan di sini selalu di masa depan
+                // dan selalu ada (jangkar since). Tanggal ikut
+                // tampil: jam saja ambigu untuk jendela 7 hari.
+                estimate == null -> s(
+                    "perkiraan buka lagi tidak diketahui",
+                    "reopen estimate unknown"
+                )
+                else -> s(
+                    "perkiraan buka lagi " +
+                        videoDateTime(estimate),
+                    "est. reopen " + videoDateTime(estimate)
+                )
+            }
+            parts.add(
+                s(
+                    "⛔ ke-block video (jendela " +
+                        "${videoWindowLabel(block.windowHours)}, " +
+                        "sejak ${videoClock(block.sinceMs)}) · " +
+                        estimatePart,
+                    "⛔ video blocked (" +
+                        "${videoWindowLabel(block.windowHours)} " +
+                        "window, since " +
+                        "${videoClock(block.sinceMs)}) · " +
+                        estimatePart
+                )
+            )
+        }
+        return parts.joinToString(" · ")
+    }
+
+    /**
+     * Dialog catatan video satu akun: hitungan tercatat
+     * otomatis di Deck (bukan sisa kuota) + daftar terakhir.
+     * Hanya tampilan; tidak ada opsi edit manual.
+     */
+    // UI strings are bilingual in-code via s(); no resource strings.
+    @SuppressLint("SetTextI18n")
+    private fun videoLedgerDialog(account: Account) {
+        if (isFinishing || isDestroyed) return
+        // Block kedaluwarsa dibersihkan + disimpan saat dialog
+        // dibuka, supaya dialog, baris hub, dan Store sepakat.
+        val cleanedOnOpen = sanitizeVideoLedger(
+            account.videoLedger, System.currentTimeMillis()
+        )
+        if (cleanedOnOpen != account.videoLedger) {
+            account.videoLedger = cleanedOnOpen
+            saveAccounts()
+            if (currentTab == DeckTab.ACCOUNTS) refreshHub()
+        }
+        val summary = label("", 15f).apply {
+            isSingleLine = false
+            ellipsize = null
+        }
+        val recent = label("", 14f, color = inkSecondary).apply {
+            isSingleLine = false
+            ellipsize = null
+            setPadding(0, dp(10), 0, 0)
+        }
+        fun nextFreePart(ledger: VideoLedger, now: Long): String {
+            val t1 = videoNextFreeMs(
+                ledger, now, VIDEO_WINDOW_1H_MS
+            )
+            val t24 = videoNextFreeMs(
+                ledger, now, VIDEO_WINDOW_24H_MS
+            )
+            val t7 = videoNextFreeMs(
+                ledger, now, VIDEO_WINDOW_7D_MS
+            )
+            if (t1 == null && t24 == null && t7 == null) return ""
+            fun fmt(t: Long?): String =
+                if (t == null) "—" else videoDateTime(t)
+            return "\n" + s(
+                "Klip tercatat tertua keluar jendela: " +
+                    "1 jam ${fmt(t1)} · 24 jam ${fmt(t24)} · 7 hari " +
+                    "${fmt(t7)} (saat hitungan tercatat " +
+                    "turun — bukan janji reset kuota).",
+                "Oldest recorded clip ages out: 1h " +
+                    "window ${fmt(t1)} · 24h window ${fmt(t24)} · 7d window " +
+                    "${fmt(t7)} (when the recorded " +
+                    "count drops — not a quota reset " +
+                    "promise)."
+            )
+        }
+        fun observedPart(ledger: VideoLedger): String {
+            val n = videoBlockClipsAtBlock(ledger)
+                ?: return ""
+            val secs = videoBlockSecondsAtBlock(ledger)
+            val secsPart = if (secs == null) {
+                ""
+            } else {
+                val rounded = Math.round(secs)
+                s(" ($rounded dtk diketahui)",
+                    " (${rounded}s known)")
+            }
+            val latest = videoBlockLatestUntilMs(ledger)
+            val latestPart = if (
+                videoBlockReopenEstimateMs(ledger) == null &&
+                latest != null
+            ) {
+                s(
+                    " Tanda bersih paling lambat " +
+                        "${videoDateTime(latest)}.",
+                    " Marker clears by " +
+                        "${videoDateTime(latest)} " +
+                        "at the latest."
+                )
+            } else {
+                ""
+            }
+            return "\n" + s(
+                "Saat block ini pertama terlihat, Deck " +
+                    "mencatat $n klip di dalam jendela " +
+                    "itu$secsPart — plafon teramati " +
+                    "dari catatan Deck, bukan batas " +
+                    "resmi.",
+                "When this block was first seen, Deck " +
+                    "had $n clips recorded inside " +
+                    "that window$secsPart — your " +
+                    "observed ceiling in Deck's " +
+                    "record, not an official limit."
+            ) + latestPart
+        }
+        fun ceilingsPart(ledger: VideoLedger, now: Long): String {
+            if (ledger.observedCeilings.isEmpty()) return ""
+            return ledger.observedCeilings.joinToString("") { c ->
+                val nowCount = when (c.windowHours) {
+                    1 -> videoCount1h(ledger, now)
+                    24 -> videoCount24h(ledger, now)
+                    else -> videoCount7d(ledger, now)
+                }
+                val nowSecs = when (c.windowHours) {
+                    1 -> videoKnownSeconds1h(ledger, now)
+                    24 -> videoKnownSeconds24h(ledger, now)
+                    else -> videoKnownSeconds7d(ledger, now)
+                }
+                val secsPart = c.seconds?.let {
+                    val total = Math.round(it)
+                    if (nowSecs == null) {
+                        s(
+                            " ($total dtk diketahui; " +
+                                "sekarang tidak diketahui)",
+                            " (${total}s known; " +
+                                "now unknown)"
+                        )
+                    } else {
+                        val current = Math.round(nowSecs)
+                        s(
+                            " ($total dtk diketahui; " +
+                                "sekarang $current dtk)",
+                            " (${total}s known; " +
+                                "now ${current}s)"
+                        )
+                    }
+                } ?: ""
+                "\n" + s(
+                    "Plafon teramati " +
+                        "(${videoWindowLabel(c.windowHours)}): " +
+                        "${c.clips} klip$secsPart tercatat " +
+                        "saat block pertama terlihat pada " +
+                        "${videoDateTime(c.atMs)} — standar " +
+                        "terukur pribadimu di Deck, bukan " +
+                        "batas resmi atau sisa kuota. " +
+                        "Tercatat sekarang: " +
+                        "$nowCount/${c.clips}.",
+                    "Observed ceiling " +
+                        "(${videoWindowLabel(c.windowHours)}): " +
+                        "${c.clips} clips$secsPart recorded " +
+                        "when a block was first seen on " +
+                        "${videoDateTime(c.atMs)} — your " +
+                        "measured standard in Deck, not an " +
+                        "official limit or remaining quota. " +
+                        "Recorded now: $nowCount/${c.clips}."
+                )
+            }
+        }
+        fun weeklyResetPart(ledger: VideoLedger): String {
+            val at = ledger.weeklyResetAtMs ?: return ""
+            var out = "\n" + s(
+                "Reset token mingguan (dari Usage): " +
+                    "${videoResetDateTime(at)}. Ini milik batas " +
+                    "token mingguan, terpisah dari video — " +
+                    "bukan janji video terbuka lagi saat itu.",
+                "Weekly token reset (from Usage): " +
+                    "${videoResetDateTime(at)}. This belongs to " +
+                    "the weekly token limit, separate from " +
+                    "video — it does not promise video " +
+                    "will reopen then."
+            )
+            val block = ledger.block
+            if (block != null && block.windowHours == 168) {
+                val rolling = videoBlockReopenEstimateMs(ledger)
+                val rollingText = rolling?.let {
+                    videoDateTime(it)
+                } ?: s("tidak diketahui", "unknown")
+                out += "\n" + s(
+                    "Dua perkiraan buka lagi, dua-duanya " +
+                        "tidak pasti: klip tercatat rolling " +
+                        "~$rollingText; reset token " +
+                        "mingguan ${videoResetDateTime(at)}. " +
+                        "Tanda tetap sampai perkiraan " +
+                        "rolling lewat — reset token saja " +
+                        "tidak pernah membersihkannya " +
+                        "lebih awal.",
+                    "Two reopen estimates, neither " +
+                        "guaranteed: rolling recorded " +
+                        "clips ~$rollingText; weekly " +
+                        "token reset ${videoResetDateTime(at)}. " +
+                        "The marker stays until the " +
+                        "rolling estimate passes — the " +
+                        "token reset alone never clears " +
+                        "it early."
+                )
+            }
+            return out
+        }
+        fun refresh() {
+            val now = System.currentTimeMillis()
+            val ledger = sanitizeVideoLedger(
+                account.videoLedger, now
+            )
+            fun secsPart(windowLabel: String, value: Double?): String =
+                if (value == null) {
+                    ""
+                } else {
+                    val rounded = Math.round(value)
+                    s(
+                        " · $windowLabel $rounded dtk diketahui",
+                        " · $windowLabel ${rounded}s known"
+                    )
+                }
+            val secondsPart =
+                secsPart("1 jam", videoKnownSeconds1h(ledger, now)) +
+                    secsPart(
+                        "24 jam",
+                        videoKnownSeconds24h(ledger, now)
+                    ) +
+                    secsPart(
+                        "7 hari",
+                        videoKnownSeconds7d(ledger, now)
+                    )
+            val blockPart = ledger.block?.let { block ->
+                val estimate =
+                    videoBlockReopenEstimateMs(ledger)
+                val estimatePart = when {
+                    estimate == null -> s(
+                        "Perkiraan buka lagi tidak diketahui " +
+                            "(tidak ada klip tercatat di " +
+                            "jendela itu).",
+                        "Reopen estimate unknown (no clips " +
+                            "recorded in that window)."
+                    )
+                    else -> s(
+                        "Perkiraan buka lagi " +
+                            "${videoDateTime(estimate)} " +
+                            "(perkiraan dari catatan Deck, " +
+                            "bukan janji reset resmi).",
+                        "Estimated reopen " +
+                            "${videoDateTime(estimate)} " +
+                            "(an estimate from Deck's " +
+                            "record, not an official reset " +
+                            "promise)."
+                    )
+                }
+                "\n" + s(
+                    "⛔ Ke-block video: jendela " +
+                        "${videoWindowLabel(block.windowHours)}, " +
+                        "terlihat sejak " +
+                        "${videoDateTime(block.sinceMs)}. ",
+                    "⛔ Video blocked: " +
+                        "${videoWindowLabel(block.windowHours)} " +
+                        "window, seen since " +
+                        "${videoDateTime(block.sinceMs)}. "
+                ) + estimatePart
+            } ?: ""
+            summary.text = s(
+                "1 jam: ${videoCount1h(ledger, now)} · " +
+                    "24 jam: ${videoCount24h(ledger, now)} · " +
+                    "7 hari: ${videoCount7d(ledger, now)} " +
+                    "klip tercatat di Deck$secondsPart.\n" +
+                    "Ini catatan klip yang terlihat " +
+                    "otomatis di Deck, BUKAN sisa " +
+                    "kuota: Meta tidak mempublikasikan " +
+                    "batas video, jadi Deck tidak " +
+                    "mengarang angka sisa. Video unggahan/" +
+                    "pratinjau bisa ikut tercatat. Generasi " +
+                    "yang gagal atau masih draft bisa tetap " +
+                    "menguras anggaran video tersembunyi " +
+                    "Muse tanpa meninggalkan klip yang bisa " +
+                    "dilihat Deck, jadi mungkin tidak " +
+                    "tercatat di sini.",
+                "1h: ${videoCount1h(ledger, now)} · " +
+                    "24h: ${videoCount24h(ledger, now)} · " +
+                    "7d: ${videoCount7d(ledger, now)} " +
+                    "clips recorded in Deck$secondsPart.\n" +
+                    "This is a record of clips seen " +
+                    "automatically in Deck, " +
+                    "NOT remaining quota: Meta does not " +
+                    "publish a video limit, so Deck does " +
+                    "not invent a remaining number. An " +
+                    "uploaded/previewed video can be " +
+                    "counted too. A failed or draft " +
+                    "generation may still drain Muse's " +
+                    "hidden video budget without leaving " +
+                    "a clip Deck can see, so it may be " +
+                    "missing here."
+            ) + nextFreePart(ledger, now) + blockPart +
+                observedPart(ledger) +
+                ceilingsPart(ledger, now) +
+                weeklyResetPart(ledger)
+            recent.text = if (ledger.events.isEmpty()) {
+                s(
+                    "Belum ada klip tercatat untuk akun " +
+                        "ini. Klip baru yang muncul di " +
+                        "halaman akun ini tercatat otomatis " +
+                        "(klip lama di riwayat tidak " +
+                        "dihitung).",
+                    "No clips recorded for this account " +
+                        "yet. New clips appearing on this " +
+                        "account's page are recorded " +
+                        "automatically (old clips in " +
+                        "history are not counted)."
+                )
+            } else {
+                s("Terakhir tercatat:", "Recently recorded:") +
+                    "\n" + ledger.events.takeLast(10)
+                        .reversed()
+                        .joinToString("\n") { event ->
+                            val source = if (
+                                event.source ==
+                                VideoEventSource.AUTO
+                            ) {
+                                s("otomatis", "auto")
+                            } else {
+                                s("manual", "manual")
+                            }
+                            val secs = event.seconds?.let {
+                                val rounded = Math.round(it)
+                                s(" · $rounded dtk",
+                                    " · ${rounded}s")
+                            } ?: ""
+                            "• ${videoDateTime(event.tsMs)}" +
+                                " · $source$secs"
+                        }
+            }
+        }
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(8), dp(20), dp(4))
+            addView(summary)
+            addView(recent)
+        }
+        refresh()
+        AlertDialog.Builder(this)
+            .setTitle(
+                s(
+                    "🎬 Catatan video — ${account.name}",
+                    "🎬 Video ledger — ${account.name}"
+                )
+            )
+            .setView(ScrollView(this).apply {
+                addView(container)
+            })
+            .setNegativeButton(s("Tutup", "Close"), null)
+            .show()
     }
 
     private fun switchAccount(id: String) {
@@ -18047,10 +19471,13 @@ class MainActivity : AppCompatActivity() {
      * massal). Status radar dihapus: WebView mati tidak boleh
      * mengklaim agent selesai/macet/menunggu.
      */
-    private fun sleepAccountInternal(account: Account): Boolean {
+    private fun sleepAccountInternal(
+        account: Account,
+        save: Boolean = true
+    ): Boolean {
         if (account.sleeping) return false
         account.sleeping = true
-        saveAccounts()
+        if (save) saveAccounts()
         agentTracker.forget(account.id)
         webViews.remove(account.id)?.let { web ->
             (web.parent as? ViewGroup)?.removeView(web)
@@ -18424,7 +19851,6 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-
     /**
      * Tekan lama foto/video/file di halaman Muse -> langsung
      * tersimpan (satu gerakan, tanpa menu/dialog). Tanpa ini
@@ -18703,9 +20129,10 @@ class MainActivity : AppCompatActivity() {
         val lastMs = recentMediaDownloads[dedupeKey]
         if (lastMs != null && nowMs - lastMs < 4_000L) {
             toast(s(
-                "File ini baru saja disimpan — tidak disimpan " +
-                    "dua kali.",
-                "This file was just saved — not saving it twice."
+                "File ini baru saja dimulai — tunggu sebentar, " +
+                    "tidak dimulai dua kali.",
+                "This file just started — wait a moment, not " +
+                    "starting it twice."
             ))
             return
         }
@@ -18852,7 +20279,7 @@ class MainActivity : AppCompatActivity() {
         // Timers are process-global (see renderState): a WebView
         // created after the last one was destroyed while blocked
         // must not inherit the freeze once the route is proven.
-        if (!vpnState.blocked) web.resumeTimers()
+        if (!routeTrafficBlocked()) web.resumeTimers()
         web.webViewClient = DeckWebViewClient(accountId, isPopup)
         web.webChromeClient = DeckWebChromeClient(accountId, isPopup)
         web.setDownloadListener(DeckDownloadListener(accountId))
@@ -18904,12 +20331,15 @@ class MainActivity : AppCompatActivity() {
      * berganti, atau mode Direct/no-VPN eksplisit; blokir penuh
      * user selalu menang (voiceCallAllowed di Isolation.kt).
      */
-    private fun currentVoiceAllowed(): Boolean = voiceCallAllowed(
-        status = vpnState.status,
-        vpnDesiredOn = store.vpnDesiredOn,
-        ipProven = ipChangeProven(lastDirectIp ?: vpnState.ipBefore, vpnState.ipNow),
-        blockVoiceCall = store.isolation.blockVoiceCall
-    )
+    private fun currentVoiceAllowed(): Boolean =
+        !monitorSuspect && voiceCallAllowed(
+            status = vpnState.status,
+            vpnDesiredOn = store.vpnDesiredOn,
+            ipProven = ipChangeProven(
+                lastDirectIp ?: vpnState.ipBefore, vpnState.ipNow
+            ),
+            blockVoiceCall = store.isolation.blockVoiceCall
+        )
 
     private fun closeVoiceCalls() {
         val script =
@@ -18942,7 +20372,7 @@ class MainActivity : AppCompatActivity() {
         if (!WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) return
         val script = isolationScript(
             currentEffectiveIsolation(), currentVoiceAllowed()
-        ) + ExternalLinks.initScript + museCompactCssJs
+) + ExternalLinks.initScript(extlinkNonceFor(web)) + museCompactCssJs
         appliedIsolationScript[web] = script
         isolationHandlers.remove(web)?.remove()
         isolationHandlers[web] =
@@ -18976,18 +20406,23 @@ class MainActivity : AppCompatActivity() {
         }
         lastVoiceAllowed = allowed
         lastVoiceRouteKey = routeKey
-        val script = isolationScript(
+        val baseScript = isolationScript(
             currentEffectiveIsolation(), allowed
-        ) + ExternalLinks.initScript + museCompactCssJs
+        )
+        fun scriptFor(web: WebView) =
+            baseScript + ExternalLinks.initScript(extlinkNonceFor(web)) +
+                museCompactCssJs
         // Per WebView, bukan satu bendera global: WebView baru yang
         // sudah memakai script baru tidak boleh membuat akun lama
         // yang masih memakai script sebelumnya terlewat.
         val stale = webViews.values.filter {
-            appliedIsolationScript[it] != script
+            appliedIsolationScript[it] != scriptFor(it)
         }
         for (web in stale) applyIsolation(web)
         popupWebView?.let {
-            if (appliedIsolationScript[it] != script) applyIsolation(it)
+            if (appliedIsolationScript[it] != scriptFor(it)) {
+                applyIsolation(it)
+            }
         }
         // Reload akun yang script-nya berubah, bukan cuma yang aktif:
         // akun lain yang sudah terbuka tidak boleh tetap melaporkan
@@ -19397,8 +20832,8 @@ class MainActivity : AppCompatActivity() {
                 stateChanged ->
                     s("Keadaan VPN berubah selagi memeriksa. Jalankan tes lagi.",
                         "The VPN state changed while checking. Run the test again.")
-                state.status == VpnStatus.CONNECTED && ip != null &&
-                    lastDirectIp != null && ip == lastDirectIp ->
+                state.status == VpnStatus.CONNECTED &&
+                    IpProbe.sameIp(ip, lastDirectIp) ->
                     s("⚠ IP sama dengan IP asli padahal VPN terhubung!",
                         "⚠ IP is the same as your real IP even though the VPN is connected!")
                 state.status == VpnStatus.CONNECTED && ip == null ->
@@ -19408,9 +20843,19 @@ class MainActivity : AppCompatActivity() {
                     !ipChangeProven(lastDirectIp, ip) ->
                     s("IP terlihat, tapi perubahan dari IP asli belum terbukti (keluarga IP berbeda/baseline tidak ada).",
                         "An IP is visible, but a change from the real IP is not proven (different IP family or no baseline).")
+                state.status == VpnStatus.CONNECTED &&
+                    signalVerdict(probe, eff.timeZone, eff.language) ==
+                        SignalVerdict.MISMATCH ->
+                    s("⚠ IP keluar lewat VPN, tapi timezone/bahasa halaman TIDAK mengikuti profil — lihat nilai terukur di atas.",
+                        "⚠ IP exits via the VPN, but page timezone/language do NOT follow the profile — see the measured values above.")
+                state.status == VpnStatus.CONNECTED &&
+                    signalVerdict(probe, eff.timeZone, eff.language) ==
+                        SignalVerdict.MATCH ->
+                    s("✓ IP keluar lewat VPN, timezone/bahasa halaman terukur mengikuti profil.",
+                        "✓ IP exits via the VPN, page timezone/language measured following the profile.")
                 state.status == VpnStatus.CONNECTED ->
-                    s("✓ IP keluar lewat VPN, timezone/bahasa halaman mengikuti profil.",
-                        "✓ IP exits via the VPN, page timezone/language follow the profile.")
+                    s("IP keluar lewat VPN; timezone/bahasa halaman belum terukur cocok dengan profil.",
+                        "IP exits via the VPN; page timezone/language not measured matching the profile.")
                 state.blocked ->
                     s("✓ Trafik akun diblokir (fail-closed), tidak ada yang bocor.",
                         "✓ Account traffic is blocked (fail-closed), nothing leaks.")
@@ -19479,7 +20924,7 @@ class MainActivity : AppCompatActivity() {
                         "Page language: ${probe?.language ?: eff.language ?: "phone system"}"
                     )
                 )
-                appendLine(s("Lokasi GPS: diblokir", "GPS location: blocked"))
+                appendLine(s("Lokasi GPS: diblokir oleh pengaturan aplikasi (tidak diukur probe ini)", "GPS location: blocked by app configuration (not measured by this probe)"))
                 appendLine(
                     when (probe?.rtcMode) {
                         RtcProbeMode.BLOCKED -> s(
@@ -19821,7 +21266,10 @@ class MainActivity : AppCompatActivity() {
                         request?.hasGesture() == true
                     )
                 ) {
-                    ExternalLinks.parseSignal(url.path)?.let {
+                    ExternalLinks.parseSignal(
+                        url.path,
+                        view?.let { extlinkNonceFor(it) } ?: ""
+                    )?.let {
                         // File links (zip/pdf/…) download in-app
                         // through the VPN; only pages leave.
                         if (!maybeDownloadInApp(accountId, it)) {
@@ -19882,7 +21330,9 @@ class MainActivity : AppCompatActivity() {
                 // Deep-link intent:// (mis. ajakan buka aplikasi Muse)
                 // jangan lempar keluar: sesi akun harus tetap di sini.
                 if (url.scheme == "intent") return true
-                openExternal(url)
+                // tel:/sms:/mailto: only on a real tap; page
+                // script must not spawn dialer/mail intents.
+                if (request?.hasGesture() == true) openExternal(url)
                 return true
             }
             if (isInAppHost(url.host)) return false
@@ -19896,12 +21346,14 @@ class MainActivity : AppCompatActivity() {
                 return false
             }
             if (isPopup && popupOAuthFlow) return false
-            // Redirect otomatis (tanpa sentuhan pengguna) ke host luar
-            // jangan melempar ke browser sistem: halaman pendaratan
-            // muse.ai bisa redirect sendiri dan sesi akun hilang dari
-            // aplikasi. Ketukan pengguna pada tautan luar tetap dibuka
-            // di browser sistem.
-            if (request?.hasGesture() != true) return false
+            // Redirect otomatis (tanpa sentuhan pengguna) ke host
+            // luar ditolak di tempat: jangan lempar ke browser
+            // sistem (IP asli) dan jangan muat di WebView akun
+            // (halaman luar menggantikan Muse = phishing di
+            // dalam sesi). Desktop menolak yang sama. Ketukan
+            // pengguna pada tautan luar tetap dibuka di browser
+            // sistem.
+            if (request?.hasGesture() != true) return true
             // Cross-origin <a download> to a file: Chromium
             // ignores the download attribute and this navigation
             // is all we get — claim it in-app instead of sending
@@ -19963,7 +21415,9 @@ class MainActivity : AppCompatActivity() {
                     isolationScript(
                         currentEffectiveIsolation(),
                         currentVoiceAllowed()
-                    ) + ExternalLinks.initScript + museCompactCssJs,
+                    ) + ExternalLinks.initScript(
+                        extlinkNonceFor(view)
+                    ) + museCompactCssJs,
                     null
                 )
             }
@@ -20035,8 +21489,11 @@ class MainActivity : AppCompatActivity() {
             isUserGesture: Boolean,
             resultMsg: android.os.Message?
         ): Boolean {
-            if (vpnState.blocked) {
-                // Fail-closed: popup kosong yang tidak bisa dimuat
+            if (routeTrafficBlocked() || !isUserGesture) {
+                // Fail-closed + gesture: popup kosong yang tidak
+                // bisa dimuat, dan window.open tanpa ketukan
+                // pengguna tidak boleh melempar browser sistem
+                // ke IP asli lewat navigasi pertama popup.
                 // hanya membingungkan; tolak dan jelaskan.
                 toast(
                     s(
@@ -20111,7 +21568,10 @@ class MainActivity : AppCompatActivity() {
                 FileChooser.intent(
                     params.acceptTypes,
                     params.mode ==
-                        FileChooserParams.MODE_OPEN_MULTIPLE
+                        FileChooserParams.MODE_OPEN_MULTIPLE,
+                    webView?.url?.let {
+                        Uri.parse(it).host
+                    }
                 )
             }
             if (intent == null) {
@@ -21322,6 +22782,13 @@ class MainActivity : AppCompatActivity() {
         if (uri.scheme !in setOf("http", "https", "mailto", "tel", "sms")) {
             return
         }
+        // Never bounce the system browser at LAN/loopback on
+        // the real network (router admin, local services).
+        if ((uri.scheme == "http" || uri.scheme == "https") &&
+            ExternalLinks.externalTarget(uri.toString()) == null
+        ) {
+            return
+        }
         try {
             startActivity(Intent(Intent.ACTION_VIEW, uri))
         } catch (e: Exception) {
@@ -21513,7 +22980,7 @@ class MainActivity : AppCompatActivity() {
         val web = webViews[card.accountId]
         val host = web?.url?.let { Uri.parse(it).host }
         if (account == null || !account.autoApprove.enabled ||
-            account.sleeping || vpnState.blocked ||
+            account.sleeping || routeTrafficBlocked() ||
             keepAliveClickBlocked(
                 KeepAliveRuntime.stopped, activityResumed
             ) ||
@@ -21544,7 +23011,7 @@ class MainActivity : AppCompatActivity() {
 
     /** Nilai ulang kartu pending sesudah perubahan kepercayaan. */
     private fun reevaluatePendingAutoApprove(account: Account) {
-        if (account.sleeping || vpnState.blocked) return
+        if (account.sleeping || routeTrafficBlocked()) return
         if (keepAliveClickBlocked(
                 KeepAliveRuntime.stopped, activityResumed
             )
@@ -21610,7 +23077,7 @@ class MainActivity : AppCompatActivity() {
                 // fitur nyala di setelan tersimpan, halaman saat
                 // ini benar muse.ai. Chat diambil dari URL
                 // WebView sendiri, tidak pernah dari payload.
-                if (account.sleeping || vpnState.blocked) return
+                if (account.sleeping || routeTrafficBlocked()) return
                 // Stop keep-alive ditekan: laporan kartu yang
                 // antre dari latar tidak boleh jadi klik
                 // sesudah Stop. (clicked/gone tetap diproses:
@@ -22540,6 +24007,7 @@ class MainActivity : AppCompatActivity() {
             s("Tambahkan ke layar utama", "Add to Home screen"),
             s("Email login", "Login email"),
             s("Cookie sesi", "Session cookies"),
+            s("Catatan video", "Video ledger"),
             when {
                 account.autoApprove.enabled &&
                     account.autoApprove.approveAll -> s(
@@ -22593,6 +24061,8 @@ class MainActivity : AppCompatActivity() {
                     s("Lepas pin", "Unpin") -> togglePin(account)
                     s("Email login", "Login email") -> emailDialog(account)
                     s("Cookie sesi", "Session cookies") -> cookieDialog(account)
+                    s("Catatan video", "Video ledger") ->
+                        videoLedgerDialog(account)
                     s(
                         "Auto-approve: nyala — ALL (DWYOR)",
                         "Auto-approve: on — approve ALL (DWYOR)"
@@ -22799,7 +24269,6 @@ class MainActivity : AppCompatActivity() {
         }
         dialog.show()
     }
-
 
     /** Simpan email akun; false bila invalid (dialog tetap terbuka). */
     private fun saveEmail(
@@ -23138,6 +24607,9 @@ class MainActivity : AppCompatActivity() {
         store.clearMediaDecisionsForAccount(account.id)
         store.deleteAccountCookies(account.id)
         agentTracker.forget(account.id)
+        // Ledger video ikut entri akun yang dihapus; pelacak
+        // terlihatnya juga dibuang.
+        videoTrackers.remove(account.id)
         activityLog = activityLog.filter {
             it.accountId != account.id
         }
@@ -23160,8 +24632,10 @@ class MainActivity : AppCompatActivity() {
         }
         saveAccounts()
         if (accounts.none { it.id == activeAccountId }) {
-            // Yang dihapus akun aktif: pindah ke akun pertama.
-            activeAccountId = accounts.first().id
+            // Yang dihapus akun aktif: pindah ke akun bangun
+            // pertama (paritas desktop); akun tidur tidak
+            // dibangunkan hanya karena terpilih.
+            activeAccountId = nextActiveAccountId(accounts)
             store.activeAccountId = activeAccountId
             renderAccounts()
             showAccount(activeAccountId!!, loadHome = !vpnState.blocked)
@@ -23433,7 +24907,8 @@ class MainActivity : AppCompatActivity() {
      * desire counts beside the in-memory status.
      */
     private fun routeTrafficBlocked(): Boolean =
-        trafficBlocked(vpnState.status, store.vpnDesiredOn)
+        monitorSuspect ||
+            trafficBlocked(vpnState.status, store.vpnDesiredOn)
 
     /**
      * Service-worker fetches do not go through
@@ -23756,7 +25231,7 @@ class MainActivity : AppCompatActivity() {
                 if (!isCurrent(vpnState, generation)) return@runOnUiThread
                 dispatch(VpnEvent.IpRefresh(ip))
                 renderState()
-                for (w in webViews.values) if (w.url != null) w.reload()
+                activeWebView()?.let { if (it.url != null) it.reload() }
                 // Akun aktif yang belum pernah dimuat (startup
                 // fail-closed lalu VPN dimatikan) tidak boleh
                 // tertinggal halaman kosong.
@@ -23871,17 +25346,24 @@ class MainActivity : AppCompatActivity() {
                                 this@MainActivity, store
                             )
                         }
+                        monitorSuspect = false
                         dispatch(VpnEvent.ConnectOk(verifiedIp))
                         renderState()
                         startMonitor(generation)
                         val web = activeWebView()
                         if (web?.url == null) web?.loadUrl(HOME_URL)
-                        // Semua akun On reload dengan isolation profil
-                        // baru, bukan cuma akun aktif.
-                        for (w in webViews.values) if (w.url != null) w.reload()
+                        // Only the active page reloads (recovery
+                        // from the blocked/frozen state).
+                        // Reloading every awake account on each
+                        // reconnect restarted login/redirect
+                        // flows app-wide; inactive pages resume
+                        // timers and reconnect sockets, and
+                        // refreshIsolation already reloads any
+                        // page whose isolation script changed.
+                        else web.reload()
                     } else {
                         val reason = when {
-                            lastSeenIp != null && lastSeenIp == lastDirectIp -> s(
+                            IpProbe.sameIp(lastSeenIp, lastDirectIp) -> s(
                                 "IP tidak berubah setelah tunnel naik ($lastSeenIp). " +
                                     "Trafik tetap diblokir. Periksa lokasi/port .conf, " +
                                     "lalu Coba lagi atau matikan VPN.",
@@ -23939,6 +25421,12 @@ class MainActivity : AppCompatActivity() {
 
     private var monitorGeneration: Long = -1
     @Volatile private var monitorProbeInFlight = false
+    // First suspicion (tunnel down / direct IP) freezes traffic
+    // while a confirming probe runs; only a confirmed second
+    // reading drops the route. One flaky probe used to fail the
+    // route, stop loading, and reload every page on reconnect —
+    // the reported reconnect/redirect loop.
+    @Volatile private var monitorSuspect = false
 
     private fun startMonitor(generation: Long) {
         monitorGeneration = generation
@@ -23959,8 +25447,8 @@ class MainActivity : AppCompatActivity() {
                 monitorProbeInFlight = true
                 vpnIo.execute {
                     try {
-                        val up = tunnelManager.isUp()
-                        val ip = if (up) {
+                        var up = tunnelManager.isUp()
+                        var ip = if (up) {
                             IpProbe.fetchPublicIp(
                                 timeoutMs = 5_000,
                                 shouldContinue = {
@@ -23970,6 +25458,66 @@ class MainActivity : AppCompatActivity() {
                             )
                         } else {
                             null
+                        }
+                        val suspect = !up || IpProbe.sameIp(ip, lastDirectIp)
+                        if (suspect &&
+                            monitorGeneration == generation &&
+                            vpnState.status == VpnStatus.CONNECTED
+                        ) {
+                            // Freeze first (fail-closed), then
+                            // confirm: transient tunnel-state
+                            // reads and one echo answer on the
+                            // direct family must not drop a
+                            // healthy route.
+                            monitorSuspect = true
+                            runOnUiThread {
+                                stopAllLoading()
+                                // Freeze page timers too: a live
+                                // WebSocket reconnect must not
+                                // race the confirming probe.
+                                (webViews.values.firstOrNull()
+                                    ?: popupWebView)?.pauseTimers()
+                            }
+                            Thread.sleep(1_500)
+                            up = tunnelManager.isUp()
+                            ip = if (up) {
+                                IpProbe.fetchPublicIp(
+                                    timeoutMs = 5_000,
+                                    shouldContinue = {
+                                        monitorGeneration == generation &&
+                                            vpnState.status ==
+                                                VpnStatus.CONNECTED
+                                    }
+                                )
+                            } else {
+                                null
+                            }
+                            // Only proof releases the freeze: a
+                            // confirming probe that fails (no IP)
+                            // used to clear suspect here, resuming
+                            // timers/traffic on an unproven route.
+                            // It stays frozen; the next monitor
+                            // cycle either proves healthy below,
+                            // confirms the drop, or keeps holding.
+                            if (monitorGeneration == generation &&
+                                vpnState.status ==
+                                    VpnStatus.CONNECTED &&
+                                monitorProbeClearsSuspect(
+                                    up, ip, lastDirectIp
+                                )
+                            ) {
+                                monitorSuspect = false
+                                runOnUiThread {
+                                    if (monitorGeneration ==
+                                            generation &&
+                                        !routeTrafficBlocked()
+                                    ) {
+                                        (webViews.values.firstOrNull()
+                                            ?: popupWebView)
+                                            ?.resumeTimers()
+                                    }
+                                }
+                            }
                         }
                         runOnUiThread {
                             if (monitorGeneration != generation ||
@@ -23997,7 +25545,7 @@ class MainActivity : AppCompatActivity() {
                                     stopAllLoading()
                                     renderState()
                                 }
-                                ip != null && lastDirectIp != null && ip == lastDirectIp -> {
+                                IpProbe.sameIp(ip, lastDirectIp) -> {
                                     vpnWasFailed = true
                                     EventNotifications.notifyVpnDropped(
                                         this@MainActivity, store
@@ -24018,6 +25566,20 @@ class MainActivity : AppCompatActivity() {
                                     renderState()
                                 }
                                 ip != null -> {
+                                    // A proven-healthy probe also
+                                    // releases a freeze an earlier
+                                    // failed confirming probe left
+                                    // holding (or one inherited at
+                                    // adoption); renderState then
+                                    // resumes timers. A null IP
+                                    // never reaches here, so the
+                                    // freeze survives probe failure.
+                                    if (monitorProbeClearsSuspect(
+                                            up, ip, lastDirectIp
+                                        )
+                                    ) {
+                                        monitorSuspect = false
+                                    }
                                     dispatch(VpnEvent.IpRefresh(ip))
                                     renderState()
                                 }
@@ -24034,6 +25596,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun stopMonitor() {
         monitorGeneration = -1
+        monitorSuspect = false
     }
 
     private fun refreshDirectIp() {
@@ -25725,6 +27288,12 @@ class MainActivity : AppCompatActivity() {
             val head = ByteArray(8192)
             var headLen = 0
             while (headLen < head.size) {
+                // Head = network chunk too: abort fail-closed.
+                if (abortIfBlocked && routeTrafficBlocked()) {
+                    throw IllegalStateException(
+                        "VPN not proven connected (fail-closed)"
+                    )
+                }
                 val read = input.read(head, headLen, head.size - headLen)
                 if (read < 0) break
                 headLen += read
@@ -26003,7 +27572,15 @@ class MainActivity : AppCompatActivity() {
      * tunnel (fail-closed included) instead of escaping through
      * DownloadManager. Redirects are followed manually (max 5) and
      * the session cookie only goes to the original host or muse.ai,
-     * never to a redirect CDN.
+     * never to a redirect CDN. The initial URL and every redirect
+     * target must be a public https host, and the socket is pinned
+     * to an address from the verified-public resolution set
+     * (PinnedHttp.kt): private/LAN/loopback targets — literal,
+     * local name, or a name rebinding between check and connect —
+     * are refused, so a page download link cannot probe the LAN.
+     * Cleartext http is refused outright: the manifest already
+     * forbids it (usesCleartextTraffic=false), and the pinned
+     * socket must not become a way around that policy.
      */
     private fun downloadHttpToFolder(
         accountId: String,
@@ -26023,25 +27600,76 @@ class MainActivity : AppCompatActivity() {
                     )
                 )
             }
-            val connection = (java.net.URL(currentUrl).openConnection()
-                as java.net.HttpURLConnection).apply {
-                connectTimeout = 15_000
-                readTimeout = 120_000
-                instanceFollowRedirects = false
-                setRequestProperty("User-Agent", userAgent ?: "")
-                val host = java.net.URL(currentUrl).host
-                val originalHost = java.net.URL(url).host
-                if (host == originalHost || isAutofillHost(host)) {
-                    val cookies = cookieHeader(accountId, currentUrl)
-                    if (cookies != null) {
-                        setRequestProperty("Cookie", cookies)
-                    }
+            if (!currentUrl.startsWith("https://", ignoreCase = true)) {
+                throw IllegalStateException(
+                    s(
+                        "Download ditolak: hanya alamat https " +
+                            "yang diunduh dari dalam aplikasi",
+                        "Download refused: only https " +
+                            "addresses are downloaded in-app"
+                    )
+                )
+            }
+            if (isBlockedDownloadUrl(currentUrl)) {
+                throw IllegalStateException(
+                    s(
+                        "Download ditolak: alamat lokal/private " +
+                            "tidak diunduh dari dalam aplikasi",
+                        "Download refused: local/private " +
+                            "addresses are not downloaded in-app"
+                    )
+                )
+            }
+            val headers = mutableMapOf(
+                "User-Agent" to (userAgent ?: "")
+            )
+            val host = java.net.URL(currentUrl).host
+            val originalHost = java.net.URL(url).host
+            if (host == originalHost || isAutofillHost(host)) {
+                val cookies = cookieHeader(accountId, currentUrl)
+                if (cookies != null) {
+                    headers["Cookie"] = cookies
                 }
             }
+            // Per connection (initial + each redirect hop):
+            // resolve, refuse any non-global answer, and pin
+            // the socket to that same verified address set.
+            // The route gate runs before resolution and before
+            // connecting, so a drop during DNS still aborts
+            // before any byte leaves on the real IP.
+            val connection = try {
+                openPinnedPublicHttp(
+                    currentUrl,
+                    headers = headers,
+                    connectTimeoutMs = 15_000,
+                    readTimeoutMs = 120_000,
+                    routeGate = {
+                        if (routeTrafficBlocked()) {
+                            throw IllegalStateException(
+                                s(
+                                    "VPN belum terbukti " +
+                                        "tersambung (fail-closed)",
+                                    "VPN not proven connected " +
+                                        "(fail-closed)"
+                                )
+                            )
+                        }
+                    }
+                )
+            } catch (e: BlockedPublicHostException) {
+                throw IllegalStateException(
+                    s(
+                        "Download ditolak: alamat file tidak " +
+                            "bisa dipastikan publik",
+                        "Download refused: the file address " +
+                            "could not be confirmed public"
+                    )
+                )
+            }
             try {
-                val code = connection.responseCode
+                val code = connection.statusCode
                 if (code in 300..399) {
-                    val location = connection.getHeaderField("Location")
+                    val location = connection.header("Location")
                     if (location.isNullOrEmpty() || redirects >= 5) {
                         throw IllegalStateException("HTTP $code")
                     }
@@ -26066,6 +27694,16 @@ class MainActivity : AppCompatActivity() {
                             )
                         )
                     }
+                    if (isBlockedDownloadUrl(nextUrl)) {
+                        throw IllegalStateException(
+                            s(
+                                "Redirect download ke alamat " +
+                                    "lokal/private ditolak",
+                                "Download redirect to a " +
+                                    "local/private address refused"
+                            )
+                        )
+                    }
                     currentUrl = nextUrl
                     redirects++
                     continue
@@ -26074,7 +27712,7 @@ class MainActivity : AppCompatActivity() {
                     throw IllegalStateException("HTTP $code")
                 }
                 val headerName = contentDispositionFileName(
-                    connection.getHeaderField("Content-Disposition")
+                    connection.header("Content-Disposition")
                 )
                 val headerMime = connection.contentType ?: mime
                 return saveDownloadStream(
@@ -26082,7 +27720,7 @@ class MainActivity : AppCompatActivity() {
                     // the meaningful name the page chose.
                     preferredDownloadName(suggested, headerName),
                     headerMime,
-                    totalBytes = connection.contentLengthLong,
+                    totalBytes = connection.contentLength,
                     abortIfBlocked = true
                 ) { connection.inputStream }
             } finally {
@@ -26528,13 +28166,37 @@ class MainActivity : AppCompatActivity() {
         checkForUpdates(manual = false)
     }
 
-    private fun checkForUpdates(manual: Boolean) {
+    private fun checkForUpdates(
+        manual: Boolean,
+        bypassConfirmed: Boolean = false
+    ) {
         // The automatic check must not phone home over the real
         // IP while the VPN is desired but unproven (startup runs
         // it beside the reconnect). It stays due and retries on
-        // a later launch; a manual tap is the user's explicit
-        // choice and still works.
+        // a later launch. A manual tap while blocked would also
+        // leave direct (tunnel down), so it needs an explicit
+        // bypass confirmation first — never silent.
         if (!manual && routeTrafficBlocked()) return
+        if (manual && routeTrafficBlocked() && !bypassConfirmed) {
+            AlertDialog.Builder(this)
+                .setTitle(s("Rute VPN terblokir", "VPN route blocked"))
+                .setMessage(s(
+                    "VPN diinginkan tapi belum terbukti terhubung. " +
+                        "Cek pembaruan sekarang akan keluar lewat " +
+                        "koneksi langsung dan GitHub melihat IP asli " +
+                        "HP ini. Lanjutkan?",
+                    "The VPN is wanted but not proven connected. " +
+                        "Checking for updates now leaves over the " +
+                        "direct connection and GitHub sees this " +
+                        "phone's real IP. Continue?"
+                ))
+                .setPositiveButton(s("Ya, cek langsung", "Yes, check direct")) { _, _ ->
+                    checkForUpdates(manual = true, bypassConfirmed = true)
+                }
+                .setNegativeButton(s("Batal", "Cancel"), null)
+                .show()
+            return
+        }
         var checkingDismissed = false
         val checking = if (manual) {
             AlertDialog.Builder(this)
@@ -26548,7 +28210,36 @@ class MainActivity : AppCompatActivity() {
         }
         io.execute {
             try {
-                val latest = fetchLatestAndroidRelease(BuildConfig.VERSION_NAME)
+                // This work may sit queued behind a download
+                // while the route drops: recheck when it
+                // actually starts, per connection and per chunk
+                // inside the fetch, and once more before the
+                // result is recorded/shown. A blocked route
+                // aborts fail-closed (check stays due) unless
+                // the user explicitly confirmed a direct bypass.
+                if (updateRouteAbort(
+                        routeTrafficBlocked(), bypassConfirmed
+                    )
+                ) {
+                    throw IllegalStateException("route-blocked")
+                }
+                // The one shared fetch (UpdateCheck.kt): the
+                // periodic worker runs the same code with its
+                // own gate, so per-hop/chunk discipline cannot
+                // diverge between the two again.
+                val latest = fetchLatestAndroidRelease(
+                    BuildConfig.VERSION_NAME
+                ) {
+                    updateRouteAbort(
+                        routeTrafficBlocked(), bypassConfirmed
+                    )
+                }
+                if (updateRouteAbort(
+                        routeTrafficBlocked(), bypassConfirmed
+                    )
+                ) {
+                    throw IllegalStateException("route-blocked")
+                }
                 store.lastUpdateCheckMs = System.currentTimeMillis()
                 if (latest != null) {
                     store.lastKnownUpdateVersion = latest.version
@@ -26596,7 +28287,56 @@ class MainActivity : AppCompatActivity() {
                         else -> Unit
                     }
                 }
+            } catch (e: IllegalStateException) {
+                if (e.message != "route-blocked") throw e
+                // Route dropped before/during the check: held
+                // fail-closed, lastUpdateCheckMs untouched so
+                // the check stays due. Auto stays silent.
+                AppLog.log("update_check_held route_blocked")
+                runOnUiThread {
+                    checking?.dismiss()
+                    if (manual && !checkingDismissed) {
+                        errorDialog(
+                            s("Pembaruan", "Updates"),
+                            s(
+                                "Cek pembaruan ditahan: VPN belum " +
+                                    "terbukti tersambung " +
+                                    "(fail-closed). Coba lagi " +
+                                    "sesudah VPN hijau.",
+                                "Update check held: the VPN is " +
+                                    "not proven connected yet " +
+                                    "(fail-closed). Try again " +
+                                    "once the VPN is green."
+                            )
+                        )
+                    }
+                }
             } catch (e: UpdateFetchException) {
+                if (e.kind == UpdateFetchError.ROUTE_BLOCKED) {
+                    // Same held outcome as the pre/post route
+                    // checks above: fail-closed, check stays
+                    // due, auto stays silent.
+                    AppLog.log("update_check_held route_blocked")
+                    runOnUiThread {
+                        checking?.dismiss()
+                        if (manual && !checkingDismissed) {
+                            errorDialog(
+                                s("Pembaruan", "Updates"),
+                                s(
+                                    "Cek pembaruan ditahan: VPN belum " +
+                                        "terbukti tersambung " +
+                                        "(fail-closed). Coba lagi " +
+                                        "sesudah VPN hijau.",
+                                    "Update check held: the VPN is " +
+                                        "not proven connected yet " +
+                                        "(fail-closed). Try again " +
+                                        "once the VPN is green."
+                                )
+                            )
+                        }
+                    }
+                    return@execute
+                }
                 AppLog.log("update_check_failed ${e.kind.name.lowercase()}")
                 if (e.kind != UpdateFetchError.NETWORK) {
                     // Jangan cek otomatis berulang-ulang saat daftar
@@ -26622,6 +28362,14 @@ class MainActivity : AppCompatActivity() {
                                         "Coba lagi nanti.",
                                     "The update check failed because of " +
                                         "the network. Try again later."
+                                )
+                                UpdateFetchError.ROUTE_BLOCKED -> s(
+                                    "Cek pembaruan ditahan: VPN belum " +
+                                        "terbukti tersambung " +
+                                        "(fail-closed).",
+                                    "Update check held: the VPN is " +
+                                        "not proven connected yet " +
+                                        "(fail-closed)."
                                 )
                                 UpdateFetchError.BAD_RESPONSE -> s(
                                     "Jawaban daftar rilis tidak terbaca.",
@@ -26679,13 +28427,25 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-
     /**
      * Unduh APK rilis, cocokkan SHA-256 dengan SHA256SUMS.txt resmi,
      * lalu serahkan ke pemasang sistem (konfirmasi Android). Checksum
      * tidak cocok = file dibuang, tidak ada yang dipasang.
      */
     private fun downloadInstallUpdate(latest: ReleaseInfo) {
+        // Rute bisa jatuh sesudah dialog update terbuka:
+        // unduhan tidak boleh lanjut direct ke IP asli.
+        if (routeTrafficBlocked()) {
+            toast(
+                s(
+                    "Unduhan ditahan: VPN belum terbukti " +
+                        "tersambung (fail-closed).",
+                    "Download held: the VPN is not proven " +
+                        "connected yet (fail-closed)."
+                )
+            )
+            return
+        }
         if (latest.apkUrl.isEmpty() || latest.sumsUrl.isEmpty()) {
             errorDialog(
                 s("Pembaruan", "Updates"),
@@ -26718,6 +28478,20 @@ class MainActivity : AppCompatActivity() {
             }
             return
         }
+        // One update download at a time, across activity
+        // instances too (companion guard): cancel dismisses the
+        // dialog while the old attempt may still be blocked in
+        // a read, and a second attempt must not queue up behind
+        // it or share its file.
+        if (!updateDownloadInProgress.compareAndSet(false, true)) {
+            toast(
+                s(
+                    "Unduhan pembaruan sudah berjalan.",
+                    "An update download is already in progress."
+                )
+            )
+            return
+        }
         // Bisa dibatalkan: jaringan macet tidak boleh mengunci
         // pengguna di modal tanpa jalan keluar. Bendera dicek di
         // loop unduhan; file parsial dibuang.
@@ -26736,43 +28510,125 @@ class MainActivity : AppCompatActivity() {
             }
             .show()
         io.execute {
+            // This attempt's unique staging file; every error
+            // path deletes exactly this file, never a shared
+            // name another attempt may be writing.
+            var stagingFile: java.io.File? = null
             try {
-                fun open(url: String): java.net.HttpURLConnection {
-                    val connection =
-                        (java.net.URL(url).openConnection()
-                            as java.net.HttpURLConnection).apply {
-                            connectTimeout = 15_000
-                            readTimeout = 120_000
-                            setRequestProperty(
-                                "User-Agent",
-                                "MuseDeck/${BuildConfig.VERSION_NAME} (Android)"
+                // Per connection: redirects are followed
+                // manually so every hop rechecks the route
+                // (fail-closed abort) and refuses https
+                // downgrades / private-LAN-loopback targets.
+                // Auto-follow let a queued download finish
+                // direct after a tunnel drop, and a redirect
+                // could leave the trusted release host unseen.
+                fun open(url: String): PinnedHttpResponse {
+                    var currentUrl = url
+                    var redirects = 0
+                    while (true) {
+                        if (routeTrafficBlocked()) {
+                            throw IllegalStateException(
+                                "route-blocked"
                             )
                         }
-                    if (connection.responseCode !in 200..299) {
-                        val code = connection.responseCode
-                        connection.disconnect()
-                        throw IllegalStateException("HTTP $code")
+                        if (!currentUrl.startsWith("https://", ignoreCase = true) ||
+                            isBlockedDownloadUrl(currentUrl)
+                        ) {
+                            throw IllegalStateException(
+                                "blocked-host"
+                            )
+                        }
+                        // Pinned connect: resolve, refuse any
+                        // non-global answer, and open the
+                        // socket to that same verified address
+                        // set — no second resolution to rebind.
+                        val connection = try {
+                            openPinnedPublicHttp(
+                                currentUrl,
+                                headers = mapOf(
+                                    "User-Agent" to "MuseDeck/" +
+                                        "${BuildConfig.VERSION_NAME} " +
+                                        "(Android)"
+                                ),
+                                connectTimeoutMs = 15_000,
+                                readTimeoutMs = 120_000,
+                                routeGate = {
+                                    if (routeTrafficBlocked()) {
+                                        throw IllegalStateException(
+                                            "route-blocked"
+                                        )
+                                    }
+                                }
+                            )
+                        } catch (e: BlockedPublicHostException) {
+                            throw IllegalStateException(
+                                "blocked-host"
+                            )
+                        }
+                        val code = connection.statusCode
+                        if (code in 300..399) {
+                            val location =
+                                connection.header("Location")
+                            connection.disconnect()
+                            if (location.isNullOrEmpty() ||
+                                redirects >= 5
+                            ) {
+                                throw IllegalStateException(
+                                    "HTTP $code"
+                                )
+                            }
+                            val nextUrl = java.net.URL(
+                                java.net.URL(currentUrl), location
+                            ).toString()
+                            if (!nextUrl.startsWith("https://", ignoreCase = true) ||
+                                isBlockedDownloadUrl(nextUrl)
+                            ) {
+                                throw IllegalStateException(
+                                    "blocked-host"
+                                )
+                            }
+                            currentUrl = nextUrl
+                            redirects++
+                            continue
+                        }
+                        if (code !in 200..299) {
+                            connection.disconnect()
+                            throw IllegalStateException(
+                                "HTTP $code"
+                            )
+                        }
+                        return connection
                     }
-                    return connection
                 }
                 // SHA256SUMS kecil; APK di-stream ke file sambil
-                // di-hash, tidak dimuat utuh ke memori.
+                // di-hash, tidak dimuat utuh ke memori. Route
+                // dicek per chunk di kedua loop.
                 val sumsConnection = open(latest.sumsUrl)
                 val sums = try {
                     sumsConnection.inputStream.use { input ->
-                        val buffer = ByteArray(1024 * 1024 + 1)
-                        var count = 0
-                        while (count < buffer.size) {
-                            val read = input.read(
-                                buffer, count, buffer.size - count
-                            )
+                        val out = java.io.ByteArrayOutputStream()
+                        val buffer = ByteArray(64 * 1024)
+                        while (true) {
+                            if (cancelled.get()) {
+                                throw IllegalStateException(
+                                    "cancelled"
+                                )
+                            }
+                            if (routeTrafficBlocked()) {
+                                throw IllegalStateException(
+                                    "route-blocked"
+                                )
+                            }
+                            val read = input.read(buffer)
                             if (read < 0) break
-                            count += read
+                            out.write(buffer, 0, read)
+                            if (out.size() > 1024 * 1024) {
+                                throw IllegalStateException(
+                                    "sums-too-large"
+                                )
+                            }
                         }
-                        if (count > 1024 * 1024) {
-                            throw IllegalStateException("sums-too-large")
-                        }
-                        String(buffer, 0, count, Charsets.UTF_8)
+                        out.toString("UTF-8")
                     }
                 } finally {
                     sumsConnection.disconnect()
@@ -26780,10 +28636,14 @@ class MainActivity : AppCompatActivity() {
                 val expected = expectedChecksum(sums, latest.apkName)
                     ?: throw IllegalStateException("checksum-missing")
                 val dir = java.io.File(cacheDir, "updates").apply { mkdirs() }
-                // Nama aset tidak boleh keluar dari folder updates.
+                // Nama aset tidak boleh keluar dari folder updates,
+                // dan nama staging unik per percobaan.
+                val attemptToken = UUID.randomUUID().toString()
                 val file = java.io.File(
-                    dir, safeDownloadFileName(latest.apkName)
+                    dir,
+                    updateStagingFileName(latest.apkName, attemptToken)
                 )
+                stagingFile = file
                 val digest = java.security.MessageDigest
                     .getInstance("SHA-256")
                 val apkConnection = open(latest.apkUrl)
@@ -26796,6 +28656,11 @@ class MainActivity : AppCompatActivity() {
                                 if (cancelled.get()) {
                                     throw IllegalStateException(
                                         "cancelled"
+                                    )
+                                }
+                                if (routeTrafficBlocked()) {
+                                    throw IllegalStateException(
+                                        "route-blocked"
                                     )
                                 }
                                 val read = input.read(buffer)
@@ -26814,14 +28679,29 @@ class MainActivity : AppCompatActivity() {
                 } finally {
                     apkConnection.disconnect()
                 }
+                // Final gate: bytes that arrived while the
+                // route dropped at EOF are discarded, never
+                // handed to the installer.
+                if (routeTrafficBlocked()) {
+                    throw IllegalStateException("route-blocked")
+                }
                 val actual = digest.digest()
                     .joinToString("") { "%02x".format(it) }
                 if (actual != expected) {
-                    file.delete()
                     throw IllegalStateException("checksum-mismatch")
                 }
+                // Verified: promote staging to this attempt's
+                // unique final name before handing to installer.
+                val finalFile = java.io.File(
+                    dir,
+                    updateFinalFileName(latest.apkName, attemptToken)
+                )
+                if (!file.renameTo(finalFile)) {
+                    throw IllegalStateException("rename-failed")
+                }
+                stagingFile = null
                 val uri = androidx.core.content.FileProvider.getUriForFile(
-                    this, "$packageName.fileprovider", file
+                    this, "$packageName.fileprovider", finalFile
                 )
                 runOnUiThread {
                     progress.dismiss()
@@ -26849,22 +28729,37 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
             } catch (e: Exception) {
-                if (e.message == "cancelled") {
-                    try {
-                        java.io.File(
-                            java.io.File(cacheDir, "updates"),
-                            safeDownloadFileName(latest.apkName)
-                        ).delete()
-                    } catch (ignored: Exception) {
-                        // File parsial di cache; sistem bisa membersihkan.
-                    }
+                // Partial cleanup on every error (cancel, route,
+                // checksum, network, rename): only this
+                // attempt's staging file, by its unique name.
+                try {
+                    stagingFile?.delete()
+                } catch (ignored: Exception) {
+                    // File parsial di cache; sistem bisa membersihkan.
+                }
+                if (e.message == "cancelled" ||
+                    e.message == "route-blocked"
+                ) {
                     runOnUiThread {
                         progress.dismiss()
                         toast(
-                            s(
-                                "Unduh pembaruan dibatalkan.",
-                                "Update download cancelled."
-                            )
+                            if (e.message == "route-blocked") {
+                                s(
+                                    "Unduhan ditahan: VPN belum " +
+                                        "terbukti tersambung " +
+                                        "(fail-closed). File " +
+                                        "parsial dibuang.",
+                                    "Download held: the VPN is " +
+                                        "not proven connected yet " +
+                                        "(fail-closed). Partial " +
+                                        "file discarded."
+                                )
+                            } else {
+                                s(
+                                    "Unduh pembaruan dibatalkan.",
+                                    "Update download cancelled."
+                                )
+                            }
                         )
                     }
                     return@execute
@@ -26891,6 +28786,8 @@ class MainActivity : AppCompatActivity() {
                         }
                     )
                 }
+            } finally {
+                updateDownloadInProgress.set(false)
             }
         }
     }
@@ -27039,7 +28936,7 @@ class MainActivity : AppCompatActivity() {
         // probe is skipped while blocked for the same reason.
         val timerWebView = webViews.values.firstOrNull() ?: popupWebView
         if (timerWebView != null) {
-            if (vpnState.blocked) {
+            if (routeTrafficBlocked()) {
                 timerWebView.pauseTimers()
             } else {
                 timerWebView.resumeTimers()
@@ -27149,6 +29046,14 @@ class MainActivity : AppCompatActivity() {
     }
 
     companion object {
+        /**
+         * One update download per process, not per activity
+         * instance: a recreated activity must not start a
+         * second attempt while the previous instance's
+         * download is still running on its executor.
+         */
+        private val updateDownloadInProgress =
+            java.util.concurrent.atomic.AtomicBoolean(false)
         // Sesi keep-alive yang dititipkan activity mati (swipe-
         // away) untuk diadopsi instance berikutnya. Hanya hidup
         // selagi proses hidup; force-stop membuangnya.
@@ -27422,8 +29327,529 @@ class MainActivity : AppCompatActivity() {
                 'textarea,[contenteditable="true"]');
               var len=document.body?
                 (document.body.textContent||'').length:0;
+              // Video ledger (see VideoLedger.kt): bounded
+              // scan of the newest 30 <video> elements on
+              // muse.ai only. Only a hash of each src, its
+              // duration, dimensions and blob flag leave the
+              // page -- never the URL, never chat text. The
+              // block-phrase scan reads the cheap textContent
+              // tail (no innerText, no layout): a limit phrase
+              // AND its rolling window (before or after it,
+              // nearest wins) AND a reached/exceeded word must
+              // sit close together, so quoting "video limit
+              // last 24 hours" in chat never marks a block.
+              // Near-bottom detection rides along so history
+              // clips loaded while scrolled up are not recorded
+              // as new generations. This rides the existing
+              // evaluateJavascript callback bound to this
+              // account's WebView; no page-callable bridge.
+              var vBlock=0,vCount='0-0-0',vPath='',vClips='',vNear=0,vReset=0;
+              var vWeekly='x',vAdditional='x';
+              try{
+                var host=(typeof location!=='undefined'&&
+                  location.hostname)||'';
+                if(host==='muse.ai'||
+                   host.slice(-9)==='.muse.ai'){
+                  function vhash(str){
+                    var h=2166136261,h2=4242424242;
+                    for(var hi=0;hi<str.length;hi++){
+                      h^=str.charCodeAt(hi);
+                      h=Math.imul(h,16777619);
+                      h2^=str.charCodeAt(hi)+hi;
+                      h2=Math.imul(h2,16777619);
+                    }
+                    function pad(x){
+                      var t=(x>>>0).toString(16);
+                      return ('00000000'+t).slice(-8);
+                    }
+                    return pad(h)+pad(h2);
+                  }
+                  vPath=vhash(location.pathname||'');
+                  var vids=document.querySelectorAll('video');
+                  var vStart=Math.max(0,vids.length-30);
+                  var vSeen={},vOut=[];
+                  for(var vi=vStart;vi<vids.length;vi++){
+                    var vel=vids[vi];
+                    var vsrc=vel.currentSrc||vel.src||'';
+                    if(!vsrc)continue;
+                    var vkey=vhash(vsrc);
+                    if(vSeen[vkey])continue;
+                    vSeen[vkey]=1;
+                    var vdur=vel.duration;
+                    var vsec=(typeof vdur==='number'&&
+                      isFinite(vdur)&&vdur>0&&vdur<=3600)
+                      ?Math.round(vdur*10)/10:-1;
+                    var vw=vel.videoWidth|0,vh=vel.videoHeight|0;
+                    if(vw<0||vw>10000)vw=0;
+                    if(vh<0||vh>10000)vh=0;
+                    vOut.push(vkey+':'+vsec+':'+vw+'x'+vh+
+                      ':'+(vsrc.indexOf('blob:')===0?1:0));
+                  }
+                  vClips=vOut.join(';');
+                  // Near bottom: a scrollable container's
+                  // position decides. The viewport fallback
+                  // applies ONLY when nothing scrollable was
+                  // found -- a history clip visible while
+                  // scrolled up must not fake near-bottom.
+                  try{
+                    var vih=(typeof window!=='undefined'&&
+                      window.innerHeight)||
+                      (document.documentElement&&
+                        document.documentElement.clientHeight)||0;
+                    function vNearOf(el){
+                      if(!el||typeof el.scrollHeight!=='number')
+                        return false;
+                      var ch=el.clientHeight||vih;
+                      if(!ch)return false;
+                      return el.scrollHeight-
+                        (el.scrollTop||0)-ch<=
+                        Math.max(600,ch);
+                    }
+                    function vScrollable(el){
+                      return el&&
+                        typeof el.scrollHeight==='number'&&
+                        el.clientHeight&&
+                        el.scrollHeight>el.clientHeight+40;
+                    }
+                    var vse=document.scrollingElement||
+                      document.documentElement;
+                    var vDecided=false;
+                    if(vScrollable(vse)){
+                      vDecided=true;
+                      if(vNearOf(vse))vNear=1;
+                    }
+                    if(!vDecided&&vids.length){
+                      var vlast=vids[vids.length-1];
+                      var vnode=vlast.parentElement;
+                      for(var vup=0;vnode&&vup<12;vup++){
+                        if(vScrollable(vnode)){
+                          vDecided=true;
+                          if(vNearOf(vnode))vNear=1;
+                          break;
+                        }
+                        vnode=vnode.parentElement;
+                      }
+                      if(!vDecided&&vih&&
+                         vlast.getBoundingClientRect){
+                        var vr=vlast.getBoundingClientRect();
+                        if(vr&&vr.bottom>-400&&
+                           vr.top<vih+400)vNear=1;
+                      }
+                    }
+                  }catch(vne){}
+                  var tail=document.body?
+                    (document.body.textContent||'')
+                      .slice(-6000).toLowerCase()
+                      .replace(/\s+/g,' '):'';
+                  // textContent includes hidden template /
+                  // script text and the composer draft; a
+                  // phrase there is not Muse blocking.
+                  // Subtract one copy of each (bounded).
+                  try{
+                    var vHide=document.querySelectorAll(
+                      'script,style,template,noscript,'+
+                      'textarea,[contenteditable="true"]');
+                    for(var vh=0;vh<vHide.length&&vh<25;vh++){
+                      var vht=String(vHide[vh].value||
+                        vHide[vh].textContent||'')
+                        .toLowerCase().replace(/\s+/g,' ')
+                        .trim();
+                      if(vht.length>=8){
+                        var vAt=tail.indexOf(vht);
+                        if(vAt>=0)tail=tail.slice(0,vAt)+' '+
+                          tail.slice(vAt+vht.length);
+                      }
+                    }
+                  }catch(vhe){}
+                // Weekly TOKEN reset date (EN/ID) from Usage screen text.
+                // Twin of parseWeeklyResetText in src/video-ledger.ts;
+                // shared WEEKLY_RESET_VECTORS. Ambiguous/past/far dates
+                // are rejected, never guessed. This date is the token
+                // reset, not a video reopen promise.
+                function parseWeeklyReset(text, nowMs) {
+                  var MONTHS = {
+                    jan:0, january:0, januari:0, feb:1, february:1,
+                    februari:1, mar:2, march:2, maret:2, apr:3, april:3,
+                    may:4, mei:4, jun:5, june:5, juni:5, jul:6, july:6,
+                    juli:6, aug:7, august:7, agu:7, ags:7, agustus:7,
+                    sep:8, sept:8, september:8, oct:9, october:9, okt:9,
+                    oktober:9, nov:10, november:10, dec:11, december:11,
+                    des:11, desember:11
+                  };
+                  var MONTH_RE = Object.keys(MONTHS).sort(function (a, b) {
+                    return b.length - a.length;
+                  }).join('|');
+                  var DAY_MS = 86400000;
+                  function candidate(year, month, day, hour, minute, now) {
+                    if (day < 1 || day > 31 || month < 0 || month > 11) {
+                      return null;
+                    }
+                    if (hour !== null && (hour > 23 || minute > 59)) {
+                      return null;
+                    }
+                    function build(y) {
+                      return new Date(y, month, day, hour || 0,
+                        hour === null ? 0 : minute);
+                    }
+                    function valid(d) {
+                      return d.getMonth() === month && d.getDate() === day;
+                    }
+                    var today = new Date(now.getFullYear(), now.getMonth(),
+                      now.getDate());
+                    var latest = now.getTime() + 8 * DAY_MS + 300000;
+                    var floor = hour === null ? today.getTime()
+                      : now.getTime() - 300000;
+                    if (year !== null) {
+                      var d = build(year);
+                      return valid(d) && d.getTime() >= floor &&
+                        d.getTime() <= latest ? d.getTime() : null;
+                    }
+                    var years = [now.getFullYear(), now.getFullYear() + 1];
+                    for (var i = 0; i < years.length; i++) {
+                      var cand = build(years[i]);
+                      if (valid(cand) && cand.getTime() >= floor &&
+                          cand.getTime() <= latest) {
+                        return cand.getTime();
+                      }
+                    }
+                    return null;
+                  }
+                  var lower = ' ' + String(text || '').toLowerCase()
+                    .replace(/\s+/g, ' ') + ' ';
+                  var anchorRe = /weekly[^.]{0,40}?\bresets?\b|mingguan[^.]{0,40}?\b(?:diatur ulang|reset)\b|\bresets?\b[^.]{0,40}?\bweekly\b|\b(?:diatur ulang|reset)\b[^.]{0,40}?\bmingguan\b/g;
+                  var anchor = anchorRe.exec(lower);
+                  if (!anchor) return null;
+                  var after = lower.slice(anchor.index + anchor[0].length);
+                  var tail = /^\s*(?:on|pada|tanggal|at|:|-|in|dalam|tomorrow|besok|today|hari ini|\d)/
+                    .test(after)
+                    ? after
+                    : lower.slice(anchor.index)
+                        .replace(/^.*?\b(?:resets?|diatur ulang)\b/, '');
+                  var now = new Date(nowMs);
+                  var body = tail
+                    .replace(/^\s*(?:on|pada(?:\s+tanggal)?|tanggal|at|:|-)\s+/, '')
+                    .replace(/^\s+/, '');
+                  var m;
+                  if ((m = /^(?:in|dalam)\s+(\d{1,3})\s+(days?|hari|hours?|jam|minutes?|menit)\b/.exec(body))) {
+                    var n = Number(m[1]);
+                    var unit = /^(day|hari)/.test(m[2]) ? DAY_MS
+                      : /^(hour|jam)/.test(m[2]) ? 3600000 : 60000;
+                    var at = nowMs + n * unit;
+                    return n > 0 && at <= nowMs + 8 * DAY_MS ? at : null;
+                  }
+                  if (/^(tomorrow|besok)\b/.test(body)) {
+                    return new Date(now.getFullYear(), now.getMonth(),
+                      now.getDate() + 1).getTime();
+                  }
+                  if (/^(today|hari ini)\b/.test(body)) {
+                    return new Date(now.getFullYear(), now.getMonth(),
+                      now.getDate()).getTime();
+                  }
+                  function timeOf(rest) {
+                    var tm = /^\s*,?\s*(?:at|pukul|jam)?\s*(\d{1,2})[:.](\d{2})\s*(am|pm)?\b/
+                      .exec(rest);
+                    if (!tm) return [null, 0];
+                    var hour = Number(tm[1]);
+                    if (tm[3]) {
+                      if (hour < 1 || hour > 12) return null;
+                      if (tm[3] === 'pm' && hour !== 12) hour += 12;
+                      if (tm[3] === 'am' && hour === 12) hour = 0;
+                    }
+                    return [hour, Number(tm[2])];
+                  }
+                  if ((m = /^(\d{4})-(\d{2})-(\d{2})(?:[t ](\d{2}):(\d{2})(?::\d{2})?(z|[+-]\d{2}:?\d{2})?)?\b/.exec(body))) {
+                    if (m[6]) {
+                      var parsed = Date.parse(m[0].replace(' ', 'T'));
+                      return isFinite(parsed) &&
+                        parsed >= nowMs - 300000 &&
+                        parsed <= nowMs + 8 * DAY_MS + 300000
+                        ? parsed : null;
+                    }
+                    var timed = m[4] !== undefined;
+                    return candidate(Number(m[1]), Number(m[2]) - 1,
+                      Number(m[3]), timed ? Number(m[4]) : null,
+                      timed ? Number(m[5]) : 0, now);
+                  }
+                  var monthFirst = new RegExp('^(' + MONTH_RE +
+                    ')\\.?\\s+(\\d{1,2})(?:st|nd|rd|th)?(?:,?\\s+(\\d{4}))?\\b');
+                  if ((m = monthFirst.exec(body))) {
+                    var t1 = timeOf(body.slice(m[0].length));
+                    if (!t1) return null;
+                    return candidate(m[3] ? Number(m[3]) : null,
+                      MONTHS[m[1]], Number(m[2]), t1[0], t1[1], now);
+                  }
+                  var dayFirst = new RegExp('^(\\d{1,2})(?:st|nd|rd|th)?\\s+(' +
+                    MONTH_RE + ')\\.?(?:,?\\s+(\\d{4}))?\\b');
+                  if ((m = dayFirst.exec(body))) {
+                    var t2 = timeOf(body.slice(m[0].length));
+                    if (!t2) return null;
+                    return candidate(m[3] ? Number(m[3]) : null,
+                      MONTHS[m[2]], Number(m[1]), t2[0], t2[1], now);
+                  }
+                  if ((m = /^(\d{1,2})[/.-](\d{1,2})[/.-](\d{4})\b/.exec(body))) {
+                    var a = Number(m[1]), b = Number(m[2]);
+                    if (a <= 12 && b <= 12 && a !== b) return null;
+                    var day = a > 12 ? a : b;
+                    var month = a > 12 ? b : a;
+                    var t3 = timeOf(body.slice(m[0].length));
+                    if (!t3) return null;
+                    return candidate(Number(m[3]), month - 1, day,
+                      t3[0], t3[1], now);
+                  }
+                  return null;
+                }
+                  // Weekly TOKEN reset from the Usage screen:
+                  // only when the tail has the Usage screen
+                  // shape (weekly + reset wording), never a
+                  // bare date in chat. Cheap indexOf gates
+                  // first for low-end phones.
+                  try{
+                    if((tail.indexOf('weekly')>=0||
+                        tail.indexOf('mingguan')>=0)&&
+                       (tail.indexOf('reset')>=0||
+                        tail.indexOf('diatur ulang')>=0)&&
+                       (/weekly limit resets|batas mingguan|tidak pernah kedaluwarsa|never expires/.test(tail)||
+                        (/(weekly|mingguan)/.test(tail)&&
+                         /(additional tokens|token tambahan|referral bonus|bonus referral)/.test(tail)))){
+                      var vResetMs=parseWeeklyReset(tail,Date.now());
+                      if(vResetMs)vReset=vResetMs;
+                    }
+                  }catch(vre){}
+                  // Weekly used % + additional (bonus) tokens
+                  // from this account's own Usage screen:
+                  // twin of parseUsage in desktop radar.rs.
+                  // Screen-shape gate first (a chat merely
+                  // mentioning the numbers never persists),
+                  // section slicing (the additional section
+                  // has its own "% used"), ceil used / floor
+                  // bonus, and a half is absent ('n') only
+                  // when a complete, untruncated candidate
+                  // proves its section is gone while the
+                  // other half parsed; anything partial is
+                  // unknown ('x') so native merges instead
+                  // of clearing. Candidates: Usage dialogs
+                  // (cheap textContent marker gate, then
+                  // innerText confirm -- never whole-body
+                  // innerText on a low-end phone) plus the
+                  // textContent tail already read above,
+                  // which is a complete candidate only when
+                  // the whole body fit inside it.
+                  try{
+                    var uGate=/(weekly|mingguan|additional tokens|token tambahan|never expires|tidak pernah kedaluwarsa)/;
+                    var uDialogs=document.querySelectorAll(
+                      '[role="dialog"],[role="alertdialog"]');
+                    var uCandidates=[];
+                    for(var ud=0;ud<uDialogs.length&&ud<20;ud++){
+                      var uCheap=(uDialogs[ud].textContent||'')
+                        .toLowerCase();
+                      if(!uGate.test(uCheap))continue;
+                      var uText=typeof uDialogs[ud].innerText===
+                        'string'?uDialogs[ud].innerText:'';
+                      if(uText)uCandidates.push(
+                        [uText.slice(0,20000),
+                         uText.length<=20000]);
+                    }
+                    if(uCandidates.length||uGate.test(tail)){
+                      function parseAmount(raw,unit){
+                        var clean=/^\d{1,3}([.,]\d{3})+$/.test(raw)
+                          ?raw.replace(/[.,]/g,'')
+                          :raw.replace(',','.');
+                        var u=(unit||'').toLowerCase();
+                        var mult=(u==='b'||u==='miliar')?1000
+                          :(u==='m'||u==='juta')?1
+                          :(u==='k'||u==='ribu')?0.001:0.000001;
+                        var value=Math.floor(
+                          parseFloat(clean)*mult);
+                        return value>=0&&value<=1000000
+                          ?value:null;
+                      }
+                      function parseUsage(text,bounded){
+                        if(!text)return [null,null,false,false];
+                        var screenShape=
+                          /(weekly limit resets|never expires|batas mingguan|tidak pernah kedaluwarsa)/i
+                            .test(text)||
+                          (/(weekly|mingguan)/i.test(text)&&
+                           /(additional tokens|token tambahan|referral bonus|bonus referral)/i
+                             .test(text)&&
+                           /(resets|diatur ulang|expires|kedaluwarsa)/i
+                             .test(text));
+                        if(!screenShape)
+                          return [null,null,false,false];
+                        var weekly=null,additional=null;
+                        var addLabel=text.search(
+                          /(additional tokens|token tambahan|referral(?: bonus)?|bonus (?:tokens|token|referral))/i);
+                        var weekAt=text.search(
+                          /(weekly|mingguan)/i);
+                        // Referral/invite dialog alone is
+                        // not the Usage screen: no weekly
+                        // section, no usage values.
+                        if(weekAt<0)
+                          return [null,null,false,false];
+                        if(weekAt>=0){
+                          var wEnd=addLabel>weekAt?addLabel
+                            :text.length;
+                          var slice=text.slice(
+                            Math.max(0,weekAt-80),
+                            Math.min(wEnd,weekAt+240));
+                          var used=slice.match(
+                            /(\d{1,3}(?:[.,]\d+)?)\s*%\s*(used|terpakai|digunakan)/i)||
+                            slice.match(
+                              /(?:used|terpakai|menggunakan)[\s\S]{0,30}?(\d{1,3}(?:[.,]\d+)?)\s*%/i);
+                          var left=slice.match(
+                            /(\d{1,3}(?:[.,]\d+)?)\s*%\s*(left|remaining|tersisa|sisa)/i)||
+                            slice.match(
+                              /(?:sisa|tersisa)[\s\S]{0,20}?(\d{1,3}(?:[.,]\d+)?)\s*%/i);
+                          var pct=used?parseFloat(
+                              used[1].replace(',','.'))
+                            :left?100-parseFloat(
+                              left[1].replace(',','.')):null;
+                          if(pct!==null&&pct>=0&&pct<=100)
+                            weekly=Math.ceil(pct);
+                        }
+                        if(addLabel>=0){
+                          var aSlice=text.slice(
+                            addLabel,addLabel+240);
+                          var am=aSlice.match(
+                            /([\d][\d.,]*)\s*(miliar|juta|ribu|[BMK])\s*(?:tokens?|token)?\s*(?:left|remaining|tersisa)?/i)||
+                            aSlice.match(
+                              /([\d][\d.,]*)\s*(?:tokens?|token)\s*(left|remaining|tersisa)/i)||
+                            aSlice.match(
+                              /(?:sisa|tersisa|left|remaining)[\s\S]{0,20}?([\d][\d.,]*)\s*(miliar|juta|ribu|[BMK])?\s*(?:tokens?|token)/i);
+                          if(am&&!/^\d{1,3}%/.test(
+                              aSlice.slice(am.index)))
+                            additional=parseAmount(am[1],
+                              /^(miliar|juta|ribu|[BMK])$/i
+                                .test(am[2]||'')?am[2]:'');
+                        }
+                        if(additional===null){
+                          var bm=text.match(
+                            /([\d][\d.,]*)\s*(miliar|juta|ribu|[BMK])\s*(?:additional|referral|bonus|tambahan)?\s*(?:tokens?|token)\s*(left|remaining|tersisa)/i)||
+                            text.match(
+                              /(?:sisa|tersisa)\s*([\d][\d.,]*)\s*(miliar|juta|ribu|[BMK])?\s*(?:tokens?|token)/i);
+                          if(bm)additional=parseAmount(
+                            bm[1],bm[2]||'');
+                        }
+                        return [weekly,additional,
+                          !!(bounded&&weekly===null&&
+                            weekAt<0&&additional!==null),
+                          !!(bounded&&additional===null&&
+                            addLabel<0&&weekly!==null&&
+                            !/(additional|tambahan|referral|bonus)/i
+                              .test(text))];
+                      }
+                      var uBest=[null,null];
+                      var uAbsent=[false,false];
+                      var uAll=uCandidates;
+                      for(var uc=0;uc<uAll.length;uc++){
+                        var uParsed=parseUsage(
+                          uAll[uc][0],uAll[uc][1]);
+                        if(uParsed[0]!==null&&
+                           uParsed[1]!==null){
+                          uBest=[uParsed[0],uParsed[1]];
+                          uAbsent=[false,false];
+                          break;
+                        }
+                        if(uBest[0]===null&&uParsed[0]!==null)
+                          uBest[0]=uParsed[0];
+                        if(uBest[1]===null&&uParsed[1]!==null)
+                          uBest[1]=uParsed[1];
+                        if(uParsed[2])uAbsent[0]=true;
+                        if(uParsed[3])uAbsent[1]=true;
+                      }
+                      // Tail (textContent, hidden text
+                      // included) is last resort only and
+                      // must parse BOTH halves: a chat
+                      // quote or stale hidden dialog can
+                      // never invent or clear a half.
+                      if(uBest[0]===null&&uBest[1]===null&&
+                         !uAbsent[0]&&!uAbsent[1]){
+                        var uTail=parseUsage(tail,false);
+                        if(uTail[0]!==null&&
+                           uTail[1]!==null)
+                          uBest=[uTail[0],uTail[1]];
+                      }
+                      // A section found anywhere beats an
+                      // absence proof from another candidate.
+                      vWeekly=uBest[0]!==null?uBest[0]
+                        :(uAbsent[0]?'n':'x');
+                      vAdditional=uBest[1]!==null?uBest[1]
+                        :(uAbsent[1]?'n':'x');
+                    }
+                  }catch(ue){}
+                  if(tail.indexOf('video')>=0&&
+                     (tail.indexOf('limit')>=0||
+                      tail.indexOf('batas')>=0)){
+                    // Same patterns as desktop/TS shared
+                    // vectors; counts split per window so a
+                    // window switch at the same total still
+                    // registers natively.
+                    var vWinRe=/\b(last|past) (7 days|1 week|week)\b|\bweekly\b|\b7 hari terakhir\b|\bdalam 7 hari\b|\bseminggu terakhir\b|\bdalam seminggu\b|\b1 minggu terakhir\b|\bdalam 1 minggu\b|\b7 hari\b|\bmingguan\b|本周|本週|每周|每週|週間|주간|hàng tuần|\b(last|past) (24 hours|1 day|day)\b|\bdaily\b|\b24 jam terakhir\b|\bdalam 24 jam\b|\b1 hari terakhir\b|\bsehari terakhir\b|\bdalam (1 hari|sehari)\b|\b24 jam\b|\bharian\b|每天|每日|24時間|_daily_|\b(last|past) (1 hour|hour)\b|\bhourly\b|\b1 jam terakhir\b|\bdalam 1 jam\b|\bsejam terakhir\b|\bdalam sejam\b|\b1 jam\b|每小时/g;
+                    var vWins=[];
+                    var vwm;
+                    while((vwm=vWinRe.exec(tail))!==null){
+                      var vwt=vwm[0];
+                      var vwh=/7 days|week|weekly|7 hari|seminggu|1 minggu|mingguan|本周|本週|每周|每週|週間|주간|tuần/.test(vwt)?168:
+                        /24 hours|day|daily|24 jam|1 hari|sehari|harian|每天|每日|24時間/.test(vwt)?24:1;
+                      vWins.push({h:vwh,at:vwm.index,
+                        end:vwm.index+vwt.length});
+                    }
+                    var vLimRe=/video (generation )?limit\b|video (generation )?quota\b|quota video\b|kuota video\b|limit (on|for) videos?\b|limit video\b|batas (pembuatan )?video\b|video[^.]{0,20}?batas\b|video_daily_budget_exhausted|视频额度|影片額度|视频生成上限|影片生成上限|视频上限|影片上限|本周额度|本週額度|動画生成上限|動画上限|동영상 생성 한도|비디오 생성 한도|giới hạn (tạo )?video|hạn mức (tạo )?video/g;
+                    var vGate=/(reached|exceeded|exhausted|hit (the|your)|tercapai|mencapai|kena batas|melebihi|melampaui|habis|已用完|已達|达到|達到|上限|達しました|한도|đã đạt)/;
+                    var vCounts={1:0,24:0,168:0};
+                    var vlm;
+                    while((vlm=vLimRe.exec(tail))!==null){
+                      var vat=vlm.index;
+                      var vend=vat+vlm[0].length;
+                      var vBest=null,vBestDist=1000000;
+                      for(var vj=0;vj<vWins.length;vj++){
+                        var vw2=vWins[vj];
+                        var vDist=vw2.end<vat?vat-vw2.end:
+                          (vw2.at>vend?vw2.at-vend:0);
+                        if(vDist<=80&&vDist<vBestDist){
+                          vBest=vw2;vBestDist=vDist;
+                        }
+                      }
+                      if(!vBest)continue;
+                      if(/(?:\b(?:not|never|tidak|belum|bukan)\b|n['’]t\b)[^.]{0,40}$/.test(
+                           tail.slice(Math.max(0,vat-48),vat)))
+                        continue;
+                      if(/^\s*(?:belum|tidak|not yet)\b/.test(
+                           tail.slice(Math.max(vend,vBest.end),
+                             Math.max(vend,vBest.end)+40)))
+                        continue;
+                      var vgFrom=Math.max(0,
+                        Math.min(vat,vBest.at)-80);
+                      var vgTo=Math.min(tail.length,
+                        Math.max(vend,vBest.end)+80);
+                      if(!vGate.test(
+                           tail.slice(vgFrom,vgTo)))continue;
+                      if(vCounts[vBest.h]<999)
+                        vCounts[vBest.h]++;
+                    }
+                    vCount=vCounts[1]+'-'+vCounts[24]+'-'+
+                      vCounts[168];
+                    vBlock=vCounts[168]>0?168:
+                      vCounts[24]>0?24:
+                      vCounts[1]>0?1:0;
+                  }
+                }
+              }catch(ve){}
+              // Non-muse pages keep the legacy 4-field radar
+              // payload; muse.ai pages append the video
+              // fields (block window/count, path hash, clips,
+              // near-bottom flag, weekly reset) plus the
+              // Usage halves (weekly used %, bonus millions;
+              // 'n' absent / 'x' unknown) at the end, so
+              // every older field keeps its position.
+              if(!vPath){
+                return [stop?1:0,
+                  ((allow&&deny)||waiting)?1:0,
+                  composer?1:0,len].join(',');
+              }
               return [stop?1:0,((allow&&deny)||waiting)?1:0,
-                composer?1:0,len].join(',');
+                composer?1:0,len,vBlock,vCount,vPath,
+                vClips,vNear,vReset,vWeekly,vAdditional]
+                .join(',');
             }catch(e){return ''}})()
         """
 
@@ -27481,7 +29907,7 @@ class MainActivity : AppCompatActivity() {
         /** Jeda cek pesan room selagi proses hidup. */
         private const val ROOM_NOTIFY_INTERVAL_MS = 60_000L
         private const val CONNECT_TIMEOUT_MS = 30_000L
-        private const val MONITOR_INTERVAL_MS = 20_000L
+        private const val MONITOR_INTERVAL_MS = 45_000L
         private const val UPDATE_CHECK_INTERVAL_MS = 24L * 60 * 60 * 1000
 
         // Domain yang boleh navigasi di dalam WebView akun: Muse + login.

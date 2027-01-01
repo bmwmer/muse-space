@@ -1,0 +1,4 @@
+{"name":"muse-deck-server","private":true,"type":"module","version":"0.5.6",
+ "description":"Muse Deck headless Slim/Full for VPS/LXC/container",
+ "scripts":{"start":"node server.mjs"},
+ "dependencies":{"playwright-core":"1.49.1"}}

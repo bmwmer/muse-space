@@ -297,7 +297,7 @@ ok(`i18n EN/ID complete for ${approveKeys.length} auto-approve keys`);
   // host inside evalAutoApproveClick; refusal drops approved.
   assert.match(lib, /fn eval_auto_approve_click[\s\S]{0,1600}auto_approve_gates_open\(app, &card\.account_id\)/);
   assert.match(lib, /fn eval_auto_approve_click[\s\S]{0,2200}auto_approve_approved[\s\S]{0,200}\.remove\(/);
-  assert.match(mainActivity, /fun evalAutoApproveClick[\s\S]{0,900}account\.sleeping \|\| vpnState\.blocked/);
+  assert.match(mainActivity, /fun evalAutoApproveClick[\s\S]{0,900}account\.sleeping \|\| routeTrafficBlocked\(\)/);
   assert.match(mainActivity, /fun evalAutoApproveClick[\s\S]{0,1400}approvedAutoApprove\.remove\(/);
   ok("six HIGH regressions pinned desktop/Android");
 }

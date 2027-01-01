@@ -9,6 +9,280 @@ Exhaustive/release runs re-run the regression scenarios for
 touched and critical surfaces. Verify note:
 `docs/verify.md` (critical-surface checklist + gates).
 
+## 2027-01-01 — Auto-approve ignored ID browser-upload card (user report)
+
+- Surface: auto-approve, all platforms. Severity: high
+  (main-flow approval stalls). Report: card "Izinkan
+  sekali / Selalu izinkan / Tolak" for a browser upload
+  never auto-approved. Root cause: that card renders
+  unmarked (no hatch-inline-approval-card testid) inside
+  the role=log transcript; the finder skipped unmarked
+  transcript buttons outright, prose context lacked
+  izin/unggah/upload, and the headless server finder only
+  knew exact Allow/Izinkan labels beside no marked roots.
+- Fix: exact permission-trio shape (one allow-once + one
+  always + one deny, no plain/action buttons) recognised
+  in transcript with upload/izin prose or a site, clicking
+  allow-once; textContent-only pre-filter keeps the perf
+  budget; server finder/decide same trio ID/EN.
+- Regression: auto-approve-finder check 25 (trio ID/EN +
+  fake guards), server-headless trio checks, perf suite.
+  Status: fixed, unreleased; live card on device unproven.
+
+## 2027-01-01 — Room opened at the bottom, not first unread (user report)
+
+- Surface: room/DM open, desktop + Android. Severity:
+  medium (main-flow reading position). Report: opening a
+  room never landed on the unread section and no setting
+  existed. Root cause: unread was only a badge count; no
+  seen watermark on desktop, no divider/landing anywhere.
+- Fix: per-channel seen watermark + per-peer DM unread
+  (desktop parity with Android), capture on every open
+  transition (switch, channel, notification, tab/focus
+  return, re-tap) before mark-read clears it, divider with
+  count (999+ at cap, earlier-window copy), landing scroll
+  + pill back down, pending expires when unplaceable or
+  window slides past. Verifier fresh-context found 3 major
+  (live-read watermark, capture clobber, Android tab
+  return) + mediums — all fixed pre-commit.
+- Regression: tests/room-unread-marker.test.mjs (plan/
+  capture/ingest vectors) + RoomNotifyTest twin vectors.
+  Status: fixed, unreleased; physical device unproven.
+
+## 2027-01-01 — Android token info missing, bulk attach, video false clip (escaped, basic)
+
+- Surface: Android account row + composer attach +
+  desktop/Android video ledger. Severity: high (status
+  honesty + main-flow attach). Owner screenshot: Android
+  row had no weekly-token/reward line although tour +
+  announcement promised it (desktop-only probe/store/row
+  was never ported — why-missed: copy parity was checked,
+  feature parity per platform was not; charter now: every
+  promised row line proven on both platforms); attaching
+  media in Muse chat was one picker trip per file
+  (composer input single-mode; room bulk attach existed,
+  chat attach was never swept); video counted 1 clip
+  (5s) for an account with no generation that week.
+- Video root cause: baseline settle only re-seeded when
+  the first scan was EMPTY. History rendering in stages
+  (partial first scan, older clip surfacing near the
+  bottom on the next scan) read as a fresh generation.
+  Fix: baseline always settles — Android two seed scans,
+  desktop three — on first scan and chat switch, empty
+  or not. Regression: Kotlin `riwayat render bertahap
+  tidak terhitung baru`, desktop partial-history case in
+  tests/video-ledger.test.mjs.
+- Attach fix: shared multi-attach snippet (identical
+  twins, tests/multi-attach.test.mjs) arms `multiple`
+  on media file inputs on muse.ai only before the
+  picker opens; Android FileChooser native belt allows
+  many for a media accept list. Specific document
+  inputs stay single.
+- Status: fixed in tree, unreleased; physical A50 +
+  real Usage screen wording unproven.
+
+## 2026-12-31 — Video ledger accuracy round (unreleased)
+
+- Surface: desktop + Android video dialog/row/sort, Usage
+  probe, persisted ledger + backup. Tier: Standard→
+  Exhaustive for this surface. Research concepts only
+  (gateway clip timestamps, multilingual limit text,
+  seconds-based weekly budget reports, no official
+  remaining source); all code original.
+- Added: 1h burst count + known seconds 1h/24h/7d in the
+  dialog (row stays compact 24h/7d, always visible);
+  persistent observed ceiling per window (max clips/
+  seconds at first block sighting + when, progress vs
+  current recorded, manual reset, strict sanitize on
+  load/backup import); weekly TOKEN reset date parsed
+  EN/ID from the probed Usage screen (shared
+  WEEKLY_RESET_VECTORS on TS + desktop probe + Android
+  probe; ambiguous numeric, past, impossible and >8d
+  dates rejected; year rollover handled; desktop token
+  nonce-gated, Android shape-gated tail scan), shown
+  separately from video, 168h block shows BOTH rolling
+  and token-reset estimates with neither guaranteed and
+  marker expiry unchanged (rolling/manual only —
+  fail-safe); sort blocked-last then count7/count24/
+  count1/least-recently-recorded, persisted, both
+  platforms; manual +1 optional seconds 1..3600 with
+  EN/ID validation.
+- Adversarial audit: no draft/failed detection parser
+  added (no proven DOM vectors) — copy now states a
+  failed/draft generation may drain the hidden budget
+  unrecorded and manual correction is the remedy.
+  Self-verifier findings fixed: ceiling progress showed
+  a fake "now 0s" when current seconds unknown; both-
+  estimates line substituted latest-until for an unknown
+  rolling estimate; date-only reset displayed as exact
+  midnight. Fresh-context verifier subagent unavailable
+  at this depth — adversarial pass was in-context plus
+  shared-vector/contract tests; named as a limit.
+- Regression: tests/video-ledger-accuracy.test.mjs (7
+  checks, 24 shared reset vectors x3 parsers), Rust
+  video_ledger accuracy test, Kotlin VideoLedgerTest
+  accuracy + sort-chain tests, updated usage-token /
+  Android payload-shape pins.
+- Also fixed two pre-existing stale contract pins at
+  2bf4a2b (verified red on clean HEAD): download slice
+  window too short for the fail-closed gate, auto-approve
+  pin still expecting `vpnState.blocked` after the gate
+  strengthened to `routeTrafficBlocked()`; plus a stale
+  Kotlin UpdateCheckTest still feeding example.com asset
+  URLs after the trusted-release-URL gate (red at 2bf4a2b,
+  Android CI unit tests), and a Rust test struct literal
+  missing the two new ledger fields (clippy --all-targets).
+- Known limits: live Usage reset wording/date format and
+  live block wording unproven on a real account; physical
+  desktop/A50 proof owed; cross-device ledgers diverge.
+- Status: in tree, unreleased (no tag/release per owner).
+
+## 2026-12-31 — Video detection adversarial round 2 (FP/FN sweep)
+
+- Surface: desktop radar probe + native ledger, Android
+  probe + VideoSeenTracker, shared parser. Severity: high
+  (count/block wrong in ordinary long chats).
+- Confirmed at fe8d0ed (fresh verifier, VM-reproduced):
+  desktop poll starved at >30 videos (pending cap filled
+  with seen history, oldest-first scan) and missed clips
+  past the first 100; async history after an empty skeleton
+  baseline counted/marked; Android near-bottom true for a
+  non-scrollable document / viewport history clip; scroll
+  judged at scan time not first sight (both directions);
+  block phrase vanish+return re-marked (baseline lowered);
+  composer draft, hidden template text, negated mention,
+  cross-sentence match and dialog-in-body double count
+  marked blocks; native 10s same-duration dedupe ate
+  genuine batch clips; desktop flood recorded 20; parser
+  divergence desktop body vs dialog/TS/Android (hit your,
+  melebihi, batas pembuatan, limit video, last 1 day/week,
+  bare 24 jam), multi-window flip-flop / aggregate count;
+  suppression global vs per-chat counts; signed-URL
+  rotation recounted, 0x0 fingerprint deduped genuine
+  clips; Android no-anchor estimate invented since+window,
+  expiry without suppression, shorter window shortened a
+  longer block; 32-bit clip/path hash.
+- Fix: newest-100 poll + unseen-only queue; empty-baseline
+  settle re-seed (desktop 2, Android 1); Android
+  scrollable-container decides near-bottom, viewport only
+  when nothing scrolls; first-sight scroll decision both
+  platforms (scrolled-up fresh seeds); per-window
+  high-water block counts, longest window reported once;
+  composer/hidden/dialog subtraction, negation guard,
+  word-boundary limit phrases, one parser spec + shared
+  vectors (38) on TS/desktop/Android; desktop flood guard
+  + max 2/scan like Android; native duration dedupe
+  removed; suppression scoped by chat path (desktop signal
+  carries path hash, legacy parses); remount dedupe any
+  src with real dimensions + 0.1s duration, fingerprint
+  refreshed while present; Android estimate unknown
+  without anchor, expiry into suppression, longest block
+  kept; Android 64-bit clip/path hash, count cap 999.
+  Copy now qualifies uploaded/previewed videos may count.
+- Known limits: full quoted block sentence in chat still
+  marks (indistinguishable); genuine clip/block during
+  empty-baseline settle seeds; batch >2/scan remainder
+  seeds, flood >5 records zero; identical
+  duration+dimensions clip after original unmount dedupes
+  as remount; live Muse block wording unproven; sleeping /
+  background accounts record nothing; cross-device ledgers
+  diverge. Physical A50/desktop proof still owed.
+- Regression: tests/video-ledger.test.mjs (17 checks),
+  tests/video-ledger-android.test.mjs (21), Kotlin
+  VideoLedgerTest (window switch, same-scan block wins,
+  signed remount), Rust video_ledger/radar unit tests.
+- Status: fixed in tree, unreleased; live-account proof owed.
+
+## 2026-12-31 — Video ledger (desktop + Android present): honest counts, verifier round
+
+- Surface: desktop account row/modal/sort, radar probe,
+  persisted state + backup; Android twin present in tree
+  with the same rules. Severity: feature; main risk is a
+  dishonest number, so copy is pinned by test
+  ("recorded in Deck, not remaining quota" EN/ID, auto-record
+  limits qualified: awake + near bottom only).
+- Design: no published video quota exists to read (Usage =
+  weekly tokens; block message names a rolling window), so
+  the ledger counts clips the probe saw appear after a
+  baseline, manual +/- corrections, a block marker from the
+  EN/ID limit phrase (nearest window to the limit wording;
+  shared `VIDEO_BLOCK_VECTORS` for TS parser + probe +
+  Android twin), user-set 7d threshold (default none, warns
+  at >=), least-used sort (unblocked, then 7d asc, pinned
+  still top, persisted).
+- Verifier findings fixed (desktop): C1 block estimate
+  anchors at the sighting (clips at/before `since` only,
+  manual corrections never extend; no anchor = unknown
+  estimate, marker expires by since+window and auto-clears
+  into suppression, expired-only row hides). C2 probe
+  baselines block-phrase counts on first scan / chat switch
+  / reload — history and quotes never mark; only a count
+  increase or a dialog/alert appearing after baseline
+  reports, carrying the count; manual reset persists
+  suppression (window+count) so the same history phrase
+  never re-marks, a new occurrence does. C3 clips keyed by
+  src only (duration updates never recount), scrolled-up
+  lazy history seeds only, blob remount dedupes by
+  duration+dimensions when the original element is gone.
+  C4 video signals carry a per-webview nonce from the
+  init-script closure (page JS cannot forge by navigating
+  to a guessed path; status/usage tokens stay nonce-free),
+  native rate limit 20 clips/h + 6 blocks/h per account,
+  locked app rejects, 10s same-duration dedupe. I1 nearest
+  window + past day/week, seminggu/sehari/1 hari variants.
+  I2 threshold >=, duration cap 3600s, no-anchor estimate
+  unknown, sort persists, ID row labels 24j/7hari. I3
+  per-field tolerant ledger deserialize (one corrupt field
+  or event never nukes state). I4 short row line + sort
+  select fits its label. I5 what's-new 0.5.6. I6 sleep-all
+  busy recheck by account id set, not count. I7 snapshot
+  sends summary + newest 10, never the full ledger. I8
+  ready-clip queue drains on a 400ms timer and survives a
+  chat switch. Minor: no fake (0s), date in reopen
+  estimate, Enter saves threshold, modal focus/input kept
+  across re-renders.
+- Known limits (unproven on a live account): a genuinely
+  new clip appearing while scrolled up seeds instead of
+  recording (manual +1 corrects); two real blob clips with
+  identical duration+dimensions where the first unmounted
+  within 10 min dedupe as a remount; a reused src dedupes
+  away; block wording Muse actually ships may differ from
+  the parser variants; sleeping accounts record nothing.
+- Regression: tests/video-ledger.test.mjs (13 checks: pure
+  logic, shared vectors through TS + probe VM, baseline
+  phrase silence, count-increase/dialog report, scroll
+  guard, blob remount, drain/chat-switch queue, wiring) +
+  Rust unit tests in video_ledger.rs / radar.rs (expiry,
+  suppression, corrupt fields, rate limit, nonce shape).
+- Status: in tree, unreleased; live-account proof owed.
+
+## 2026-12-30 — Downloads page lock race + thumbnail resource bounds (pre-handover, adversarial round)
+
+- Surface: desktop Downloads page (new). Severity: medium
+  (page could wedge; memory growth while scrolling).
+- Repro: lock the app while the download list is loading,
+  then unlock — every Downloads action stayed disabled
+  (busy flag never cleared because the lock invalidated the
+  load sequence and the finally-block only cleared busy for
+  the current sequence). Separately, each re-render left the
+  thumbnail IntersectionObserver holding detached rows, and
+  the thumbnail data-URL cache grew without bound while
+  scrolling a large folder.
+- Root cause: sequence-guard and busy-flag cleanup were
+  coupled; observer/cache lifetimes were not tied to the
+  render that created the rows.
+- Fix: busy always clears in the load finally-block; a
+  delete finishing after lock re-clears instead of
+  repopulating names behind the lock screen and
+  renderDownloads renders nothing file-shaped while locked;
+  the observer disconnects on every re-render; the thumbnail
+  cache is capped at 120 entries (oldest evicted).
+- Regression: tests/downloads-manager.test.mjs pins the
+  busy/observer/cache guards; download_files.rs unit tests
+  cover traversal/symlink/delete/thumbnail rules.
+- Status: fixed in tree before first handover; physical
+  desktop proof still owed (see docs/verify.md gate).
+
 ## 2026-12-30 — Android session import always rolled back (escaped, basic)
 
 - Surface: Android session-file import. Severity: high
@@ -312,9 +586,9 @@ touched and critical surfaces. Verify note:
   on deleted room. Fix: newest 200, lock raises.
 - Backup caps rejected own >100-account backup. Fix: caps raised.
 - Regression: tests/qa-sweep-2026-12-30.test.mjs.
-- Video quota tracking: NOT built — no proven Usage source
-  (AGENTS.md: no per-account quota numbers without stable
-  source). Needs a real Usage screen showing video quota.
+- Video quota tracking: remaining-quota still NOT built —
+  no proven source. Superseded 2026-12-31 by the honest
+  video ledger (recorded-in-Deck counts, see top entry).
 
 ## 2026-12-30 sweep AA — auto-approve ON (DWYOR) but cards never clicked (escaped, basic)
 
@@ -582,3 +856,306 @@ touched and critical surfaces. Verify note:
   red first) + tests/qa-sweep-desk2-2026-12-30.test.mjs.
 - Unproven: real dual-stack tunnel monitor cycles, real
   manual-proxy apply against a live proxy, physical device.
+
+## 2026-12-31 video tracker invisible at zero (escaped, basic)
+- Surface: desktop account list (owner screenshot), Android twin.
+- Repro: every account has zero recorded clips / no block /
+  no threshold -> no Video line anywhere; owner asked where
+  the tracker is. When it did show, it shared the ~81px
+  usage column and ellipsized (~65px with the A-Z rail).
+- Root cause: empty state hid the feature (`hasAny` /
+  `videoLedgerVisible` gates) to save clutter; discoverability
+  was never in the pass definition.
+- Why missed: charters tested counts/block/threshold states
+  and copy honesty, never the all-zero first-run list as a
+  first-time user, nor narrow sidebar + large font + many
+  accounts (A-Z rail) geometry.
+- Fix: Video line always renders (zero included), own
+  full-width line under name/usage both platforms, wraps
+  instead of ellipsizing; desktop virtual row height is
+  per-row (`accountRowHeightPx` + prefix-sum offsets) so
+  blocked text / large font grows the row, never clips;
+  tour/whats-new target the Video line itself; visibility
+  gates deleted (`hasAny`/`has_any`/`videoLedgerVisible`).
+- Regression: tests/video-ledger.test.mjs sections 18-19
+  (red first) + VideoLedgerTest zero-state case.
+- Status: fixed in tree; physical desktop/A50 proof owed.
+
+## 2026-12-31 leak/reconnect adversarial (fresh verifier)
+- Critical: external-link signal forgeable without a click
+  (page script navigated to the signal path -> system
+  browser on real IP), desktop + Android. Fix: per-webview
+  nonce in init-script closure, native validates; Android
+  no-gesture external navigation denied in place (was loaded
+  in-app), tel/sms/mailto gesture-only, openExternal private
+  target validation + IPv6 private parity (mapped/NAT64/doc/
+  multicast/benchmarking/link-local /10).
+- Important: Android string IP compare (IPv6 spelling =
+  false IP-changed proof); leak verdicts false-safe (probe
+  failure / tz-lang uncompared / GPS static / UDP ignored)
+  and false-LEAK (string compare, family mismatch, proxy
+  pool rotation); update traffic direct on desktop + manual
+  Android check while blocked; roomchat macOS/Linux direct
+  undisclosed; Auto isolation presented WireGuard profile
+  country on manual/Xray/SSH exits; Intl constructors +
+  Number/String locale defaults leaked system locale; local
+  Date construction/parse/setters leaked system zone.
+  Fixes: canonical IP everywhere, measured signal verdicts,
+  update via forwarder (fail-closed) / bypass confirm,
+  roomchat disclosure + Android RPC gate widened, Auto
+  neutral on manual routes, Intl/locale + Date field
+  interpretation in presented zone.
+- Reconnect report (VPN/proxy drops, stuck redirecting):
+  Android monitor failed route on ONE probe (20s) and
+  reload-all on reconnect restarted login flows; desktop
+  stale-pong cross-check dropped on one failed/direct
+  probe. Fix: freeze-then-confirm second probe both
+  platforms, canonical compare, Android 45s monitor,
+  active-page-only reload.
+- Residual/unproven: Accept-Language header (macOS/Linux
+  system, Windows frozen at startup), Temporal, shell
+  roomchat macOS/Linux direct (disclosed), voice SDP LAN
+  address in tcptype-active candidate (disclosed real-IP
+  lane; rewriting risks proven voice), physical devices,
+  reporter network/provider.
+- Regression: Rust extlink/isolation/leak tests, Android
+  VpnState/LeakProbe/ExternalLinks unit tests, node
+  video/voice suites. Status: fixed in tree, CI + physical
+  proof owed; NOT released.
+
+## 2026-12-31 video-quota research + adversarial sweep (unreleased)
+- Research verdict: no competitor has an accurate remaining
+  video quota. MuseMux/MuseHub track weekly token % only
+  (Usage dialog, history/sparkline, scheduled checks), no
+  video tracking. muse-switcher detects video-limit text
+  (multilingual) and marks adaptive cooldowns (1h/6h/24h,
+  weekly 7d) + manual mark; it counts no clips. Deck's
+  ledger (clips+seconds 24h/7d) stays the honest ceiling.
+- Adopted concepts (original code): multilingual block
+  phrasing on all 3 parsers + error-name, mutation
+  prefilter widened (quota wording without "limit" never
+  triggered a recount), next-free slot times, observed
+  ceiling at block sighting, latest-until for unanchored
+  markers, manual mark-block 1h/24h/7d both platforms.
+- HIGH extlink: native new-window opened external targets
+  with no gesture proof (script window.open / synthetic
+  form). Fix: desktop denies external new-window (trusted
+  click/auxclick/window.open signal is the only lane,
+  wrappers locked), Android onCreateWindow requires
+  isUserGesture + routeTrafficBlocked.
+- HIGH Android suspect: monitor-suspect freeze could be
+  resumed by renderState/configureWebView; auto-approve,
+  voice, popup gates ignored suspect. Fix: all use
+  routeTrafficBlocked()/!monitorSuspect.
+- MEDIUM Android update: download had no route gate and
+  asset URLs were untrusted. Fix: route gate at download,
+  only this repo's https release-download URLs parse.
+- Unproven: physical devices, real Muse block wording in
+  zh/ja/ko/vi, auth popup gesture on every provider.
+- 2026-12-31 sweep round 2 (2 fresh verifiers): M1 long
+  approval card >4000/>1200 chars silently dropped (no click,
+  no inbox) -> truncate summary head+tail, fingerprint keeps
+  full length. M2 desktop pending refresh kept stale
+  generation/rank/destructive. M3 Downloads page opened
+  dmg/pkg/msix/deb/command/py etc without confirm. M6 Android
+  dedupe toast claimed "just saved" after a failed start.
+  M9 sleep-all loop slept work starting mid-loop (per-account
+  busy recheck + skipped toast). M10 keep-alive timeout stop
+  raced settle. Video negation: contractions ("haven't
+  reached") and post-posed Indonesian ("...belum tercapai")
+  marked blocked -> guard + vectors all 3 twins. Android
+  what's-new gate stayed 0.5.5 (video ledger never introduced)
+  -> 0.5.6 + step; desktop intro updated. Android wgconf
+  placeholder check rejected valid keys containing your/replace.
+  Regression: tests/qa-sweep-2026-12-31.test.mjs.
+  Still open (verifier, not fixed this round): M4 download
+  listing control-char/non-UTF8 names, M5 long-press zoom
+  probe + silent oversize drop, M7 Android session export
+  domain-cookie triplication/64 cap, M8 Android import
+  rollback unverified wording, M11 Android account row
+  320dp+font2.0 collapse, L1 thumbnail pixel cap, L2 banner
+  name truncation; route verifier MEDIUMs (ICMP-gated connect,
+  Worker isolation, reconnect reload-all, IPv6 baseline).
+
+## 2026-12-31 manual-video removal + sweep round 3 (v0.5.6, local only)
+
+- Manual video editing removed on BOTH platforms (owner
+  order): no +1/-1, manual seconds, mark/reset block,
+  ceiling reset, or user threshold in UI/copy/helpers/
+  commands (desktop) or dialog/store (Android); dialog
+  read-only, historical manual events keep their label
+  until they age out, legacy threshold ignored + dropped
+  on next save. Why it existed: manual correction was the
+  original hedge for missed auto-record; owner judged the
+  honest automatic-only ledger cleaner than editable
+  numbers. Docs/copy that said "desktop automatic-only"
+  (implying Android still manual) reconciled to both
+  platforms in AGENTS/CHANGELOG/README/verify/announcement/
+  what's-new EN+ID.
+- H1 isolation naive dates: `new Date('Jan 15, 2026 12:00')`
+  and common naive formats parsed in the REAL zone beside
+  spoofed getters, revealing the real offset. Fix: naive
+  formats parse in the presented zone both platforms;
+  strict ISO date-only stays UTC, invalid stays NaN.
+  Why missed: isolation tests covered getters/Intl shape,
+  never the Date constructor's string-parse lane.
+- M-D Intl wrappers: instances failed `instanceof`, and
+  resolvedOptions could override an explicit page locale
+  (empty list counted as explicit). Fix: re-prototype
+  instances, explicit non-empty locale is the page's
+  choice, empty list = no explicit locale. Why missed:
+  wrapper tests checked output values, not identity/shape
+  or the explicit-locale contract.
+- H2 update route (both platforms): desktop sampled
+  "direct, no proxy" once, pinning a long update download
+  to the real IP across a mid-download VPN switch/lock;
+  Android update check/download did not re-check the
+  route per connection/hop/chunk. Fix: desktop always via
+  forwarder + route/lock re-check before every stage and
+  before write/launch (lock/unlock cycle still stops the
+  launch); Android per-hop/chunk re-check, abort
+  fail-closed unless direct bypass explicitly confirmed.
+  Why missed: update tests proved checksum/URL trust, not
+  route state changing DURING the transfer.
+- H3 Android in-app download private targets: downloads
+  could connect to private/LAN/loopback hosts, incl.
+  redirect hops, embedded-IPv4 spellings (mapped/NAT64/
+  6to4/Teredo), numeric resolver spellings, and DNS
+  rebinding. Fix: refuse before connecting, re-check
+  hops, any non-global resolved address blocks. Why
+  missed: download hardening focused on the save bridge
+  and file naming, not the connect target.
+- M-A auto-approve fingerprint: long cards hashed only
+  the capped/head-tail summary, so cards differing past
+  the cap or only in the middle shared one fingerprint
+  and the second stalled behind clicked state. Fix:
+  fingerprint binds full text + length, summary stays
+  capped. Why missed: earlier long-card fix (M1 round 2)
+  kept full LENGTH only; same-length tail/middle changes
+  were never vectored.
+- M-B Downloads risky-open set: confirm list missed macro
+  documents, disk images, many script/installer kinds,
+  and the predicate passed extensionless, trailing
+  dot/space (`setup.exe.`), and colon (NTFS stream) names.
+  Fix: wide grouped set + predicate rules; plain data
+  still opens directly. Why missed: list grew by named
+  examples (dmg/pkg/msix/deb/command/py) instead of by
+  open-behaviour class + Windows name-normalisation.
+- M-C Android suspect freeze: a failed monitor probe
+  (no IP) could clear the freeze, and keep-alive adoption
+  did not copy suspect state. Fix: clears only on proof
+  (tunnel up + public non-direct IP); adoption copies it.
+  Why missed: freeze tests covered entering suspect, not
+  the exit proof or the adoption handoff.
+- M11 Android account row: name/status truncated at
+  320dp + font 2.0. Fix: full wrap, controls yield.
+  Why missed: header got the narrow/large-font treatment
+  (v0.5.5 I6), the account row never did. (Was listed
+  still-open in round 2; closed here.)
+- Regression: tests/isolation-naive-date-intl.test.mjs
+  (executes both shipped scripts),
+  tests/update-route-lock.test.mjs,
+  tests/android-qa-h2h3mc-m11.test.mjs,
+  MainActivityGuardsTest, finder/downloads/video-ledger
+  additions. Status: fixed in tree, v0.5.6 bumped
+  (Android code 28), LOCAL COMMIT ONLY — not pushed,
+  tagged, or released. Physical-device + canary gates
+  NOT waived for v0.5.6 and NOT proven: real Android
+  phone (low-end/A50 class) video row/dialog, update
+  mid-download route switch, download refusal, row wrap
+  at font 2.0, TalkBack; real desktop install/upgrade,
+  Downloads page, isolation in a live account page.
+
+## 2026-12-31 verifier follow-up on d6755c5 (v0.5.6, local only)
+
+- HIGH Android periodic update check: `UpdateWorker` gated
+  once, then `fetchLatestAndroidRelease` auto-followed
+  redirects and read the body with no route recheck — a
+  tunnel dropping mid-check finished over the real IP,
+  exactly what round-3 H2 claimed fixed. Root cause: H2
+  hardened the in-app check by writing a SECOND fetch
+  (`fetchUpdateReleasesRouteChecked`) and left the worker
+  on the old one; the wiring test only sliced
+  MainActivity. Fix: one shared fetch in `UpdateCheck.kt`
+  (manual https-only hops, route gate per hop/chunk,
+  `ROUTE_BLOCKED` abort kind), worker passes its VPN gate
+  in and rechecks before recording/notifying; duplicate
+  in-app fetch deleted. Why missed: charter said "update
+  check" and tested the surface the fix touched, not every
+  caller of the old path. Encoding: wiring test now
+  asserts both callers share the fetch and no
+  `openConnection` remains on download/update paths.
+- HIGH Android private-download DNS TOCTOU: H3 resolved,
+  verified public, then `URL.openConnection()` resolved
+  AGAIN internally — a TTL-0 name could answer public for
+  the check and LAN for the connect. Fix: pinned client
+  (`PinnedHttp.kt`) — resolve once, refuse any non-global
+  answer, socket to an address from that verified set,
+  TLS SNI/hostname verification against the original name,
+  https only (manifest cleartext ban must not be bypassed
+  by a raw socket; initial http downloads now refuse with
+  a clear message instead of a platform cleartext error).
+  Used by in-app downloads, update check, update download.
+  Honest limits recorded in AGENTS.md: system-resolver DNS
+  query on the then-live route, per-chunk gate cannot
+  retract in-flight bytes (partials discarded). Why
+  missed: H3 test proved the check ran, not that the
+  connect used the checked addresses. Encoding:
+  PinnedHttpTest (request/response/framing/refusals) +
+  wiring test (pin + no openConnection); live socket
+  connect is CI/device proof — the dev VM blocks loopback
+  TCP, so no socket-level unit test is committed.
+- MEDIUM non-global ranges incomplete: `isNonGlobalIpBytes`
+  missed site-local fec0::/10, benchmarking 2001:2::/48,
+  ORCHIDv2 2001:20::/28, and let the mapped
+  ::ffff:0:0/96 form through when it embedded a public
+  IPv4 (canonicalisation folded it before the check).
+  Fix: all four ranges refused whole in
+  `isNonGlobalIpBytes`, IPv6 literals judged unfolded
+  (`ipv6LiteralBytes`), ExternalLinks delegates to the
+  same verdict, desktop extlink.rs parity. Why missed:
+  range list grew by examples, not from the IANA special
+  registry. Encoding: boundary vectors in
+  MainActivityGuardsTest / ExternalLinksTest / extlink.rs.
+- LOW Downloads risky-open set missed browser/editor
+  extension packages (vsix/crx/xpi install code). Fix:
+  added to the set; downloads-manager vectors.
+- Regression: tests/android-qa-h2h3mc-m11.test.mjs
+  (rewritten wiring), PinnedHttpTest,
+  MainActivityGuardsTest, ExternalLinksTest, extlink.rs,
+  tests/downloads-manager.test.mjs. Status: fixed in
+  tree, LOCAL COMMIT ONLY — not pushed, tagged, or
+  released. Physical-device + canary gates NOT waived:
+  real-phone update check/download over a dropping
+  tunnel, pinned download from a real CDN, worker
+  notification after a route abort.
+
+## 2027-01-01 adversarial exhaustive all-device (post-v0.5.6, no release)
+
+- Discovery 3 charters (core/route/download, roomchat, server/release/UI),
+  baseline 94 node files green yet confirmed: desktop modal keyboard-
+  activatable behind lock + 65 mutation commands ungated; Android corrupt
+  accounts/profiles overwritten without backup; sleep-all confirmed-busy
+  never slept; Android update cancel/redownload race; CLI fresh check
+  replayed history on transient room_info failure; sentence-final mentions
+  missed + dotted false-wake; DM prototype-name NaN; export/import
+  delimiter roundtrip loss; CLI extra positional destructive args; CLI RPC
+  no timeout; desktop bulk attach unbounded; room store quota persist throw
+  after server success; import attribution newline spoof; LXC installer
+  always failed + no wireproxy; dashboard stored XSS via account name;
+  server sleep/launch race broke fail-closed; corrupt server state brick/
+  overwrite; delete copy lied about profile; Linux updater format-blind
+  (rpm user got AppImage/dpkg); server video false clips; route/monitor/
+  wireproxy races; downloads unbounded/symlink; release gate missed
+  whats-new/announcement/server version spots.
+- Why missed: contract/string tests green while behaviour broken; twins
+  (server/Android/CLI) not re-swept when desktop fixed; lock treated as
+  visual overlay; new surfaces (Slim/Full, rpm, WinARM64) shipped matrix
+  before behaviour gates.
+- Fix: all above fixed root-cause with regression tests
+  tests/qa-domain-a-lock-corrupt-update.test.mjs,
+  tests/roomchat-domain-b-fix.test.mjs, tests/server-domain-c.test.mjs,
+  DomainAFixesTest.kt; CI server job (LXC dry-run, docker build, boot
+  smoke); verify-version extended. Status: fixed in tree, NOT released.
+  Physical A50/desktop/macOS/WinARM/Fedora/Docker/LXC/live-login gates
+  NOT proven.

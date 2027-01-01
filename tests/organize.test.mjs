@@ -116,7 +116,7 @@ assert.match(organize, /NON_CHAT_FIRST_SEGMENTS/);
 assert.match(lib, /poll_new_side_chat/);
 assert.match(lib, /NEW_CHAT_SETTLE/);
 assert.match(lib, /"new-side-chat"/);
-assert.match(main, /return panel === "room";/, "projects must not hide the chat");
+assert.match(main, /return panel === "room" \|\| panel === "downloads";/, "projects must not hide the chat");
 assert.match(main, /\$\("sidebar"\)\.appendChild\(page\)/, "projects panel lives in sidebar");
 ok("projects sidebar + new-side-chat tracking wiring");
 

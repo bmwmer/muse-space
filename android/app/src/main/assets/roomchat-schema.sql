@@ -1829,6 +1829,17 @@ begin
       using errcode = '22023';
   end if;
 
+  -- Serialize media_begin per member for the rest of the
+  -- transaction: two concurrent begins with the same client_id
+  -- both missed the existing-upload check and inserted twin
+  -- uploads (chunks split across them), and the pending-upload
+  -- cap below is count-then-insert. An advisory lock is safe to
+  -- re-Run on a live project — unlike a unique index on
+  -- (member_id, client_id), which would fail the whole schema
+  -- run if twin uploads already exist.
+  perform pg_advisory_xact_lock(
+    hashtextextended('roomchat_media_begin:' || a.member_id::text, 0));
+
   -- Idempotent retry of a finished upload: hand back the message
   -- that already exists instead of uploading the bytes again.
   -- Checked before observer/closed (like the roomchat_post dedupe):

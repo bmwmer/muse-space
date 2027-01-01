@@ -981,6 +981,14 @@ class Store(context: Context) {
             .apply()
     }
 
+    /**
+     * Jendela batas auto-approve per akun (format AutoApproveCap),
+     * awet restart supaya kuota 20 klik/jam tidak reset saat app dibuka ulang.
+     */
+    var autoApproveEventsRaw: String?
+        get() = prefs.getString(KEY_AUTO_APPROVE_EVENTS, null)
+        set(value) = prefs.edit().putString(KEY_AUTO_APPROVE_EVENTS, value).apply()
+
     // ---------- keadaan VPN terakhir (untuk startup fail-closed) ----------
     var vpnDesiredOn: Boolean
         get() = prefs.getBoolean(KEY_VPN_DESIRED, false)
@@ -1232,6 +1240,7 @@ class Store(context: Context) {
         private const val KEY_ACTIVITY_LOG = "activityLog"
         private const val KEY_RECENT_DOWNLOADS = "recentDownloads"
         private const val KEY_AUTO_APPROVE_LOG = "autoApproveLog"
+        private const val KEY_AUTO_APPROVE_EVENTS = "autoApproveEvents"
         private const val KEY_FOLDERS = "accountFolders"
         private const val KEY_PROJECTS = "projects"
     }

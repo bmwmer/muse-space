@@ -791,6 +791,10 @@ class MainActivity : AppCompatActivity() {
         mutableMapOf<Pair<String, String>, ApprovedAutoApproveClick>()
     private var autoApproveLog: MutableList<AutoApproveLogEntry> =
         mutableListOf()
+    /** Batas aman fork: 20 auto-klik/jam per akun (AutoApproveCap). */
+    private val autoApproveCapWindows =
+        mutableMapOf<String, AutoApproveCap.ApprovalWindow>()
+    private val autoApproveCapNotified = mutableSetOf<String>()
     private var hubPendingContainer: LinearLayout? = null
     private var hubPendingScroll: ScrollView? = null
     private var lastHubPendingSig: String = ""
@@ -1591,6 +1595,11 @@ class MainActivity : AppCompatActivity() {
         hubSort = parseHubSort(store.hubSortRaw)
         activityLog = store.activityLog()
         autoApproveLog = store.autoApproveLog()
+        autoApproveCapWindows.putAll(
+            AutoApproveCap.decodeWindows(
+                store.autoApproveEventsRaw, System.currentTimeMillis()
+            )
+        )
         // Cek data lama SEBELUM akun bawaan dibuat: pengguna baru harus
         // ketemu layar pilih bahasa (tour sudah dibuang di fork), pengguna lama hasil update
         // tidak boleh dipaksa onboarding.
@@ -22971,6 +22980,43 @@ class MainActivity : AppCompatActivity() {
         return false
     }
 
+    private fun autoApproveCapAllowed(
+        accountId: String,
+        nowMs: Long = System.currentTimeMillis()
+    ): Boolean {
+        val win = autoApproveCapWindows.getOrPut(accountId) {
+            AutoApproveCap.ApprovalWindow()
+        }
+        val ok = win.allowed(nowMs)
+        if (ok) autoApproveCapNotified.remove(accountId)
+        return ok
+    }
+
+    private fun recordAutoApproveCapClick(accountId: String, nowMs: Long) {
+        val win = autoApproveCapWindows.getOrPut(accountId) {
+            AutoApproveCap.ApprovalWindow()
+        }
+        win.record(nowMs, 1)
+        store.autoApproveEventsRaw =
+            AutoApproveCap.encodeWindows(autoApproveCapWindows, nowMs)
+    }
+
+    private fun notifyAutoApproveCapOnce(account: Account, nowMs: Long) {
+        val win = autoApproveCapWindows.getOrPut(account.id) {
+            AutoApproveCap.ApprovalWindow()
+        }
+        val stamps = win.timestamps(nowMs)
+        val resumeMs = stamps.firstOrNull()?.let {
+            (it + AutoApproveCap.WINDOW_MS - nowMs).coerceAtLeast(0L)
+        } ?: 0L
+        if (autoApproveCapNotified.add(account.id)) {
+            EventNotifications.notifyAutoApproveCap(
+                this, store, account.id, account.name,
+                AutoApproveCap.HOURLY_CAP, resumeMs
+            )
+        }
+    }
+
     private fun evalAutoApproveClick(card: PendingApprovalCard) {
         // Periksa ulang gerbang + opt-out di saat terakhir,
         // bukan hanya saat keputusan: toggle-off, tidur, route
@@ -22984,6 +23030,7 @@ class MainActivity : AppCompatActivity() {
             keepAliveClickBlocked(
                 KeepAliveRuntime.stopped, activityResumed
             ) ||
+            !autoApproveCapAllowed(card.accountId) ||
             web == null || !isMuseHost(host)
         ) {
             // Ditolak gerbang: buang entri approved supaya kartu
@@ -23032,6 +23079,12 @@ class MainActivity : AppCompatActivity() {
                 account.autoApprove, gatesOpen = true, report, card.chat
             )
             if (decision is AutoApproveDecision.Click) {
+                if (!autoApproveCapAllowed(account.id)) {
+                    notifyAutoApproveCapOnce(
+                        account, System.currentTimeMillis()
+                    )
+                    continue
+                }
                 toClick.add(card to decision.matchedBy)
                 iterator.remove()
             }
@@ -23058,6 +23111,47 @@ class MainActivity : AppCompatActivity() {
         }
         updateBellBadge()
         if (currentTab == DeckTab.ACCOUNTS) refreshHub()
+    }
+
+    /** Masukkan kartu ke daftar tunggu keputusan (juga dipakai saat cap tercapai). */
+    private fun parkPendingAutoApprove(
+        account: Account,
+        card: PendingApprovalCard
+    ) {
+        val accountId = account.id
+        val cutoff = System.currentTimeMillis() - 30L * 60L * 1000L
+        pendingAutoApprove.removeAll { it.firstSeenMs < cutoff }
+        val existingIndex = pendingAutoApprove.indexOfFirst {
+            it.accountId == accountId &&
+                it.fingerprint == card.fingerprint
+        }
+        if (existingIndex >= 0) {
+            val firstSeen =
+                pendingAutoApprove[existingIndex].firstSeenMs
+            pendingAutoApprove[existingIndex] =
+                card.copy(firstSeenMs = firstSeen)
+        } else {
+            // Cap berputar: kartu terbaru mengusir pending tertua
+            // akun ini, bukan dibuang di belakang kartu basi.
+            val mine = pendingAutoApprove.filter {
+                it.accountId == accountId
+            }
+            if (mine.size >= AUTO_APPROVE_PENDING_CAP) {
+                pendingAutoApprove.remove(
+                    mine.minByOrNull { it.firstSeenMs }
+                )
+            }
+            pendingAutoApprove.add(card)
+            val watching =
+                accountId == activeAccountId &&
+                    activityResumed &&
+                    currentTab == DeckTab.CHAT
+            if (!watching) {
+                EventNotifications.notifyAutoApprovePending(
+                    this, store, accountId, account.name, card.checkout
+                )
+            }
+        }
     }
 
     private fun handleAutoApproveReport(
@@ -23136,63 +23230,27 @@ class MainActivity : AppCompatActivity() {
                     account.autoApprove, gatesOpen = true, report, chat
                 )) {
                     is AutoApproveDecision.Click -> {
-                        approvedAutoApprove[key] =
-                            ApprovedAutoApproveClick(
-                                card, decision.matchedBy,
-                                System.currentTimeMillis() + 30_000L
-                            )
-                        pendingAutoApprove.removeAll {
-                            it.accountId == accountId &&
-                                it.fingerprint == card.fingerprint
-                        }
-                        evalAutoApproveClick(card)
-                    }
-                    is AutoApproveDecision.Pending -> {
-                        val cutoff = System.currentTimeMillis() -
-                            30L * 60L * 1000L
-                        pendingAutoApprove.removeAll {
-                            it.firstSeenMs < cutoff
-                        }
-                        val existingIndex =
-                            pendingAutoApprove.indexOfFirst {
+                        val nowMs = System.currentTimeMillis()
+                        if (!autoApproveCapAllowed(accountId, nowMs)) {
+                            // Cap aman fork tercapai: kartu menunggu di
+                            // kotak keputusan, bukan diklik otomatis.
+                            parkPendingAutoApprove(account, card)
+                            notifyAutoApproveCapOnce(account, nowMs)
+                        } else {
+                            approvedAutoApprove[key] =
+                                ApprovedAutoApproveClick(
+                                    card, decision.matchedBy,
+                                    nowMs + 30_000L
+                                )
+                            pendingAutoApprove.removeAll {
                                 it.accountId == accountId &&
                                     it.fingerprint == card.fingerprint
                             }
-                        if (existingIndex >= 0) {
-                            val firstSeen =
-                                pendingAutoApprove[existingIndex]
-                                    .firstSeenMs
-                            pendingAutoApprove[existingIndex] =
-                                card.copy(firstSeenMs = firstSeen)
-                        } else {
-                            // Cap berputar: kartu terbaru
-                            // mengusir pending tertua akun ini,
-                            // bukan dibuang di belakang kartu basi.
-                            val mine = pendingAutoApprove.filter {
-                                it.accountId == accountId
-                            }
-                            if (mine.size >=
-                                AUTO_APPROVE_PENDING_CAP
-                            ) {
-                                pendingAutoApprove.remove(
-                                    mine.minByOrNull {
-                                        it.firstSeenMs
-                                    }
-                                )
-                            }
-                            pendingAutoApprove.add(card)
-                            val watching =
-                                accountId == activeAccountId &&
-                                    activityResumed &&
-                                    currentTab == DeckTab.CHAT
-                            if (!watching) {
-                                EventNotifications
-                                    .notifyAutoApprovePending(
-                                        this, store, accountId,
-                                        account.name, card.checkout
-                                    )
-                            }
+                            evalAutoApproveClick(card)
                         }
+                    }
+                    is AutoApproveDecision.Pending -> {
+                        parkPendingAutoApprove(account, card)
                     }
                     AutoApproveDecision.Ignore -> return
                 }
@@ -23224,6 +23282,7 @@ class MainActivity : AppCompatActivity() {
                     )
                 )
                 store.saveAutoApproveLog(autoApproveLog)
+                recordAutoApproveCapClick(accountId, System.currentTimeMillis())
                 AppLog.log("auto_approve_clicked")
             }
             "click-missed" -> {
@@ -23583,6 +23642,34 @@ class MainActivity : AppCompatActivity() {
                 }
             }
         }
+        val nowMs = System.currentTimeMillis()
+        val capWin = autoApproveCapWindows[account.id]
+        val pausedMs = if (capWin != null && !capWin.allowed(nowMs)) {
+            capWin.timestamps(nowMs).firstOrNull()?.let {
+                (it + AutoApproveCap.WINDOW_MS - nowMs).coerceAtLeast(0L)
+            } ?: 0L
+        } else 0L
+        val capText = s(
+            "Batas aman (fork): ${AutoApproveCap.HOURLY_CAP} auto-klik per " +
+                "akun per 60 menit bergulir. Saat tercapai, kartu berikutnya " +
+                "menunggu di kotak keputusan dan auto-approve menyala lagi " +
+                "sendiri." +
+                if (pausedMs > 0L) {
+                    " Sedang dijeda ±${(pausedMs + 59_999L) / 60_000L} menit."
+                } else "",
+            "Safety cap (fork): ${AutoApproveCap.HOURLY_CAP} auto-clicks per " +
+                "account per rolling 60 min. When reached, further cards " +
+                "wait in the decision inbox and auto-approve resumes by " +
+                "itself." +
+                if (pausedMs > 0L) {
+                    " Paused for ~${(pausedMs + 59_999L) / 60_000L} more min."
+                } else ""
+        )
+        container.addView(
+            label(capText, 13f, color = inkSecondary).apply {
+                setPadding(0, dp(6), 0, 0)
+            }
+        )
         container.addView(switch)
         if (config.enabled) {
             container.addView(

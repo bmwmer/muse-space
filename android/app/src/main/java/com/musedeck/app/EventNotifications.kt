@@ -26,6 +26,7 @@ object EventNotifications {
     private const val ID_VPN = 3001
     private const val ID_DOWNLOAD = 3002
     private const val ID_AGENT_BASE = 4000
+    private const val ID_AUTO_APPROVE_CAP_BASE = 5000
     private const val ID_ROOM_SUMMARY = 6100
     private const val ROOM_GROUP = "musedeck_roomchat"
 
@@ -349,6 +350,51 @@ object EventNotifications {
             },
             priority = NotificationCompat.PRIORITY_HIGH,
             importance = NotificationManager.IMPORTANCE_HIGH,
+            contentIntent = intent
+        )
+    }
+
+    /**
+     * Auto-approve dijeda karena batas aman fork (20 klik/jam per akun).
+     * Ketuk hanya membuka akunnya; tidak pernah menyetujui apa pun.
+     */
+    fun notifyAutoApproveCap(
+        context: Context,
+        store: Store,
+        accountId: String,
+        accountName: String,
+        cap: Int,
+        resumeMs: Long
+    ) {
+        if (!store.notifyAgentEvents) return
+        val id = indonesian(store)
+        val minutes = ((resumeMs + 59_999L) / 60_000L).coerceAtLeast(1L)
+        val intent = Intent(context, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                Intent.FLAG_ACTIVITY_CLEAR_TOP
+            putExtra(EXTRA_OPEN_ACCOUNT_ID, accountId)
+        }
+        post(
+            context, store,
+            ID_AUTO_APPROVE_CAP_BASE + (accountId.hashCode() and 0x3FF),
+            channelBase = "agent_events",
+            channelName = if (id) "Status agent" else "Agent status",
+            title = if (id) {
+                "$accountName: auto-approve dijeda"
+            } else {
+                "$accountName: auto-approve paused"
+            },
+            body = if (id) {
+                "Batas aman $cap auto-klik per jam tercapai. " +
+                    "Kartu berikutnya menunggu di kotak keputusan; " +
+                    "auto-approve menyala lagi sendiri dalam ±$minutes menit."
+            } else {
+                "Safety cap of $cap auto-clicks per hour reached. " +
+                    "Further cards wait in the decision inbox; " +
+                    "auto-approve resumes by itself in ~$minutes min."
+            },
+            priority = NotificationCompat.PRIORITY_DEFAULT,
+            importance = NotificationManager.IMPORTANCE_DEFAULT,
             contentIntent = intent
         )
     }

@@ -82,10 +82,11 @@ ok("ROOM export/import labels clear, json+md, desktop-compatible");
 // large font scale / narrow screens, and announce selection.
 assert.match(main, /setAutoSizeTextTypeUniformWithConfiguration/);
 assert.match(main, /tab terpilih|selected tab/);
-// Compact chat header (reload + page menu): blocked pages explain
-// themselves instead of silently doing nothing; the page menu offers
-// Muse home, decision inbox, downloads and reload.
-assert.match(main, /Menu halaman: beranda Muse, kotak keputusan\./);
+// Fork slim chat header: blocked pages explain themselves; secondary
+// actions live behind the ⋮ chat menu (forward, Muse home, downloads).
+assert.match(main, /private fun showChatOverflowMenu\(\)/);
+assert.match(main, /"Menu chat", "Chat menu"/);
+assert.match(main, /Unduhan & folder — file yang sudah diunduh/);
 assert.match(main, /Halaman ditahan \(fail-closed\)/);
 // Route detail / privacy status / IP are not capped at 2-3
 // lines (the header indicator is one short line by design;
@@ -107,9 +108,8 @@ assert.match(main, /#d70015/);
 // Decision-inbox actions stack vertically (no off-screen row).
 const inbox = main.slice(main.indexOf("Panel kartu pending"));
 assert.match(inbox.slice(0, 6000), /orientation = LinearLayout\.VERTICAL/);
-// Tour: skip is full-width on step 1 (no empty half), card cap
-// leaves room for buttons in landscape.
-assert.match(main, /skipButton.*layoutParams|tourSkipButton/);
+// Fork removed the Android tour/welcome board: no tour UI expected.
+assert.doesNotMatch(main, /tourSkipButton/);
 // Hub empty state offers an escape (clear search/filter).
 assert.match(main, /Hapus pencarian & saringan/);
 // Files page does not claim Gallery/Downloads when a custom
@@ -117,6 +117,6 @@ assert.match(main, /Hapus pencarian & saringan/);
 assert.match(main, /Semua unduhan masuk folder custom/);
 // Settings rows say what they actually open.
 assert.match(main, /Bahasa tampilan \(Indonesia\/English\)/);
-ok("UI/UX: nav, header feedback, wrap, contrast, inbox, tour, hub, files, settings");
+ok("UI/UX: nav, header feedback, wrap, contrast, inbox, hub, files, settings");
 
 console.log(`android-attachments-uiux PASS (${passed})`);

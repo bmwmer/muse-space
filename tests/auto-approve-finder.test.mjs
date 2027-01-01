@@ -141,21 +141,23 @@ const ok = (label) => console.log(`PASS ${++passed} ${label}`);
   ok("unmarked action pair gated on approval wording");
 }
 
-// 3. Allow once beats Always allow in the same card.
+// 3. Fork: Always allow (standing grant) beats Allow once in the same card.
 {
   const body = new El("body");
   const once = btn("Allow once");
+  const always = btn("Always allow");
   body.add(
     card(
       "Allow Muse to open example.com?",
-      [btn("Always allow"), once, btn("Deny")],
+      [always, once, btn("Deny")],
       marked,
     ),
   );
   const found = runFinder(body);
   assert.equal(found.length, 1);
-  assert.equal(found[0].allowBtn, once);
-  ok("allow once preferred over always allow");
+  assert.equal(found[0].allowBtn, always);
+  assert.equal(found[0].rank, 3);
+  ok("always allow preferred over allow once (fork)");
 }
 
 // 4. Combined marked card (two items, two Deny): one entry,
@@ -221,17 +223,18 @@ const ok = (label) => console.log(`PASS ${++passed} ${label}`);
 }
 
 // 8. Allow once in footer + Always allow on marked root:
-// one entry, Allow once wins.
+// one entry, fork prefers Always allow.
 {
   const body = new El("body");
   const once = btn("Allow once");
-  const root = card("Allow Muse to open example.com?", [btn("Always allow")], marked);
+  const always = btn("Always allow");
+  const root = card("Allow Muse to open example.com?", [always], marked);
   root.add(card("", [once, btn("Deny")]));
   body.add(root);
   const found = runFinder(body);
   assert.equal(found.length, 1);
-  assert.equal(found[0].allowBtn, once);
-  ok("nested allow-once beats always-allow");
+  assert.equal(found[0].allowBtn, always);
+  ok("nested always-allow beats allow-once (fork)");
 }
 
 // 9. Transcript widget with generic labels is not a card.
@@ -352,7 +355,7 @@ ok("money/destructive action labels EN+ID found on marked cards");
 }
 
 // 15. Adversarial: marked root with Allow but NO Deny is not a
-// pair; marked root in transcript with Pay beats Always allow.
+// pair; fork prefers Always allow over Pay in the same card.
 {
   const body = new El("body");
   body.add(card("Allow Muse to pay now?", [btn("Pay")], marked));
@@ -369,9 +372,9 @@ ok("money/destructive action labels EN+ID found on marked cards");
   );
   const found = runFinder(body2);
   assert.equal(found.length, 1);
-  assert.equal(found[0].allowBtn, pay);
-  assert.equal(found[0].rank, 2);
-  ok("no-deny marked root ignored; action label beats always allow");
+  assert.equal(found[0].allowBtn.innerText, "Always allow");
+  assert.equal(found[0].rank, 3);
+  ok("no-deny marked root ignored; fork prefers always allow");
 }
 
 
@@ -389,8 +392,8 @@ ok("money/destructive action labels EN+ID found on marked cards");
     [["Open", "Always allow", "Deny"], "Always allow", 3],
     [["Check", "Always allow", "Deny"], "Always allow", 3],
     [["Lihat detail", "Always allow", "Deny"], "Always allow", 3],
-    [["Send", "Always allow", "Cancel"], "Send", 2],
-    [["Post", "Always allow", "Cancel"], "Post", 2],
+    [["Send", "Always allow", "Cancel"], "Always allow", 3],
+    [["Post", "Always allow", "Cancel"], "Always allow", 3],
     [["View", "Deny"], "View", 4],
     [["Check", "Don't check"], "Check", 4],
   ];
@@ -617,20 +620,21 @@ ok("money/destructive action labels EN+ID found on marked cards");
     assert.equal(found.length, 1, label);
     assert.equal(found[0].allowBtn, always, label);
     assert.equal(found[0].rank, 3, `${label} must rank 3, not 1`);
-    // Plain Allow (rank 1) and Allow once (rank 0) stay narrower.
-    for (const [narrow, rank] of [["Allow", 1], ["Allow once", 0]]) {
+    // Fork: Always allow beats plain Allow and Allow once too.
+    for (const narrow of ["Allow", "Allow once"]) {
       const body2 = new El("body");
       const narrowBtn = btn(narrow);
+      const alwaysBtn = btn(label);
       body2.add(
         card(
           "Allow Muse to open example.com?",
-          [btn(label), narrowBtn, btn("Deny")],
+          [alwaysBtn, narrowBtn, btn("Deny")],
           marked,
         ),
       );
       const found2 = runFinder(body2);
-      assert.equal(found2[0].allowBtn, narrowBtn, `${narrow} beats ${label}`);
-      assert.equal(found2[0].rank, rank, narrow);
+      assert.equal(found2[0].allowBtn, alwaysBtn, `${label} beats ${narrow} (fork)`);
+      assert.equal(found2[0].rank, 3, narrow);
     }
   }
   ok("always-allow synonyms rank 3 before plain allow");
@@ -758,14 +762,14 @@ ok("money/destructive action labels EN+ID found on marked cards");
   };
   const found = inLog(prose, trioId());
   assert.equal(found.length, 1, "ID upload trio in transcript found");
-  assert.equal(found[0].rank, 0, "clicks Izinkan sekali, not Selalu");
-  assert.equal(found[0].allowBtn.innerText, "Izinkan sekali");
+  assert.equal(found[0].rank, 3, "fork clicks Selalu izinkan");
+  assert.equal(found[0].allowBtn.innerText, "Selalu izinkan");
   const en = inLog(
     "Upload report.pdf to example.com? Muse wants to upload this file in the browser.",
     [btn("Allow once"), btn("Always allow"), btn("Deny")],
   );
   assert.equal(en.length, 1, "EN upload trio in transcript found");
-  assert.equal(en[0].allowBtn.innerText, "Allow once");
+  assert.equal(en[0].allowBtn.innerText, "Always allow");
   // Outside the transcript the same trio + unggah prose passes.
   const body = new El("body");
   body.add(card(prose, trioId()));
@@ -790,8 +794,8 @@ ok("money/destructive action labels EN+ID found on marked cards");
   row2.add(btn("Selalu izinkan"));
   const nestedFound = runFinder(nested);
   assert.equal(nestedFound.length, 1, "nested trio one card");
-  assert.equal(nestedFound[0].allowBtn.innerText, "Izinkan sekali",
-    "nested trio clicks once, not always");
+  assert.equal(nestedFound[0].allowBtn.innerText, "Selalu izinkan",
+    "fork nested trio clicks always allow");
   ok("unmarked upload trio ID/EN in transcript, fake guards hold");
 }
 

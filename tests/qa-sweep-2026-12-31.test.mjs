@@ -57,12 +57,10 @@ const wg = read("android/app/src/main/java/com/musedeck/app/WgConf.kt");
 assert.ok(wg.includes("if (!isValidKey(privateKey) &&"));
 ok("wgconf: valid key containing 'your' imports on Android too");
 
-const uiLang = read(
-  "android/app/src/main/java/com/musedeck/app/UiLanguage.kt",
-);
-assert.ok(uiLang.includes('WHATS_NEW_VERSION = "0.5.6"'));
-assert.ok(activity.includes("per-account video ledger"));
-ok("Android what's-new 0.5.6 introduces the video ledger");
+// Fork removed the Android what's-new tour; the video ledger UI
+// strings are present in the account menu/dialog instead.
+assert.ok(activity.includes("Catatan video") || activity.includes("Video ledger"));
+ok("Android video ledger UI strings present (fork has no whats-new tour)");
 
 const ledger = read("src/video-ledger.ts");
 assert.ok(ledger.includes("haven't reached the video limit"));

@@ -919,6 +919,12 @@ private val PAGE_CORE = """
   // nothing and stalls the card. A pure details/more label is
   // never an approval button. Send/Post keep rank 2.
   // -1 = not an approval button at all.
+  // Fork: prefer standing "Always allow" grants (rank 3) whenever a
+  // card offers one, so an approval persists and the same prompt does
+  // not come back ("auto approve always"). Other ranks keep the
+  // least-privilege order (Allow once -> Allow -> action).
+  function rankKey(r) { return r === 3 ? -1 : r; }
+
   function allowRank(text) {
     if (!text || text.length > 40) return -1;
     if (ALLOW_ONCE.test(text)) return 0;
@@ -1113,7 +1119,7 @@ private val PAGE_CORE = """
             denyBtns.push(rootBtn);
           }
           var rootRank = allowRank(rootLabel);
-          if (rootRank < 0 || rootRank >= bestRank) continue;
+          if (rootRank < 0 || rankKey(rootRank) >= rankKey(bestRank)) continue;
           if (capped && !capped.has(rootBtn)) continue;
           if (!visible(rootBtn)) continue;
           bestBtn = rootBtn;
@@ -1220,7 +1226,7 @@ private val PAGE_CORE = """
         fingerprint: fingerprint(cardTextFull + '|' + cardTextFull.length + '|' + (containerButtons ? containerButtons.length : 0)) + '-' + instanceId(container)
       };
       if (existing >= 0) {
-        if (rank < cards[existing].rank) cards[existing] = entry;
+        if (rankKey(rank) < rankKey(cards[existing].rank)) cards[existing] = entry;
         continue;
       }
       pushCard(entry);

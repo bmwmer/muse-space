@@ -68,9 +68,9 @@ ok("Settings has Manage sessions shortcut");
 // 6. Release signing fails closed without keystore env; build stamp kept.
 assert.match(gradle, /Release build refused: MUSEDECK_KEYSTORE_PATH is not set/);
 assert.match(gradle, /buildConfigField\("String", "BUILD_STAMP"/);
-assert.match(gradle, /versionName = "0\.5\.5"/);
-assert.match(gradle, /versionCode = 27/);
-ok("release fail-closed, build stamp, version 0.5.5/27");
+assert.match(gradle, /versionName = "0\.5\.6"/);
+assert.match(gradle, /versionCode = 28/);
+ok("release fail-closed, build stamp, version 0.5.6/28");
 
 // 7. Dark-only Application stays wired in the manifest.
 assert.match(manifest, /android:name="\.MuseDeckApp"/);

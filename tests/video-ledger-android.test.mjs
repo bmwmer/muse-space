@@ -316,12 +316,9 @@ assert.ok(!main.includes("sisa kuota video:") &&
   "never presents a remaining-quota number");
 ok("hub line + dialog copy honest EN/ID, estimate labelled");
 
-// Tour/whatsnew mention the ledger without new steps.
-assert.ok(main.includes("catatan video per akun"),
-  "whatsnew copy mentions video ledger");
-assert.ok(main.includes("per-account video ledger"),
-  "whatsnew copy EN");
-ok("tour/whatsnew copy present");
+// Fork removed the Android what's-new tour/board; dialog labels above
+// are the user-facing copy.
+ok("video ledger copy present (fork has no whats-new tour)");
 
 // ---- verifier regressions (C1-C3, I1-I6) -------------------
 // C1: expired block auto-clears; badge/sort/dialog share the

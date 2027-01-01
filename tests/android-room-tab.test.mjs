@@ -8,7 +8,7 @@ const main = readFileSync(
 
 // Room replaces Files in the bottom nav; Files stays reachable
 // from Settings (Downloads & folder), never orphaned.
-assert.match(main, /Triple\(DeckTab\.ROOM, "📣", s\("Room", "Room"\)\)/);
+assert.match(main, /NavItem\(DeckTab\.ROOM, R\.drawable\.ic_nav_room, s\("Room", "Room"\)\)/);
 assert.doesNotMatch(main, /Triple\(DeckTab\.FILES,/);
 assert.match(main, /"Unduhan & folder", "Downloads & folder"\s*\) to \{ showTab\(DeckTab\.FILES\) \}/);
 assert.match(main, /CHAT, ACCOUNTS, PROJECTS, ROOM, FILES, PRIVACY, SETTINGS/);

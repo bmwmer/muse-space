@@ -45,7 +45,22 @@ data class Account(
      * (lihat VideoLedger.kt). Ikut entri akun: hapus akun =
      * hapus ledger, tidur tidak menyentuhnya.
      */
-    var videoLedger: VideoLedger = VideoLedger()
+    var videoLedger: VideoLedger = VideoLedger(),
+    /**
+     * Token mingguan akun ini dari layar Usage Muse akun
+     * itu sendiri (probe radar, twin desktop radar.rs
+     * parseUsage): persen terpakai 0..100, null = belum
+     * pernah terbaca / seksinya terbukti hilang. Baris hub
+     * menampilkan sisanya (100 - ini); tidak pernah
+     * dikarang dari sumber lain.
+     */
+    var weeklyUsedPct: Int? = null,
+    /**
+     * Token tambahan/referral tersisa dalam juta (bonus),
+     * dari layar Usage yang sama; null = belum terbaca /
+     * seksinya terbukti hilang. Bukan sisa kuota video.
+     */
+    var additionalMillions: Int? = null
 )
 
 /**
@@ -142,6 +157,13 @@ class Store(context: Context) {
                         // tidak membuang akun).
                         parseVideoLedger(
                             o.optJSONObject("videoLedger")
+                        ),
+                        // Usage rusak/bentuk asing = belum
+                        // diketahui, bukan ditebak (tipe
+                        // ketat, sama seperti ledger video).
+                        storedUsageInt(o.opt("weeklyUsedPct"), 100),
+                        storedUsageInt(
+                            o.opt("additionalMillions"), 1_000_000
                         )
                     )
                 )
@@ -155,47 +177,53 @@ class Store(context: Context) {
     fun saveAccounts(accounts: List<Account>) {
         val arr = JSONArray()
         for (a in accounts) {
-            arr.put(
-                JSONObject()
-                    .put("id", a.id)
-                    .put("name", a.name)
-                    .put("email", a.email)
-                    .put("emailAutofill", a.emailAutofill)
-                    .put("lastActiveMs", a.lastActiveMs)
-                    .put("sessionStatus", a.sessionStatus.name)
-                    .put("sleeping", a.sleeping)
-                    .put("pinned", a.pinned)
-                    .put("autoApproveEnabled", a.autoApprove.enabled)
-                    .put("autoApproveAll", a.autoApprove.approveAll)
-                    .put("autoApproveWarned", a.autoApprove.warned)
-                    .put("autoApproveSmart", a.autoApprove.smart)
-                    .put(
-                        "autoApproveAllDefaultMigrated",
-                        a.autoApprove.allDefaultMigrated
-                    )
-                    .put(
-                        "trustedSites",
-                        JSONArray(a.autoApprove.trustedSites)
-                    )
-                    .put(
-                        "trustedCategories",
-                        JSONArray(a.autoApprove.trustedCategories)
-                    )
-                    .put(
-                        "trustedChats",
-                        JSONArray(a.autoApprove.trustedChats)
-                    )
-                    .put("folderId", a.folderId ?: "")
-                    .put(
-                        "videoLedger",
-                        videoLedgerJson(
-                            sanitizeVideoLedger(
-                                a.videoLedger,
-                                System.currentTimeMillis()
-                            )
+            val obj = JSONObject()
+                .put("id", a.id)
+                .put("name", a.name)
+                .put("email", a.email)
+                .put("emailAutofill", a.emailAutofill)
+                .put("lastActiveMs", a.lastActiveMs)
+                .put("sessionStatus", a.sessionStatus.name)
+                .put("sleeping", a.sleeping)
+                .put("pinned", a.pinned)
+                .put("autoApproveEnabled", a.autoApprove.enabled)
+                .put("autoApproveAll", a.autoApprove.approveAll)
+                .put("autoApproveWarned", a.autoApprove.warned)
+                .put("autoApproveSmart", a.autoApprove.smart)
+                .put(
+                    "autoApproveAllDefaultMigrated",
+                    a.autoApprove.allDefaultMigrated
+                )
+                .put(
+                    "trustedSites",
+                    JSONArray(a.autoApprove.trustedSites)
+                )
+                .put(
+                    "trustedCategories",
+                    JSONArray(a.autoApprove.trustedCategories)
+                )
+                .put(
+                    "trustedChats",
+                    JSONArray(a.autoApprove.trustedChats)
+                )
+                .put("folderId", a.folderId ?: "")
+                .put(
+                    "videoLedger",
+                    videoLedgerJson(
+                        sanitizeVideoLedger(
+                            a.videoLedger,
+                            System.currentTimeMillis()
                         )
                     )
-            )
+                )
+            // Usage: null = kunci tidak ditulis (belum
+            // diketahui / terbukti hilang); versi lama
+            // mengabaikan kunci ini, muat ulang = null.
+            a.weeklyUsedPct?.let { obj.put("weeklyUsedPct", it) }
+            a.additionalMillions?.let {
+                obj.put("additionalMillions", it)
+            }
+            arr.put(obj)
         }
         prefs.edit().putString(KEY_ACCOUNTS, arr.toString()).commit()
     }
@@ -1169,3 +1197,20 @@ private fun JSONObject.storedBoolean(key: String): Boolean? =
         }
         else -> null
     }
+
+/**
+ * Nilai Usage tersimpan (weeklyUsedPct /
+ * additionalMillions) dengan tipe ketat: hanya angka JSON
+ * bulat dalam 0..[max]. String "3", boolean, pecahan,
+ * negatif, atau di luar rentang dari data rusak/asing
+ * dibuang jadi null (belum diketahui), tidak ditebak --
+ * sama seperti angka ledger video.
+ */
+internal fun storedUsageInt(raw: Any?, max: Int): Int? {
+    val number = raw as? Number ?: return null
+    val value = number.toDouble()
+    if (!value.isFinite() || value % 1.0 != 0.0) return null
+    return value.toInt().takeIf {
+        value >= 0.0 && value <= max.toDouble()
+    }
+}

@@ -3,6 +3,20 @@
 All notable changes to Muse Deck. Release downloads and checksums are on
 [GitHub Releases](https://github.com/moccalatte/muse-deck/releases).
 
+## Unreleased
+
+- **Android weekly token + bonus on the account row.**
+  The Android row now shows weekly % left plus the
+  additional/referral bonus, read from that account's own
+  Muse Usage screen (open Settings › Usage once to fill
+  it in) — the desktop line Android was missing.
+- **Bulk media attach in Muse chat (desktop + Android).**
+  Media file inputs on muse.ai now allow picking many
+  files at once instead of one picker trip per file.
+- **Video ledger false-clip fix.** History rendering in
+  stages no longer counts an old clip as a new generation:
+  the baseline always settles over several scans.
+
 ## v0.5.6
 
 - **Video ledger is automatic-only (desktop + Android).**

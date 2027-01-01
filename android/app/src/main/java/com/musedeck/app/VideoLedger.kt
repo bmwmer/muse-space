@@ -621,6 +621,10 @@ const val VIDEO_SEEN_MAX = 1000
  */
 class VideoSeenTracker {
     private var baselined = false
+    // Settle persisten sampai dua scan seed selesai:
+    // flag ini yang membuat pindah chat juga settle dua
+    // scan, bukan cuma scan pertama di chat tujuan.
+    private var settling = true
     private var settleScans = 0
     private var lastPathKey: String? = null
 
@@ -715,35 +719,31 @@ class VideoSeenTracker {
             it.seconds != null && seen[it.key] == null
         }
 
-        val firstEver = !baselined
         val pathChanged = baselined && pathKey != lastPathKey
-        if (pathChanged) settleScans = 0
+        if (pathChanged) {
+            settling = true
+            settleScans = 0
+        }
         lastPathKey = pathKey
 
-        if (firstEver || pathChanged) {
-            // Scan kosong pertama bisa skeleton sebelum
-            // riwayat render: tanam ulang sekali lagi supaya
-            // riwayat asinkron tidak terhitung baru.
-            if (bounded.isEmpty() &&
-                counts.values.all { it == 0 } &&
-                settleScans < 1
-            ) {
-                settleScans += 1
-                prevBlockCounts = counts
-                return VideoScanResult(
-                    newClips = emptyList(),
-                    blockWindowHours = null,
-                    durationUpdates = durationUpdates
-                )
-            }
-            settleScans = 0
-            baselined = true
-            // Baseline: tanam semua yang terlihat, hitung nol,
-            // frasa block riwayat TIDAK ditandai — hanya
-            // kemunculan bertambah sesudah ini yang menandai.
+        if (settling) {
+            // Baseline wajib settle DUA scan, bukan hanya
+            // scan kosong: riwayat render bertahap (scan
+            // pertama sebagian klip, scan berikut klip lama
+            // lain muncul dekat bawah) terhitung generasi
+            // palsu 2027-01-01, termasuk sesudah pindah chat.
+            // Scan kedua menanam sisa riwayat + metadata.
+            // Frasa block riwayat tidak ditandai; hanya
+            // kemunculan bertambah sesudah settle yang menandai.
+            settleScans += 1
             remember(bounded)
             rememberBlobSignatures(bounded)
             prevBlockCounts = counts
+            if (settleScans >= 2) {
+                settling = false
+                settleScans = 0
+                baselined = true
+            }
             return VideoScanResult(
                 newClips = emptyList(),
                 blockWindowHours = null,

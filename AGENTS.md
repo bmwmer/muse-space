@@ -82,8 +82,10 @@ updating must never be forced through onboarding.
   read-only. Historical manual events keep their source
   label until they age out; a stored legacy threshold is
   ignored on load and dropped on the next save. Probe baselines BOTH clips and block phrases on first scan / chat switch (pathname
-  key) / reload, re-seeding while the first scans are empty
-  (skeleton before async history); only a new src (newest
+  key) / reload, ALWAYS settling (Android two seed scans,
+  desktop three) whether empty or not — history renders in
+  stages and a partial first scan counted an old clip as a
+  false generation (2027-01-01); only a new src (newest
   100 desktop / 30 Android, unseen queued first, flood >5
   seeds zero, max 2 recorded per scan, first-sight
   near-bottom — scrolled-up lazy history seeds, remount /

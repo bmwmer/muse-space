@@ -1862,6 +1862,57 @@ function installVoiceTcp(isBlocked, gumGate, allowUdp) {
     installVoiceTcp(function () { return !VOICE_ALLOWED; }, null,
       function () { return VOICE_ALLOWED; });
   } catch (e) {}
+// __MULTI_ATTACH_BEGIN__
+// Bulk media attach: Muse's composer file input is
+// single-mode, so attaching media meant one picker trip
+// per file. On muse.ai only, arm multiple on media file
+// inputs (accept empty, image/*, video/* or */*) right
+// before the picker opens; single-purpose inputs (a
+// specific document type) stay single. The page receives
+// every picked file through its normal change event.
+(function () {
+  try {
+    if (window.top !== window.self) return;
+    var host = (location.hostname || '').toLowerCase();
+    if (host !== 'muse.ai' &&
+        host.slice(-8) !== '.muse.ai') return;
+    var proto = window.HTMLInputElement &&
+      window.HTMLInputElement.prototype;
+    if (!proto || proto.__museDeckMultiAttach) return;
+    function arm(el) {
+      try {
+        if (!el || el.type !== 'file') return;
+        var accept = String(el.accept || '').toLowerCase();
+        if (!accept || accept.indexOf('image/*') >= 0 ||
+            accept.indexOf('video/*') >= 0 ||
+            accept.indexOf('audio/*') >= 0 ||
+            accept.indexOf('*/*') >= 0 ||
+            /(^|,)\s*\.(png|jpe?g|gif|webp|heic|mp4|mov|webm|mp3|wav)(\s|,|$)/.test(accept)) {
+          el.multiple = true;
+        }
+      } catch (e) {}
+    }
+    var origClick = proto.click;
+    proto.click = function () {
+      arm(this);
+      return origClick.apply(this, arguments);
+    };
+    if (typeof proto.showPicker === 'function') {
+      var origShowPicker = proto.showPicker;
+      proto.showPicker = function () {
+        arm(this);
+        return origShowPicker.apply(this, arguments);
+      };
+    }
+    document.addEventListener('click', function (event) {
+      arm(event.target);
+    }, true);
+    Object.defineProperty(proto, '__museDeckMultiAttach', {
+      value: true
+    });
+  } catch (e) {}
+})();
+// __MULTI_ATTACH_END__
 })();
 """.trimIndent()
 }

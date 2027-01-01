@@ -9,6 +9,38 @@ Exhaustive/release runs re-run the regression scenarios for
 touched and critical surfaces. Verify note:
 `docs/verify.md` (critical-surface checklist + gates).
 
+## 2027-01-01 — Android token info missing, bulk attach, video false clip (escaped, basic)
+
+- Surface: Android account row + composer attach +
+  desktop/Android video ledger. Severity: high (status
+  honesty + main-flow attach). Owner screenshot: Android
+  row had no weekly-token/reward line although tour +
+  announcement promised it (desktop-only probe/store/row
+  was never ported — why-missed: copy parity was checked,
+  feature parity per platform was not; charter now: every
+  promised row line proven on both platforms); attaching
+  media in Muse chat was one picker trip per file
+  (composer input single-mode; room bulk attach existed,
+  chat attach was never swept); video counted 1 clip
+  (5s) for an account with no generation that week.
+- Video root cause: baseline settle only re-seeded when
+  the first scan was EMPTY. History rendering in stages
+  (partial first scan, older clip surfacing near the
+  bottom on the next scan) read as a fresh generation.
+  Fix: baseline always settles — Android two seed scans,
+  desktop three — on first scan and chat switch, empty
+  or not. Regression: Kotlin `riwayat render bertahap
+  tidak terhitung baru`, desktop partial-history case in
+  tests/video-ledger.test.mjs.
+- Attach fix: shared multi-attach snippet (identical
+  twins, tests/multi-attach.test.mjs) arms `multiple`
+  on media file inputs on muse.ai only before the
+  picker opens; Android FileChooser native belt allows
+  many for a media accept list. Specific document
+  inputs stay single.
+- Status: fixed in tree, unreleased; physical A50 +
+  real Usage screen wording unproven.
+
 ## 2026-12-31 — Video ledger accuracy round (unreleased)
 
 - Surface: desktop + Android video dialog/row/sort, Usage

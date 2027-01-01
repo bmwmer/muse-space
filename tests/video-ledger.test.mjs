@@ -239,6 +239,11 @@ function runProbe() {
   const p = runProbe();
   // History present at first scan: baseline, never counted.
   p.state.videos = [p.video("https://x/old.mp4", 10)];
+  // Partial history render: a second old clip surfaces on
+  // the next scan — settle seeding must not count it
+  // (escaped false generation 2027-01-01).
+  p.tick();
+  p.state.videos.push(p.video("https://x/old2.mp4", 5));
   p.tick(); p.tick();
   assert.deepEqual(p.clips(), []);
   // A genuinely new clip appears: recorded with duration, once,
@@ -258,7 +263,7 @@ function runProbe() {
   // Chat switch: that chat's old videos are baseline, not new.
   p.state.href = "https://muse.ai/chat/2";
   p.state.videos = [p.video("https://x/other.mp4", 8)];
-  p.tick(); p.tick();
+  p.settle();
   assert.equal(p.clips().length, 1);
   // Huge/non-finite duration: recorded without seconds.
   const weird = p.video("https://x/weird.mp4", Infinity);
@@ -282,7 +287,7 @@ function runProbe() {
   const phrase = "You've reached the video limit for the last 24 hours.";
   const p = runProbe();
   p.state.bodyText = `old chat ${phrase}`;
-  p.tick(); p.tick();
+  p.settle();
   assert.deepEqual(p.blocks(), [], "history phrase at first scan is baseline");
   // A second occurrence appears after baseline: report w/ count.
   p.addNode(p.textNode(phrase));
@@ -295,7 +300,7 @@ function runProbe() {
   // Chat switch: phrase in the other chat's history is baseline.
   p.state.href = "https://muse.ai/chat/2";
   p.state.bodyText = `history ${phrase}`;
-  p.tick(); p.tick();
+  p.settle();
   assert.equal(p.blocks().length, 1, "chat-switch history does not report");
   // Dialog appearing after baseline reports even at same total.
   p.state.bodyText = "history";
@@ -411,7 +416,7 @@ function runProbe() {
   const p = runProbe();
   p.state.videos = Array.from({ length: 150 }, (_, i) =>
     p.video(`https://x/old-${i}.mp4`, 5));
-  p.tick();
+  p.settle();
   p.state.videos.push(p.video("https://x/brand-new.mp4", 9));
   p.tick(); p.flushTimers();
   assert.equal(p.clips().length, 1, "clip past the first 100 still records");

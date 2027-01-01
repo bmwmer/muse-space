@@ -305,6 +305,70 @@ internal fun accountRowYieldControls(
         (widthDp <= 480 && fontScale >= 1.8f)
 
 /**
+ * Merge one Usage half from the radar probe (twin of
+ * desktop UsageHalf::merge in radar.rs): a present number
+ * replaces, "n" (absent -- a complete Usage scan proved
+ * that section is gone) clears, "x" (unknown -- partial
+ * scan) merges and keeps the stored value. An invalid
+ * token changes nothing; the page can never forge a
+ * clear or an out-of-range number.
+ */
+internal fun mergeUsageHalf(
+    prev: Int?,
+    token: String,
+    max: Int
+): Int? = when {
+    token == "x" -> prev
+    token == "n" -> null
+    token.isNotEmpty() && token.all { it.isDigit() } ->
+        token.toIntOrNull()?.takeIf { it in 0..max } ?: prev
+    else -> prev
+}
+
+/**
+ * Account-row Usage line under the name (twin of desktop
+ * usageLine full form): weekly percent LEFT plus the
+ * bonus, floored so the row never claims more bonus than
+ * the Usage screen showed (1999M = "+1.9B", never "+2B").
+ * Nothing read yet says how to reveal it instead of
+ * inventing numbers.
+ */
+internal fun usageRowLine(
+    weeklyUsedPct: Int?,
+    additionalMillions: Int?,
+    indonesian: Boolean
+): String {
+    val parts = mutableListOf<String>()
+    if (weeklyUsedPct != null) {
+        val left = 100 - weeklyUsedPct
+        parts.add(
+            if (indonesian) "Mingguan sisa $left%"
+            else "Weekly $left% left"
+        )
+    }
+    if (additionalMillions != null) {
+        val bonus = additionalMillions
+        val amount = if (bonus >= 1000) {
+            if (bonus % 1000 != 0) {
+                String.format(
+                    java.util.Locale.US, "%.1fB",
+                    Math.floor(bonus / 100.0) / 10.0
+                )
+            } else {
+                "${bonus / 1000}B"
+            }
+        } else {
+            "${bonus}M"
+        }
+        parts.add("Bonus +$amount")
+    }
+    if (parts.isEmpty()) {
+        return if (indonesian) "Buka Usage" else "Open Usage"
+    }
+    return parts.joinToString(" · ")
+}
+
+/**
  * Muse Deck Android: banyak akun Muse (WebView profil terisolasi) + VPN
  * WireGuard tanam satu klik, GLOBAL untuk seluruh aplikasi.
  *
@@ -813,6 +877,11 @@ class MainActivity : AppCompatActivity() {
     // ledgernya sendiri persisten di Store per akun.
     private val videoTrackers =
         mutableMapOf<String, VideoSeenTracker>()
+    // Absent Usage half must repeat on the next probe
+    // before it clears (dialog rendering in stages must
+    // not flicker the bonus away); present resets it.
+    private val usageAbsentStreak =
+        mutableMapOf<String, IntArray>()
     private var activityLog: List<ActivityEntry> = emptyList()
     private var activityResumed: Boolean = false
     private var agentProbeCursor: Int = 0
@@ -3217,7 +3286,15 @@ class MainActivity : AppCompatActivity() {
                 updateRouteIndicator()
                 syncNoVpnToggle()
             }
-            DeckTab.ACCOUNTS -> refreshHub()
+            DeckTab.ACCOUNTS -> {
+                refreshHub()
+                // Glance-close Usage: probe the active
+                // account now instead of waiting for the
+                // 15s round-robin to notice the visit.
+                activeAccountId?.let { id ->
+                    webViews[id]?.let { probeAgentStatus(it, id) }
+                }
+            }
             DeckTab.PROJECTS -> refreshProjects()
             DeckTab.ROOM -> ensureRoomPage()
             DeckTab.FILES -> refreshFiles()
@@ -15274,6 +15351,7 @@ class MainActivity : AppCompatActivity() {
             val dot: TextView,
             val avatar: TextView,
             val name: TextView,
+            val usage: TextView,
             val status: TextView,
             val video: TextView,
             val country: TextView,
@@ -15870,6 +15948,12 @@ class MainActivity : AppCompatActivity() {
                     )
                 }
                 val name = label("", 15f)
+                // Baris Usage di bawah nama (twin desktop):
+                // sisa % mingguan + bonus dari layar Usage
+                // akun itu sendiri, atau petunjuk Buka Usage
+                // sebelum pernah terbaca. Wrap utuh di kolom
+                // main yang sempit, tidak pernah ellipsize.
+                val usage = label("", 12f, color = inkSecondary)
                 val status = label("", 12f, color = inkSecondary)
                 // Baris catatan video: SELALU tampil (nol
                 // termasuk) selebar baris akun di bawah
@@ -15898,6 +15982,7 @@ class MainActivity : AppCompatActivity() {
                         0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f
                     ).apply { marginStart = dp(10) }
                     addView(name)
+                    addView(usage)
                     addView(status)
                 }
                 // Kode negara rute global (satu rute untuk
@@ -15968,8 +16053,8 @@ class MainActivity : AppCompatActivity() {
                     )
                 }
                 holder = Holder(
-                    inner, dot, avatar, name, status, video,
-                    country, onOff, switch, menu
+                    inner, dot, avatar, name, usage, status,
+                    video, country, onOff, switch, menu
                 )
                 row.tag = holder
             } else {
@@ -16043,6 +16128,19 @@ class MainActivity : AppCompatActivity() {
                 if (yieldControls) View.GONE else View.VISIBLE
             holder.onOff.visibility =
                 if (yieldControls) View.GONE else View.VISIBLE
+            // Usage mingguan + bonus: selalu tampil (petunjuk
+            // Buka Usage sebelum terbaca), wrap utuh tanpa
+            // cap/ellipsize (M11, sama seperti nama/status)
+            // supaya angkanya tidak terpotong di 320dp /
+            // font 2.0 -- baris tumbuh, teks tidak hilang.
+            holder.usage.text = usageRowLine(
+                account?.weeklyUsedPct,
+                account?.additionalMillions,
+                uiLang == UiLanguage.INDONESIAN
+            )
+            holder.usage.isSingleLine = false
+            holder.usage.maxLines = Int.MAX_VALUE
+            holder.usage.ellipsize = null
             val agentLabel = agentStatusLabel(item.agentStatus)
             holder.status.text = buildString {
                 if (agentLabel != null) {
@@ -16176,6 +16274,7 @@ class MainActivity : AppCompatActivity() {
                     append(s(", di-pin", ", pinned"))
                 }
                 agentLabel?.let { append(", $it") }
+                append(", ${holder.usage.text}")
                 append(
                     if (item.sleeping) {
                         s(", tidur", ", sleeping")
@@ -18341,13 +18440,15 @@ class MainActivity : AppCompatActivity() {
         web.evaluateJavascript(script) { raw ->
             val parts = raw?.trim('"')?.split(",")
                 ?: return@evaluateJavascript
-            // 4 = radar saja (halaman lama); 10 = radar +
-            // catatan video + reset token mingguan (8/9 =
-            // bentuk lama tanpa reset / tanpa posisi scroll,
+            // 4 = radar saja (halaman lama); 12 = radar +
+            // catatan video + reset token mingguan + Usage
+            // mingguan/bonus (8/9/10 = bentuk lama tanpa
+            // reset / tanpa posisi scroll / tanpa Usage,
             // klip barunya tidak dicatat). Bentuk lain
             // ditolak utuh.
             if (parts.size != 4 && parts.size != 8 &&
-                parts.size != 9 && parts.size != 10
+                parts.size != 9 && parts.size != 10 &&
+                parts.size != 12
             ) {
                 return@evaluateJavascript
             }
@@ -18356,6 +18457,9 @@ class MainActivity : AppCompatActivity() {
             if (account.sleeping) return@evaluateJavascript
             if (parts.size >= 8) {
                 handleVideoScan(account, host, parts)
+            }
+            if (parts.size == 12) {
+                handleUsageScan(account, host, parts)
             }
             val statusBefore = agentTracker.statusFor(
                 accountId, false, System.currentTimeMillis()
@@ -18550,6 +18654,53 @@ class MainActivity : AppCompatActivity() {
         }
         if (ledger == account.videoLedger) return
         account.videoLedger = ledger
+        saveAccounts()
+        if (currentTab == DeckTab.ACCOUNTS) refreshHub()
+    }
+
+    /**
+     * Satu scan Usage dari probe radar akun ini (field 10/11:
+     * persen mingguan terpakai + bonus juta, masing-masing
+     * angka / "n" terbukti hilang / "x" belum diketahui).
+     * Twin merge desktop: unknown menggabung (nilai lama
+     * utuh), absent membersihkan, present mengganti. Host
+     * muse.ai saja, token divalidasi ulang di native --
+     * halaman tidak bisa mengarang angka atau penghapusan.
+     */
+    private fun handleUsageScan(
+        account: Account,
+        host: String,
+        parts: List<String>
+    ) {
+        if (host != "muse.ai" && !host.endsWith(".muse.ai")) {
+            return
+        }
+        val streak = usageAbsentStreak.getOrPut(account.id) {
+            intArrayOf(0, 0)
+        }
+        fun sustained(index: Int, token: String): String {
+            if (token == "n") {
+                streak[index] += 1
+                return if (streak[index] >= 2) "n" else "x"
+            }
+            streak[index] = 0
+            return token
+        }
+        val weekly = mergeUsageHalf(
+            account.weeklyUsedPct,
+            sustained(0, parts[10]), 100
+        )
+        val additional = mergeUsageHalf(
+            account.additionalMillions,
+            sustained(1, parts[11]), 1_000_000
+        )
+        if (weekly == account.weeklyUsedPct &&
+            additional == account.additionalMillions
+        ) {
+            return
+        }
+        account.weeklyUsedPct = weekly
+        account.additionalMillions = additional
         saveAccounts()
         if (currentTab == DeckTab.ACCOUNTS) refreshHub()
     }
@@ -22707,7 +22858,10 @@ class MainActivity : AppCompatActivity() {
                 FileChooser.intent(
                     params.acceptTypes,
                     params.mode ==
-                        FileChooserParams.MODE_OPEN_MULTIPLE
+                        FileChooserParams.MODE_OPEN_MULTIPLE,
+                    webView?.url?.let {
+                        Uri.parse(it).host
+                    }
                 )
             }
             if (intent == null) {
@@ -30324,6 +30478,7 @@ class MainActivity : AppCompatActivity() {
               // evaluateJavascript callback bound to this
               // account's WebView; no page-callable bridge.
               var vBlock=0,vCount='0-0-0',vPath='',vClips='',vNear=0,vReset=0;
+              var vWeekly='x',vAdditional='x';
               try{
                 var host=(typeof location!=='undefined'&&
                   location.hostname)||'';
@@ -30594,6 +30749,167 @@ class MainActivity : AppCompatActivity() {
                       if(vResetMs)vReset=vResetMs;
                     }
                   }catch(vre){}
+                  // Weekly used % + additional (bonus) tokens
+                  // from this account's own Usage screen:
+                  // twin of parseUsage in desktop radar.rs.
+                  // Screen-shape gate first (a chat merely
+                  // mentioning the numbers never persists),
+                  // section slicing (the additional section
+                  // has its own "% used"), ceil used / floor
+                  // bonus, and a half is absent ('n') only
+                  // when a complete, untruncated candidate
+                  // proves its section is gone while the
+                  // other half parsed; anything partial is
+                  // unknown ('x') so native merges instead
+                  // of clearing. Candidates: Usage dialogs
+                  // (cheap textContent marker gate, then
+                  // innerText confirm -- never whole-body
+                  // innerText on a low-end phone) plus the
+                  // textContent tail already read above,
+                  // which is a complete candidate only when
+                  // the whole body fit inside it.
+                  try{
+                    var uGate=/(weekly|mingguan|additional tokens|token tambahan|never expires|tidak pernah kedaluwarsa)/;
+                    var uDialogs=document.querySelectorAll(
+                      '[role="dialog"],[role="alertdialog"]');
+                    var uCandidates=[];
+                    for(var ud=0;ud<uDialogs.length&&ud<20;ud++){
+                      var uCheap=(uDialogs[ud].textContent||'')
+                        .toLowerCase();
+                      if(!uGate.test(uCheap))continue;
+                      var uText=typeof uDialogs[ud].innerText===
+                        'string'?uDialogs[ud].innerText:'';
+                      if(uText)uCandidates.push(
+                        [uText.slice(0,20000),
+                         uText.length<=20000]);
+                    }
+                    if(uCandidates.length||uGate.test(tail)){
+                      function parseAmount(raw,unit){
+                        var clean=/^\d{1,3}([.,]\d{3})+$/.test(raw)
+                          ?raw.replace(/[.,]/g,'')
+                          :raw.replace(',','.');
+                        var u=(unit||'').toLowerCase();
+                        var mult=(u==='b'||u==='miliar')?1000
+                          :(u==='m'||u==='juta')?1
+                          :(u==='k'||u==='ribu')?0.001:0.000001;
+                        var value=Math.floor(
+                          parseFloat(clean)*mult);
+                        return value>=0&&value<=1000000
+                          ?value:null;
+                      }
+                      function parseUsage(text,bounded){
+                        if(!text)return [null,null,false,false];
+                        var screenShape=
+                          /(weekly limit resets|never expires|batas mingguan|tidak pernah kedaluwarsa)/i
+                            .test(text)||
+                          (/(weekly|mingguan)/i.test(text)&&
+                           /(additional tokens|token tambahan|referral bonus|bonus referral)/i
+                             .test(text)&&
+                           /(resets|diatur ulang|expires|kedaluwarsa)/i
+                             .test(text));
+                        if(!screenShape)
+                          return [null,null,false,false];
+                        var weekly=null,additional=null;
+                        var addLabel=text.search(
+                          /(additional tokens|token tambahan|referral(?: bonus)?|bonus (?:tokens|token|referral))/i);
+                        var weekAt=text.search(
+                          /(weekly|mingguan)/i);
+                        // Referral/invite dialog alone is
+                        // not the Usage screen: no weekly
+                        // section, no usage values.
+                        if(weekAt<0)
+                          return [null,null,false,false];
+                        if(weekAt>=0){
+                          var wEnd=addLabel>weekAt?addLabel
+                            :text.length;
+                          var slice=text.slice(
+                            Math.max(0,weekAt-80),
+                            Math.min(wEnd,weekAt+240));
+                          var used=slice.match(
+                            /(\d{1,3}(?:[.,]\d+)?)\s*%\s*(used|terpakai|digunakan)/i)||
+                            slice.match(
+                              /(?:used|terpakai|menggunakan)[\s\S]{0,30}?(\d{1,3}(?:[.,]\d+)?)\s*%/i);
+                          var left=slice.match(
+                            /(\d{1,3}(?:[.,]\d+)?)\s*%\s*(left|remaining|tersisa|sisa)/i)||
+                            slice.match(
+                              /(?:sisa|tersisa)[\s\S]{0,20}?(\d{1,3}(?:[.,]\d+)?)\s*%/i);
+                          var pct=used?parseFloat(
+                              used[1].replace(',','.'))
+                            :left?100-parseFloat(
+                              left[1].replace(',','.')):null;
+                          if(pct!==null&&pct>=0&&pct<=100)
+                            weekly=Math.ceil(pct);
+                        }
+                        if(addLabel>=0){
+                          var aSlice=text.slice(
+                            addLabel,addLabel+240);
+                          var am=aSlice.match(
+                            /([\d][\d.,]*)\s*(miliar|juta|ribu|[BMK])\s*(?:tokens?|token)?\s*(?:left|remaining|tersisa)?/i)||
+                            aSlice.match(
+                              /([\d][\d.,]*)\s*(?:tokens?|token)\s*(left|remaining|tersisa)/i)||
+                            aSlice.match(
+                              /(?:sisa|tersisa|left|remaining)[\s\S]{0,20}?([\d][\d.,]*)\s*(miliar|juta|ribu|[BMK])?\s*(?:tokens?|token)/i);
+                          if(am&&!/^\d{1,3}%/.test(
+                              aSlice.slice(am.index)))
+                            additional=parseAmount(am[1],
+                              /^(miliar|juta|ribu|[BMK])$/i
+                                .test(am[2]||'')?am[2]:'');
+                        }
+                        if(additional===null){
+                          var bm=text.match(
+                            /([\d][\d.,]*)\s*(miliar|juta|ribu|[BMK])\s*(?:additional|referral|bonus|tambahan)?\s*(?:tokens?|token)\s*(left|remaining|tersisa)/i)||
+                            text.match(
+                              /(?:sisa|tersisa)\s*([\d][\d.,]*)\s*(miliar|juta|ribu|[BMK])?\s*(?:tokens?|token)/i);
+                          if(bm)additional=parseAmount(
+                            bm[1],bm[2]||'');
+                        }
+                        return [weekly,additional,
+                          !!(bounded&&weekly===null&&
+                            weekAt<0&&additional!==null),
+                          !!(bounded&&additional===null&&
+                            addLabel<0&&weekly!==null&&
+                            !/(additional|tambahan|referral|bonus)/i
+                              .test(text))];
+                      }
+                      var uBest=[null,null];
+                      var uAbsent=[false,false];
+                      var uAll=uCandidates;
+                      for(var uc=0;uc<uAll.length;uc++){
+                        var uParsed=parseUsage(
+                          uAll[uc][0],uAll[uc][1]);
+                        if(uParsed[0]!==null&&
+                           uParsed[1]!==null){
+                          uBest=[uParsed[0],uParsed[1]];
+                          uAbsent=[false,false];
+                          break;
+                        }
+                        if(uBest[0]===null&&uParsed[0]!==null)
+                          uBest[0]=uParsed[0];
+                        if(uBest[1]===null&&uParsed[1]!==null)
+                          uBest[1]=uParsed[1];
+                        if(uParsed[2])uAbsent[0]=true;
+                        if(uParsed[3])uAbsent[1]=true;
+                      }
+                      // Tail (textContent, hidden text
+                      // included) is last resort only and
+                      // must parse BOTH halves: a chat
+                      // quote or stale hidden dialog can
+                      // never invent or clear a half.
+                      if(uBest[0]===null&&uBest[1]===null&&
+                         !uAbsent[0]&&!uAbsent[1]){
+                        var uTail=parseUsage(tail,false);
+                        if(uTail[0]!==null&&
+                           uTail[1]!==null)
+                          uBest=[uTail[0],uTail[1]];
+                      }
+                      // A section found anywhere beats an
+                      // absence proof from another candidate.
+                      vWeekly=uBest[0]!==null?uBest[0]
+                        :(uAbsent[0]?'n':'x');
+                      vAdditional=uBest[1]!==null?uBest[1]
+                        :(uAbsent[1]?'n':'x');
+                    }
+                  }catch(ue){}
                   if(tail.indexOf('video')>=0&&
                      (tail.indexOf('limit')>=0||
                       tail.indexOf('batas')>=0)){
@@ -30655,7 +30971,10 @@ class MainActivity : AppCompatActivity() {
               // Non-muse pages keep the legacy 4-field radar
               // payload; muse.ai pages append the video
               // fields (block window/count, path hash, clips,
-              // near-bottom flag).
+              // near-bottom flag, weekly reset) plus the
+              // Usage halves (weekly used %, bonus millions;
+              // 'n' absent / 'x' unknown) at the end, so
+              // every older field keeps its position.
               if(!vPath){
                 return [stop?1:0,
                   ((allow&&deny)||waiting)?1:0,
@@ -30663,7 +30982,8 @@ class MainActivity : AppCompatActivity() {
               }
               return [stop?1:0,((allow&&deny)||waiting)?1:0,
                 composer?1:0,len,vBlock,vCount,vPath,
-                vClips,vNear,vReset].join(',');
+                vClips,vNear,vReset,vWeekly,vAdditional]
+                .join(',');
             }catch(e){return ''}})()
         """
 

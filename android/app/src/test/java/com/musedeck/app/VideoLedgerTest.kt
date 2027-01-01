@@ -210,6 +210,36 @@ class VideoLedgerTest {
     }
 
     @Test
+    fun `riwayat render bertahap tidak terhitung baru`() {
+        // Escaped 2027-01-01: akun tanpa generasi minggu ini
+        // terhitung 1 klip 5 dtk. Render riwayat asinkron:
+        // scan pertama baru sebagian klip, scan berikut klip
+        // lama lain muncul dekat bawah — itu riwayat, bukan
+        // generasi. Baseline wajib settle dua scan.
+        val tracker = VideoSeenTracker()
+        tracker.onScan("p", listOf(clip("a")), 0, 0)
+        val partial = tracker.onScan(
+            "p", listOf(clip("a"), clip("b", 5.0)), 0, 0,
+            nearBottom = true
+        )
+        assertTrue(partial.newClips.isEmpty())
+        // Sesudah settle, klip benar-benar baru tetap dihitung.
+        val fresh = tracker.onScan(
+            "p",
+            listOf(clip("a"), clip("b", 5.0), clip("c")),
+            0, 0, nearBottom = true
+        )
+        assertEquals(listOf("c"), fresh.newClips.map { it.key })
+        // Pindah chat: render bertahap yang sama juga seed.
+        tracker.onScan("q", listOf(clip("x")), 0, 0)
+        val movedPartial = tracker.onScan(
+            "q", listOf(clip("x"), clip("y", 5.0)), 0, 0,
+            nearBottom = true
+        )
+        assertTrue(movedPartial.newClips.isEmpty())
+    }
+
+    @Test
     fun `pindah chat menanam baseline lagi`() {
         val tracker = VideoSeenTracker()
         tracker.onScan("chat1", listOf(clip("a")), 0, 0)
@@ -220,6 +250,12 @@ class VideoLedgerTest {
             0, 0
         )
         assertTrue(moved.newClips.isEmpty())
+        // Baseline settle scan kedua: riwayat sama, nol.
+        tracker.onScan(
+            "chat2",
+            listOf(clip("x"), clip("y"), clip("z")),
+            0, 0
+        )
         val fresh = tracker.onScan(
             "chat2",
             listOf(clip("x"), clip("y"), clip("z"), clip("w")),
@@ -506,6 +542,7 @@ class VideoLedgerTest {
             "p", listOf(clip("a", 1e12)), 999, 5
         )
         assertNull(first.blockWindowHours)
+        tracker.onScan("p", listOf(clip("a", 1e12)), 0, 0)
         val fresh = tracker.onScan(
             "p",
             listOf(clip("a", 1e12), clip("b", Double.NaN)),
@@ -518,6 +555,10 @@ class VideoLedgerTest {
     @Test
     fun `ganti jendela jumlah sama dan block menang scan sama`() {
         val tracker = VideoSeenTracker()
+        tracker.onScan(
+            "p", emptyList(), 24, 1,
+            blockCounts = mapOf(24 to 1)
+        )
         tracker.onScan(
             "p", emptyList(), 24, 1,
             blockCounts = mapOf(24 to 1)

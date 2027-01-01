@@ -250,7 +250,8 @@ const ctx = (extra = {}) => ({
   const seeded = N.normalizeRoomNotifyStore(null);
   assert.equal(N.seedRoomNotifyBaseline(seeded, "new\nDre", 0), true);
   assert.deepEqual(seeded.rooms["new\nDre"],
-    { cursor: 0, baselined: true, unread: 0 });
+    { cursor: 0, baselined: true, unread: 0, seenRoomUpTo: 0,
+      dmUnreadByPeer: {}, seenDmUpToByPeer: {} });
   assert.equal(N.seedRoomNotifyBaseline(seeded, "join\nDre", 41), true);
   assert.equal(seeded.rooms["join\nDre"].cursor, 41);
   seeded.rooms["join\nDre"].unread = 2;

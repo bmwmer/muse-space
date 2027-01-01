@@ -9,6 +9,26 @@ Exhaustive/release runs re-run the regression scenarios for
 touched and critical surfaces. Verify note:
 `docs/verify.md` (critical-surface checklist + gates).
 
+## 2027-01-01 — Room opened at the bottom, not first unread (user report)
+
+- Surface: room/DM open, desktop + Android. Severity:
+  medium (main-flow reading position). Report: opening a
+  room never landed on the unread section and no setting
+  existed. Root cause: unread was only a badge count; no
+  seen watermark on desktop, no divider/landing anywhere.
+- Fix: per-channel seen watermark + per-peer DM unread
+  (desktop parity with Android), capture on every open
+  transition (switch, channel, notification, tab/focus
+  return, re-tap) before mark-read clears it, divider with
+  count (999+ at cap, earlier-window copy), landing scroll
+  + pill back down, pending expires when unplaceable or
+  window slides past. Verifier fresh-context found 3 major
+  (live-read watermark, capture clobber, Android tab
+  return) + mediums — all fixed pre-commit.
+- Regression: tests/room-unread-marker.test.mjs (plan/
+  capture/ingest vectors) + RoomNotifyTest twin vectors.
+  Status: fixed, unreleased; physical device unproven.
+
 ## 2027-01-01 — Android token info missing, bulk attach, video false clip (escaped, basic)
 
 - Surface: Android account row + composer attach +

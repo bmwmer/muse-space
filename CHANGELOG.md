@@ -5,6 +5,11 @@ All notable changes to Muse Deck. Release downloads and checksums are on
 
 ## Unreleased
 
+- **Rooms open at the first unread message.** Opening a room
+  or DM (desktop + Android) now lands on a divider marking
+  where unread starts, with the unread count, instead of
+  jumping straight to the bottom. No setting needed; rooms
+  with nothing unread open at the bottom as before.
 - **Headless Slim & Full editions for VPS/LXC/container.**
   No GUI/display: accounts run in headless Chromium on the
   host, driven from a light web dashboard (admin-token

@@ -301,6 +301,8 @@ const STRINGS: Record<string, { en: string; id: string }> = {
   roomNotifyManyTitle: { en: "{count} new messages · {room}", id: "{count} pesan baru · {room}" },
   roomNotifyAttachment: { en: "Attachment", id: "Lampiran" },
   roomNotifyUnread: { en: "{count} unread", id: "{count} belum dibaca" },
+  roomUnreadDivider: { en: "— {count} unread message(s) below —", id: "— {count} pesan belum dibaca di bawah —" },
+  roomUnreadDividerEarlier: { en: "— {count} unread message(s), some earlier than shown —", id: "— {count} pesan belum dibaca, sebagian lebih lama dari yang tampil —" },
   roomNotifyMutedBadge: { en: "muted", id: "dibisukan" },
   roomUnknownSender: { en: "unknown sender", id: "pengirim tidak diketahui" },
   roomMsgRenderFail: { en: "⚠ This message could not be shown fully.", id: "⚠ Pesan ini tidak bisa ditampilkan utuh." },

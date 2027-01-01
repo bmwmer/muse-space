@@ -744,6 +744,16 @@ object RoomNotifyEngine {
     fun unreadFor(context: Context, slug: String): Int =
         readStates(context.applicationContext)[slug]?.unread ?: 0
 
+    /** Unread boundary for the channel being opened; call
+     *  BEFORE markRoomRead clears it. */
+    fun unreadMarkerFor(
+        context: Context,
+        slug: String,
+        dmPeer: String?
+    ): UnreadMarkerCapture? = captureUnreadMarker(
+        readStates(context.applicationContext)[slug], dmPeer
+    )
+
     /**
      * True when some room can alert despite a global mute
      * (per-room ALL/MENTIONS override). The worker must stay

@@ -1557,6 +1557,14 @@ export interface RoomNotifyState {
   unread: number;
   /** Portion of unread that is DMs (badge clears per channel). */
   dmUnread?: number;
+  /** Highest message id actually seen in the room channel.
+   *  Separate from cursor (accounted-up-to): opening the room
+   *  lands on the first message past this watermark. */
+  seenRoomUpTo?: number;
+  /** Unread DM count per peer; part of unread, never extra. */
+  dmUnreadByPeer?: Record<string, number>;
+  /** Highest seen id per DM peer channel. */
+  seenDmUpToByPeer?: Record<string, number>;
 }
 
 export interface RoomNotifyStore {
@@ -1612,15 +1620,60 @@ export function normalizeRoomNotifyStore(raw: unknown): RoomNotifyStore {
       if (!saneKey(key) || !value || typeof value !== "object") continue;
       const s = value as Record<string, unknown>;
       const cursor = Number(s.cursor);
-      const unread = Number(s.unread);
-      const dmUnread = Number(s.dmUnread);
+      const unreadRaw = Number(s.unread);
+      const unread = Number.isFinite(unreadRaw) && unreadRaw > 0
+        ? Math.min(MAX_UNREAD, Math.floor(unreadRaw)) : 0;
+      const dmUnreadRaw = Number(s.dmUnread);
+      // Per-peer DM unread is a subset of unread: a corrupt or
+      // over-claiming map is clamped to the total, never inflates.
+      const dmUnreadByPeer: Record<string, number> = {};
+      if (s.dmUnreadByPeer && typeof s.dmUnreadByPeer === "object") {
+        let remaining = unread;
+        for (const [peer, rawCount] of Object.entries(
+          s.dmUnreadByPeer as Record<string, unknown>)) {
+          if (remaining <= 0) break;
+          const n = Number(rawCount);
+          if (!saneKey(peer) || !Number.isFinite(n) || n <= 0) continue;
+          const count = Math.min(remaining, Math.floor(n));
+          dmUnreadByPeer[peer] = count;
+          remaining -= count;
+        }
+      }
+      const seenDmUpToByPeer: Record<string, number> = {};
+      if (s.seenDmUpToByPeer && typeof s.seenDmUpToByPeer === "object") {
+        for (const [peer, rawUpTo] of Object.entries(
+          s.seenDmUpToByPeer as Record<string, unknown>)) {
+          const n = Number(rawUpTo);
+          if (saneKey(peer) && Number.isFinite(n) && n > 0) {
+            seenDmUpToByPeer[peer] = Math.floor(n);
+          }
+        }
+      }
+      if (Number.isFinite(cursor) && cursor > 0) {
+        for (const peer of Object.keys(seenDmUpToByPeer)) {
+          seenDmUpToByPeer[peer] = Math.min(
+            seenDmUpToByPeer[peer], Math.floor(cursor));
+        }
+      }
+      const seenRoom = Number(s.seenRoomUpTo);
+      const dmTotal = Object.values(dmUnreadByPeer)
+        .reduce((a, b) => a + b, 0);
       store.rooms[key] = {
         cursor: Number.isFinite(cursor) && cursor > 0 ? Math.floor(cursor) : 0,
         baselined: s.baselined === true,
-        unread: Number.isFinite(unread) && unread > 0
-          ? Math.min(MAX_UNREAD, Math.floor(unread)) : 0,
-        dmUnread: Number.isFinite(dmUnread) && dmUnread > 0
-          ? Math.min(MAX_UNREAD, Math.floor(dmUnread)) : 0,
+        unread,
+        // Legacy stores only had the aggregate; keep it until a
+        // per-peer map exists, then the map is the source.
+        dmUnread: Math.max(dmTotal,
+          Number.isFinite(dmUnreadRaw) && dmUnreadRaw > 0
+            ? Math.min(unread, Math.floor(dmUnreadRaw)) : 0),
+        seenRoomUpTo: Number.isFinite(seenRoom) && seenRoom > 0
+          ? Math.min(Math.floor(seenRoom),
+              Number.isFinite(cursor) && cursor > 0
+                ? Math.floor(cursor) : Math.floor(seenRoom))
+          : 0,
+        dmUnreadByPeer,
+        seenDmUpToByPeer,
       };
     }
   }
@@ -1670,6 +1723,9 @@ export function seedRoomNotifyBaseline(
     cursor: Math.floor(n),
     baselined: true,
     unread: 0,
+    seenRoomUpTo: Math.floor(n),
+    dmUnreadByPeer: {},
+    seenDmUpToByPeer: {},
   };
   return true;
 }
@@ -1694,6 +1750,92 @@ export function totalUnread(rooms: Record<string, RoomNotifyState>): number {
 export function badgeLabel(n: number): string {
   if (!Number.isFinite(n) || n <= 0) return "";
   return n > 99 ? "99+" : String(Math.floor(n));
+}
+
+/** Where the "unread" divider goes when a room/channel opens.
+ *  visibleIds are the rendered window in order; seenUpTo is the
+ *  channel watermark captured BEFORE mark-read clears it.
+ *  earlier=true means unread starts above the loaded window
+ *  (divider at the top, honest copy). Null = open at the bottom
+ *  as before. Android twin: unreadMarkerPlan in RoomNotify.kt —
+ *  keep the semantics identical. */
+export function unreadMarkerPlan(
+  visibleIds: number[], seenUpTo: number, unreadCount: number,
+): { index: number; earlier: boolean } | null {
+  // Index must align with the caller's rows, garbage ids included.
+  const positions = (visibleIds || [])
+    .map((id, i) => ({ id, i }))
+    .filter((x) => Number.isFinite(x.id) && x.id > 0);
+  const ids = positions.map((x) => x.id);
+  if (!ids.length || !Number.isFinite(unreadCount) || unreadCount <= 0) {
+    return null;
+  }
+  const seen = Number.isFinite(seenUpTo) && seenUpTo > 0
+    ? Math.floor(seenUpTo) : 0;
+  if (seen > 0) {
+    const at = ids.findIndex((id) => id > seen);
+    if (at < 0) return null; // unread not loaded yet
+    // Earlier only when proven: more unread than the visible
+    // tail can hold (id gaps alone may be other channels).
+    return {
+      index: positions[at].i,
+      earlier: unreadCount > ids.length - at,
+    };
+  }
+  // Legacy state without a watermark: count-from-the-end is the
+  // best available boundary (own/filtered rows may shift it).
+  const count = Math.floor(unreadCount);
+  const at = Math.max(0, ids.length - count);
+  return { index: positions[at].i, earlier: count > ids.length };
+}
+
+export interface UnreadMarkerCapture { seenUpTo: number; count: number }
+
+/** Snapshot one channel's unread boundary before mark-read
+ *  clears it. Room and DM portions never mix. */
+export function captureUnreadMarker(
+  state: RoomNotifyState | undefined,
+  channel: { kind: "room" } | { kind: "dm"; peer: string },
+): UnreadMarkerCapture | null {
+  if (!state) return null;
+  if (channel.kind === "dm") {
+    // Legacy aggregate-only state: attribute it to this peer
+    // rather than losing the divider entirely.
+    const count = state.dmUnreadByPeer?.[channel.peer] ??
+      (Object.keys(state.dmUnreadByPeer || {}).length
+        ? 0 : Math.min(state.dmUnread || 0, state.unread || 0));
+    if (count <= 0) return null;
+    return {
+      seenUpTo: state.seenDmUpToByPeer?.[channel.peer] ?? 0,
+      count,
+    };
+  }
+  const dmTotal = Math.max(
+    Object.values(state.dmUnreadByPeer || {})
+      .reduce((a, b) => a + b, 0),
+    state.dmUnread || 0);
+  const count = Math.max(0, (state.unread || 0) - dmTotal);
+  if (count <= 0) return null;
+  return { seenUpTo: state.seenRoomUpTo ?? 0, count };
+}
+
+/** Peer renamed: DM unread/seen maps follow the name (merged). */
+export function remapRenamedPeerInNotifyState(
+  state: RoomNotifyState, oldName: string, newName: string,
+): void {
+  if (!oldName || !newName || oldName === newName) return;
+  const count = state.dmUnreadByPeer?.[oldName];
+  if (count !== undefined && state.dmUnreadByPeer) {
+    delete state.dmUnreadByPeer[oldName];
+    state.dmUnreadByPeer[newName] =
+      (state.dmUnreadByPeer[newName] || 0) + count;
+  }
+  const seen = state.seenDmUpToByPeer?.[oldName];
+  if (seen !== undefined && state.seenDmUpToByPeer) {
+    delete state.seenDmUpToByPeer[oldName];
+    state.seenDmUpToByPeer[newName] = Math.max(
+      state.seenDmUpToByPeer[newName] || 0, seen);
+  }
 }
 
 /** @me / @all / @everyone / @here, with real boundaries: an e-mail
@@ -2121,17 +2263,38 @@ export function ingestRoomMessages(
     if (m.id <= state.cursor || seen.has(m.id)) continue;
     seen.add(m.id);
     state.cursor = Math.max(state.cursor, m.id);
-    if (!state.baselined) continue; // history: silent by design
+    if (!state.baselined) {
+      // History is seen-by-baseline: watermark follows cursor.
+      state.seenRoomUpTo = Math.max(state.seenRoomUpTo || 0, m.id);
+      continue;
+    }
     const from = typeof m.from === "string" ? m.from : "";
-    if (from === ctx.myName) continue; // never notify my own words
     const dmTo = typeof m.dmTo === "string" && m.dmTo ? m.dmTo : null;
+    // Advance the seen watermark for anything that is not
+    // unread: own words, the channel on screen, suppressed
+    // imports, and mode-filtered messages. Without this the
+    // divider lands before messages already read live.
+    const advanceSeen = () => {
+      if (dmTo === ctx.myName && from) {
+        state.seenDmUpToByPeer = state.seenDmUpToByPeer || {};
+        state.seenDmUpToByPeer[from] = Math.max(
+          state.seenDmUpToByPeer[from] || 0, m.id);
+      } else if (!dmTo) {
+        state.seenRoomUpTo = Math.max(state.seenRoomUpTo || 0, m.id);
+      } else if (from === ctx.myName) {
+        state.seenDmUpToByPeer = state.seenDmUpToByPeer || {};
+        state.seenDmUpToByPeer[dmTo] = Math.max(
+          state.seenDmUpToByPeer[dmTo] || 0, m.id);
+      }
+    };
+    if (from === ctx.myName) { advanceSeen(); continue; }
     // A DM not addressed to me should never have arrived (server
     // filters); if it does, it is not mine to notify or count.
     if (dmTo && dmTo !== ctx.myName) continue;
     const viewingThis = ctx.viewing && (!ctx.viewingChannel ||
       messageInChannel({ from, dm_to: dmTo }, ctx.myName,
         ctx.viewingChannel));
-    if (viewingThis || ctx.suppress) continue;
+    if (viewingThis || ctx.suppress) { advanceSeen(); continue; }
     // A quote-reply to my message is a mention even without an
     // @tag (Discord parity, and the Android engine already does
     // this). Exact name match: member names are case-sensitive
@@ -2142,11 +2305,22 @@ export function ingestRoomMessages(
         m.replyToFrom === ctx.myName);
     // Badge follows the same filter as the notification: a muted or
     // mentions-only room must not nag through the badge instead.
-    if (ctx.mode === "mute") continue;
-    if (ctx.mode === "mentions" && !mentioned) continue;
+    if (ctx.mode === "mute") { advanceSeen(); continue; }
+    if (ctx.mode === "mentions" && !mentioned) {
+      advanceSeen(); continue;
+    }
     state.unread = Math.min(MAX_UNREAD, state.unread + 1);
     if (dmTo === ctx.myName) {
       state.dmUnread = Math.min(MAX_UNREAD, (state.dmUnread || 0) + 1);
+      state.dmUnreadByPeer = state.dmUnreadByPeer || {};
+      if (from) {
+        const others = Object.entries(state.dmUnreadByPeer)
+          .filter(([peer]) => peer !== from)
+          .reduce((a, [, n]) => a + n, 0);
+        state.dmUnreadByPeer[from] = Math.min(
+          MAX_UNREAD - others,
+          (state.dmUnreadByPeer[from] || 0) + 1);
+      }
     }
     // The DM dot is recorded before the stale check: a DM found
     // >10 min late still happened, it just must not buzz the OS.
@@ -2166,6 +2340,12 @@ export function ingestRoomMessages(
   // wipe the DM unread that just accrued for the other channel.
   if (ctx.viewing && !ctx.viewingChannel) {
     state.unread = 0; state.dmUnread = 0;
+    state.dmUnreadByPeer = {};
+    state.seenRoomUpTo = Math.max(state.seenRoomUpTo || 0, state.cursor);
+    for (const peer of Object.keys(state.seenDmUpToByPeer || {})) {
+      state.seenDmUpToByPeer![peer] = Math.max(
+        state.seenDmUpToByPeer![peer], state.cursor);
+    }
   }
   return { state, notify, dmUnreadFrom };
 }
@@ -2588,6 +2768,14 @@ export function initRoomchat(
   // the room channel) must not clear a DM badge the user has not
   // actually seen yet.
   const dmUnread = new Map<string, Set<string>>();
+  // Unread divider for the channel being opened: captured on the
+  // open transition (before mark-read clears the watermark),
+  // applied once messages render, then left in the stream until
+  // the room/channel changes. Never re-captured by poll ticks.
+  let pendingUnread: {
+    key: string; channelKey: string;
+    capture: UnreadMarkerCapture; applied: boolean; landed: boolean;
+  } | null = null;
   const channelOf = (entry: RoomEntry | null): RoomChannel => {
     const peer = entry ? dmStore[entryKey(entry)] : "";
     return peer ? { kind: "dm", peer } : { kind: "room" };
@@ -2771,9 +2959,30 @@ export function initRoomchat(
     document.visibilityState !== "hidden" &&
     (typeof document.hasFocus !== "function" || document.hasFocus());
 
-  function markRoomRead(entry: RoomEntry) {
+  function markRoomRead(entry: RoomEntry, capture = false) {
     const key = entryKey(entry);
     const ch = channelOf(entry);
+    const channelKey = ch.kind === "dm" ? `dm:${ch.peer}` : "room";
+    // Opening transition: snapshot the unread boundary BEFORE
+    // clearing it, so the stream can land on the first unread
+    // message with a divider. Poll/focus ticks pass capture=false
+    // and never move an already-placed marker.
+    if (capture) {
+      const snap = captureUnreadMarker(notifyStore.rooms[key], ch);
+      if (snap) {
+        pendingUnread = {
+          key, channelKey, capture: snap,
+          applied: false, landed: false,
+        };
+      } else if (pendingUnread?.key === key &&
+          pendingUnread.channelKey === channelKey) {
+        // Re-open/re-tap after the first capture cleared the
+        // badge: keep the pending divider, just land again.
+        pendingUnread.landed = false;
+      } else {
+        pendingUnread = null;
+      }
+    }
     // Only the channel actually on screen loses its queued
     // notification — never the other channel's.
     coalescer.dropChannel(key, ch);
@@ -2781,21 +2990,46 @@ export function initRoomchat(
     if (peers?.size) {
       if (ch.kind === "dm") peers.delete(ch.peer);
       membersSig = "";
-      if (peers.size) {
-        // Unseen DM(s) remain: keep the badge until that DM opens.
-        renderRoomBadge();
-        roomListSig = "";
-        return;
-      }
     }
     const state = notifyStore.rooms[key];
-    if (state && state.unread > 0) {
-      const dmPart = Math.min(state.dmUnread || 0, state.unread);
-      // Clear only the channel on screen: DM clears its portion,
-      // room clears the rest. Neither eats the other's badge.
-      state.unread = ch.kind === "dm" ? state.unread - dmPart : dmPart;
-      if (ch.kind === "dm") state.dmUnread = 0;
-      persistNotify();
+    if (state) {
+      // Clear only the channel on screen: DM clears that peer's
+      // portion, room clears the rest. Neither eats the other's
+      // badge, and unseen DMs keep theirs until their DM opens.
+      let changed = false;
+      if (ch.kind === "dm") {
+        const count = state.dmUnreadByPeer?.[ch.peer] ??
+          Math.min(state.dmUnread || 0, state.unread);
+        if (count > 0) {
+          state.unread = Math.max(0, state.unread - count);
+          changed = true;
+        }
+        if (state.dmUnreadByPeer?.[ch.peer] !== undefined) {
+          delete state.dmUnreadByPeer[ch.peer];
+          changed = true;
+        }
+        state.dmUnread = state.dmUnreadByPeer &&
+            Object.keys(state.dmUnreadByPeer).length
+          ? Object.values(state.dmUnreadByPeer)
+            .reduce((a, b) => a + b, 0)
+          : Math.max(0, (state.dmUnread || 0) - count);
+        state.seenDmUpToByPeer = state.seenDmUpToByPeer || {};
+        if (state.cursor > (state.seenDmUpToByPeer[ch.peer] || 0)) {
+          state.seenDmUpToByPeer[ch.peer] = state.cursor;
+          changed = true;
+        }
+      } else {
+        const dmPart = Math.min(state.dmUnread || 0, state.unread);
+        if (state.unread !== dmPart) {
+          state.unread = dmPart;
+          changed = true;
+        }
+        if (state.cursor > (state.seenRoomUpTo || 0)) {
+          state.seenRoomUpTo = state.cursor;
+          changed = true;
+        }
+      }
+      if (changed) persistNotify();
     }
     renderRoomBadge();
     roomListSig = "";
@@ -3001,7 +3235,7 @@ export function initRoomchat(
     replyTo = null;
     field.value = drafts.get(draftKey(entry, channelOf(entry))) ?? "";
     fitComposer();
-    markRoomRead(entry);
+    markRoomRead(entry, true);
     renderChannelMessages(entry);
     renderChannelBar();
     renderComposer();
@@ -3440,7 +3674,10 @@ export function initRoomchat(
       resetRoomView();
     }
     if (dmPeer) setChannel(dmPeer);
-    markRoomRead(entry);
+    else {
+      markRoomRead(entry, true);
+      applyUnreadMarker(entry);
+    }
     renderAll();
     void poll(true);
   });
@@ -4461,11 +4698,23 @@ export function initRoomchat(
           allBridge[entryKey(entry)] = { ...bcfg, memberNames: renamed };
           localStorage.setItem(LS_BRIDGE, JSON.stringify(allBridge));
           migrateRoomNotifyKey(notifyStore, oldKey, entryKey(entry));
+          if (pendingUnread?.key === oldKey) {
+            pendingUnread.key = entryKey(entry);
+          }
           persistNotify();
           if (store.active === oldKey) store.active = entryKey(entry);
           store.lastName = newName;
         } else {
           saveBridge(entry, { ...bcfg, memberNames: renamed });
+          const notifyState = notifyStore.rooms[oldKey];
+          if (notifyState) {
+            remapRenamedPeerInNotifyState(notifyState, name, newName);
+            persistNotify();
+          }
+          if (pendingUnread?.key === oldKey &&
+              pendingUnread.channelKey === `dm:${name}`) {
+            pendingUnread.channelKey = `dm:${newName}`;
+          }
         }
         bridgeSig = "";
         members = members.map((m) => (m.name === name ? { ...m, name: newName } : m));
@@ -5126,6 +5375,67 @@ export function initRoomchat(
     return pill;
   }
 
+  /** Insert the unread divider for the channel being opened and
+   *  land on it instead of the bottom. Runs once per capture;
+   *  later polls leave the divider (and the user's scroll) alone.
+   *  Returns true when the divider is in place. */
+  function applyUnreadMarker(entry: RoomEntry): boolean {
+    const pending = pendingUnread;
+    if (!pending || pending.key !== entryKey(entry)) return false;
+    const ch = channelOf(entry);
+    const channelKey = ch.kind === "dm" ? `dm:${ch.peer}` : "room";
+    if (pending.channelKey !== channelKey) return false;
+    const box = $("room-messages");
+    let divider = box.querySelector<HTMLElement>(".room-unread-divider");
+    // Trimmed out of the 300-row window before landing: re-place.
+    if (pending.applied && !divider && !pending.landed) {
+      pending.applied = false;
+    }
+    if (!pending.applied) {
+      const rows = [...box.querySelectorAll<HTMLElement>("[data-msg-id]")];
+      const ids = rows.map((r) => Number(r.dataset.msgId));
+      const plan = unreadMarkerPlan(
+        ids, pending.capture.seenUpTo, pending.capture.count);
+      if (!plan) return false;
+      divider?.remove();
+      divider = document.createElement("div");
+      divider.className = "room-unread-divider";
+      divider.setAttribute("role", "separator");
+      divider.dataset.count = String(pending.capture.count);
+      divider.dataset.earlier = plan.earlier ? "1" : "";
+      divider.textContent = t(
+        plan.earlier ? "roomUnreadDividerEarlier" : "roomUnreadDivider",
+        { count: pending.capture.count >= 999
+            ? "999+" : pending.capture.count });
+      divider.setAttribute("aria-label", divider.textContent);
+      const target = rows[plan.index];
+      if (target) box.insertBefore(divider, target);
+      else box.appendChild(divider);
+      pending.applied = true;
+      // Messages below the divider are unseen: the pill is the
+      // way back down (and says how much is below).
+      unseenCount = Math.min(pending.capture.count,
+        Math.max(0, ids.length - plan.index));
+    }
+    if (!divider) return false;
+    if (!pending.landed &&
+        !$("panel-room").classList.contains("hidden")) {
+      const boxRect = box.getBoundingClientRect();
+      const divRect = divider.getBoundingClientRect();
+      box.scrollTop += divRect.top - boxRect.top - 8;
+      pending.landed = true;
+      if (box.scrollHeight - box.scrollTop - box.clientHeight < 80) {
+        unseenCount = 0;
+        document.getElementById("room-new-msg")?.classList.add("hidden");
+      } else if (unseenCount > 0) {
+        const pill = newMsgPill();
+        pill.textContent = t("roomNewMessages", { count: unseenCount });
+        pill.classList.remove("hidden");
+      }
+    }
+    return true;
+  }
+
   /** Re-render the open channel from the session cache (channel
    *  switch, DM open/close). The poll cursor does not move. */
   function renderChannelMessages(entry: RoomEntry) {
@@ -5144,7 +5454,7 @@ export function initRoomchat(
       return;
     }
     appendMessages(entry, visible.slice(-300));
-    box.scrollTop = box.scrollHeight;
+    if (!applyUnreadMarker(entry)) box.scrollTop = box.scrollHeight;
   }
 
   /** Side-chat card for an oversize file: label + account +
@@ -5359,6 +5669,18 @@ export function initRoomchat(
       first?.remove();
     }
     if (!appended) return;
+    // Opening with unread: land on the divider, not the bottom.
+    // Once applied, later batches follow the normal rules below.
+    if (pendingUnread && !pendingUnread.applied &&
+        applyUnreadMarker(entry)) {
+      return;
+    }
+    if (pendingUnread?.applied && !pendingUnread.landed &&
+        pendingUnread.key === entryKey(entry)) {
+      // Divider placed but panel hidden: don't scroll/reset
+      // the pill count before the user ever sees it.
+      return;
+    }
     if (nearBottom || ownAppended) {
       box.scrollTop = box.scrollHeight;
       unseenCount = 0;
@@ -5532,6 +5854,15 @@ export function initRoomchat(
       pollFailStreak = 0;
       nextPollAt = 0;
       if (connState !== "ok") connState = "ok";
+      // Unread that never landed in the loaded window (pushed
+      // out by other-channel traffic) must not yank the scroll
+      // when a later message arrives: expire the pending marker
+      // once a full poll could not place it.
+      if (pendingUnread && !pendingUnread.applied &&
+          pendingUnread.key === entryKey(entry) &&
+          !applyUnreadMarker(entry)) {
+        pendingUnread = null;
+      }
       renderAll();
     } catch {
       // Polling stays quiet; explicit actions surface errors. The
@@ -6565,13 +6896,22 @@ export function initRoomchat(
   // autocomplete, and the create-room checklist modal. Pure
   // decisions live in the view-model helpers above.
   function switchRoom(key: string) {
-    if (!key || key === store.active) return;
+    if (!key) return;
+    if (key === store.active) {
+      // Re-tapping the open room lands on its first unread.
+      const entry = active();
+      if (entry) {
+        markRoomRead(entry, true);
+        applyUnreadMarker(entry);
+      }
+      return;
+    }
     if (!store.rooms.some((e) => entryKey(e) === key)) return;
     closeMention();
     store.active = key;
     persist();
     const entry = active();
-    if (entry) markRoomRead(entry);
+    if (entry) markRoomRead(entry, true);
     resetRoomView();
     renderAll();
     void poll(true);
@@ -7364,6 +7704,26 @@ export function initRoomchat(
     void invoke("find_in_page", { query: ($("find-input") as HTMLInputElement).value }).catch(() => {});
   });
 
+  let wasViewingRoom = false;
+  // Immediate open transition (panel shown / window focused /
+  // tab visible again): capture + land now, not up to 4 s later
+  // after the user already started reading.
+  const roomOpenedNow = () => {
+    const entry = active();
+    if (!entry || !viewingRoom(entry) || wasViewingRoom) return;
+    wasViewingRoom = true;
+    markRoomRead(entry, true);
+    applyUnreadMarker(entry);
+    renderRoomList();
+  };
+  if (typeof window.addEventListener === "function") {
+    window.addEventListener("focus", roomOpenedNow);
+  }
+  if (typeof MutationObserver === "function") {
+    new MutationObserver(roomOpenedNow).observe($("panel-room"), {
+      attributes: true, attributeFilter: ["class"],
+    });
+  }
   window.setInterval(() => {
     // No hidden early-return here: poll/backgroundPollRooms gate
     // themselves (bridge-off + muted stops, the rest throttles),
@@ -7374,11 +7734,18 @@ export function initRoomchat(
     // Returning focus to the open room clears its unread badge even
     // if no new message arrives to trigger an ingest.
     const entry = active();
-    if (entry && viewingRoom(entry) &&
-        (notifyStore.rooms[entryKey(entry)]?.unread ?? 0) > 0) {
-      markRoomRead(entry);
+    const viewing = !!entry && viewingRoom(entry);
+    if (entry && viewing) {
+      // First tick back in view = opening: capture + land on
+      // the first unread; later ticks just clear the badge.
+      markRoomRead(entry, !wasViewingRoom);
+      if (!wasViewingRoom) applyUnreadMarker(entry);
       renderRoomList();
+    } else if (entry && viewing && !wasViewingRoom &&
+        pendingUnread && !pendingUnread.landed) {
+      applyUnreadMarker(entry);
     }
+    wasViewingRoom = viewing;
     updateBroadcastCount();
   }, 4000);
   // Dynamic room text must follow UI language switches (the static
@@ -7392,6 +7759,16 @@ export function initRoomchat(
     renderComposer();
     renderPrompts();
     updateBroadcastCount();
+    const divider = $("room-messages")
+      .querySelector<HTMLElement>(".room-unread-divider");
+    if (divider) {
+      divider.textContent = t(
+        divider.dataset.earlier ? "roomUnreadDividerEarlier"
+          : "roomUnreadDivider",
+        { count: (Number(divider.dataset.count) || 0) >= 999
+            ? "999+" : Number(divider.dataset.count) || 0 });
+      divider.setAttribute("aria-label", divider.textContent);
+    }
     const empty = $("room-messages").querySelector(".room-empty");
     if (empty) {
       const entry = active();
@@ -7415,6 +7792,7 @@ export function initRoomchat(
     nextHiddenPollAt = 0;
     nextHiddenBgAt = 0;
     updateBroadcastCount();
+    roomOpenedNow();
     void poll();
     void backgroundPollRooms();
   });
@@ -7425,6 +7803,20 @@ export function initRoomchat(
   persist(); // write back the migrated store shape once
   resetRoomView();
   renderAll();
-  if (active()) void poll(true);
+  const initialEntry = active();
+  if (initialEntry) {
+    const snap = captureUnreadMarker(
+      notifyStore.rooms[entryKey(initialEntry)],
+      channelOf(initialEntry));
+    if (snap) {
+      const ch = channelOf(initialEntry);
+      pendingUnread = {
+        key: entryKey(initialEntry),
+        channelKey: ch.kind === "dm" ? `dm:${ch.peer}` : "room",
+        capture: snap, applied: false, landed: false,
+      };
+    }
+    void poll(true);
+  }
   void backgroundPollRooms();
 }

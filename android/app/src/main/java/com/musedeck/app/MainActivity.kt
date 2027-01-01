@@ -4883,6 +4883,48 @@ class MainActivity : AppCompatActivity() {
         private val openDmPeers = mutableListOf<String>()
         private var activeDmPeer: String? = null
         private var detailLoaded: Boolean = false
+        // Unread divider for the channel being opened: captured
+        // before mark-read clears the watermark, scrolled to
+        // once messages render, left in the stream afterwards.
+        private var pendingUnreadSlug: String? = null
+        private var pendingUnreadPeer: String? = null
+        private var pendingUnreadCapture: UnreadMarkerCapture? = null
+        private var pendingUnreadScroll: Boolean = false
+        private var pendingUnreadFirstId: Long = 0L
+        private var pendingScrollRetries: Int = 0
+        private var roomTabVisible: Boolean = false
+
+        private fun capturePendingUnread(
+            slug: String,
+            dmPeer: String?
+        ) {
+            val snap = RoomNotifyEngine.unreadMarkerFor(
+                this@MainActivity, slug, dmPeer
+            )
+            if (snap != null) {
+                pendingUnreadSlug = slug
+                pendingUnreadPeer = dmPeer
+                pendingUnreadCapture = snap
+                pendingUnreadFirstId = 0L
+                pendingScrollRetries = 0
+                pendingUnreadScroll = true
+            } else if (pendingUnreadCapture != null &&
+                pendingUnreadSlug == slug &&
+                pendingUnreadPeer == dmPeer
+            ) {
+                // Re-open/re-tap after the first capture cleared
+                // the badge: keep the divider, land again.
+                pendingScrollRetries = 0
+                pendingUnreadScroll = true
+                messagesSig = ""
+            } else {
+                pendingUnreadSlug = slug
+                pendingUnreadPeer = dmPeer
+                pendingUnreadCapture = null
+                pendingUnreadFirstId = 0L
+                pendingUnreadScroll = false
+            }
+        }
 
         // Form drafts survive re-renders (mode chips, polling, ...).
         private var setupExpanded: Boolean =
@@ -5072,7 +5114,17 @@ class MainActivity : AppCompatActivity() {
 
         fun setTabVisible(visible: Boolean) {
             backCallback?.isEnabled = visible
+            val returning = visible && !roomTabVisible
+            roomTabVisible = visible
             if (visible) {
+                // Returning to the Room tab is opening the room:
+                // capture the unread boundary before the refresh
+                // below marks it read.
+                if (returning) {
+                    openSlug?.let {
+                        capturePendingUnread(it, activeDmPeer)
+                    }
+                }
                 // Back on screen: this room counts as seen
                 // again, and stale data refreshes now, not
                 // at the next 6s poll. The poll re-arms
@@ -5113,14 +5165,20 @@ class MainActivity : AppCompatActivity() {
                 } else {
                     // Already looking at it: mark the channel
                     // on screen read (DM unread stays).
+                    capturePendingUnread(slug, activeDmPeer)
                     RoomNotifyEngine.markRoomRead(
                         this@MainActivity, slug, lastMessageId,
                         activeDmPeer
                     )
+                    messagesSig = ""
+                    render()
                 }
                 return true
             }
-            openRoom(room)
+            openRoom(
+                room,
+                landingDmPeer = dmPeer?.takeIf { it != room.myName }
+            )
             if (dmPeer != null && dmPeer != room.myName) {
                 openDm(dmPeer)
             }
@@ -5690,6 +5748,7 @@ class MainActivity : AppCompatActivity() {
             // Opening a channel reads it: that channel's
             // unread clears, the other channel's stays.
             openSlug?.let { slug ->
+                capturePendingUnread(slug, peer)
                 RoomNotifyEngine.markRoomRead(
                     this@MainActivity, slug, lastMessageId, peer
                 )
@@ -5710,6 +5769,12 @@ class MainActivity : AppCompatActivity() {
             if (activeDmPeer == peer) {
                 activeDmPeer = null
                 RoomNotifyRuntime.openDmPeer = null
+                openSlug?.let { slug ->
+                    capturePendingUnread(slug, null)
+                    RoomNotifyEngine.markRoomRead(
+                        this@MainActivity, slug, lastMessageId, null
+                    )
+                }
             }
             messagesSig = ""
             // The DM draft stays saved for that peer; closing
@@ -6572,7 +6637,10 @@ class MainActivity : AppCompatActivity() {
             loading = false
         }
 
-        private fun openRoom(room: SavedRoom) {
+        private fun openRoom(
+            room: SavedRoom,
+            landingDmPeer: String? = null
+        ) {
             captureDrafts()
             invalidateRefresh()
             openSlug = room.slug
@@ -6583,9 +6651,16 @@ class MainActivity : AppCompatActivity() {
             // (refreshDetail marks read up to lastMessageId).
             RoomNotifyRuntime.openRoomSlug = room.slug
             RoomNotifyRuntime.openDmPeer = null
-            // Room channel only: unread DMs survive opening
-            // the room until their own channel is opened.
-            RoomNotifyEngine.markRoomRead(this@MainActivity, room.slug)
+            if (landingDmPeer == null) {
+                capturePendingUnread(room.slug, null)
+                // Room channel only: unread DMs survive opening
+                // the room until their own channel is opened.
+                RoomNotifyEngine.markRoomRead(
+                    this@MainActivity, room.slug
+                )
+            }
+            // Landing in a DM: room unread survives; openDm's
+            // switchChannel captures + marks that DM only.
             room.lastOpenedMs = System.currentTimeMillis()
             modeChoice = room.mode
             info = null
@@ -9504,9 +9579,16 @@ class MainActivity : AppCompatActivity() {
             )
             val peerBlock = dmPeer?.let { dmPeerBlockFor(it) }
                 ?: DmPeerBlock.NONE
+            val markerCapture = pendingUnreadCapture?.takeIf {
+                pendingUnreadSlug == room.slug &&
+                    pendingUnreadPeer == dmPeer
+            }
             val sig = detailLoaded.toString() + "|" +
                 (dmPeer ?: "") + "|" + sendBlock + "|" +
                 peerBlock + "|" +
+                (markerCapture?.let {
+                    "unread:${it.seenUpTo}:${it.count}|"
+                } ?: "") +
                 visible.joinToString(",") {
                     it.optLong("id", 0L).toString() + ":" +
                         (messageDmTo(it) ?: "") + ":" +
@@ -9544,7 +9626,61 @@ class MainActivity : AppCompatActivity() {
                 )
                 return
             }
-            for (message in visible) {
+            val visibleIds = visible.map { m -> m.optLong("id", 0L) }
+            var markerPlan = markerCapture?.let {
+                unreadMarkerPlan(visibleIds, it.seenUpTo, it.count)
+            }
+            if (markerPlan != null && pendingUnreadFirstId == 0L) {
+                pendingUnreadFirstId =
+                    visibleIds.getOrNull(markerPlan.index) ?: 0L
+            }
+            if (pendingUnreadFirstId > 0L &&
+                pendingUnreadFirstId !in visibleIds
+            ) {
+                // Window slid past the first unread: the divider
+                // expires instead of being reborn at the top row
+                // with a stale count.
+                markerPlan = null
+                pendingUnreadCapture = null
+                pendingUnreadScroll = false
+            }
+            if (markerPlan == null && markerCapture != null &&
+                detailLoaded && pendingUnreadScroll
+            ) {
+                // Unread never landed in the loaded window: expire
+                // so a later message cannot yank the scroll.
+                pendingUnreadCapture = null
+                pendingUnreadScroll = false
+            }
+            val markerCountLabel = markerCapture?.let {
+                if (it.count >= 999) "999+" else it.count.toString()
+            } ?: 
+            var unreadDivider: TextView? = null
+            for ((index, message) in visible.withIndex()) {
+                if (markerPlan != null && index == markerPlan.index &&
+                    markerCapture != null
+                ) {
+                    val divider = wrapLabel(
+                        if (markerPlan.earlier) {
+                            s(
+                                "— $markerCountLabel pesan belum dibaca, sebagian lebih lama dari yang tampil —",
+                                "— $markerCountLabel unread message(s), some earlier than shown —"
+                            )
+                        } else {
+                            s(
+                                "— $markerCountLabel pesan belum dibaca di bawah —",
+                                "— $markerCountLabel unread message(s) below —"
+                            )
+                        },
+                        size = 14f, bold = true, color = accent
+                    ).apply {
+                        tag = "unreadDivider"
+                        gravity = Gravity.CENTER
+                        setPadding(dp(8), dp(8), dp(8), dp(8))
+                    }
+                    box.addView(divider)
+                    unreadDivider = divider
+                }
                 val from = optStringAny(message, "from", "name", "sender")
                 val body = message.optString("body")
                 // Roomy bubble, accent stripe + small label in
@@ -9623,6 +9759,38 @@ class MainActivity : AppCompatActivity() {
                     )
                 }
                 box.addView(card)
+            }
+            // Land on the first unread, once. Later polls keep
+            // the divider but never steal the user's scroll.
+            val divider = unreadDivider
+            if (divider != null && pendingUnreadScroll) {
+                pendingUnreadScroll = false
+                divider.post {
+                    if (!divider.isAttachedToWindow ||
+                        overlay == null
+                    ) {
+                        // Full re-render detached it before the
+                        // scroll ran: rebuild once (bounded) so
+                        // the new divider queues its own scroll.
+                        if (pendingScrollRetries < 3) {
+                            pendingScrollRetries++
+                            pendingUnreadScroll = true
+                            messagesSig = ""
+                            currentRoom()?.let { renderMessages(it) }
+                        }
+                        return@post
+                    }
+                    val ov = overlay ?: return@post
+                    val loc = IntArray(2)
+                    val ovLoc = IntArray(2)
+                    divider.getLocationOnScreen(loc)
+                    ov.getLocationOnScreen(ovLoc)
+                    ov.scrollTo(
+                        0,
+                        (ov.scrollY + loc[1] - ovLoc[1] - dp(8))
+                            .coerceAtLeast(0)
+                    )
+                }
             }
         }
 
@@ -12550,6 +12718,9 @@ class MainActivity : AppCompatActivity() {
                         this@MainActivity, room.slug,
                         oldName, newName
                     )
+                    if (pendingUnreadPeer == oldName) {
+                        pendingUnreadPeer = newName
+                    }
                     if (replyToFrom == oldName) {
                         replyToFrom = newName
                     }

@@ -177,6 +177,12 @@ fun roomNotifyStatesFromJson(
                 if (upTo > 0L) seenDm[peer] = upTo
             }
         }
+        val cursorCap = obj.optLong("cursor", 0L)
+        if (cursorCap > 0L) {
+            for (peer in seenDm.keys.toList()) {
+                seenDm[peer] = minOf(seenDm[peer] ?: 0L, cursorCap)
+            }
+        }
         out[slug] = RoomNotifyState(
             initialized = obj.optBoolean("initialized", false),
             cursor = obj.optLong("cursor", 0L).coerceAtLeast(0L),
@@ -189,7 +195,11 @@ fun roomNotifyStatesFromJson(
             lastNotifiedId = obj.optLong("lastNotifiedId", 0L)
                 .coerceAtLeast(0L),
             seenRoomUpTo = obj.optLong("seenRoomUpTo", 0L)
-                .coerceAtLeast(0L),
+                .coerceAtLeast(0L)
+                .coerceAtMost(
+                    obj.optLong("cursor", 0L).coerceAtLeast(0L)
+                        .takeIf { it > 0L } ?: Long.MAX_VALUE
+                ),
             dmUnreadByPeer = dmUnread,
             seenDmUpToByPeer = seenDm
         )
@@ -480,6 +490,78 @@ fun applyAllChannelsRead(state: RoomNotifyState): Boolean {
         }
     }
     return changed
+}
+
+/** Unread boundary snapshot for one channel, captured before
+ *  mark-read clears it. */
+data class UnreadMarkerCapture(val seenUpTo: Long, val count: Int)
+
+/** Where the unread divider goes in the visible window. */
+data class UnreadMarkerPlan(val index: Int, val earlier: Boolean)
+
+/**
+ * Snapshot one channel's unread boundary. Room and DM portions
+ * never mix; null = nothing unread in that channel.
+ */
+fun captureUnreadMarker(
+    state: RoomNotifyState?,
+    dmPeer: String?
+): UnreadMarkerCapture? {
+    if (state == null) return null
+    if (dmPeer != null) {
+        // Legacy aggregate-only state: a seen watermark for
+        // this peer proves DM history; attribute the unread
+        // rather than losing the divider entirely.
+        val count = state.dmUnreadByPeer[dmPeer]
+            ?: if (state.dmUnreadByPeer.isEmpty() &&
+                state.seenDmUpToByPeer.containsKey(dmPeer)
+            ) {
+                state.unread
+            } else {
+                0
+            }
+        if (count <= 0) return null
+        return UnreadMarkerCapture(
+            state.seenDmUpToByPeer[dmPeer] ?: 0L, count
+        )
+    }
+    val count = state.roomUnread()
+    if (count <= 0) return null
+    return UnreadMarkerCapture(state.seenRoomUpTo, count)
+}
+
+/**
+ * Divider position when a room/channel opens: first visible
+ * message past the seen watermark. earlier=true only when more
+ * unread exist than the visible tail can hold (id gaps alone
+ * may be other channels). Legacy state without a watermark
+ * falls back to count-from-the-end. Null = open as before.
+ * Desktop twin: unreadMarkerPlan in src/roomchat.ts — keep the
+ * semantics identical.
+ */
+fun unreadMarkerPlan(
+    visibleIds: List<Long>,
+    seenUpTo: Long,
+    unreadCount: Int
+): UnreadMarkerPlan? {
+    // Index must align with the caller's rows, garbage included.
+    val positions = visibleIds.withIndex()
+        .filter { it.value > 0L }
+    val ids = positions.map { it.value }
+    if (ids.isEmpty() || unreadCount <= 0) return null
+    if (seenUpTo > 0L) {
+        val at = ids.indexOfFirst { it > seenUpTo }
+        if (at < 0) return null
+        return UnreadMarkerPlan(
+            positions[at].index,
+            unreadCount > ids.size - at
+        )
+    }
+    val at = maxOf(0, ids.size - unreadCount)
+    return UnreadMarkerPlan(
+        positions[at].index,
+        unreadCount > ids.size
+    )
 }
 
 /**

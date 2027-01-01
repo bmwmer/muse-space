@@ -982,6 +982,7 @@ html[data-theme="dark"] .room-pill-bad { color: var(--danger); }
 .room-messages { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; scrollbar-width: thin; padding: 12px 4px; display: flex; flex-direction: column; gap: 10px; }
 .room-empty { margin: auto; text-align: center; max-width: 40ch; font-size: 0.8125rem; }
 .room-msg { max-width: min(88%, 820px); align-self: flex-start; background: var(--fill); border-radius: 14px; border-bottom-left-radius: 5px; border-left: 3px solid hsl(var(--agent-hue, 210) 65% 45%); padding: 12px 14px; }
+.room-unread-divider { align-self: stretch; text-align: center; font-size: 0.8125rem; font-weight: 700; color: var(--accent); border-top: 2px solid var(--accent); border-bottom: 2px solid var(--accent); padding: 6px 8px; overflow-wrap: anywhere; }
 .room-msg-own { align-self: flex-end; background: rgba(0,113,227,.14); border-bottom-left-radius: 14px; border-bottom-right-radius: 5px; }
 .room-msg-head { display: flex; gap: 8px; align-items: baseline; font-size: 0.75rem; }
 .room-msg-head span { color: var(--ink-3); font-variant-numeric: tabular-nums; }

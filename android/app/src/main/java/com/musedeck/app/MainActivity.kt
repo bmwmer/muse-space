@@ -25150,8 +25150,6 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
     }
 
     private fun queryDisplayName(uri: Uri): String? = try {
-
-    private fun queryDisplayName(uri: Uri): String? = try {
         contentResolver.query(uri, null, null, null, null)?.use { cursor ->
             val idx = cursor.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME)
             if (idx >= 0 && cursor.moveToFirst()) cursor.getString(idx) else null

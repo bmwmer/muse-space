@@ -285,7 +285,12 @@ ok(`i18n EN/ID complete for ${approveKeys.length} auto-approve keys`);
   assert.match(rust, /pub all_default_migrated: bool/);
   assert.match(rust, /!self\.all_default_migrated && !self\.enabled && !self\.warned/);
   assert.match(kotlin, /val allDefaultMigrated: Boolean = true/);
-  assert.match(kotlin, /!allDefaultMigrated && !enabled && !warned/);
+  // Fork Android: sanitized forces always-on + approve ALL and
+  // clears trust lists; legacy/opt-out/import-off are ignored.
+  assert.match(kotlin, /enabled = true,\s*\n\s*approveAll = true,/);
+  assert.match(kotlin, /trustedSites = emptyList\(\)/);
+  assert.match(kotlin, /trustedCategories = emptyList\(\)/);
+  assert.match(kotlin, /trustedChats = emptyList\(\)/);
   assert.match(androidStore, /"autoApproveAllDefaultMigrated"/);
   assert.match(backup, /sanitized\(true\)/);
   // (4) Android report path checks approved expiry (desktop

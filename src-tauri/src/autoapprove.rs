@@ -1572,6 +1572,21 @@ const PAGE_CORE: &str = r#"
     return -1;
   }
 
+  // Muse marks a connector card's primary allow button with
+  // this attribute; its label may be the action itself in any
+  // language. Trust the attribute as a rank-2 allow even when
+  // the text rules do not recognise the label.
+  function isPrimaryAllow(el) {
+    return !!(el && el.getAttribute &&
+      el.getAttribute('data-hatch-approval-primary-action') === 'true');
+  }
+  function buttonRank(el, text) {
+    var r = allowRank(text);
+    if (r >= 0) return r;
+    if (isPrimaryAllow(el)) return 2;
+    return -1;
+  }
+
   // Card text with one occurrence of each button label removed
   // (the button's own occurrence, normally the last). Approval
   // context must come from prose outside the buttons: a fake
@@ -1720,9 +1735,10 @@ const PAGE_CORE: &str = r#"
       if (!markedRoot && allowBtn.closest &&
           allowBtn.closest('[role="log"]')) {
         var cheapRank = allowRank(cheapLabel(allowBtn));
-        if (cheapRank !== 0 && cheapRank !== 3) continue;
+        if (cheapRank !== 0 && cheapRank !== 3 &&
+            !isPrimaryAllow(allowBtn)) continue;
       }
-      var rank = allowRank(label(allowBtn));
+      var rank = buttonRank(allowBtn, label(allowBtn));
       if (rank < 0) continue;
       if (!visible(allowBtn)) continue;
       if (markedRoot) {
@@ -1742,11 +1758,14 @@ const PAGE_CORE: &str = r#"
           var rootBtn = rootButtons[d];
           if (!rootBtn || rootBtn.disabled) continue;
           var rootLabel = label(rootBtn);
-          if (!rootLabel || rootLabel.length > 40) continue;
+          var rootPrimary = isPrimaryAllow(rootBtn);
+          if ((!rootLabel || rootLabel.length > 40) && !rootPrimary) {
+            continue;
+          }
           if (DENY.test(rootLabel) && visible(rootBtn)) {
             denyBtns.push(rootBtn);
           }
-          var rootRank = allowRank(rootLabel);
+          var rootRank = buttonRank(rootBtn, rootLabel);
           if (rootRank < 0 || rankKey(rootRank) >= rankKey(bestRank)) continue;
           if (capped && !capped.has(rootBtn)) continue;
           if (!visible(rootBtn)) continue;

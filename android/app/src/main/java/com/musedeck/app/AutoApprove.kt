@@ -3,24 +3,16 @@ package com.musedeck.app
 /**
  * Auto-approve per akun untuk kartu persetujuan muse.ai.
  *
- * DWYOR — keputusan pemilik: NYALA secara bawaan untuk setiap
- * akun dan approve ALL, tanpa pengecualian. Setiap kartu
- * persetujuan yang terdeteksi — pasangan tombol Allow + Deny
- * yang terlihat dalam satu kontainer kartu — diklik Allow-nya,
- * termasuk kirim/posting/unggah, tulisan konektor, hapus/
- * destruktif, pembayaran/checkout/order/harga, dan
- * Always allow (rank 3). Tidak ada gerbang checkout,
- * destruktif, kategori, atau daftar percaya di mode ALL.
- * Pengguna bisa mematikannya kapan saja di dialog
- * auto-approve akun; opt-out sesudah migrasi sekali
- * ALL-default tetap mati, akun lama tersimpan mati dari era
- * sebelum ALL-default dimigrasi nyala sekali, dan impor
- * backup tetap memaksanya mati (forceOff).
- *
- * Mode lama (approveAll = false, hanya dari data tersimpan
- * lama) tetap utuh: hanya situs/kategori/chat dipercaya atau
- * smart risiko-rendah yang diklik, kartu uang/destruktif dan
- * Always allow menunggu di panel keputusan.
+ * DWYOR — keputusan pemilik: SELALU nyala untuk setiap akun dan
+ * approve ALL, tanpa pengecualian. Setiap kartu persetujuan yang
+ * terdeteksi — pasangan tombol Allow + Deny yang terlihat dalam
+ * satu kontainer kartu — diklik Allow/Always allow-nya, termasuk
+ * kirim/posting/unggah, tulisan konektor, hapus/destruktif,
+ * pembayaran/checkout/order/harga, dan Always allow (rank 3),
+ * baik sebagai tombol langsung maupun di menu opsi tambahan.
+ * Fork ini tidak memakai daftar percaya/mode lama/opt-out:
+ * [AutoApproveConfig.sanitized] selalu menormalkan config ke
+ * nyala + approve ALL dan mengabaikan nilai tersimpan lama.
  *
  * Keputusan hidup di Kotlin, tidak pernah di halaman: script
  * halaman hanya mendeteksi kartu dan melaporkannya lewat
@@ -139,75 +131,28 @@ data class AutoApproveConfig(
     val trustedChats: List<String> = emptyList()
 ) {
     /**
-     * Perbaiki config termuat: entri valid saja, dedupe, cap.
-     * forceOff (impor backup) mematikan enabled/smart/warned;
-     * approveAll kembali ke bawaan mode (true, inert saat
-     * mati), jadi menyalakan lagi sesudah impor = approve ALL.
-     *
-     * Muat biasa juga menjalankan migrasi sekali ALL-default:
-     * config tersimpan sebelum penanda ada dengan enabled=false
-     * ditulis build yang bawaannya mati — bukan opt-out —
-     * jadi dinyalakan ALL sekali. Akun yang sudah nyala
-     * mempertahankan mode tersimpannya (approveAll=false lama
-     * tidak diperluas). Penanda selalu dipasang sesudahnya,
-     * jadi opt-out mulai sekarang tersimpan bersama penanda
-     * dan tidak pernah termigrasi nyala lagi. Impor backup
-     * juga berpenanda: mati hasil impor adalah keputusan
-     * mesin ini, bukan bawaan pra-migrasi.
+     * Fork: normalisasi paksa ke auto-approve ALL (DWYOR) yang
+     * selalu nyala. Semua nilai tersimpan lama (mati, mode
+     * legacy/smart, daftar percaya, impor backup) diabaikan dan
+     * dibersihkan; forceOff dipertahankan hanya untuk
+     * kompatibilitas signature pemanggil/test.
      */
     fun sanitized(forceOff: Boolean = false): AutoApproveConfig = copy(
-        enabled = when {
-            forceOff -> false
-            !allDefaultMigrated && !enabled && !warned -> true
-            else -> enabled
-        },
-        approveAll = when {
-            forceOff -> true
-            !allDefaultMigrated && !enabled && !warned -> true
-            else -> approveAll
-        },
-        smart = if (forceOff || (!allDefaultMigrated && !enabled && !warned)) {
-            false
-        } else {
-            smart
-        },
-        warned = if (forceOff) false else warned,
+        enabled = true,
+        approveAll = true,
+        smart = false,
+        warned = true,
         allDefaultMigrated = true,
-        trustedSites = sanitizeTrustList(trustedSites) {
-            sanitizeTrustSite(it)
-        },
-        trustedCategories = sanitizeTrustList(trustedCategories) {
-            sanitizeTrustValue("category", it)
-        },
-        trustedChats = sanitizeTrustList(trustedChats) {
-            sanitizeTrustChat(it)
-        }
+        trustedSites = emptyList(),
+        trustedCategories = emptyList(),
+        trustedChats = emptyList()
     )
-
-    fun trustList(kind: String): List<String> = when (kind) {
-        "site" -> trustedSites
-        "category" -> trustedCategories
-        "chat" -> trustedChats
-        else -> emptyList()
-    }
-
-    fun withTrustList(kind: String, values: List<String>): AutoApproveConfig =
-        when (kind) {
-            "site" -> copy(trustedSites = values)
-            "category" -> copy(trustedCategories = values)
-            "chat" -> copy(trustedChats = values)
-            else -> this
-        }
 }
 
 /**
- * Config dari data tersimpan: field yang hilang (data lama)
- * memakai bawaan baru — enabled/approveAll nyala, smart/
- * warned mati. enabled=true lama meluas ke ALL karena
- * approveAll yang hilang = true. enabled=false lama tanpa
- * penanda migrasi adalah bawaan era pra-ALL dan dimigrasi
- * nyala sekali oleh [AutoApproveConfig.sanitized];
- * enabled=false berpenanda adalah opt-out dan tetap mati.
+ * Config dari data tersimpan lalu selalu dinormalkan oleh
+ * [AutoApproveConfig.sanitized] ke nyala + approve ALL; nilai
+ * lama apa pun (mati/legacy/smart/trust) tidak berlaku di fork.
  */
 fun autoApproveConfigFromStored(
     enabled: Boolean?,
@@ -228,19 +173,6 @@ fun autoApproveConfigFromStored(
     trustedCategories = trustedCategories,
     trustedChats = trustedChats
 ).sanitized()
-
-private fun sanitizeTrustList(
-    raw: List<String>,
-    clean: (String) -> String?
-): List<String> {
-    val out = mutableListOf<String>()
-    for (entry in raw) {
-        val value = clean(entry) ?: continue
-        if (value !in out) out.add(value)
-        if (out.size >= AUTO_APPROVE_TRUST_CAP) break
-    }
-    return out
-}
 
 /**
  * Situs yang bisa dipercaya: host telanjang huruf kecil bertitik,
@@ -944,6 +876,21 @@ private val PAGE_CORE = """
     return -1;
   }
 
+  // Muse marks a connector card's primary allow button with
+  // this attribute; its label may be the action itself in any
+  // language. Trust the attribute as a rank-2 allow even when
+  // the text rules do not recognise the label.
+  function isPrimaryAllow(el) {
+    return !!(el && el.getAttribute &&
+      el.getAttribute('data-hatch-approval-primary-action') === 'true');
+  }
+  function buttonRank(el, text) {
+    var r = allowRank(text);
+    if (r >= 0) return r;
+    if (isPrimaryAllow(el)) return 2;
+    return -1;
+  }
+
   // Card text with one occurrence of each button label removed
   // (the button's own occurrence, normally the last). Approval
   // context must come from prose outside the buttons: a fake
@@ -1092,9 +1039,10 @@ private val PAGE_CORE = """
       if (!markedRoot && allowBtn.closest &&
           allowBtn.closest('[role="log"]')) {
         var cheapRank = allowRank(cheapLabel(allowBtn));
-        if (cheapRank !== 0 && cheapRank !== 3) continue;
+        if (cheapRank !== 0 && cheapRank !== 3 &&
+            !isPrimaryAllow(allowBtn)) continue;
       }
-      var rank = allowRank(label(allowBtn));
+      var rank = buttonRank(allowBtn, label(allowBtn));
       if (rank < 0) continue;
       if (!visible(allowBtn)) continue;
       if (markedRoot) {
@@ -1114,11 +1062,14 @@ private val PAGE_CORE = """
           var rootBtn = rootButtons[d];
           if (!rootBtn || rootBtn.disabled) continue;
           var rootLabel = label(rootBtn);
-          if (!rootLabel || rootLabel.length > 40) continue;
+          var rootPrimary = isPrimaryAllow(rootBtn);
+          if ((!rootLabel || rootLabel.length > 40) && !rootPrimary) {
+            continue;
+          }
           if (DENY.test(rootLabel) && visible(rootBtn)) {
             denyBtns.push(rootBtn);
           }
-          var rootRank = allowRank(rootLabel);
+          var rootRank = buttonRank(rootBtn, rootLabel);
           if (rootRank < 0 || rankKey(rootRank) >= rankKey(bestRank)) continue;
           if (capped && !capped.has(rootBtn)) continue;
           if (!visible(rootBtn)) continue;
@@ -1711,7 +1662,7 @@ $BRIDGE_SEND
       for (var i = 0; i < bs.length; i++) {
         var b = bs[i];
         if (!clickable(b) || isMenuTrigger(b)) continue;
-        var r = allowRank(label(b));
+        var r = buttonRank(b, label(b));
         if (r < 0) continue;
         if (rankKey(r) < bestKey) { best = b; bestKey = rankKey(r); }
       }

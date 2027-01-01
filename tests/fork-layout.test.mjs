@@ -59,7 +59,13 @@ assert.equal(
   true,
 );
 assert.match(main, /autoApproveCapAllowed/);
-ok("AutoApprove fork: Always-allow rank preference + hourly cap");
+// No trust lists / legacy mode / off toggle in the Android fork UI.
+assert.doesNotMatch(main, /trustSection|trustAutoApprove|Percaya situs|Turn off auto-approve|Matikan auto-approve/);
+assert.match(approve, /enabled = true,\s*\n\s*approveAll = true,/);
+assert.match(approve, /trustedSites = emptyList\(\)/);
+assert.match(approve, /trustedCategories = emptyList\(\)/);
+assert.match(approve, /trustedChats = emptyList\(\)/);
+ok("AutoApprove fork: Always-allow rank preference + hourly cap + no trust/opt-out");
 
 // 4. Update channel + copy point at the fork repo.
 assert.match(update, /bmwmer\/muse-space\/releases/);

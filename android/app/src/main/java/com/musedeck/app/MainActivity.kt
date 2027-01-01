@@ -779,7 +779,7 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
     private var lastVoiceRouteKey: String? = null
     private val autoApproveHandlers =
         mutableMapOf<WebView, ScriptHandler>()
-    // Auto-approve: kartu menunggu pilihan percaya, kartu yang
+    // Auto-approve: kartu menunggu (cap/gate), kartu yang
     // sudah di-auto-klik sesi ini (sekali per kartu), klik yang
     // disetujui Kotlin dan menunggu konfirmasi halaman, log klik.
     private val pendingAutoApprove = mutableListOf<PendingApprovalCard>()
@@ -14853,21 +14853,20 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
         // Catatan decision inbox: hanya saat filter keputusan.
         hubInboxNote = label(
             s(
-                "Kotak keputusan: kartu yang tidak di-auto-approve " +
+                "Kotak keputusan: kartu yang belum di-auto-klik " +
                     "menunggu di bawah daftar ini. Auto-approve " +
-                    "ALL nyala secara bawaan (DWYOR) dan mengklik " +
-                    "semua kartu, termasuk checkout/pembayaran; " +
-                    "kartu hanya menunggu bila auto-approve akun " +
-                    "itu mati atau mode lama. Matikan kapan saja " +
-                    "dari menu akun.",
-                "Decision inbox: cards that were not " +
-                    "auto-approved wait below this list. " +
-                    "Auto-approve ALL is on by default (DWYOR) " +
-                    "and clicks every card, including checkout/" +
-                    "payment; cards only wait when that " +
-                    "account's auto-approve is off or in legacy " +
-                    "mode. Turn it off any time from the " +
-                    "account menu."
+                    "ALL selalu aktif (DWYOR) dan mengklik semua " +
+                    "kartu, termasuk checkout/pembayaran; kartu " +
+                    "hanya menunggu saat kena batas aman 20 " +
+                    "klik/jam, akun tidur, atau gate sementara — " +
+                    "lalu diklik otomatis saat aktif lagi.",
+                "Decision inbox: cards not auto-clicked yet wait " +
+                    "below this list. Auto-approve ALL is always " +
+                    "on (DWYOR) and clicks every card, including " +
+                    "checkout/payment; cards only wait during the " +
+                    "20-click/hour safety cap, while the account " +
+                    "sleeps, or behind a temporary gate — then " +
+                    "get clicked automatically when active again."
             ),
             13f, color = inkSecondary
         ).apply {
@@ -14880,7 +14879,7 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
             visibility = View.GONE
         }
         content.addView(hubInboxNote)
-        // Panel kartu auto-approve menunggu pilihan percaya.
+        // Panel kartu auto-approve yang menunggu (cap/gate).
         // Capped + scrollable: many pending cards used to push
         // the account list and footer off-screen entirely.
         hubPendingContainer = LinearLayout(this).apply {
@@ -23348,32 +23347,6 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
             else -> category ?: ""
         }
 
-    private fun trustAutoApprove(
-        account: Account,
-        kind: String,
-        value: String,
-        label: String
-    ) {
-        val cleaned = sanitizeTrustValue(kind, value) ?: return
-        val list = account.autoApprove.trustList(kind)
-        if (cleaned in list) return
-        if (list.size >= AUTO_APPROVE_TRUST_CAP) {
-            toast(
-                s(
-                    "Daftar percaya penuh. Cabut satu entri dulu.",
-                    "That trust list is full. Remove an entry first."
-                )
-            )
-            return
-        }
-        account.autoApprove = account.autoApprove
-            .withTrustList(kind, list + cleaned)
-        saveAccounts()
-        pushAutoApproveConfig(account)
-        toast(s("Dipercaya: $label", "Trusted: $label"))
-        reevaluatePendingAutoApprove(account)
-    }
-
     /** Panel kartu pending di layar Akun (kotak keputusan). */
     private fun refreshHubPending() {
         val container = hubPendingContainer ?: return
@@ -23421,47 +23394,20 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
             })
             box.addView(
                 label(
-                    if (card.checkout || card.destructive) {
-                        if (account.autoApprove.enabled &&
-                            account.autoApprove.approveAll
-                        ) {
-                            s(
-                                "Kartu uang/destruktif: Auto-approve " +
-                                    "ALL (DWYOR) nyala, kartu ini " +
-                                    "diklik saat terdeteksi lagi. " +
-                                    "Matikan di menu akun bila tidak " +
-                                    "mau.",
-                                "Money/destructive card: " +
-                                    "Auto-approve ALL (DWYOR) is " +
-                                    "on, this card is clicked when " +
-                                    "detected again. Turn it off " +
-                                    "in the account menu if you " +
-                                    "do not want that."
-                            )
-                        } else {
-                            s(
-                                "Kartu uang/destruktif belum " +
-                                    "di-auto-klik di mode saat ini. " +
-                                    "Buka akunnya dan putuskan di " +
-                                    "sana.",
-                                "Money/destructive card not " +
-                                    "auto-clicked in the current " +
-                                    "mode. Open the account and " +
-                                    "decide there."
-                            )
-                        }
-                    } else {
-                        s(
-                            "Belum ada di daftar percaya akun ini.",
-                            "Not on this account's trust list yet."
-                        )
-                    },
+                    s(
+                        "Auto-approve ALL (DWYOR) selalu aktif di " +
+                            "fork ini; kartu menunggu karena jeda " +
+                            "batas aman atau gate sementara dan akan " +
+                            "diklik otomatis saat aktif lagi.",
+                        "Auto-approve ALL (DWYOR) is always on in " +
+                            "this fork; this card waits because of " +
+                            "the safety cap or a temporary gate and " +
+                            "will be clicked automatically when it " +
+                            "is open again."
+                    ),
                     13f, color = inkSecondary
                 )
             )
-            // Vertical stack: up to 4 trust actions in one
-            // horizontal row overflowed narrow screens and
-            // pushed buttons off-screen (unreachable).
             val actions = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
                 setPadding(0, dp(8), 0, 0)
@@ -23479,30 +23425,6 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
                     ).apply { topMargin = dp(6) }
                 }
                 actions.addView(button)
-            }
-            if (!card.checkout && !card.destructive) {
-                if (card.site.isNotEmpty()) {
-                    addAction(s("Percaya situs ${card.site}", "Trust site ${card.site}")) {
-                        trustAutoApprove(
-                            account, "site", card.site, card.site
-                        )
-                    }
-                }
-                card.category?.let { category ->
-                    addAction(s("Percaya aksi ${autoApproveCategoryLabel(category)}", "Trust action ${autoApproveCategoryLabel(category)}")) {
-                        trustAutoApprove(
-                            account, "category", category,
-                            autoApproveCategoryLabel(category)
-                        )
-                    }
-                }
-                if (card.chat.isNotEmpty()) {
-                    addAction(s("Percaya chat ${card.chat}", "Trust chat ${card.chat}")) {
-                        trustAutoApprove(
-                            account, "chat", card.chat, card.chat
-                        )
-                    }
-                }
             }
             addAction(s("Buka akun ${account.name}", "Open account ${account.name}")) {
                 switchAccount(account.id)
@@ -23535,134 +23457,52 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
     private fun cardColor(): Int = card
 
     /**
-     * Dialog auto-approve satu akun: saklar (peringatan jujur
-     * sebelum nyala pertama), daftar percaya + cabut, log klik +
-     * hapus. Dialog dibangun ulang sesudah tiap perubahan supaya
-     * isinya selalu keadaan tersimpan.
+     * Dialog auto-approve satu akun: status selalu ALL + batas
+     * aman fork + log klik. Tidak ada toggle/trust/mode lama.
      */
     private fun autoApproveDialog(account: Account) {
-        val config = account.autoApprove
         val container = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(20), dp(8), dp(20), dp(8))
         }
         container.addView(
             label(
-                when {
-                    config.enabled && config.approveAll -> s(
-                        "Status: Nyala — approve ALL (DWYOR)",
-                        "Status: On — approve ALL (DWYOR)"
-                    )
-                    config.enabled -> s(
-                        "Status: Nyala — mode lama (hanya yang " +
-                            "dipercaya/smart)",
-                        "Status: On — legacy mode (trusted/smart " +
-                            "only)"
-                    )
-                    else -> s(
-                        "Status: Mati — tidak ada kartu yang " +
-                            "di-auto-klik",
-                        "Status: Off — no card is auto-clicked"
-                    )
-                },
+                s(
+                    "Status: Auto-approve ALL selalu aktif (DWYOR)",
+                    "Status: Auto-approve ALL always on (DWYOR)"
+                ),
                 15f, bold = true
             )
         )
         container.addView(
             label(
                 s(
-                    "PERINGATAN (DWYOR): saat nyala, SEMUA kartu " +
-                        "persetujuan di akun ini di-approve " +
-                        "sendiri — termasuk kirim, posting, " +
-                        "unggah, tulisan konektor, hapus/" +
-                        "destruktif, pembayaran, checkout, order, " +
-                        "harga, dan Always allow. Tidak ada " +
-                        "pengecualian dan tidak ada peninjau " +
-                        "kedua; deteksi bisa salah baca kartu. " +
-                        "Setiap auto-klik tercatat di log di " +
-                        "bawah. Matikan kapan saja di dialog ini. " +
-                        "Jangan jalankan watcher auto-approve " +
-                        "lain di akun yang sama bersamaan.",
-                    "WARNING (DWYOR): when on, EVERY approval " +
-                        "card on this account approves itself — " +
-                        "including send, post, upload, connector " +
-                        "writes, delete/destructive, payment, " +
-                        "checkout, order, price, and Always " +
-                        "allow. No exceptions and no second " +
-                        "watcher; detection can misread a card. " +
-                        "Every auto-click is logged below. Turn " +
-                        "it off any time in this dialog. Do not " +
-                        "run another auto-approve watcher on the " +
-                        "same account at the same time."
+                    "PERINGATAN (DWYOR): SEMUA kartu persetujuan " +
+                        "di akun ini di-approve sendiri — termasuk " +
+                        "kirim, posting, unggah, tulisan konektor, " +
+                        "hapus/destruktif, pembayaran, checkout, " +
+                        "order, harga, dan Always allow. Tidak ada " +
+                        "daftar percaya, tidak ada mode lama, dan " +
+                        "tidak ada peninjau kedua; deteksi bisa " +
+                        "salah baca kartu. Setiap auto-klik tercatat " +
+                        "di log di bawah. Jangan jalankan watcher " +
+                        "auto-approve lain di akun yang sama " +
+                        "bersamaan.",
+                    "WARNING (DWYOR): EVERY approval card on this " +
+                        "account approves itself — including send, " +
+                        "post, upload, connector writes, " +
+                        "delete/destructive, payment, checkout, " +
+                        "order, price, and Always allow. There is " +
+                        "no trust list, no legacy mode, and no " +
+                        "second watcher; detection can misread a " +
+                        "card. Every auto-click is logged below. " +
+                        "Do not run another auto-approve watcher on " +
+                        "the same account at the same time."
                 ),
                 14f, color = inkSecondary
             ).apply { setPadding(0, dp(6), 0, 0) }
         )
         lateinit var dialog: AlertDialog
-        var suppressSwitch = false
-        val switch = SwitchCompat(this).apply {
-            setText(
-                s(
-                    "Auto-approve ALL (DWYOR)",
-                    "Auto-approve ALL (DWYOR)"
-                )
-            )
-            isChecked = config.enabled
-            setPadding(0, dp(12), 0, dp(4))
-            setOnCheckedChangeListener { _, checked ->
-                if (suppressSwitch) {
-                    return@setOnCheckedChangeListener
-                }
-                if (checked && !account.autoApprove.warned) {
-                    // Nyala pertama: peringatan dulu, saklar
-                    // kembali mati sampai diterima (tanpa
-                    // memicu listener lagi sebagai "mati").
-                    suppressSwitch = true
-                    isChecked = false
-                    suppressSwitch = false
-                    autoApproveWarningDialog(account) {
-                        dialog.dismiss()
-                        autoApproveDialog(account)
-                    }
-                } else {
-                    account.autoApprove = account.autoApprove
-                        .copy(
-                            enabled = checked,
-                            approveAll = true,
-                            smart = if (checked) {
-                                account.autoApprove.smart
-                            } else {
-                                false
-                            }
-                        )
-                    saveAccounts()
-                    if (!checked) forgetAutoApprove(account.id)
-                    pushAutoApproveConfig(account)
-                    toast(
-                        if (checked) {
-                            s(
-                                "Auto-approve ALL nyala untuk " +
-                                    "${account.name} (DWYOR) — " +
-                                    "semua kartu akan di-approve.",
-                                "Auto-approve ALL on for " +
-                                    "${account.name} (DWYOR) — " +
-                                    "every card will be approved."
-                            )
-                        } else {
-                            s(
-                                "Auto-approve mati untuk " +
-                                    "${account.name}.",
-                                "Auto-approve off for ${account.name}."
-                            )
-                        }
-                    )
-                    if (checked) {
-                        reevaluatePendingAutoApprove(account)
-                    }
-                    updateBellBadge()
-                }
-            }
-        }
         val nowMs = System.currentTimeMillis()
         val capWin = autoApproveCapWindows[account.id]
         val pausedMs = if (capWin != null && !capWin.allowed(nowMs)) {
@@ -23690,123 +23530,6 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
             label(capText, 13f, color = inkSecondary).apply {
                 setPadding(0, dp(6), 0, 0)
             }
-        )
-        container.addView(switch)
-        if (config.enabled) {
-            container.addView(
-                smallButton(
-                    s(
-                        "Matikan auto-approve",
-                        "Turn off auto-approve"
-                    )
-                ) {
-                    account.autoApprove = account.autoApprove.copy(
-                        enabled = false, approveAll = true,
-                        smart = false
-                    )
-                    saveAccounts()
-                    forgetAutoApprove(account.id)
-                    pushAutoApproveConfig(account)
-                    toast(
-                        s(
-                            "Auto-approve mati untuk " +
-                                "${account.name}.",
-                            "Auto-approve off for ${account.name}."
-                        )
-                    )
-                    updateBellBadge()
-                    dialog.dismiss()
-                    autoApproveDialog(account)
-                }.apply {
-                    minHeight = dp(48)
-                    layoutParams = LinearLayout.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT,
-                        ViewGroup.LayoutParams.WRAP_CONTENT
-                    ).apply { topMargin = dp(8) }
-                }
-            )
-        }
-        container.addView(
-            label(
-                s(
-                    "Daftar percaya di bawah hanya dipakai mode " +
-                        "lama; saat ALL nyala daftar ini tidak " +
-                        "menggerbangi apa pun.",
-                    "The trust lists below are only used by " +
-                        "legacy mode; while ALL is on they gate " +
-                        "nothing."
-                ),
-                13f, color = inkSecondary
-            ).apply { setPadding(0, dp(10), 0, 0) }
-        )
-        fun trustSection(
-            title: String,
-            kind: String,
-            values: List<String>
-        ) {
-            container.addView(
-                label(title, 14f, bold = true).apply {
-                    setPadding(0, dp(12), 0, dp(2))
-                }
-            )
-            if (values.isEmpty()) {
-                container.addView(
-                    label(
-                        s("Belum ada", "None yet"), 14f,
-                        color = inkSecondary
-                    )
-                )
-            }
-            for (value in values) {
-                val shown = if (kind == "category") {
-                    autoApproveCategoryLabel(value)
-                } else {
-                    value
-                }
-                val row = LinearLayout(this).apply {
-                    orientation = LinearLayout.HORIZONTAL
-                    gravity = Gravity.CENTER_VERTICAL
-                }
-                row.addView(label(shown, 14f).apply {
-                    layoutParams = LinearLayout.LayoutParams(
-                        0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f
-                    )
-                })
-                row.addView(
-                    smallButton(s("Cabut", "Remove")) {
-                        account.autoApprove = account.autoApprove
-                            .withTrustList(
-                                kind,
-                                account.autoApprove.trustList(kind)
-                                    .filter { it != value }
-                            )
-                        saveAccounts()
-                        pushAutoApproveConfig(account)
-                        dialog.dismiss()
-                        autoApproveDialog(account)
-                    }.apply {
-                        textSize = 13f
-                        minHeight = dp(44)
-                        contentDescription = s(
-                            "Cabut kepercayaan: $shown",
-                            "Remove trust: $shown"
-                        )
-                    }
-                )
-                container.addView(row)
-            }
-        }
-        trustSection(
-            s("Situs dipercaya", "Trusted sites"),
-            "site", config.trustedSites
-        )
-        trustSection(
-            s("Jenis aksi dipercaya", "Trusted action types"),
-            "category", config.trustedCategories
-        )
-        trustSection(
-            s("Chat dipercaya", "Trusted chats"),
-            "chat", config.trustedChats
         )
         val entries = autoApproveLog.filter {
             it.accountId == account.id
@@ -23840,21 +23563,7 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
                         "approve ALL (DWYOR)",
                         "approve ALL (DWYOR)"
                     )
-                    "smart" -> s(
-                        "mode smart (lama)",
-                        "smart mode (legacy)"
-                    )
-                    "site" -> s(
-                        "situs dipercaya ${entry.site}",
-                        "trusted site ${entry.site}"
-                    )
-                    "category" -> s(
-                        "aksi dipercaya " +
-                            autoApproveCategoryLabel(entry.category),
-                        "trusted action " +
-                            autoApproveCategoryLabel(entry.category)
-                    )
-                    else -> s("chat dipercaya", "trusted chat")
+                    else -> s("mode lama", "legacy mode")
                 }
                 container.addView(
                     label(
@@ -23899,90 +23608,6 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
             .setNegativeButton(s("Tutup", "Close"), null)
             .create()
         dialog.show()
-    }
-
-    /** Peringatan jujur sebelum auto-approve nyala pertama kali. */
-    private fun autoApproveWarningDialog(
-        account: Account,
-        onAccepted: () -> Unit
-    ) {
-        AlertDialog.Builder(this)
-            .setTitle(
-                s(
-                    "Nyalakan auto-approve untuk ${account.name}?",
-                    "Turn on auto-approve for ${account.name}?"
-                )
-            )
-            .setMessage(
-                s(
-                    "PERINGATAN KERAS (DWYOR): Muse Deck akan " +
-                        "mengklik Allow pada SEMUA kartu " +
-                        "persetujuan muse.ai untuk akun ini — " +
-                        "termasuk kirim, posting, unggah, " +
-                        "tulisan konektor, hapus/destruktif, " +
-                        "pembayaran, checkout, order, harga, " +
-                        "dan Always allow. Tidak ada " +
-                        "pengecualian, tidak ada daftar percaya, " +
-                        "dan tidak ada peninjau kedua.\n\n" +
-                        "Deteksi membaca kartu di halaman dan " +
-                        "bisa salah baca — kartu bisa melakukan " +
-                        "lebih dari yang teksnya tunjukkan, " +
-                        "termasuk mengeluarkan uang atau " +
-                        "menghapus data. Setiap auto-klik " +
-                        "tercatat di dialog auto-approve akun " +
-                        "ini, dan kamu bisa mematikannya kapan " +
-                        "saja di sana. Jangan jalankan watcher " +
-                        "auto-approve lain di akun yang sama " +
-                        "bersamaan. Nyalakan hanya untuk akun " +
-                        "yang risikonya kamu terima penuh.",
-                    "HARD WARNING (DWYOR): Muse Deck will click " +
-                        "Allow on EVERY muse.ai approval card " +
-                        "for this account — including send, " +
-                        "post, upload, connector writes, " +
-                        "delete/destructive, payment, checkout, " +
-                        "order, price, and Always allow. No " +
-                        "exceptions, no trust list, and no " +
-                        "second watcher.\n\n" +
-                        "Detection reads the card on the page " +
-                        "and can misread it — a card could do " +
-                        "more than its text suggests, including " +
-                        "spending money or deleting data. Every " +
-                        "auto-click is logged in this account's " +
-                        "auto-approve dialog, and you can turn " +
-                        "it off there at any time. Do not run " +
-                        "another auto-approve watcher on the " +
-                        "same account at the same time. Only " +
-                        "turn this on for an account where you " +
-                        "fully accept that risk."
-                )
-            )
-            .setPositiveButton(
-                s(
-                    "Saya paham — nyalakan",
-                    "I understand — turn it on"
-                )
-            ) { _, _ ->
-                account.autoApprove = account.autoApprove.copy(
-                    enabled = true, approveAll = true,
-                    warned = true
-                )
-                saveAccounts()
-                pushAutoApproveConfig(account)
-                toast(
-                    s(
-                        "Auto-approve ALL nyala untuk " +
-                            "${account.name} (DWYOR) — semua " +
-                            "kartu akan di-approve.",
-                        "Auto-approve ALL on for ${account.name} " +
-                            "(DWYOR) — every card will be " +
-                            "approved."
-                    )
-                )
-                reevaluatePendingAutoApprove(account)
-                onAccepted()
-            }
-            .setNegativeButton(s("Batal", "Cancel"), null)
-            .show()
     }
 
     /**
@@ -24116,21 +23741,10 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
             s("Email login", "Login email"),
             s("Cookie sesi", "Session cookies"),
             s("Catatan video", "Video ledger"),
-            when {
-                account.autoApprove.enabled &&
-                    account.autoApprove.approveAll -> s(
-                    "Auto-approve: nyala — ALL (DWYOR)",
-                    "Auto-approve: on — approve ALL (DWYOR)"
-                )
-                account.autoApprove.enabled -> s(
-                    "Auto-approve: nyala — mode lama",
-                    "Auto-approve: on — legacy mode"
-                )
-                else -> s(
-                    "Auto-approve: mati",
-                    "Auto-approve: off"
-                )
-            },
+            s(
+                "Auto-approve: ALL selalu aktif (DWYOR)",
+                "Auto-approve: ALL always on (DWYOR)"
+            ),
             if (account.sleeping) {
                 s("Bangunkan akun", "Wake account")
             } else {
@@ -24172,15 +23786,9 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
                     s("Catatan video", "Video ledger") ->
                         videoLedgerDialog(account)
                     s(
-                        "Auto-approve: nyala — ALL (DWYOR)",
-                        "Auto-approve: on — approve ALL (DWYOR)"
-                    ),
-                    s(
-                        "Auto-approve: nyala — mode lama",
-                        "Auto-approve: on — legacy mode"
-                    ),
-                    s("Auto-approve: mati", "Auto-approve: off") ->
-                        autoApproveDialog(account)
+                        "Auto-approve: ALL selalu aktif (DWYOR)",
+                        "Auto-approve: ALL always on (DWYOR)"
+                    ) -> autoApproveDialog(account)
                     s("Tidurkan akun (hemat RAM)", "Sleep account (save RAM)") ->
                         sleepAccount(account)
                     s("Bangunkan akun", "Wake account") -> wakeAccount(account)

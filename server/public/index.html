@@ -1,0 +1,81 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Muse Deck — headless</title>
+<style>
+body{font:15px system-ui,sans-serif;margin:0;background:#111;color:#eee;overflow-wrap:anywhere}
+main{max-width:880px;margin:auto;padding:16px}h1{font-size:20px}
+.card{background:#1c1c22;border:1px solid #333;border-radius:12px;padding:14px;margin:12px 0}
+button{background:#2563eb;color:#fff;border:0;border-radius:8px;padding:8px 14px;cursor:pointer}
+button.ghost{background:#333}input,textarea,select{background:#111;color:#eee;border:1px solid #444;border-radius:8px;padding:8px;width:100%;box-sizing:border-box;margin:4px 0}
+.row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}.muted{color:#9aa}.bad{color:#f87171}.ok{color:#4ade80}
+img.shot{width:100%;border-radius:8px;border:1px solid #444;cursor:crosshair}small{color:#9aa}
+</style></head><body><main>
+<h1>Muse Deck <span id="edition"></span> — headless</h1>
+<p class="muted">Accounts run in headless Chromium on this host — no GUI/display.
+Auto-approve ALL (DWYOR) clicks every recognised approval card while an account is awake.
+Route is fail-closed: nothing loads until the exit IP is proven.</p>
+<div class="card" id="auth"><b>Admin token</b>
+<input id="token" type="password" placeholder="MUSE_DECK_ADMIN_TOKEN">
+<button onclick="saveToken()">Save token</button></div>
+<div class="card"><b>Internet route</b> <span id="routeState"></span>
+<select id="routeMode"><option value="blocked">Blocked (fail-closed)</option>
+<option value="direct">Direct — no VPN (real IP visible)</option>
+<option value="proxy">Proxy SOCKS5/HTTP</option>
+<option value="wireguard">WireGuard .conf (embedded, userspace)</option></select>
+<input id="proxyUrl" placeholder="socks5://user:pass@host:1080" style="display:none">
+<textarea id="wgConf" rows="6" placeholder="[Interface]&#10;PrivateKey = …" style="display:none"></textarea>
+<button onclick="setRoute()">Apply route + prove exit IP</button></div>
+<div class="card"><b>Accounts</b> <span class="muted" id="cap"></span>
+<div class="row"><input id="newName" placeholder="Account name" style="flex:1">
+<input id="newTz" placeholder="Timezone (UTC)" style="flex:1"><input id="newLoc" placeholder="Locale (en-US)" style="flex:1">
+<button onclick="addAccount()">+ Add</button>
+<button class="ghost" onclick="api('/api/sleep-all','POST',{}).then(load)">Sleep all</button></div>
+<div id="accounts"></div></div>
+<div class="card" id="viewer" style="display:none"><b id="viewerTitle"></b>
+<p><small>Click the screenshot to click the page (login, OTP…). Type below + Enter.</small></p>
+<img class="shot" id="shot" alt="account page">
+<div class="row"><input id="typeText" placeholder="type into page…" style="flex:1">
+<button onclick="typeText()">Type + Enter</button>
+<button class="ghost" onclick="refreshShot()">Refresh</button>
+<button class="ghost" onclick="sendKey('Tab')">Tab</button><button class="ghost" onclick="sendKey('Backspace')">⌫</button><button class="ghost" onclick="sendKey('Escape')">Esc</button><button class="ghost" onclick="closeViewer()">Close</button></div></div>
+<div class="card"><b>Auto-approve log</b><div id="log" class="muted"></div></div>
+<div class="card"><b>Downloads</b><div id="downloads" class="muted"></div></div>
+<div id="full"></div>
+<script>
+let S=null, viewing=null;
+const $=id=>document.getElementById(id);
+function saveToken(){document.cookie='md_token='+encodeURIComponent($('token').value)+';path=/;max-age=2592000;SameSite=Strict';$('token').value='';load()}
+async function api(p,m='GET',b){const r=await fetch(p,{method:m,headers:{'content-type':'application/json'},body:b?JSON.stringify(b):undefined});const j=await r.json().catch(()=>({}));if(!r.ok)throw new Error(j.error||r.status);return j}
+$('routeMode').onchange=e=>{$('proxyUrl').style.display=e.target.value==='proxy'?'':'none';$('wgConf').style.display=e.target.value==='wireguard'?'':'none'};
+async function setRoute(){try{const mode=$('routeMode').value;const body={mode,url:$('proxyUrl').value,conf:$('wgConf').value};const r=await api('/api/route','POST',body);alert(r.proof.ok?'Route proven: exit '+r.proof.exitIp:'BLOCKED: '+r.proof.reason)}catch(e){alert(e.message)}load()}
+async function addAccount(){try{await api('/api/accounts','POST',{name:$('newName').value,timezone:$('newTz').value||undefined,locale:$('newLoc').value||undefined});$('newName').value=''}catch(e){alert(e.message)}load()}
+async function act(id,a,b){try{await api(`/api/accounts/${id}/${a}`,'POST',b||{})}catch(e){alert(e.message)}load()}
+function view(id,name){viewing=id;$('viewer').style.display='';$('viewerTitle').textContent=name;refreshShot()}
+function closeViewer(){viewing=null;$('viewer').style.display='none'}
+async function refreshShot(){if(!viewing)return;const r=await fetch(`/api/accounts/${viewing}/screenshot`);if(r.ok)$('shot').src=URL.createObjectURL(await r.blob())}
+$('shot').onclick=async e=>{const img=e.target,r=img.getBoundingClientRect();const x=(e.clientX-r.left)/r.width*1280,y=(e.clientY-r.top)/r.height*800;await api(`/api/accounts/${viewing}/interact`,'POST',{kind:'click',x,y});setTimeout(refreshShot,800)};
+async function typeText(){await api(`/api/accounts/${viewing}/interact`,'POST',{kind:'type',text:$('typeText').value});await api(`/api/accounts/${viewing}/interact`,'POST',{kind:'key',key:'Enter'});$('typeText').value='';setTimeout(refreshShot,800)}
+const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+async function load(){try{S=await api('/api/state')}catch(e){$('routeState').innerHTML='<span class="bad">'+esc(e.message)+'</span>';return}
+$('edition').textContent='('+S.edition+')';$('cap').textContent=`· max ${S.maxActive} awake`+(S.engineAvailable?'':' · ⚠ Chromium engine missing on host');
+const rp=S.routeProof;$('routeState').innerHTML=rp?(rp.ok?`<span class="ok">● proven, exit ${esc(rp.exitIp||'direct')}</span>`:`<span class="bad">● blocked — ${esc(rp.reason)}</span>`):'<span class="bad">● no route set</span>';
+$('accounts').innerHTML=S.accounts.map(a=>`<div class="card"><b>${esc(a.name)}</b>
+<span class="${a.awake?'ok':'muted'}">${a.awake?'● awake':'○ sleeping'}</span>
+<span class="muted">${a.usage?`weekly ${a.usage.weeklyLeftPct??'?'}% left${a.usage.bonus?' · bonus '+esc(a.usage.bonus):''}`:'token: open Usage once'} · 🎬 Video 24h ${a.video.h24.clips} · 7d ${a.video.d7.clips} · auto-approve ${a.autoApprove?'ALL':'off'}</span>
+<div class="row">${a.awake?`<button class="ghost" onclick="act('${a.id}','sleep')">Sleep</button><button onclick="view('${a.id}','${esc(a.name)}')">View / login</button>`:`<button onclick="act('${a.id}','wake')">Wake</button>`}
+<button class="ghost" onclick="act('${a.id}','auto-approve',{enabled:${!a.autoApprove}})">${a.autoApprove?'Turn auto-approve off':'Turn auto-approve ALL on'}</button>
+<button class="ghost" onclick="if(confirm('Remove account? Login profile stays on disk.'))act('${a.id}','delete')">Remove</button></div></div>`).join('')||'<p class="muted">No accounts yet.</p>';
+$('log').innerHTML=S.approveLog.map(l=>`<div>${new Date(l.at).toLocaleTimeString()} · ${esc(l.accountId)} · ${esc(l.label)} ${l.clicked?'✓':'✗'} · ${esc(l.summary)}</div>`).join('')||'Nothing yet.';
+const d=await api('/api/downloads').catch(()=>[]);
+$('downloads').innerHTML=d.map(f=>`<div><a href="/api/downloads/file?name=${encodeURIComponent(f.name)}" style="color:#93c5fd">${esc(f.name)}</a> · ${(f.size/1024).toFixed(1)} KB</div>`).join('')||'Nothing yet.';
+if(S.edition==='full' && !['projName','projText'].includes(document.activeElement?.id)){$('full').innerHTML=`<div class="card"><b>Full edition</b>
+<p class="muted">Projects, prompt library, broadcast draft, roomchat link — kept in the Full host build, removed from Slim.</p>
+<div class="row"><input id="projName" placeholder="Project / prompt name" style="flex:1"></div>
+<textarea id="projText" rows="3" placeholder="Prompt or project note"></textarea>
+<div class="row"><button onclick="fullAdd('projects')">Save project</button><button onclick="fullAdd('prompts')">Save prompt</button></div>
+<div class="muted">${(S.projects||[]).map(p=>'📁 '+esc(p.name)).join('<br>')}${(S.prompts||[]).map(p=>'✎ '+esc(p.name)).join('<br>')}</div></div>`}
+}
+async function sendKey(k){await api(`/api/accounts/${viewing}/interact`,'POST',{kind:'key',key:k});setTimeout(refreshShot,600)}
+async function fullAdd(kind){await api('/api/'+kind,'POST',{name:$('projName').value,text:$('projText').value});load()}
+load();setInterval(()=>{if(viewing)refreshShot();else load()},15000);
+</script></main></body></html>

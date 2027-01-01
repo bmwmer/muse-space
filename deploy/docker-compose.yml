@@ -1,0 +1,28 @@
+# 1 vCPU / 2 GB friendly defaults: max 4 awake accounts.
+services:
+  muse-deck-slim:
+    build: { context: .., dockerfile: deploy/Dockerfile, args: { EDITION: slim } }
+    image: muse-deck-slim
+    restart: unless-stopped
+    mem_limit: 2g
+    cpus: 1.0
+    environment:
+      MUSE_DECK_ADMIN_TOKEN: "${MUSE_DECK_ADMIN_TOKEN:?set a long random token}"
+      MUSE_DECK_MAX_ACTIVE: "4"
+      MUSE_DECK_AUTO_WAKE: "1"
+    ports: ["127.0.0.1:8787:8787"]  # put a TLS reverse proxy in front for remote use
+    volumes: ["muse-deck-slim-data:/data"]
+  muse-deck-full:
+    build: { context: .., dockerfile: deploy/Dockerfile, args: { EDITION: full } }
+    image: muse-deck-full
+    restart: unless-stopped
+    mem_limit: 2g
+    cpus: 1.0
+    environment:
+      MUSE_DECK_ADMIN_TOKEN: "${MUSE_DECK_ADMIN_TOKEN:?set a long random token}"
+      MUSE_DECK_MAX_ACTIVE: "4"
+      MUSE_DECK_AUTO_WAKE: "1"
+    ports: ["127.0.0.1:8788:8787"]
+    volumes: ["muse-deck-full-data:/data"]
+    profiles: ["full"]
+volumes: { muse-deck-slim-data: {}, muse-deck-full-data: {} }

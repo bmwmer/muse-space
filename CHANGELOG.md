@@ -5,6 +5,19 @@ All notable changes to Muse Deck. Release downloads and checksums are on
 
 ## Unreleased
 
+- **Headless Slim & Full editions for VPS/LXC/container.**
+  No GUI/display: accounts run in headless Chromium on the
+  host, driven from a light web dashboard (admin-token
+  required, localhost bind by default), auto-approve ALL
+  runs continuously while an account is awake, route is
+  fail-closed with exit-IP proof (WireGuard `.conf` via
+  userspace wireproxy, SOCKS5/HTTP proxy, or explicit
+  direct), weekly token + video ledger, downloads saved on
+  the host, screenshot viewer for login/OTP. Slim removes
+  roomchat/projects/broadcast/prompt library; Full keeps
+  them. Docker + compose (1c2g defaults, max 4 awake) and
+  an LXC/systemd installer. Build from source; not in
+  releases yet. See `docs/server-hosting.md`.
 - **Windows ARM64 + Linux .rpm join the release matrix.**
   From the next release, one page also carries a native
   Windows ARM64 installer (NSIS + MSI) and `.rpm` packages

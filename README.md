@@ -178,6 +178,11 @@ proof). Installing over an older version keeps your accounts.
   import; no VPN subscription needed.
 - [Relay in an agent container](docs/relay-container.md) — when
   you only have a container, not a full server.
+- [Headless Slim & Full for VPS/LXC/container](docs/server-hosting.md)
+  — no GUI/display: accounts run in headless Chromium, you drive
+  a light web dashboard, auto-approve ALL runs continuously.
+  Slim removes roomchat/projects/broadcast; Full keeps them.
+  Build from source (not in releases yet).
 - Release history: [CHANGELOG](CHANGELOG.md) ·
   [v0.5.6 notes](docs/release-notes/v0.5.6.md).
 

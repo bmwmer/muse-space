@@ -1,0 +1,19 @@
+[Unit]
+Description=Muse Deck headless (Slim/Full)
+After=network-online.target
+Wants=network-online.target
+[Service]
+Type=simple
+User=musedeck
+WorkingDirectory=/opt/muse-deck/server
+EnvironmentFile=/etc/muse-deck-server.env
+ExecStart=/usr/bin/node server.mjs
+Restart=on-failure
+RestartSec=5
+MemoryMax=2G
+CPUQuota=100%
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/muse-deck
+[Install]
+WantedBy=multi-user.target

@@ -9654,7 +9654,7 @@ class MainActivity : AppCompatActivity() {
             }
             val markerCountLabel = markerCapture?.let {
                 if (it.count >= 999) "999+" else it.count.toString()
-            } ?: 
+            } ?: ""
             var unreadDivider: TextView? = null
             for ((index, message) in visible.withIndex()) {
                 if (markerPlan != null && index == markerPlan.index &&

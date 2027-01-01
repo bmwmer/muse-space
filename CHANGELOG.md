@@ -5,6 +5,14 @@ All notable changes to Muse Deck. Release downloads and checksums are on
 
 ## Unreleased
 
+- **README + release notes tidied.** The README is now a
+  short, timeless overview for new users (what it is,
+  download, 5 steps, features, FAQ) with no layered
+  "New in vX / Since vY" changelog; each release page
+  carries only that version's "What's new in vX.Y.Z"
+  (template in `docs/release-notes/TEMPLATE.md`, enforced
+  by the release gate). Full history stays here.
+
 - **Auto-approve now sees browser upload/permission cards.**
   The "Allow once / Always allow / Deny" card (Indonesian:
   "Izinkan sekali / Selalu izinkan / Tolak") renders without

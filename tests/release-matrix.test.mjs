@@ -63,4 +63,14 @@ ok("updater asset pick is arch-correct");
 const conf = JSON.parse(read("src-tauri/tauri.conf.json"));
 assert.deepEqual(conf.bundle.linux.rpm.depends, ["webkit2gtk4.1", "gtk3"]);
 ok("rpm depends declared");
+const tmpl = read("docs/release-notes/TEMPLATE.md");
+assert.ok(tmpl.includes("## What's new in vX.Y.Z"));
+assert.ok(!tmpl.includes("## What's new since"));
+assert.ok(rel.includes("What's new in {tag}"));
+assert.ok(rel.includes("layered whats-new"));
+const readme = read("README.md");
+assert.ok(!/New in \*\*v\d|Since v\d/.test(readme),
+  "README timeless, no layered whats-new");
+ok("release notes template + gate: latest version only");
+
 console.log(`release-matrix: ${passed} passed`);

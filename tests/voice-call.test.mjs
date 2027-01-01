@@ -860,20 +860,18 @@ assert.doesNotMatch(i18n, /WebRTC stays blocked/);
 assert.doesNotMatch(mainKt, /WebRTC stays blocked|WebRTC tetap diblokir/);
 ok("copy: voice call TCP-only EN/ID, tour + announcement both platforms");
 
-// README attributes released work honestly: v0.5.6 is the
-// headline (video ledger/Downloads page/fixes), v0.5.5 keeps
-// one-tap/fullscreen/perf, voice calls stay
-// credited to v0.5.4, and auto-approve ALL stays credited
-// to v0.5.3, not re-announced as new. The residual
-// embedded-frame limit is stated honestly.
-assert.match(readme, /New in \*\*v0\.5\.6\*\*:/);
-assert.match(readme, /Since v0\.5\.5: Android downloads/);
-assert.match(readme, /Since v0\.5\.4:\ndownloads fixed/);
-assert.match(readme, /voice calls work on\nAndroid and desktop/);
-assert.match(readme, /Since v0\.5\.3:\nauto-approve approves \*\*ALL\*\*/);
-assert.doesNotMatch(readme, /New in \*\*v0\.5\.6\*\*: auto-approve approves/);
+// README is a timeless overview for new users, never a
+// layered "New in vX / Since vY" changelog (owner order
+// 2027-01-01): version news lives in the release notes +
+// CHANGELOG, linked once. The residual embedded-frame
+// limit is still stated honestly.
+assert.doesNotMatch(readme, /New in \*\*v\d/);
+assert.doesNotMatch(readme, /Since v\d/);
+assert.match(readme, /docs\/release-notes\/v0\.5\.6\.md/);
+assert.match(readme, /Voice calls work with the VPN on/);
+assert.match(readme, /Auto-approve ALL \(on by default, DWYOR\)/);
 assert.match(readme, /embedded frame on macOS\/Linux/);
 assert.match(i18n, /embedded frame on macOS\/Linux/);
-ok("README v0.5.6 attribution honest; residual frame limit in copy");
+ok("README timeless, no layered whats-new; frame limit in copy");
 
 console.log(`\nALL ${passed} CHECKS PASSED`);

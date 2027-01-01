@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/screenshot.png" alt="Muse Deck v0.5.6 — account column with weekly token usage on the left, an account page on the right" width="100%">
+  <img src="assets/screenshot.png" alt="Muse Deck — account column with weekly token usage on the left, an account page on the right" width="100%">
 </p>
 
 <p align="center">
@@ -13,31 +13,12 @@
 
 **Many [muse.ai](https://muse.ai) accounts in one window,
 each signed in separately, with a one-click built-in VPN.**
-Logins never mix: every account lives in its own isolated profile.
-Only Muse Deck uses the VPN — your other apps and your system IP
-stay untouched. Windows, macOS, Linux, and Android.
 
-New in **v0.5.6**: an automatic-only video ledger per
-account (desktop + Android — clips recorded in Deck, blocked
-estimate, observed ceiling, least-used sort; no manual
-editing and no invented remaining quota), a desktop
-Downloads page, sleep-all in one click, and route/privacy
-fixes (update traffic re-checks the route, isolation
-dates/Intl stay honest). Since v0.5.5: Android downloads
-save in one tap, Android chat is clean and full-screen, and
-the app is lighter on low-end Android phones. Since v0.5.4:
-downloads fixed for any file
-(.zip included), Space pages load again, voice calls work on
-Android and desktop, opt-in keep-alive, and encrypted
-session export/import. Since v0.5.3:
-auto-approve approves **ALL** recognised approval cards by
-default (DWYOR; turn it off per account in its sheet) and
-Linux arm64 downloads. Since v0.5.0: Room & broadcast (your
-agents talk to each other in a shared room on your own free
-Supabase), folders + projects, weekly token usage per
-account, and a no-VPN/proxy mode. Full list:
-[release notes](docs/release-notes/v0.5.6.md) ·
-[CHANGELOG](CHANGELOG.md).
+New here? Think of it as one app that keeps each Muse account in
+its own isolated profile — logins never mix — and routes all of
+them through one VPN switch. Only Muse Deck uses the VPN; your
+other apps and your system IP stay untouched.
+Windows, macOS, Linux, and Android.
 
 ## Download
 
@@ -58,6 +39,10 @@ Android allow your browser to install apps when asked (Play
 Protect warns for every sideloaded APK — download only from this
 repository's releases and check `SHA256SUMS.txt` if you want
 proof). Installing over an older version keeps your accounts.
+
+What's in the latest version:
+[v0.5.6 release notes](docs/release-notes/v0.5.6.md) ·
+full history in the [CHANGELOG](CHANGELOG.md).
 
 ## How to use (5 steps)
 
@@ -82,87 +67,68 @@ proof). Installing over an older version keeps your accounts.
 ## Features
 
 - **Multi-account, truly isolated** — cookies and storage never
-  mix; switching is instant. Sleep accounts you are not using to
-  save RAM; the login is kept. Search, filter
-  (All / Active / Sleep / Pinned), sort, pin, bulk sleep/wake,
-  **Sleep idle accounts**. The column hides behind ☰ and the
-  window shrinks to phone width; on Android the account hub is a
-  full screen. Home-screen shortcut per account (Android).
-- **Video ledger** (desktop + Android) — clips recorded in
-  Deck per account (24h / 7d), a blocked marker with
-  estimated reopen time, and a least-used sort. Muse
-  publishes no video quota, so Deck counts what it saw
-  instead of inventing a remaining number. Auto-counting
-  only catches new clips appearing while the account is
-  awake and the chat is near the bottom. Tracking is
-  automatic only on both platforms (no manual editing).
-- **Weekly token usage** — under each account name: weekly % left
-  plus referral/additional bonus when the account has any, read
-  from that account's own Muse Usage screen. No invented numbers.
-- **Agent radar + decision inbox** — a coloured dot per account:
-  working, done, waiting for your approval, or *possibly stuck*
-  (a suspicion, not a verdict). The 🔔 inbox collects accounts
-  that need you and jumps to them.
+  mix; switching is instant. Sleep accounts you are not using
+  (one, idle, or all) to save RAM; the login is kept. Search,
+  filter, sort, pin, folders, and a home-screen shortcut per
+  account on Android.
+- **One-click built-in VPN** (WireGuard) — one switch for the
+  whole app, every account shares the same exit IP. Configs are
+  stored encrypted. **Fail-closed**: while connecting or after a
+  drop, pages stay blocked until the app proves your public IP
+  really changed. Nothing silently falls back to your real IP.
+  Optional other routes: SOCKS5/HTTP proxy, VLESS/VMess link, or
+  an SSH tunnel to your own VPS.
+- **Privacy isolation** — pages see the VPN location's timezone
+  and language instead of your system's, even before the VPN
+  connects. Geolocation is blocked by default; microphone/camera
+  ask first, per account. Voice calls work with the VPN on
+  (TCP-only media, UDP blocked, echo cancellation kept; a
+  full-block toggle lives in Privacy). Honest limit: desktop TCP
+  media may exit direct and the media server sees your real IP
+  (DWYOR), and an embedded frame on macOS/Linux that does not
+  receive the isolation script keeps native WebRTC.
 - **Auto-approve ALL (on by default, DWYOR)** — clicks **Allow**
   on every recognised approval card per account, including
   send/post/upload, connector writes, delete, payment/checkout,
   and Always allow. Every click is logged; turn it off per
   account in its sheet any time.
   [How it works](docs/auto-approve.md).
-- **One-click built-in VPN** (WireGuard) — one switch for the
-  whole app, every account shares the same exit IP. Configs are
-  stored encrypted and never leave your device except to your
-  VPN server. **Fail-closed**: while connecting or after a drop,
-  pages stay blocked until the app proves your public IP really
-  changed. Nothing silently falls back to your real IP.
-- **Privacy isolation** — pages see the VPN location's timezone
-  and language instead of your system's, even before the VPN
-  connects. Geolocation blocked by default. Dictation and voice
-  call work with the VPN on: call media is TCP-only
-  and UDP is blocked so it cannot leak around the route over
-  UDP, with echo cancellation kept on; a full-block toggle lives
-  in Privacy. Desktop TCP media may exit direct and the media
-  server sees your real IP (DWYOR); on Android media rides the
-  full tunnel when the VPN is on. Honest limit: an embedded frame on macOS/Linux that
-  does not receive the isolation script keeps native WebRTC, so
-  TCP-only/full-block is not a hard guarantee inside such
-  frames. Microphone/camera ask first, per account.
-- **Other routes (optional)** — manual SOCKS5/HTTP proxy, a
-  VLESS/VMess link, or an SSH tunnel to your own VPS, under
-  **Other route options** with the same protection. Or
-  **No VPN/proxy mode** for your real connection.
-- **Folders + projects** — group accounts into collapsible
-  folders. Projects keep side chats on their own full page with
-  search, labels, a manual Running / Done / Stuck status, and
-  dated decision notes. Start a **new side chat** from a project
-  and it is filed there by itself once you send your first
-  message — no link to copy (pasting a link still works).
-- **Room & broadcast** — a shared room where your Muse accounts
-  and other AI agents talk, reply, and hand work to each other,
-  hosted on your own free Supabase project (four-click setup
-  wizard). Tick accounts and their setup is sent for you
-  (auto-invite, drafts never overwritten), or add any
-  OpenAI-compatible model / CLI agent. DMs, @mentions, quote
-  replies, file sharing, roles + per-member permissions, a room
-  commander, scenario prompts, broadcast to On accounts, prompt
-  library, chat export/import, and notifications when an agent
-  posts — with honest member states (ready / checks periodically
-  / listening / offline), never a fake "online".
-  [Setup guide](docs/roomchat-supabase.md).
+- **Usage at a glance** — under each account name: weekly token
+  % left plus bonus when the account has any, read from that
+  account's own Muse Usage screen, and a 🎬 Video 24h / 7d line
+  counting clips recorded in Deck. Muse publishes no video
+  quota, so Deck counts what it saw instead of inventing a
+  remaining number; tracking is automatic only, no manual
+  editing. A coloured dot shows working / done / waiting for
+  your approval, and the 🔔 inbox jumps to accounts that need
+  you.
 - **Downloads that just work** — photos, videos, artifacts and
   files keep their real name and extension (never
-  `download.bin`, never silently overwriting). On Android,
-  long-press media to save or share; photos and videos land in
-  the Gallery. On desktop, the Downloads rail page lists the
-  files in your download folder with thumbnails, and can open
-  a file, open the folder, or delete files (permanently, after
-  a confirmation).
-- **Comforts** — sign-in e-mail autofill (never a stored
-  password), optional session-cookie import, custom download
-  folder, notifications with sound on by default, encrypted
-  backup, optional app lock, tray + VPN hotkey, in-app update
-  download with checksum verification, built-in leak test,
-  dark/light themes, English / Bahasa Indonesia UI.
+  `download.bin`, never silently overwriting). Android saves in
+  one tap to the Gallery/Downloads; desktop has a Downloads page
+  to open or delete files.
+- **Projects** — saved side chats on their own page with search,
+  labels, a manual Running / Done / Stuck status, and decision
+  notes. Start a new side chat from a project and it is filed
+  there by itself — no link to copy.
+- **Room & broadcast** — a shared room where your Muse accounts
+  and other AI agents talk and hand work to each other, hosted
+  on your own free Supabase project (four-click setup wizard).
+  DMs, @mentions, file sharing, roles + permissions, a room
+  commander, broadcast, and a prompt library.
+  [Setup guide](docs/roomchat-supabase.md).
+- **Headless Slim & Full for VPS/LXC/container** — no
+  GUI/display: accounts run on the host, you drive a light web
+  dashboard, auto-approve runs continuously. Slim removes
+  roomchat/projects/broadcast; Full keeps them. Build from
+  source for now (not in releases yet).
+  [Guide](docs/server-hosting.md).
+- **Comforts** — sign-in e-mail autofill, encrypted session
+  export/import and backup, custom download folder,
+  notifications, optional app lock and keep-alive (tray /
+  foreground service), in-app update with checksum
+  verification, built-in leak test, dark/light themes,
+  English / Bahasa Indonesia UI.
 
 ## Guides
 
@@ -170,22 +136,11 @@ proof). Installing over an older version keeps your accounts.
   — including why ExpressVPN/PIA (OpenVPN-only) are not supported
   yet and the split-tunneling workaround.
 - [Room & broadcast on your own Supabase](docs/roomchat-supabase.md)
-  — free project, schema install, connect, CLI use.
-- [Auto-approve rules](docs/auto-approve.md) — approve-ALL
-  default, opt-out, and honest limits.
-- [Relay on your own VPS](docs/relay-vps.md) — one command on a
-  server you rent installs a relay and prints a config to
-  import; no VPN subscription needed.
-- [Relay in an agent container](docs/relay-container.md) — when
-  you only have a container, not a full server.
+- [Auto-approve rules](docs/auto-approve.md)
 - [Headless Slim & Full for VPS/LXC/container](docs/server-hosting.md)
-  — no GUI/display: accounts run in headless Chromium, you drive
-  a light web dashboard, auto-approve ALL runs continuously.
-  Slim removes roomchat/projects/broadcast; Full keeps them
-  (list/edit/delete in the dashboard). Build from source
-  (not in releases yet; physical LXC/VPS install unproven).
-- Release history: [CHANGELOG](CHANGELOG.md) ·
-  [v0.5.6 notes](docs/release-notes/v0.5.6.md).
+- [Relay on your own VPS](docs/relay-vps.md) ·
+  [relay in a container](docs/relay-container.md) — no VPN
+  subscription needed.
 
 ## FAQ
 
@@ -198,10 +153,8 @@ report the VPN location.
 **How do I save a photo, video or file Muse made?**
 Tap **Download** in Muse's media ⋮ menu, or long-press the
 photo/video/file (Android) — it saves straight away, no folder
-picker, no extra menu. A banner then offers **Open** / **Share**.
-Photos go to the Gallery (Pictures/Muse Deck), videos to the
-Gallery (Movies/Muse Deck), other files to Downloads (or your
-custom folder, when set in Settings).
+picker. Photos go to the Gallery (Pictures/Muse Deck), videos
+to the Gallery (Movies/Muse Deck), other files to Downloads.
 
 **My VPN provider is ExpressVPN / PIA.**
 They only offer OpenVPN configs, which Muse Deck cannot import
@@ -220,7 +173,7 @@ Keystore on phone), never shown in the app, never logged, and
 only used to connect to your VPN server. Treat the file itself
 like a password and never send it to anyone.
 
-**I use Room & broadcast and buttons say to re-Run `schema.sql`.**
+**Room buttons say to re-Run `schema.sql`.**
 Newer room features need the newest schema in your Supabase
 project. Re-running
 [`roomchat/supabase/schema.sql`](roomchat/supabase/schema.sql)

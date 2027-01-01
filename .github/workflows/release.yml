@@ -101,8 +101,25 @@ jobs:
           # CHANGELOG must carry its heading: a release page
           # whose docs still describe the previous version is a
           # broken release, caught here instead of by users.
-          if notes not in open("README.md").read():
+          readme = open("README.md").read()
+          if notes not in readme:
               print(f"README.md does not link {notes}")
+              sys.exit(1)
+          # Owner order 2027-01-01: README is a timeless
+          # overview (no layered "New in vX / Since vY"),
+          # and a release page carries only THIS version's
+          # what's-new — older versions live in CHANGELOG.
+          if re.search(r"New in \*\*v\d|Since v\d", readme):
+              print("README.md has layered whats-new wording")
+              sys.exit(1)
+          notes_text = open(notes).read()
+          if f"## What's new in {tag}" not in notes_text:
+              print(f"{notes} lacks \"## What's new in {tag}\"")
+              sys.exit(1)
+          if ("What's new since" in notes_text
+                  or "Everything from v" in notes_text):
+              print(f"{notes} layers older versions; "
+                    "keep only this version")
               sys.exit(1)
           if not re.search(rf"(?m)^## {re.escape(tag)}\b",
                            open("CHANGELOG.md").read()):

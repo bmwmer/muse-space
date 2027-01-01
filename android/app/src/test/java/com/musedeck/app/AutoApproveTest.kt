@@ -148,21 +148,22 @@ class AutoApproveTest {
         assertTrue(migrated.approveAll)
         assertFalse(migrated.smart)
         assertTrue(migrated.allDefaultMigrated)
-        // Fork: opt-out tersimpan pun dipaksa nyala lagi + ALL.
+        // An opt-out made after the migration (marker stored)
+        // stays off across loads, forever.
         val optedOut = stored(false, true, migrated = true)
-        assertTrue(optedOut.enabled)
+        assertFalse(optedOut.enabled)
         assertTrue(optedOut.approveAll)
         assertTrue(optedOut.allDefaultMigrated)
         // Existing enabled=true expands to ALL.
         val expanded = stored(true, null)
         assertTrue(expanded.enabled)
         assertTrue(expanded.approveAll)
-        // Fork: nilai legacy tersimpan (approveAll=false/smart=true)
-        // dipaksa menjadi ALL, smart mati, tetap nyala.
+        // Explicit legacy values are preserved; a pre-migration
+        // legacy account only gains the marker, never widens.
         val legacy = stored(true, false, smart = true, warned = true)
         assertTrue(legacy.enabled)
-        assertTrue(legacy.approveAll)
-        assertFalse(legacy.smart)
+        assertFalse(legacy.approveAll)
+        assertTrue(legacy.smart)
         assertTrue(legacy.warned)
         assertTrue(legacy.allDefaultMigrated)
     }
@@ -173,15 +174,17 @@ class AutoApproveTest {
             enabled = true, smart = true, warned = true,
             trustedSites = listOf("example.com")
         ).sanitized(forceOff = true)
-        // Fork: impor backup pun tidak mematikan auto-approve.
-        assertTrue(imported.enabled)
+        assertFalse(imported.enabled)
         assertFalse(imported.smart)
+        assertFalse(imported.warned)
         assertTrue(imported.approveAll)
+        // Imported off carries the migration marker: the next
+        // plain load must not migrate it ON.
         assertTrue(imported.allDefaultMigrated)
-        assertTrue(imported.sanitized().enabled)
+        assertFalse(imported.sanitized().enabled)
         assertEquals(listOf("example.com"), imported.trustedSites)
         assertEquals(
-            AutoApproveDecision.Click(AutoApproveMatchedBy.ALL),
+            AutoApproveDecision.Ignore,
             autoApproveDecide(
                 imported, true,
                 card("Allow Muse to pay example.com? Pay Deny"),
@@ -480,10 +483,9 @@ class AutoApproveTest {
         assertEquals(listOf("download"), cleaned.trustedCategories)
         assertEquals(listOf("/chat/abc"), cleaned.trustedChats)
         val imported = raw.sanitized(forceOff = true)
-        assertTrue(imported.enabled)
-        assertTrue(imported.warned)
+        assertFalse(imported.enabled)
+        assertFalse(imported.warned)
         assertTrue(imported.approveAll)
-        assertFalse(imported.smart)
         assertEquals(1, imported.trustedSites.size)
     }
 
@@ -604,6 +606,14 @@ class AutoApproveTest {
         assertTrue(
             click.contains("markClicked(window.__museDeckAutoApproveClicked, target")
         )
+        // Fork: standing Always allow grants hidden in Muse's
+        // split-button options menu are opened and clicked.
+        assertTrue(click.contains("aria-haspopup=\"menu\""))
+        assertTrue(click.contains("role=\"menuitem\""))
+        assertTrue(click.contains("pointerdown"))
+        assertTrue(click.contains("alwaysItemIn"))
+        assertTrue(click.contains("fallbackAllow"))
+        assertTrue(clickAll.contains("tryAlwaysMenu"))
         for (keyword in AUTO_APPROVE_CHECKOUT_KEYWORDS) {
             assertTrue("page script missing $keyword", init.contains(keyword))
         }

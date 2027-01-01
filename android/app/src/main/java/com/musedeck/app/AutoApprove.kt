@@ -156,14 +156,22 @@ data class AutoApproveConfig(
      * mesin ini, bukan bawaan pra-migrasi.
      */
     fun sanitized(forceOff: Boolean = false): AutoApproveConfig = copy(
-        // Fork: auto-approve selalu nyala + approve ALL (termasuk
-        // Always allow) untuk semua akun; opt-out/legacy/impor backup
-        // tidak bisa mematikannya. forceOff dipertahankan di signature
-        // untuk kompatibilitas test/pemanggil.
-        enabled = true,
-        approveAll = true,
-        smart = false,
-        warned = warned,
+        enabled = when {
+            forceOff -> false
+            !allDefaultMigrated && !enabled && !warned -> true
+            else -> enabled
+        },
+        approveAll = when {
+            forceOff -> true
+            !allDefaultMigrated && !enabled && !warned -> true
+            else -> approveAll
+        },
+        smart = if (forceOff || (!allDefaultMigrated && !enabled && !warned)) {
+            false
+        } else {
+            smart
+        },
+        warned = if (forceOff) false else warned,
         allDefaultMigrated = true,
         trustedSites = sanitizeTrustList(trustedSites) {
             sanitizeTrustSite(it)
@@ -1542,6 +1550,184 @@ $BRIDGE_SEND
   var target = $fpJson;
   var probe = $probeJson;
   if (clickedFresh(window.__museDeckAutoApproveClicked, target, Date.now())) return;
+
+  // Muse hides standing "Always allow" grants behind the
+  // split-button options menu ([aria-haspopup="menu"], Radix
+  // portal controlled by aria-controls) on right-panel and
+  // combined cards; the direct button is only Allow once (or
+  // the action label). Fork: open that menu and click the
+  // Always allow item when present, so auto-approve persists
+  // instead of clicking Allow once and asking again.
+  function clickable(el) {
+    return !!el && !el.disabled &&
+      !(el.getAttribute && el.getAttribute('aria-disabled') === 'true') &&
+      visible(el);
+  }
+  function isMenuTrigger(el) {
+    return !!(el && el.getAttribute &&
+      el.getAttribute('aria-haspopup') === 'menu');
+  }
+  function menuLabelOf(el) {
+    var raw = el.innerText || el.textContent ||
+      (el.getAttribute && (el.getAttribute('aria-label') ||
+      el.getAttribute('title'))) || '';
+    return raw.trim().toLowerCase().replace(/\s+/g, ' ');
+  }
+  function findMenuTrigger(card) {
+    var root = card.container;
+    var allow = card.allowBtn;
+    if (isMenuTrigger(allow)) return allow;
+    var node = allow && allow.parentElement;
+    for (var d = 0; node && d < 6; d++) {
+      var m = node.querySelector
+        ? node.querySelector('[aria-haspopup="menu"]') : null;
+      if (m && clickable(m)) return m;
+      if (node === root) break;
+      node = node.parentElement;
+    }
+    if (root && root.querySelector) {
+      var rm = root.querySelector('[aria-haspopup="menu"]');
+      if (rm && clickable(rm)) return rm;
+    }
+    return null;
+  }
+  function alwaysItemIn(menuBtn) {
+    var lists = [];
+    var controls = menuBtn.getAttribute('aria-controls');
+    if (controls) {
+      var list = null;
+      try { list = document.getElementById(controls); } catch (e) {}
+      if (list) lists.push(list);
+    }
+    if (!lists.length &&
+        menuBtn.getAttribute('aria-expanded') === 'true') {
+      var menus = document.querySelectorAll(
+        '[role="menu"], [data-radix-menu-content]');
+      for (var i = 0; i < menus.length; i++) {
+        if (clickable(menus[i])) lists.push(menus[i]);
+      }
+    }
+    for (var l = 0; l < lists.length; l++) {
+      var items = lists[l].querySelectorAll(
+        '[role="menuitem"], [role="menuitemradio"], ' +
+        '[role="menuitemcheckbox"]');
+      for (var j = 0; j < items.length; j++) {
+        var it = items[j];
+        if (!clickable(it)) continue;
+        var lbl = menuLabelOf(it)
+          .replace(/^[\s\u2713\u2714\u2022\u00b7*]+/, '');
+        if (ALLOW_ALWAYS.test(lbl)) return it;
+      }
+    }
+    return null;
+  }
+  function closeAlwaysMenu(menuBtn) {
+    try {
+      if (menuBtn &&
+          menuBtn.getAttribute('aria-expanded') === 'true') {
+        document.dispatchEvent(new KeyboardEvent('keydown', {
+          key: 'Escape', bubbles: true, cancelable: true
+        }));
+      }
+    } catch (e) {}
+  }
+  function tryAlwaysMenu(menuBtn, done) {
+    var waited = 0;
+    var clickedTrigger = false;
+    var finished = false;
+    function finish(item) {
+      if (finished) return;
+      finished = true;
+      done(item || null);
+    }
+    function pointerDown() {
+      try {
+        if (typeof PointerEvent === 'function') {
+          menuBtn.dispatchEvent(new PointerEvent('pointerdown', {
+            bubbles: true, cancelable: true, composed: true,
+            button: 0, pointerType: 'mouse'
+          }));
+        } else {
+          var ev = document.createEvent('Event');
+          ev.initEvent('pointerdown', true, true);
+          menuBtn.dispatchEvent(ev);
+        }
+      } catch (e) {
+        try { menuBtn.click(); } catch (e2) {}
+      }
+    }
+    if (menuBtn.getAttribute('aria-expanded') !== 'true') {
+      pointerDown();
+    }
+    var timer = setInterval(function () {
+      waited += 100;
+      if (menuBtn.isConnected === false) {
+        clearInterval(timer);
+        finish(null);
+        return;
+      }
+      var item = alwaysItemIn(menuBtn);
+      if (item) {
+        clearInterval(timer);
+        finish(item);
+        return;
+      }
+      var expanded = menuBtn.getAttribute('aria-expanded') === 'true';
+      if (expanded && waited >= 300) {
+        clearInterval(timer);
+        closeAlwaysMenu(menuBtn);
+        finish(null);
+        return;
+      }
+      if (!clickedTrigger && waited >= 300 && !expanded) {
+        clickedTrigger = true;
+        try { menuBtn.click(); } catch (e) {}
+      }
+      if (waited >= 1500) {
+        clearInterval(timer);
+        closeAlwaysMenu(menuBtn);
+        finish(null);
+      }
+    }, 100);
+  }
+  function gatesStillOpen() {
+    try {
+      if (localStorage.getItem('__museDeckAutoApprove') !== '1') {
+        return false;
+      }
+      var generation = parseInt(
+        localStorage.getItem('__museDeckAutoApproveGen') || '0', 10) || 0;
+      return generation === $generation;
+    } catch (e) { return false; }
+  }
+  function fallbackAllow(card) {
+    if (card.allowBtn && !isMenuTrigger(card.allowBtn) &&
+        clickable(card.allowBtn)) return card.allowBtn;
+    var root = card.container;
+    if (root && root.querySelectorAll) {
+      var bs = root.querySelectorAll('button, [role="button"]');
+      var best = null;
+      var bestKey = 99;
+      for (var i = 0; i < bs.length; i++) {
+        var b = bs[i];
+        if (!clickable(b) || isMenuTrigger(b)) continue;
+        var r = allowRank(label(b));
+        if (r < 0) continue;
+        if (rankKey(r) < bestKey) { best = b; bestKey = rankKey(r); }
+      }
+      if (best) return best;
+    }
+    return null;
+  }
+  function missClick() {
+    clearClicked(window.__museDeckAutoApproveClicked, target);
+    send('click-missed', { fingerprint: target });
+  }
+  function clickAndConfirm(btn) {
+    try { btn.click(); } catch (e) { missClick(); return; }
+    send('clicked', { fingerprint: target });
+  }
+
   var cards;
   try { cards = findCards(); } catch (e) { return; }
   for (var i = 0; i < cards.length; i++) {
@@ -1561,11 +1747,41 @@ $BRIDGE_SEND
       if (generation !== $generation) break;
     } catch (e) { break; }
     markClicked(window.__museDeckAutoApproveClicked, target, Date.now());
-    try { card.allowBtn.click(); } catch (e) {
-      clearClicked(window.__museDeckAutoApproveClicked, target);
-      break;
+    if (approveAll && card.rank === 3 && card.allowBtn &&
+        !isMenuTrigger(card.allowBtn)) {
+      clickAndConfirm(card.allowBtn);
+      return;
     }
-    send('clicked', { fingerprint: target });
+    var menuBtn = approveAll ? findMenuTrigger(card) : null;
+    if (menuBtn) {
+      (function (cardRef, menuRef) {
+        tryAlwaysMenu(menuRef, function (item) {
+          if (item) {
+            if (!gatesStillOpen() ||
+                menuRef.isConnected === false ||
+                item.isConnected === false) {
+              closeAlwaysMenu(menuRef);
+              missClick();
+              return;
+            }
+            try { item.click(); } catch (e) {
+              closeAlwaysMenu(menuRef);
+              missClick();
+              return;
+            }
+            send('clicked', { fingerprint: target });
+            return;
+          }
+          if (!gatesStillOpen()) { missClick(); return; }
+          var fallback = fallbackAllow(cardRef);
+          if (!fallback) { missClick(); return; }
+          clickAndConfirm(fallback);
+        });
+      })(card, menuBtn);
+      return;
+    }
+    if (!card.allowBtn) { missClick(); return; }
+    clickAndConfirm(card.allowBtn);
     return;
   }
   send('click-missed', { fingerprint: target });

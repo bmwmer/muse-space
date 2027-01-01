@@ -145,11 +145,17 @@ pub fn pick_asset<'a>(
     arch: &str,
 ) -> Option<&'a ReleaseAsset> {
     let want: &[&str] = match (os, arch) {
+        ("windows", "aarch64") => &["arm64-setup.exe"],
         ("windows", _) => &["x64-setup.exe"],
         ("macos", "aarch64") => &["aarch64.dmg"],
         ("macos", _) => &["x64.dmg"],
-        ("linux", "x86_64") => &["amd64.AppImage", "amd64.deb"],
-        ("linux", "aarch64") => &["aarch64.AppImage", "arm64.AppImage", "arm64.deb"],
+        ("linux", "x86_64") => &["amd64.AppImage", "amd64.deb", "x86_64.rpm"],
+        ("linux", "aarch64") => &[
+            "aarch64.AppImage",
+            "arm64.AppImage",
+            "arm64.deb",
+            "aarch64.rpm",
+        ],
         _ => return None,
     };
     for suffix in want {
@@ -690,8 +696,16 @@ mod tests {
                 name: "MuseDeck-0.3.6-android.apk".into(),
                 url: "u6".into(),
             },
+            ReleaseAsset {
+                name: "Muse.Deck_0.3.6_arm64-setup.exe".into(),
+                url: "u7".into(),
+            },
         ];
         assert_eq!(pick_asset(&assets, "windows", "x86_64").unwrap().url, "u1");
+        assert_eq!(
+            pick_asset(&assets, "windows", "aarch64").unwrap().url,
+            "u7"
+        );
         assert_eq!(pick_asset(&assets, "macos", "aarch64").unwrap().url, "u2");
         assert_eq!(pick_asset(&assets, "macos", "x86_64").unwrap().url, "u3");
         assert_eq!(pick_asset(&assets, "linux", "x86_64").unwrap().url, "u4");

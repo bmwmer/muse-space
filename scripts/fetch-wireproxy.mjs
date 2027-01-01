@@ -48,6 +48,7 @@ function hostTriple() {
   const key = `${process.platform}-${process.arch}`;
   const map = {
     "win32-x64": "x86_64-pc-windows-msvc",
+    "win32-arm64": "aarch64-pc-windows-msvc",
     "darwin-x64": "x86_64-apple-darwin",
     "darwin-arm64": "aarch64-apple-darwin",
     "linux-x64": "x86_64-unknown-linux-gnu",
@@ -57,7 +58,59 @@ function hostTriple() {
   return map[key];
 }
 
+// Upstream publishes no Windows ARM64 archive (only 386/amd64),
+// so that one sidecar is built from the pinned source tag with
+// the Go toolchain; the module proxy checksum database verifies
+// the module bytes. The PE machine type is checked afterwards so
+// an amd64 binary can never ship mislabeled as ARM64.
+async function buildWindowsArm64(root) {
+  const destDir = path.join(root, "src-tauri", "binaries");
+  fs.mkdirSync(destDir, { recursive: true });
+  const destExe = path.join(
+    destDir,
+    "wireproxy-aarch64-pc-windows-msvc.exe",
+  );
+  const gobin = fs.mkdtempSync(path.join(destDir, ".gobin-"));
+  try {
+    console.log(`[wireproxy] building ${VERSION} for windows/arm64`);
+    execFileSync(
+      "go",
+      ["install", `github.com/windtf/wireproxy/cmd/wireproxy@${VERSION}`],
+      {
+        stdio: "inherit",
+        env: {
+          ...process.env,
+          GOOS: "windows",
+          GOARCH: "arm64",
+          CGO_ENABLED: "0",
+          GOBIN: gobin,
+        },
+      },
+    );
+    const built = path.join(gobin, "wireproxy.exe");
+    const head = fs.readFileSync(built).subarray(0, 4096);
+    const pe = head.readUInt32LE(0x3c);
+    if (head.toString("ascii", pe, pe + 4) !== "PE\0\0") {
+      throw new Error("Built wireproxy is not a PE executable.");
+    }
+    const machine = head.readUInt16LE(pe + 4);
+    if (machine !== 0xaa64) {
+      throw new Error(
+        `Built wireproxy machine 0x${machine.toString(16)} != ARM64 0xaa64.`,
+      );
+    }
+    fs.copyFileSync(built, destExe);
+  } finally {
+    fs.rmSync(gobin, { recursive: true, force: true });
+  }
+  console.log("[wireproxy] ready: src-tauri/binaries/wireproxy-aarch64-pc-windows-msvc.exe");
+}
+
 async function fetchOne(triple) {
+  if (triple === "aarch64-pc-windows-msvc") {
+    const root = path.join(path.dirname(fileURLToPath(import.meta.url)), "..");
+    return buildWindowsArm64(root);
+  }
   const asset = ASSETS[triple];
   if (!asset) {
     throw new Error(
@@ -108,7 +161,8 @@ async function fetchOne(triple) {
 async function main() {
   const args = process.argv.slice(2);
   let targets;
-  if (args.includes("--all")) targets = Object.keys(ASSETS);
+  if (args.includes("--all"))
+    targets = [...Object.keys(ASSETS), "aarch64-pc-windows-msvc"];
   else if (args.length) targets = args;
   else targets = [hostTriple()];
   for (const target of targets) await fetchOne(target);

@@ -46,10 +46,10 @@ One release page for every platform, with one `SHA256SUMS.txt`:
 
 | Your device | File to download |
 | --- | --- |
-| Windows 10/11 | `Muse.Deck_0.5.6_x64-setup.exe` |
+| Windows 10/11 | `Muse.Deck_0.5.6_x64-setup.exe` (ARM64 `arm64-setup.exe` from the next release) |
 | macOS 14+ | `Muse.Deck_0.5.6_aarch64.dmg` (Apple Silicon) or `_x64.dmg` (Intel) |
-| Linux x64 | `Muse.Deck_0.5.6_amd64.deb` or `_amd64.AppImage` |
-| Linux arm64 | `Muse.Deck_0.5.6_arm64.deb` or `_aarch64.AppImage` |
+| Linux x64 | `Muse.Deck_0.5.6_amd64.deb` or `_amd64.AppImage` (`.rpm` from the next release) |
+| Linux arm64 | `Muse.Deck_0.5.6_arm64.deb` or `_aarch64.AppImage` (`.rpm` from the next release) |
 | Android 8.0+ | `MuseDeck-0.5.6-android.apk` |
 
 Installers are not code-signed yet, so your OS may warn once:

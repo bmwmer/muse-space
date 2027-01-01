@@ -5,6 +5,13 @@ All notable changes to Muse Deck. Release downloads and checksums are on
 
 ## Unreleased
 
+- **Windows ARM64 + Linux .rpm join the release matrix.**
+  From the next release, one page also carries a native
+  Windows ARM64 installer (NSIS + MSI) and `.rpm` packages
+  for Linux x64 and arm64 (Fedora/RHEL family), alongside
+  the existing Windows x64, macOS, Linux deb/AppImage and
+  Android assets. No iOS build.
+
 - **Android weekly token + bonus on the account row.**
   The Android row now shows weekly % left plus the
   additional/referral bonus, read from that account's own

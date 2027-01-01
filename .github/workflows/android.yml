@@ -23,10 +23,6 @@ jobs:
         run: |
           yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-35" "build-tools;35.0.0"
-      - name: Unit tests
-        run: ./gradlew testDebugUnitTest --stacktrace
-      - name: Lint
-        run: ./gradlew lintRelease --stacktrace
       - name: Decode release keystore (when the secret is available)
         env:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
@@ -39,6 +35,10 @@ jobs:
           else
             echo "No keystore secret (fork PR?): APK falls back to debug signing."
           fi
+      - name: Unit tests
+        run: ./gradlew testDebugUnitTest --stacktrace
+      - name: Lint
+        run: ./gradlew lintRelease --stacktrace
       - name: Build release APK
         env:
           MUSEDECK_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}

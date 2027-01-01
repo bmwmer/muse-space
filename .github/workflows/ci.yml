@@ -100,7 +100,8 @@ jobs:
         run: |
           IFS=',' read -ra kinds <<< "${{ matrix.bundles }}"
           for kind in "${kinds[@]}"; do
-            dir="src-tauri/target/${{ matrix.target }}/release/bundle/$kind"
+            subdir="$kind"; [ "$kind" = app ] && subdir=macos
+            dir="src-tauri/target/${{ matrix.target }}/release/bundle/$subdir"
             count=$(find "$dir" -mindepth 1 -maxdepth 1 2>/dev/null | wc -l)
             echo "$kind: $count file(s)"
             [ "$count" -ge 1 ] || { echo "::error::no $kind bundle produced"; exit 1; }

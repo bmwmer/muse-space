@@ -702,10 +702,7 @@ mod tests {
             },
         ];
         assert_eq!(pick_asset(&assets, "windows", "x86_64").unwrap().url, "u1");
-        assert_eq!(
-            pick_asset(&assets, "windows", "aarch64").unwrap().url,
-            "u7"
-        );
+        assert_eq!(pick_asset(&assets, "windows", "aarch64").unwrap().url, "u7");
         assert_eq!(pick_asset(&assets, "macos", "aarch64").unwrap().url, "u2");
         assert_eq!(pick_asset(&assets, "macos", "x86_64").unwrap().url, "u3");
         assert_eq!(pick_asset(&assets, "linux", "x86_64").unwrap().url, "u4");

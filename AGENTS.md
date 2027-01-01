@@ -219,7 +219,16 @@ updating must never be forced through onboarding.
   and forget (sleep/opt-out) clear native+page clicked state
   so an identical repeat re-reports. Signal transport cap is
   65536 both platforms, sized for a full 4000-char summary.
-  Combined marked cap is 32 buttons. Keep the
+  Combined marked cap is 32 buttons. Browser upload/
+  permission cards render unmarked inside the transcript:
+  the exact permission trio (one Allow once + one Always
+  allow + one Deny, ID Izinkan sekali/Selalu izinkan/Tolak,
+  no plain-Allow/action buttons beside them) is recognised
+  there with upload/izin prose or a site, clicking Allow
+  once; pair-only or context-free transcript widgets stay
+  refused, and the transcript pre-filter reads textContent
+  only (innerText per button was the freeze). Headless
+  server finder/decide carry the same trio ID/EN. Keep the
   Rust/Kotlin/page keyword lists and finder core in sync
   (tests/auto-approve.test.mjs).
 - Tray keep-alive (desktop, `close_to_tray`, opt-in default

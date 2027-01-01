@@ -9,6 +9,26 @@ Exhaustive/release runs re-run the regression scenarios for
 touched and critical surfaces. Verify note:
 `docs/verify.md` (critical-surface checklist + gates).
 
+## 2027-01-01 — Auto-approve ignored ID browser-upload card (user report)
+
+- Surface: auto-approve, all platforms. Severity: high
+  (main-flow approval stalls). Report: card "Izinkan
+  sekali / Selalu izinkan / Tolak" for a browser upload
+  never auto-approved. Root cause: that card renders
+  unmarked (no hatch-inline-approval-card testid) inside
+  the role=log transcript; the finder skipped unmarked
+  transcript buttons outright, prose context lacked
+  izin/unggah/upload, and the headless server finder only
+  knew exact Allow/Izinkan labels beside no marked roots.
+- Fix: exact permission-trio shape (one allow-once + one
+  always + one deny, no plain/action buttons) recognised
+  in transcript with upload/izin prose or a site, clicking
+  allow-once; textContent-only pre-filter keeps the perf
+  budget; server finder/decide same trio ID/EN.
+- Regression: auto-approve-finder check 25 (trio ID/EN +
+  fake guards), server-headless trio checks, perf suite.
+  Status: fixed, unreleased; live card on device unproven.
+
 ## 2027-01-01 — Room opened at the bottom, not first unread (user report)
 
 - Surface: room/DM open, desktop + Android. Severity:

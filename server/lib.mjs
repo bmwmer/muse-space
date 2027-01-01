@@ -81,25 +81,46 @@ export function isolationOf(raw) {
 }
 
 /** Approval-card decision, approve-ALL (DWYOR) like desktop:
- *  a marked card, or an Allow/Deny pair with approval wording.
- *  Returns the button label to click or null. Pure text logic;
- *  the page finder feeds it candidate pairs. */
-const ALLOW = /^(allow|approve|yes|send|post|publish|pay|delete|upload|confirm|continue|always allow|izinkan|setujui|kirim|posting|bayar|hapus|unggah|lanjutkan)$/i;
-const DENY = /^(deny|reject|no|cancel|keep|don'?t send|jangan kirim|tolak|batal|tidak)$/i;
+ *  a marked card clicks its narrowest Allow; an unmarked card
+ *  must be the exact permission trio (Allow once + Always
+ *  allow + Deny, ID Izinkan sekali/Selalu izinkan/Tolak) or
+ *  the old exact Allow/Deny pair, with approval wording in
+ *  prose outside the button labels. Prefix labels like
+ *  "Allow notifications" are settings UI, never a card.
+ *  Returns the button label to click or null. */
+const ONCE = /^(allow once|approve once|allow this time|izinkan sekali|setujui sekali|izinkan satu kali)\b/i;
+const ALWAYS = /^(always allow|always approve|selalu izinkan|selalu setujui|izinkan selalu)\b/i;
+const PLAIN = /^(allow|approve|izinkan|setujui|terima)$/i;
+const ACTION = /^(yes|send|post|publish|pay|delete|upload|confirm|continue|kirim|posting|bayar|hapus|unggah|lanjutkan)$/i;
+const DENY = /^(deny|reject|no|cancel|keep|don'?t send|jangan kirim|tolak|batalkan|batal|tidak)\b/i;
 export function decideCard({ marked, buttons, text }) {
-  const labels = (buttons || []).map((b) => String(b).trim()).filter(Boolean);
-  const allow = labels.filter((l) => ALLOW.test(l));
+  const labels = (buttons || []).map((b) => String(b).trim())
+    .filter((l) => l && l.length <= 40);
+  const once = labels.filter((l) => ONCE.test(l));
+  const always = labels.filter((l) => ALWAYS.test(l));
+  const plain = labels.filter((l) => PLAIN.test(l));
+  const action = labels.filter((l) => ACTION.test(l));
   const deny = labels.filter((l) => DENY.test(l));
-  if (!allow.length || !deny.length) return null;
-  if (!marked && !/(approve|allow|permission|persetujuan|izinkan|setujui)/i.test(text || ""))
+  if (!deny.length) return null;
+  if (marked) {
+    const allow = [...once, ...plain, ...action, ...always];
+    return allow[0] || null;
+  }
+  // Context must be prose: strip every button label first so
+  // "izinkan" inside the label itself cannot pass the gate.
+  let prose = String(text || "").toLowerCase();
+  for (const l of labels) {
+    prose = prose.replace(l.toLowerCase(), " ");
+  }
+  if (!/(approve|allow|permission|persetujuan|izinkan|setujui|izin|unggah|upload)/i.test(prose))
     return null;
-  // Narrowest first, and an explicit Allow/Approve always beats
-  // an action verb (Delete/Send/...) sitting in the same card.
-  const rank = (l) => /^(allow|approve|izinkan|setujui)$/i.test(l) ? 0
-    : /always/i.test(l) ? 2 : 1;
-  allow.sort((a, b) => rank(a) - rank(b));
-  if (!marked && rank(allow[0]) !== 0) return null;
-  return allow[0];
+  const trio = once.length === 1 && always.length === 1 &&
+    deny.length === 1 && !plain.length && !action.length;
+  if (trio) return once[0];
+  const pair = plain.length === 1 && !once.length &&
+    !always.length && !action.length;
+  if (pair) return plain[0];
+  return null;
 }
 export function cardFingerprint(accountId, text, label) {
   return createHash("sha256")

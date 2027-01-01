@@ -51,6 +51,14 @@ ok(decideCard({ marked: true, buttons: ["Pay", "Cancel"], text: "checkout" }) ==
 ok(decideCard({ marked: false, buttons: ["Send", "Cancel"], text: "hello" }) === null, "unmarked no wording");
 ok(decideCard({ marked: true, buttons: ["Allow"], text: "" }) === null, "no deny pair");
 ok(decideCard({ marked: true, buttons: ["Izinkan", "Tolak"], text: "" }) === "Izinkan", "ID pair");
+ok(decideCard({ marked: false,
+  buttons: ["Izinkan sekali", "Selalu izinkan", "Tolak"],
+  text: "Unggah file laporan.pdf ke example.com?" }) === "Izinkan sekali",
+  "ID upload trio unmarked, narrowest");
+ok(decideCard({ marked: false,
+  buttons: ["Allow once", "Always allow", "Deny"],
+  text: "Upload report.pdf to example.com?" }) === "Allow once",
+  "EN upload trio unmarked, narrowest");
 
 // Usage + video windows + download names + cap.
 assert.deepEqual(parseUsage("Weekly limit 42% left · Extra 29B tokens"),
@@ -78,7 +86,18 @@ ok(docker.includes("EDITION") && docker.includes("chromium"), "docker editions")
 // Verifier regressions: Delete never beats Allow unmarked,
 // proof needs a known baseline, 3-part timezones pass.
 ok(decideCard({ marked: false, buttons: ["Delete", "Allow", "Cancel"],
-  text: "allow this?" }) === "Allow", "Allow beats Delete unmarked");
+  text: "allow this?" }) === null, "action beside pair unmarked refused");
+ok(decideCard({ marked: false, buttons: ["Allow notifications", "Cancel"],
+  text: "Allow notifications Cancel" }) === null,
+  "prefix settings label refused");
+ok(decideCard({ marked: false,
+  buttons: ["Izinkan sekali", "Selalu izinkan", "Tolak", "Kirim"],
+  text: "Unggah file ke example.com?" }) === null,
+  "trio plus action refused");
+ok(decideCard({ marked: false,
+  buttons: ["Izinkan sekali", "Selalu izinkan", "Tolak"],
+  text: "Izinkan sekali Selalu izinkan Tolak" }) === null,
+  "trio labels alone are not prose context");
 ok(decideCard({ marked: false, buttons: ["Delete", "Cancel"],
   text: "allow delete?" }) === null, "unmarked action verb refused");
 ok(decideCard({ marked: true, buttons: ["Delete", "Keep"], text: "" }) === "Delete",

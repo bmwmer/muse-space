@@ -743,4 +743,56 @@ ok("money/destructive action labels EN+ID found on marked cards");
   ok("long-card fingerprint binds full text + length, summary stays capped");
 }
 
+// 24. Browser upload/permission trio, unmarked inside the
+// transcript (reported: ID card never auto-approved). Exact
+// Allow once + Always allow + Deny shape passes with upload/
+// izin prose or a site; a plain pair or a context-free trio
+// in history stays refused.
+{
+  const trioId = () => [btn("Izinkan sekali"), btn("Selalu izinkan"), btn("Tolak")];
+  const prose = "Unggah file laporan.pdf ke example.com? Muse ingin mengunggah file ini melalui browser.";
+  const inLog = (text, buttons) => {
+    const body = new El("body");
+    body.add(new El("div", "", { role: "log" })).add(card(text, buttons));
+    return runFinder(body);
+  };
+  const found = inLog(prose, trioId());
+  assert.equal(found.length, 1, "ID upload trio in transcript found");
+  assert.equal(found[0].rank, 0, "clicks Izinkan sekali, not Selalu");
+  assert.equal(found[0].allowBtn.innerText, "Izinkan sekali");
+  const en = inLog(
+    "Upload report.pdf to example.com? Muse wants to upload this file in the browser.",
+    [btn("Allow once"), btn("Always allow"), btn("Deny")],
+  );
+  assert.equal(en.length, 1, "EN upload trio in transcript found");
+  assert.equal(en[0].allowBtn.innerText, "Allow once");
+  // Outside the transcript the same trio + unggah prose passes.
+  const body = new El("body");
+  body.add(card(prose, trioId()));
+  assert.equal(runFinder(body).length, 1, "ID trio outside log");
+  // Guards: pair-only in log, trio without context/site, and
+  // trio plus an action verb all stay refused.
+  assert.equal(inLog(prose, [btn("Izinkan sekali"), btn("Tolak")]).length, 0,
+    "pair-only in log refused");
+  assert.equal(inLog("Choose one option to continue here now", trioId()).length, 0,
+    "context-free trio in log refused");
+  assert.equal(inLog(prose, [...trioId(), btn("Kirim")]).length, 0,
+    "trio plus action verb refused");
+  // Trio split across sibling rows: climb past the first
+  // Deny row so Allow once wins, never Always alone.
+  const nested = new El("body");
+  const log = nested.add(new El("div", "", { role: "log" }));
+  const outer = log.add(new El("div", prose));
+  const row1 = outer.add(new El("div"));
+  row1.add(btn("Izinkan sekali"));
+  row1.add(btn("Tolak"));
+  const row2 = outer.add(new El("div"));
+  row2.add(btn("Selalu izinkan"));
+  const nestedFound = runFinder(nested);
+  assert.equal(nestedFound.length, 1, "nested trio one card");
+  assert.equal(nestedFound[0].allowBtn.innerText, "Izinkan sekali",
+    "nested trio clicks once, not always");
+  ok("unmarked upload trio ID/EN in transcript, fake guards hold");
+}
+
 console.log(`\nALL ${passed} CHECKS PASSED`);

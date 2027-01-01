@@ -25,17 +25,24 @@ const FINDER = `(() => {
     out.push({ marked: true, text: (root.innerText || '').slice(0, 4000),
       buttons: buttons.map(b => (b.innerText || b.getAttribute('aria-label') || '').trim()) });
   }
-  if (!roots.length) {
-    for (const b of document.querySelectorAll('button')) {
+  {
+    // Unmarked cards too, even beside marked ones: browser
+    // upload/permission trios (Allow once / Always allow /
+    // Deny, ID: Izinkan sekali / Selalu izinkan / Tolak)
+    // render without the approval testid.
+    for (const b of document.querySelectorAll('button, [role="button"]')) {
       if (b.disabled || !b.getClientRects().length) continue;
-      const label = (b.innerText || '').trim();
-      if (!/^(allow|approve|izinkan|setujui)$/i.test(label)) continue;
+      if (b.closest('[data-testid="hatch-inline-approval-card"]')) continue;
+      const label = (b.textContent || b.getAttribute('aria-label') || '').trim().replace(/\s+/g, ' ');
+      if (!/^(allow once|approve once|izinkan sekali|setujui sekali|always allow|selalu izinkan|allow|approve|izinkan|setujui)\b/i.test(label)) continue;
       let el = b;
       for (let i = 0; i < 6 && el.parentElement; i++) {
         el = el.parentElement;
-        const btns = [...el.querySelectorAll('button')].filter(x => !x.disabled);
-        const labels = btns.map(x => (x.innerText || '').trim());
-        if (labels.some(l => /^(deny|reject|cancel|tolak|batal)$/i.test(l))) {
+        const btns = [...el.querySelectorAll('button, [role="button"]')]
+          .filter(x => !x.disabled && x.getClientRects().length);
+        if (btns.length > 8) break;
+        const labels = btns.map(x => (x.textContent || x.getAttribute('aria-label') || '').trim().replace(/\s+/g, ' '));
+        if (labels.some(l => /^(deny|reject|cancel|tolak|batalkan|batal)\b/i.test(l))) {
           const text = (el.innerText || '').slice(0, 4000);
           if (!seen.has(text)) { seen.add(text); out.push({ marked: false, text, buttons: labels }); }
           break;
@@ -45,7 +52,7 @@ const FINDER = `(() => {
   }
   const body = document.body ? document.body.innerText : '';
   const videos = document.querySelectorAll('video').length;
-  return { cards: out.slice(0, 20), usageText: body.slice(0, 20000), videos,
+  return { cards: out.slice(-20), usageText: body.slice(0, 20000), videos,
     url: location.href, title: document.title };
 })()`;
 
@@ -188,10 +195,14 @@ export class Engine {
       if (!/(^|\.)muse\.ai$/.test(hostNow)) return;
       const clicked = await page.evaluate(({ text, label }) => {
         const roots = [...document.querySelectorAll('[data-testid="hatch-inline-approval-card"]')];
-        const scopes = roots.length ? roots : [document];
+        const scopes = [...roots, document];
         for (const scope of scopes) {
-          const btn = [...scope.querySelectorAll("button")].find((b) => {
-            if (b.disabled || (b.innerText || "").trim() !== label) return false;
+          // Newest matching instance wins: an identical card in
+          // history must not eat the live card's click.
+          const btn = [...scope.querySelectorAll("button, [role=\"button\"]")].reverse().find((b) => {
+            const lbl = (b.textContent || b.getAttribute("aria-label") || "")
+              .trim().replace(/\s+/g, " ");
+            if (b.disabled || !b.getClientRects().length || lbl !== label) return false;
             if (scope !== document)
               return (scope.innerText || "").slice(0, 4000) === text;
             // Unmarked: the button's card ancestor must carry the

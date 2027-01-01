@@ -5,6 +5,14 @@ All notable changes to Muse Deck. Release downloads and checksums are on
 
 ## Unreleased
 
+- **Auto-approve now sees browser upload/permission cards.**
+  The "Allow once / Always allow / Deny" card (Indonesian:
+  "Izinkan sekali / Selalu izinkan / Tolak") renders without
+  Muse's approval marker inside the transcript and was
+  skipped on every platform; it is now recognised by its
+  exact trio shape and approved with the narrowest option
+  (Allow once), desktop, Android, and the headless server
+  editions alike.
 - **Rooms open at the first unread message.** Opening a room
   or DM (desktop + Android) now lands on a divider marking
   where unread starts, with the unread count, instead of

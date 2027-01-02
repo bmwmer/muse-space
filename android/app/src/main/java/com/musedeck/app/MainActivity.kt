@@ -24422,64 +24422,86 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
                 "No profile yet. Import a VPN profile first (.conf / VLESS / .ovpn)."))
             return
         }
-        // Profil terpilih di atas + bertanda ✓, sisanya urut nama:
-        // daftar rapi dan pilihan aktif langsung kelihatan.
         val ordered = profiles.sortedWith(
             compareByDescending<VpnProfile> { it.id == store.selectedProfileId }
                 .thenBy { it.name.lowercase() }
         )
         val selected = profiles.firstOrNull { it.id == store.selectedProfileId }
+        val manageIndex = ordered.size
+        val choices = ordered.map { profile ->
+            val mark = if (profile.id == store.selectedProfileId) "✓ " else ""
+            val kindLabel = VpnConfigDetect.kindLabel(profile.kind)
+            "$mark${profile.name}  ($kindLabel · ${profile.endpoint})"
+        } + s(
+            "Kelola nama / ganti isi / hapus profil…",
+            "Manage name / replace content / delete profile…"
+        )
         choiceDialog(
             title = s("Profil VPN", "VPN profiles"),
             message = s(
                 "Terpilih: ${selected?.name ?: "belum ada"}. " +
-                    "Ketuk profil untuk memakai, mengganti nama, atau menghapus.",
+                    "Ketuk profil untuk langsung memakai & menyambung.",
                 "Selected: ${selected?.name ?: "none yet"}. " +
-                    "Tap a profile to use, rename, or delete it."
+                    "Tap a profile to use & connect right away."
             ),
-            choices = ordered.map { profile ->
-                val mark = if (profile.id == store.selectedProfileId) "✓ " else ""
-                val kindLabel = VpnConfigDetect.kindLabel(profile.kind)
-                "$mark${profile.name}  ($kindLabel · ${profile.endpoint})"
-            },
+            choices = choices,
             negativeLabel = s("Tutup", "Close")
         ) { which ->
-            val profile = ordered[which]
+            if (which < manageIndex) {
+                val profile = ordered[which]
+                store.selectedProfileId = profile.id
+                store.lastVpnProfileId = profile.id
+                updateManageProfilesLabel()
+                syncNoVpnToggle()
+                requestConnect(profile)
+                return@choiceDialog
+            }
+            val manageChoices = ordered.map { profile ->
+                val mark = if (profile.id == store.selectedProfileId) "✓ " else ""
+                "$mark${profile.name}  (${VpnConfigDetect.kindLabel(profile.kind)} · ${profile.endpoint})"
+            }
             choiceDialog(
-                title = profile.name,
-                message = "${VpnConfigDetect.kindLabel(profile.kind)} · ${profile.endpoint}",
-                choices = listOf(
-                    s("Pakai profil ini", "Use this profile"),
-                    s("Ganti nama", "Rename"),
-                    s("Ganti isi dari file…", "Replace content from file…"),
-                    s("Hapus profil", "Delete profile")
+                title = s("Kelola profil", "Manage profiles"),
+                message = s(
+                    "Pilih profil yang mau diganti nama, diganti isinya, atau dihapus.",
+                    "Pick the profile to rename, replace content, or delete."
                 ),
+                choices = manageChoices,
                 negativeLabel = s("Batal", "Cancel")
-            ) { action ->
+            ) { pick ->
+                val profile = ordered[pick]
+                choiceDialog(
+                    title = profile.name,
+                    message = "${VpnConfigDetect.kindLabel(profile.kind)} · ${profile.endpoint}",
+                    choices = listOf(
+                        s("Pakai & sambung sekarang", "Use & connect now"),
+                        s("Ganti nama", "Rename"),
+                        s("Ganti isi dari file…", "Replace content from file…"),
+                        s("Hapus profil", "Delete profile")
+                    ),
+                    negativeLabel = s("Batal", "Cancel")
+                ) { action ->
                     when (action) {
                         0 -> {
                             store.selectedProfileId = profile.id
-                            // Explicitly picking a profile while
-                            // direct makes it the restore target
-                            // for turning no-VPN mode off.
                             store.lastVpnProfileId = profile.id
                             updateManageProfilesLabel()
-                            if (vpnState.vpnDesired) requestConnect(profile)
-                            else refreshIsolation(reload = true)
                             syncNoVpnToggle()
+                            requestConnect(profile)
                         }
                         1 -> nameInputDialog(s("Ganti nama profil", "Rename profile"), profile.name, s("Simpan", "Save")) { name ->
                             store.renameProfile(profile.id, name)
                             profiles = store.loadProfiles()
                             updateManageProfilesLabel()
                             refreshIsolation(reload = true)
-                                            }
+                        }
                         2 -> {
                             pendingReplaceProfileId = profile.id
                             importLauncher.launch(arrayOf("*/*"))
                         }
                         3 -> confirmDeleteProfile(profile)
                     }
+                }
             }
         }
     }
@@ -24650,13 +24672,17 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
                         fallbackName = "WireGuard ${parsed.peer.endpoint.host}"
                     }
                 }
+                val displayName = queryDisplayName(uri)
                 val suggested = sanitizeName(
-                    queryDisplayName(uri)?.let {
+                    displayName?.let {
                         val lower = it.lowercase()
-                        if (lower.endsWith(".conf") || lower.endsWith(".ovpn")) {
-                            it.dropLast(5)
-                        } else {
-                            it
+                        when {
+                            lower.endsWith(".conf") || lower.endsWith(".ovpn") ->
+                                it.dropLast(5)
+                            lower.endsWith(".txt") ||
+                                lower.startsWith("muse-download-") ->
+                                fallbackName
+                            else -> it
                         }
                     },
                     fallbackName
@@ -24796,14 +24822,16 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
                                         )
                                         requestConnect(existing)
                                     } else {
-                                        errorDialog(
+                                        // Not an error: select the matching
+                                        // profile and say so plainly.
+                                        toast(
                                             s(
-                                                "Config sudah terimpor",
-                                                "Config already imported"
-                                            ),
-                                            s(
-                                                "Config yang persis sama sudah terimpor sebagai \"${e.existingName}\". Pilih profil itu di daftar profil, tidak perlu impor lagi.",
-                                                "This exact config is already imported as \"${e.existingName}\". Select it in the profile list instead of importing it again."
+                                                "Config ini sudah ada sebagai " +
+                                                    "\"${e.existingName}\"; profil itu " +
+                                                    "dipilih. Tidak perlu impor ulang.",
+                                                "This config already exists as " +
+                                                    "\"${e.existingName}\"; that profile is " +
+                                                    "now selected. No re-import needed."
                                             )
                                         )
                                     }

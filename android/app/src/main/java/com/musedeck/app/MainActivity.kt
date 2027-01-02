@@ -24727,17 +24727,51 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
                             } catch (e: DuplicateProfileException) {
                                 runOnUiThread {
                                     profiles = store.loadProfiles()
+                                    val existing = profiles.firstOrNull {
+                                        it.name == e.existingName
+                                    }
+                                    val retryWithExisting =
+                                        existing != null &&
+                                            vpnState.vpnDesired &&
+                                            vpnState.status ==
+                                            VpnStatus.FAILED
+                                    if (existing != null &&
+                                        (!vpnState.vpnDesired ||
+                                            retryWithExisting)
+                                    ) {
+                                        store.selectedProfileId =
+                                            existing.id
+                                        store.lastVpnProfileId =
+                                            existing.id
+                                    }
                                     updateManageProfilesLabel()
-                                    errorDialog(
-                                        s(
-                                            "Config sudah terimpor",
-                                            "Config already imported"
-                                        ),
-                                        s(
-                                            "Config yang persis sama sudah terimpor sebagai \"${e.existingName}\". Pilih profil itu di daftar profil, tidak perlu impor lagi.",
-                                            "This exact config is already imported as \"${e.existingName}\". Select it in the profile list instead of importing it again."
+                                    refreshIsolation(reload = true)
+                                    if (retryWithExisting) {
+                                        toast(
+                                            s(
+                                                "Config ini sudah ada " +
+                                                    "sebagai \"${existing.name}\". " +
+                                                    "Memakai & menyambung ulang " +
+                                                    "dengan profil itu…",
+                                                "This config is already " +
+                                                    "imported as \"${existing.name}\". " +
+                                                    "Using & reconnecting " +
+                                                    "with that profile…"
+                                            )
                                         )
-                                    )
+                                        requestConnect(existing)
+                                    } else {
+                                        errorDialog(
+                                            s(
+                                                "Config sudah terimpor",
+                                                "Config already imported"
+                                            ),
+                                            s(
+                                                "Config yang persis sama sudah terimpor sebagai \"${e.existingName}\". Pilih profil itu di daftar profil, tidak perlu impor lagi.",
+                                                "This exact config is already imported as \"${e.existingName}\". Select it in the profile list instead of importing it again."
+                                            )
+                                        )
+                                    }
                                 }
                             } catch (e: Exception) {
                                 runOnUiThread {

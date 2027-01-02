@@ -71,7 +71,12 @@ object OvpnTunnel : VpnStatus.StateListener, VpnStatus.ByteCountListener {
         }
         if (mapped != this.state) {
             if (mapped == State.FAILED) {
-                lastMessage = "Autentikasi atau negosiasi OpenVPN gagal."
+                // Surface the engine's short status line (never
+                // config text) so the blocked screen can say why.
+                lastMessage = logmessage?.trim()?.takeIf {
+                    it.isNotEmpty()
+                }?.take(160)
+                    ?: "Autentikasi atau negosiasi OpenVPN gagal."
             }
             if (mapped == State.DISCONNECTED && state != null) {
                 // Disimpan untuk pesan kegagalan; jangan pernah memuat isi config.

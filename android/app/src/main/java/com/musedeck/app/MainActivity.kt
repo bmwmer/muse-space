@@ -1767,14 +1767,28 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
                     vpnState.status == VpnStatus.CONNECTING)
             ) {
                 runOnUiThread {
+                    val ovpnDetail = profiles.firstOrNull {
+                        it.id == vpnState.profileId ||
+                            it.id == store.selectedProfileId
+                    }?.takeIf { it.kind == "ovpn" }?.let {
+                        OvpnTunnel.lastMessage?.take(160)
+                    }
+                    AppLog.log(
+                        "vpn_tunnel_failed" +
+                            (ovpnDetail?.let { " ovpn=$it" } ?: "")
+                    )
                     vpnWasFailed = true
                     EventNotifications.notifyVpnDropped(this, store)
                     dispatch(
                         VpnEvent.ConnectFail(
                             s(
-                                "Tunnel VPN putus. Trafik diblokir supaya IP asli tidak bocor. " +
+                                "Tunnel VPN putus." +
+                                    (ovpnDetail?.let { " ($it)" } ?: "") +
+                                    " Trafik diblokir supaya IP asli tidak bocor. " +
                                     "Klik Coba lagi, atau matikan VPN.",
-                                "The VPN tunnel dropped. Traffic is blocked so your real IP " +
+                                "The VPN tunnel dropped." +
+                                    (ovpnDetail?.let { " ($it)" } ?: "") +
+                                    " Traffic is blocked so your real IP " +
                                     "does not leak. Tap Try again, or turn the VPN off."
                             )
                         )
@@ -24512,27 +24526,33 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
                         )
                         runOnUiThread {
                             profiles = store.loadProfiles()
-                            val wasBlockedNoProfile =
+                            val retryWithNew =
                                 vpnState.vpnDesired &&
-                                    vpnState.status == VpnStatus.FAILED &&
-                                    profiles.none {
-                                        it.id == store.selectedProfileId
-                                    }
-                            if (!vpnState.vpnDesired || wasBlockedNoProfile) {
+                                    vpnState.status == VpnStatus.FAILED
+                            if (!vpnState.vpnDesired || retryWithNew) {
                                 store.selectedProfileId = profile.id
                                 store.lastVpnProfileId = profile.id
                             }
                             updateManageProfilesLabel()
                             refreshIsolation(reload = true)
                             toast(
-                                s(
-                                    "Profil \"${profile.name}\" tersimpan " +
-                                        "terenkripsi. Nyalakan tombol VPN untuk memakai.",
-                                    "Profile \"${profile.name}\" saved " +
-                                        "encrypted. Turn on the VPN switch to use it."
-                                )
+                                if (retryWithNew) {
+                                    s(
+                                        "Profil \"${profile.name}\" tersimpan " +
+                                            "terenkripsi. Menyambung ulang dengan profil baru…",
+                                        "Profile \"${profile.name}\" saved " +
+                                            "encrypted. Reconnecting with the new profile…"
+                                    )
+                                } else {
+                                    s(
+                                        "Profil \"${profile.name}\" tersimpan " +
+                                            "terenkripsi. Nyalakan tombol VPN untuk memakai.",
+                                        "Profile \"${profile.name}\" saved " +
+                                            "encrypted. Turn on the VPN switch to use it."
+                                    )
+                                }
                             )
-                            if (wasBlockedNoProfile) requestConnect(profile)
+                            if (retryWithNew) requestConnect(profile)
                         }
                     } catch (e: Exception) {
                         runOnUiThread {
@@ -24655,16 +24675,16 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
                                 val profile = store.addProfile(name, text, summary, kind)
                                 runOnUiThread {
                                     profiles = store.loadProfiles()
-                                    val wasBlockedNoProfile =
+                                    // Import while VPN failed/blocked must switch
+                                    // to the new profile even when an old broken
+                                    // profile was still selected; otherwise the
+                                    // old profile keeps failing silently.
+                                    val retryWithNew =
                                         vpnState.vpnDesired &&
                                             vpnState.status ==
-                                            VpnStatus.FAILED &&
-                                            profiles.none {
-                                                it.id ==
-                                                    store.selectedProfileId
-                                            }
+                                            VpnStatus.FAILED
                                     if (!vpnState.vpnDesired ||
-                                        wasBlockedNoProfile
+                                        retryWithNew
                                     ) {
                                         store.selectedProfileId = profile.id
                                         // Freshly imported while
@@ -24676,20 +24696,18 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
                                     }
                                     updateManageProfilesLabel()
                                     refreshIsolation(reload = true)
-                                    if (wasBlockedNoProfile) {
-                                        // Startup fail-closed tanpa
-                                        // profil: impor adalah jalan
-                                        // keluarnya, langsung sambung
-                                        // — jangan suruh menyalakan
-                                        // switch yang sudah nyala.
+                                    if (retryWithNew) {
+                                        // Profil lama gagal/diblokir:
+                                        // impor profil baru langsung
+                                        // dipakai dan disambungkan ulang.
                                         toast(
                                             s(
                                                 "Profil \"${profile.name}\" " +
                                                     "tersimpan terenkripsi. " +
-                                                    "Menyambungkan VPN…",
+                                                    "Menyambung ulang dengan profil baru…",
                                                 "Profile \"${profile.name}\" " +
                                                     "saved encrypted. " +
-                                                    "Connecting the VPN…"
+                                                    "Reconnecting with the new profile…"
                                             )
                                         )
                                         requestConnect(profile)

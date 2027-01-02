@@ -1761,10 +1761,20 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
         )
 
         tunnelManager.onTunnelStateChanged = { up ->
-            if (!up &&
-                System.currentTimeMillis() - intentionalStopAtMs > 3_000L &&
-                (vpnState.status == VpnStatus.CONNECTED ||
-                    vpnState.status == VpnStatus.CONNECTING)
+            val currentKind = profiles.firstOrNull {
+                it.id == vpnState.profileId ||
+                    it.id == store.selectedProfileId
+            }?.kind
+            // During CONNECTING a transient DISCONNECTED event (engine
+            // start/stop handoff) must not abort the connect attempt;
+            // only a CONNECTED tunnel dropping or an explicit OpenVPN
+            // FAILED state counts as a real failure there.
+            val realFailure = vpnState.status == VpnStatus.CONNECTED ||
+                (vpnState.status == VpnStatus.CONNECTING &&
+                    currentKind == "ovpn" &&
+                    OvpnTunnel.state == OvpnTunnel.State.FAILED)
+            if (!up && realFailure &&
+                System.currentTimeMillis() - intentionalStopAtMs > 3_000L
             ) {
                 runOnUiThread {
                     val ovpnDetail = profiles.firstOrNull {
@@ -4099,12 +4109,32 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
             )
         })
         overlayButtons.addView(smallButton(
+            s("Pilih / ganti profil VPN", "Choose / switch VPN profile")
+        ) {
+            manageProfilesDialog()
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(10) }
+        })
+        overlayButtons.addView(smallButton(
+            s("Impor profil VPN (.ovpn / .conf)", "Import VPN profile (.ovpn / .conf)")
+        ) {
+            importLauncher.launch(arrayOf("*/*"))
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(8) }
+        })
+        overlayButtons.addView(smallButton(
             s("Matikan VPN", "Turn VPN off")
         ).apply {
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = dp(10) }
+            ).apply { topMargin = dp(8) }
             setOnClickListener { onToggleOff() }
         })
         blockedContent.addView(overlayButtons)
@@ -4421,6 +4451,11 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
             ellipsize = null
             setPadding(0, dp(4), 0, 0)
         }
+        statusText.setOnClickListener { manageProfilesDialog() }
+        statusText.contentDescription = s(
+            "Status VPN; ketuk untuk memilih atau mengganti profil VPN.",
+            "VPN status; tap to choose or switch the VPN profile."
+        )
         routeCard?.addView(statusText)
         routeCardDetail = label("", 14f).apply {
             isSingleLine = false
@@ -25246,6 +25281,9 @@ class MainActivity : AppCompatActivity(), SpacePageHost {
                 )
                 directIpv6BaselineKnown = true
                 if (!isCurrent(vpnState, generation)) return@execute
+                // Fresh timestamp: stale stop/state callbacks from the
+                // baseline window must not look like a new tunnel drop.
+                intentionalStopAtMs = System.currentTimeMillis()
                 when (profile.kind) {
                     "vless" -> tunnelManager.startVless(confText)
                     "ovpn" -> tunnelManager.startOvpn(confText)
